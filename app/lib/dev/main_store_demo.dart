@@ -1,31 +1,43 @@
 // SOLO PARA DESARROLLO. Punto de entrada de las capturas de tienda y de la
-// web: la app MÓVIL con una familia de muestra en memoria, sin red, sin PIN y
-// sin asistente inicial. No lo importa nada de la app: se compila con
+// web: la app MÓVIL con una familia de muestra en memoria, sin red y sin
+// asistente inicial. No lo importa nada de la app: se compila con
 // `-t lib/dev/main_store_demo.dart` (ver README.md).
 //
 // `--dart-define=DEMO_LOCALE=es|ca|en` fija el idioma (y el de los datos); el
 // tema sigue al del sistema (`adb shell cmd uimode night yes|no`).
 import 'dart:io' show File;
+import 'dart:math' show max;
 
 import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:path_provider/path_provider.dart';
 import 'package:regalos/app/app.dart';
 import 'package:regalos/app/licenses.dart';
+import 'package:regalos/core/platform/mobile_cryptography.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
+import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/pairing_v2.dart';
+import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
+import 'package:regalos/features/family/application/authorized_projection_task.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/protection_providers.dart';
 import 'package:regalos/features/family/application/wish_providers.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/storage_memory.dart';
 import 'package:regalos/features/family/data/storage_providers.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/settings/application/appearance_provider.dart';
+import 'package:regalos/features/sync/application/sync_controller.dart'
+    show localRegistryReadProvider, localRegistryViewProvider;
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -68,12 +80,13 @@ int get _i => _lang == 'ca' ? 1 : (_lang == 'en' ? 2 : 0);
 const Map<String, List<String>> _giverNames = {
   'us': ['Nosotros', 'Nosaltres', 'Us'],
   'grand': ['Abuelos', 'Avis', 'Grandma'],
-  'marta': ['Tía Marta', 'Tieta Marta', 'Aunt Marta'],
-  'pere': ['Tío Pere', 'Oncle Pere', 'Uncle Pere'],
+  'giver-aritz': ['Aritz', 'Aritz', 'Aritz'],
+  'giver-leo': ['Leo', 'Leo', 'Leo'],
 };
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  enableMobileCryptography();
   await _loadFlags();
   registerAppLicenses();
   // ignore: invalid_use_of_visible_for_testing_member
@@ -81,31 +94,117 @@ Future<void> main() async {
     'locale': _lang,
     AppearanceNotifier.themeModeKey: ThemeMode.system.name,
   });
-  final prefs = await SharedPreferences.getInstance();
-  final container = ProviderContainer(
-    retry: familyRetry,
-    overrides: [
-      sharedPreferencesProvider.overrideWithValue(prefs),
-      // Sin servidor de sincronización: ninguna petición de red.
-      syncHostProvider.overrideWithValue(''),
-      secretStoreProvider.overrideWithValue(MemorySecretStore()),
-      deviceKeysStoreProvider.overrideWithValue(
-        DeviceKeysStore(MemorySecretStore(), enabled: true),
-      ),
-      fileStoreProvider.overrideWithValue(MemoryFileStore()),
-      // Un móvil sin protección no tiene planes de deseos: se enseña la lista
-      // de Nora como la ve el móvil de otra persona (un deseo ya cogido por
-      // Aritz y el resto libres, con «Lo regalo yo»).
-      wishPlanRowsProvider.overrideWith(_wishRows),
-    ],
+  final container = await createStoreDemo(
+    await SharedPreferences.getInstance(),
+    lock: _lock,
   );
-  await _seed(container);
+  // Perfilado (30-11): `DEMO_SYNC_ON_UNLOCK=true` imita una sincronización
+  // que trae un cambio justo al desbloquear: 60 ms después, toca un regalo.
+  if (const bool.fromEnvironment('DEMO_SYNC_ON_UNLOCK')) {
+    var n = 0;
+    container.listen(lockControllerProvider, (prev, next) {
+      final was = prev?.value?.locked ?? true;
+      final now = next.value?.locked ?? true;
+      if (was && !now) {
+        Future<void>.delayed(const Duration(milliseconds: 60), () async {
+          final sw = Stopwatch()..start();
+          final c = container.read(familyControllerProvider.notifier);
+          final FamilyState current =
+              container.read(familyControllerProvider).value ??
+              await container.read(familyControllerProvider.future);
+          final node = current.identity!.node;
+          const id = 'perf-sync-touch';
+          await c.mergeRemote(
+            FamilyDoc.empty(current.doc.listId).set(
+              HlcClock(node: node, last: current.doc.maxStamp),
+              Collections.gifts,
+              id,
+              Gift(
+                id: id,
+                recipientId: 'nora',
+                title: 'Cambio de sincronización ${n++}',
+                status: GiftStatus.idea,
+                rawStatus: GiftStatus.idea.name,
+                surprise: false,
+                year: 2026,
+              ).toFields(),
+            ),
+            fromNode: node,
+          );
+          debugPrint('PERF sync-touch: ${sw.elapsedMilliseconds} ms');
+        });
+      }
+    });
+  }
   runApp(
     UncontrolledProviderScope(container: container, child: const RegalosApp()),
   );
 }
 
-Future<void> _seed(ProviderContainer container) async {
+ProviderContainer _memoryPhone(
+  SharedPreferences prefs, {
+  List<Override> overrides = const [],
+}) => ProviderContainer(
+  retry: familyRetry,
+  overrides: [
+    sharedPreferencesProvider.overrideWithValue(prefs),
+    // Sin servidor de sincronización: ninguna petición de red.
+    syncHostProvider.overrideWithValue(''),
+    secretStoreProvider.overrideWithValue(MemorySecretStore()),
+    if (kIsWeb)
+      deviceKeysStoreProvider.overrideWith((ref) {
+        return DeviceKeysStore(ref.watch(secretStoreProvider), enabled: true);
+      }),
+    fileStoreProvider.overrideWithValue(MemoryFileStore()),
+    ...overrides,
+  ],
+);
+
+/// Siembra la misma demo que arranca [main], también para pruebas sin pantalla.
+Future<ProviderContainer> createStoreDemo(
+  SharedPreferences prefs, {
+  int people = _perfPeople,
+  int scale = _perfScale,
+  int protect = _perfProtect,
+  bool lock = false,
+}) async {
+  final extra = max(people - 3, protect);
+  final container = _memoryPhone(
+    prefs,
+    overrides: [
+      // La lista de Nora vista desde otro móvil, con un deseo cogido por Aritz.
+      wishPlanRowsProvider.overrideWith(_wishRows),
+      // `DEMO_SECRET=N` simula la pantalla en una demo sin protección real.
+      if (protect <= 0 && _perfSecret > 0)
+        secretBlocksProvider.overrideWithValue([
+          for (var i = 0; i < _perfSecret && i < extra; i++)
+            SecretBlock(_perfPersonId(i)),
+        ]),
+    ],
+  );
+  try {
+    await _seed(container, extra: extra, scale: scale, protect: protect);
+    final controller = container.read(lockControllerProvider.notifier);
+    if (lock) {
+      await controller.setPin('2468');
+      await controller.lockNow();
+    } else {
+      await controller.skipSetup();
+    }
+    if (protect > 0) await _measureUnlockPath(container);
+    return container;
+  } catch (_) {
+    container.dispose();
+    rethrow;
+  }
+}
+
+Future<void> _seed(
+  ProviderContainer container, {
+  required int extra,
+  required int scale,
+  required int protect,
+}) async {
   final c = container.read(familyControllerProvider.notifier);
   await c.createFamily(deviceName: 'Demo');
   const people = <Recipient>[
@@ -139,6 +238,21 @@ Future<void> _seed(ProviderContainer container) async {
   ];
   for (final p in people) {
     await c.upsertRecipient(p);
+  }
+  // Perfilado (30-11): `DEMO_PEOPLE=N` completa hasta N personas con nombres
+  // de relleno, cada una con unos regalos, para parecerse a una familia real.
+  for (var i = 0; i < extra; i++) {
+    await c.upsertRecipient(
+      Recipient(
+        id: _perfPersonId(i),
+        name: 'Persona ${i + 4}',
+        colorIndex: i % 6,
+        birthMonth: 1 + i % 12,
+        birthDay: 1 + (i * 3) % 28,
+        birthYear: 1960 + i * 4,
+        archived: false,
+      ),
+    );
   }
   var color = 0;
   for (final e in _giverNames.entries) {
@@ -205,7 +319,7 @@ Future<void> _seed(ProviderContainer container) async {
         'Llibre de dinosaures amb solapes',
         'Dinosaur lift-the-flap book',
       ],
-      giver: 'marta',
+      giver: 'giver-aritz',
       occasion: 'seed-tio',
       status: GiftStatus.decided,
       planned: 1800,
@@ -260,7 +374,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g7',
       'nora',
       ['Puzle de 48 piezas', 'Puzle de 48 peces', '48-piece puzzle'],
-      giver: 'pere',
+      giver: 'giver-leo',
       occasion: 'seed-santa',
       planned: 2200,
     ),
@@ -278,7 +392,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g9',
       'nora',
       ['Bloques magnéticos', 'Blocs magnètics', 'Magnetic building tiles'],
-      giver: 'marta',
+      giver: 'giver-aritz',
       occasion: 'birthday-nora',
       status: GiftStatus.bought,
       planned: 2800,
@@ -288,7 +402,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g10',
       'nora',
       ['Libro de cuentos', 'Llibre de contes', 'Storybook'],
-      giver: 'pere',
+      giver: 'giver-leo',
       occasion: 'seed-kings',
       status: GiftStatus.delivered,
       planned: 2500,
@@ -318,7 +432,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g13',
       'leo',
       ['Pelota con luces', 'Pilota amb llums', 'Light-up ball'],
-      giver: 'marta',
+      giver: 'giver-aritz',
       occasion: 'seed-kings',
       status: GiftStatus.decided,
       planned: 1500,
@@ -332,7 +446,7 @@ Future<void> _seed(ProviderContainer container) async {
         'Kit d\'experiments de ciència',
         'Science experiment kit',
       ],
-      giver: 'pere',
+      giver: 'giver-leo',
       occasion: 'seed-kings',
       status: GiftStatus.decided,
       planned: 3200,
@@ -342,7 +456,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g15',
       'aritz',
       ['Circuito de canicas', 'Circuit de bales', 'Marble run'],
-      giver: 'marta',
+      giver: 'giver-aritz',
       occasion: 'birthday-aritz',
       status: GiftStatus.bought,
       planned: 3900,
@@ -406,7 +520,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g20',
       'nora',
       ['Pinturas de dedos', 'Pintures de dits', 'Finger paints'],
-      giver: 'pere',
+      giver: 'giver-leo',
       occasion: 'seed-tio',
       status: GiftStatus.arrived,
       planned: 1200,
@@ -416,7 +530,7 @@ Future<void> _seed(ProviderContainer container) async {
       'g21',
       'nora',
       ['Plastilina y moldes', 'Plastilina i motlles', 'Modelling clay set'],
-      giver: 'marta',
+      giver: 'giver-aritz',
       occasion: 'seed-kings',
       planned: 2600,
     ),
@@ -428,7 +542,7 @@ Future<void> _seed(ProviderContainer container) async {
         'Llibre de tela amb textures',
         'Textured cloth book',
       ],
-      giver: 'marta',
+      giver: 'giver-aritz',
       occasion: 'birthday-leo',
       status: GiftStatus.bought,
       planned: 1400,
@@ -453,7 +567,7 @@ Future<void> _seed(ProviderContainer container) async {
         'Arc de Sant Martí de fusta',
         'Wooden stacking rainbow',
       ],
-      giver: 'pere',
+      giver: 'giver-leo',
       occasion: 'seed-santa',
       status: GiftStatus.arrived,
       planned: 2200,
@@ -486,15 +600,17 @@ Future<void> _seed(ProviderContainer container) async {
   // Perfilado (27-11): `--dart-define=DEMO_SCALE=N` añade N regalos de relleno
   // por persona, con tienda, enlace y nota larga, y mide cuánto tarda cada
   // guardado.
-  const scale = int.fromEnvironment('DEMO_SCALE');
-  if (scale > 0) {
+  if (scale > 0 || protect > 0) {
     const occasions = ['seed-tio', 'seed-kings', 'seed-santa'];
     const statuses = GiftStatus.values;
     final sw = Stopwatch()..start();
     var last = 0;
     var n = 0;
-    for (final who in const ['aritz', 'nora', 'leo']) {
-      for (var i = 0; i < scale; i++) {
+    for (final who in [
+      if (scale > 0) ...const ['aritz', 'nora', 'leo'],
+      for (var i = 0; i < (scale > 0 ? extra : protect); i++) _perfPersonId(i),
+    ]) {
+      for (var i = 0; i < max(scale, 1); i++) {
         n++;
         final t0 = sw.elapsedMicroseconds;
         final status = statuses[i % statuses.length];
@@ -502,7 +618,8 @@ Future<void> _seed(ProviderContainer container) async {
           Gift(
             id: 'perf-$who-$i',
             recipientId: who,
-            title: '${_perfNouns[i % _perfNouns.length]} ${_perfAdj[(i ~/ _perfNouns.length) % _perfAdj.length]} $i',
+            title:
+                '${_perfNouns[i % _perfNouns.length]} ${_perfAdj[(i ~/ _perfNouns.length) % _perfAdj.length]} $i',
             giverId: i.isEven ? 'us' : 'grand',
             occasionId: occasions[i % occasions.length],
             status: status,
@@ -525,14 +642,182 @@ Future<void> _seed(ProviderContainer container) async {
     );
   }
   await _seedWishes(c);
-  final lock = container.read(lockControllerProvider.notifier);
-  if (_lock) {
-    await lock.setPin('2468');
-    await lock.lockNow();
-  } else {
-    await lock.skipSetup();
+  if (protect > 0) {
+    final sw = Stopwatch()..start();
+    await _seedProtection(container, protect);
+    debugPrint('PERF protect: $protect en ${sw.elapsedMilliseconds} ms');
   }
 }
+
+/// `DEMO_PROTECT=N` protege las primeras N personas de relleno. El anfitrión
+/// sella los regalos de quien usa la demo, que recibe el común y los slots.
+Future<void> _seedProtection(ProviderContainer demo, int protect) async {
+  // Con una sola persona de relleno protegida, Leo aporta el bloque cerrado
+  // para que la demo pueda abrir el de la persona de relleno.
+  final self = protect == 1 ? 'leo' : _perfPersonId(0);
+  const hostPerson = 'aritz';
+  final host = _memoryPhone(demo.read(sharedPreferencesProvider));
+  try {
+    final original = await demo.read(familyControllerProvider.future);
+    final node = original.identity!.node;
+    final hostNode = HlcClock.newNode();
+    final hostKeys = await host.read(deviceKeysStoreProvider).create();
+    final demoKeys = await demo.read(deviceKeysStoreProvider).create();
+    final v2 = await migrateToV2(
+      v1Doc: original.doc,
+      clock: HlcClock(node: hostNode, last: original.doc.maxStamp),
+      keys: hostKeys,
+      deviceId: hostNode,
+      personId: hostPerson,
+    );
+    final hostView = await v2.registry.viewFor(
+      me: hostNode,
+      mySigningKey: hostKeys.publicKeys.signing,
+      livePeople: livePeopleOf(v2.common),
+    );
+    final pairing = PairingHost.start(
+      v2.registry,
+      hostView,
+      guestPerson: self,
+      hostPicksPerson: true,
+    );
+    await pairing.signOffer(hostKeys);
+    final join = await joinPairing(
+      offer: pairing.offer,
+      keys: demoKeys,
+      deviceId: node,
+      personId: self,
+    );
+    await pairing.receive(join.answer);
+    final paired = await acceptPairing(
+      registry: v2.registry,
+      view: hostView,
+      myKeys: hostKeys,
+      session: pairing,
+      confirmedPersonId: self,
+    );
+
+    final hostController = host.read(familyControllerProvider.notifier);
+    await hostController.installV2(
+      listId: v2.identity.listId,
+      node: hostNode,
+      key: v2.familyKey,
+      doc: v2.common,
+      deviceName: 'Aritz',
+      peerName: 'Demo',
+      paired: true,
+      setSelfRecipient: true,
+      selfRecipientId: hostPerson,
+    );
+    final hostStore = host.read(familyStoreProvider);
+    await hostStore.saveRegistry(paired.registry);
+    await hostStore.saveSyncV2(v2.identity);
+    await hostController.activateProtection(self);
+
+    final controller = demo.read(familyControllerProvider.notifier);
+    final common = (await host.read(familyControllerProvider.future)).doc;
+    await controller.installV2(
+      listId: common.listId,
+      node: node,
+      key: v2.familyKey,
+      doc: common,
+      peerName: 'Aritz',
+      paired: true,
+      setSelfRecipient: true,
+      selfRecipientId: self,
+    );
+    final store = demo.read(familyStoreProvider);
+    await store.saveRegistry(paired.registry);
+    await store.saveSyncV2(
+      SyncIdentityV2(
+        listId: common.listId,
+        deviceId: node,
+        syncId: v2.identity.syncId,
+      ),
+    );
+    await store.saveSlots(await hostStore.readSlots());
+    await controller.reloadStoredCandidate();
+    for (var i = 0; i < protect; i++) {
+      final person = _perfPersonId(i);
+      if (person != self) await controller.activateProtection(person);
+    }
+  } finally {
+    host.dispose();
+  }
+}
+
+/// Repite las lecturas y la llamada de `authorizedProjectionProvider` con
+/// una verificación del registro nueva en cada vuelta.
+Future<void> _measureUnlockPath(ProviderContainer container) async {
+  final family = await container.read(familyControllerProvider.future);
+  final store = container.read(familyStoreProvider);
+  final identity = family.identity!;
+  for (var run = 1; run <= 3; run++) {
+    container.invalidate(localRegistryReadProvider);
+    final timings = <(String, int)>[];
+    final sw = Stopwatch()..start();
+    var previous = 0;
+    void mark(String step) {
+      final now = sw.elapsedMicroseconds;
+      timings.add((step, now - previous));
+      previous = now;
+    }
+
+    final view = (await container.read(localRegistryViewProvider.future))!;
+    mark('localRegistryViewProvider');
+    final slots = await store.readSlots();
+    mark('readSlots');
+    final keyring = await container
+        .read(deviceKeysStoreProvider)
+        .readKeyring(family.doc.listId);
+    mark('readKeyring');
+    final local = <String, FamilyDoc>{};
+    for (final person in keyring.people) {
+      if (!view.selfEntitled(person)) continue;
+      final scope = await store.readScope(person);
+      mark('readScope($person)');
+      if (scope != null) local[person] = scope;
+    }
+    final projectionStart = sw.elapsedMicroseconds;
+    await store.runFamilyTask(
+      authorizedProjectionTask(
+        common: family.doc,
+        slots: slots,
+        keyring: keyring,
+        view: view,
+        includeArchived: true,
+        hiddenGiftIds: family.hiddenGiftIds,
+        localScopes: local,
+        ownPeople: ownHiddenPeople(
+          view: view,
+          selfRecipientId: identity.selfRecipientId,
+          paired: identity.paired,
+          formerSelf: identity.formerSelf,
+        ),
+        alone: ownProtectionLifted(view: view, paired: identity.paired),
+      ),
+    );
+    sw.stop();
+    timings.add((
+      'projectAuthorized',
+      sw.elapsedMicroseconds - projectionStart,
+    ));
+    timings.add(('total', sw.elapsedMicroseconds));
+    final steps = timings
+        .map((step) {
+          return '${step.$1}=${(step.$2 / 1000).toStringAsFixed(2)} ms';
+        })
+        .join(', ');
+    debugPrint('PERF unlock-path: $run/3 $steps');
+  }
+  container.invalidate(localRegistryReadProvider);
+}
+
+const int _perfPeople = int.fromEnvironment('DEMO_PEOPLE');
+const int _perfScale = int.fromEnvironment('DEMO_SCALE');
+const int _perfSecret = int.fromEnvironment('DEMO_SECRET');
+const int _perfProtect = int.fromEnvironment('DEMO_PROTECT');
+String _perfPersonId(int i) => 'perf-person-$i';
 
 const _perfNouns = [
   'Puzle', 'Bicicleta', 'Cuento', 'Mochila', 'Zapatillas', 'Robot', 'Lego',

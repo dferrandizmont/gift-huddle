@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/platform/link_source.dart';
+import 'core/platform/mobile_cryptography.dart';
 import 'app/app.dart';
 import 'app/fresh_install.dart';
 import 'app/licenses.dart';
@@ -19,6 +20,7 @@ import 'features/sync/invites/incoming_invite.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  enableMobileCryptography();
   registerAppLicenses();
   final prefs = await SharedPreferences.getInstance();
   // El host de reserva que funcionó se recuerda 30 minutos entre arranques.

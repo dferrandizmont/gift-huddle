@@ -40,8 +40,9 @@ class AppSyncV2Local
     this.identity,
     this.keys,
     this.node,
-    this.familyKey,
-  );
+    this.familyKey, [
+    this._onProjectionChange,
+  ]);
 
   /// Lo local de la familia v2 de este móvil, o null si no hay familia, sigue
   /// en v1 o le faltan las claves del móvil.
@@ -74,6 +75,12 @@ class AppSyncV2Local
   }
 
   final Ref _ref;
+  final void Function({bool preservesProjection})? _onProjectionChange;
+
+  /// Notify the controller before writing inputs used by the projection.
+  AppSyncV2Local trackProjectionChanges(
+    void Function({bool preservesProjection}) onChange,
+  ) => AppSyncV2Local._(_ref, identity, keys, node, familyKey, onChange);
 
   @override
   final SyncIdentityV2 identity;
@@ -158,20 +165,41 @@ class AppSyncV2Local
   Future<SlotSet> slots() => _store.readSlots();
 
   @override
-  Future<void> saveSlots(SlotSet slots) => _store.saveSlots(slots);
+  Future<void> saveSlots(SlotSet slots, {bool preservesProjection = false}) {
+    _onProjectionChange?.call(preservesProjection: preservesProjection);
+    return _store.saveSlots(slots);
+  }
 
   @override
   Future<SurpriseKeyring> updateKeyring(
     SurpriseKeyring Function(SurpriseKeyring current) update,
-  ) =>
-      _ref.read(deviceKeysStoreProvider).updateKeyring(identity.listId, update);
+  ) => _ref
+      .read(deviceKeysStoreProvider)
+      .updateKeyring(
+        identity.listId,
+        update,
+        onChange: _onProjectionChange == null
+            ? null
+            : () => _onProjectionChange(),
+      );
 
   @override
   Future<FamilyDoc?> readScope(String personId) => _store.readScope(personId);
 
   @override
-  Future<void> saveScope(String personId, FamilyDoc scope) =>
-      _store.saveScope(personId, scope);
+  Future<void> saveScope(
+    String personId,
+    FamilyDoc scope, {
+    bool preservesProjection = false,
+  }) async {
+    final onChange = _onProjectionChange;
+    if (onChange != null) {
+      final current = await _store.readScope(personId);
+      if (current?.canonicalJson() == scope.canonicalJson()) return;
+      onChange(preservesProjection: preservesProjection);
+    }
+    await _store.saveScope(personId, scope);
+  }
 
   @override
   Future<void> deleteScope(String personId) => _store.deleteScope(personId);

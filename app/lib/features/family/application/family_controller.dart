@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
@@ -41,8 +42,11 @@ import '../../sync/application/sync_controller.dart'
     show localRegistryReadProvider;
 import '../../sync/data/sync_transport_v2.dart' show kV2MaxSlotsPerWriter;
 import '../../sync/application/sync_v2_engine.dart' show V2SyncState;
+import '../../web_device/application/web_pending_work.dart'
+    show webPendingWorkProvider;
 import '../domain/delete_impact.dart';
 import '../domain/family_errors.dart';
+import 'authorized_projection_task.dart';
 import 'occasion_names.dart';
 import 'remote_change.dart';
 import 'self_person_change.dart';
@@ -58,10 +62,13 @@ const _uuid = Uuid();
 
 typedef _GiftWriteOutcome = ({GiftWriteResult result, String? savedId});
 
-/// Reintentos de los providers: Riverpod reintenta lo que falla, pero un
-/// guardado ilegible (`FamilyStoreException`) no se arregla repitiendo.
+/// Los errores de datos locales se resuelven al cambiar el guardado, las
+/// claves o el registro. Los proveedores vuelven a leer al invalidarse.
 Duration? familyRetry(int retryCount, Object error) {
-  if (error is FamilyStoreException || retryCount >= 3) {
+  if (error is FamilyStoreException ||
+      error is RegistryException ||
+      error is DeviceKeysStoreException ||
+      retryCount >= 3) {
     return null;
   }
   return Duration(milliseconds: 200 * (1 << retryCount));
@@ -76,10 +83,13 @@ class FamilyState {
     this.hiddenGiftIds = const <String>{},
     this.protectionRevision = 0,
     this.otherDevicePeople = const <String>{},
+    Object? authorizationRevision,
+    this.protectedGiftTombstones = const {},
     bool authorized = false,
     this.plansByWish = const <String, List<WishPlan>>{},
     Set<String> planGiftIds = const <String>{},
-  }) : _authorized = authorized,
+  }) : authorizationRevision = authorizationRevision ?? Object(),
+       _authorized = authorized,
        view = FamilyView.fromDoc(
          authorized ? doc : _safeStateDoc(doc),
          hiddenGiftIds: hiddenGiftIds,
@@ -93,6 +103,8 @@ class FamilyState {
       view = _emptyView,
       hiddenGiftIds = const <String>{},
       protectionRevision = 0,
+      authorizationRevision = Object(),
+      protectedGiftTombstones = const {},
       otherDevicePeople = const <String>{},
       plansByWish = const <String, List<WishPlan>>{},
       _authorized = false,
@@ -185,6 +197,12 @@ class FamilyState {
   /// This in-memory signal carries no gift content or count.
   final int protectionRevision;
 
+  /// Identifies the state for which authorization was read.
+  final Object authorizationRevision;
+
+  /// Local deletions committed without changing authorization, by scope.
+  final Map<String, FamilyDoc> protectedGiftTombstones;
+
   /// El documento con todo, también lo archivado (para gestionar archivados).
   FamilyView get fullView => FamilyView.fromDoc(
     _authorized ? doc : _safeStateDoc(doc),
@@ -201,12 +219,63 @@ class FamilyState {
     Set<String>? hiddenGiftIds,
     int? protectionRevision,
     Set<String>? otherDevicePeople,
+  }) => _copyWith(
+    doc: doc,
+    identity: identity,
+    hiddenGiftIds: hiddenGiftIds,
+    protectionRevision: protectionRevision,
+    otherDevicePeople: otherDevicePeople,
+    // Un borrado provisional solo cambia qué regalos se pintan.
+    authorizationRevision:
+        hiddenGiftIds != null &&
+            doc == null &&
+            identity == null &&
+            protectionRevision == null &&
+            otherDevicePeople == null
+        ? authorizationRevision
+        : null,
+  );
+
+  // Only common-only writes and display metadata can keep the same inputs.
+  FamilyState _withPublicChanges({
+    FamilyDoc? doc,
+    Set<String>? hiddenGiftIds,
+    Set<String>? otherDevicePeople,
+  }) {
+    final sameAuthorization =
+        doc == null ||
+        (doc.listId == this.doc.listId &&
+            syncProtocolOf(doc) == syncProtocolOf(this.doc) &&
+            setEquals(livePeopleOf(doc), livePeopleOf(this.doc)) &&
+            mapEquals(publishedPolicies(doc), publishedPolicies(this.doc)));
+    return _copyWith(
+      doc: doc,
+      hiddenGiftIds: hiddenGiftIds,
+      otherDevicePeople: otherDevicePeople,
+      authorizationRevision: sameAuthorization ? authorizationRevision : null,
+    );
+  }
+
+  FamilyState _copyWith({
+    FamilyDoc? doc,
+    FamilyIdentity? identity,
+    Set<String>? hiddenGiftIds,
+    int? protectionRevision,
+    Set<String>? otherDevicePeople,
+    Object? authorizationRevision,
+    Map<String, FamilyDoc>? protectedGiftTombstones,
   }) => FamilyState(
     doc: doc ?? this.doc,
     identity: identity ?? this.identity,
     hiddenGiftIds: hiddenGiftIds ?? this.hiddenGiftIds,
     protectionRevision: protectionRevision ?? this.protectionRevision,
     otherDevicePeople: otherDevicePeople ?? this.otherDevicePeople,
+    authorizationRevision: authorizationRevision,
+    protectedGiftTombstones:
+        protectedGiftTombstones ??
+        (authorizationRevision == this.authorizationRevision
+            ? this.protectedGiftTombstones
+            : const {}),
     authorized: _authorized,
     plansByWish: plansByWish,
     planGiftIds: view.planGiftIds,
@@ -366,7 +435,24 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   // Public-only edits can normally run during sync. If a previous command
   // left cleanup pending, release the write queue before taking the v2 lock.
-  Future<T> _serialCommonWrite<T>(Future<T> Function() action) async {
+  Future<T> _serialCommonWrite<T>(Future<T> Function() action) =>
+      _trackLocalWrite(() => _serialCommonWriteNow(action));
+
+  /// Anota ante la web («Actualizar» no recarga con una escritura local en
+  /// curso) que esta escritura empieza ya, antes de esperar al candado de
+  /// sincronización o a las escrituras anteriores, y hasta que acabe o falle.
+  /// Fuera de la web, sin efecto.
+  Future<T> _trackLocalWrite<T>(Future<T> Function() action) async {
+    final work = ref.read(webPendingWorkProvider);
+    final token = work.beginWrite();
+    try {
+      return await action();
+    } finally {
+      work.endWrite(token);
+    }
+  }
+
+  Future<T> _serialCommonWriteNow<T>(Future<T> Function() action) async {
     await _current();
     final result = await _serial<({T value})?>(() async {
       if (_recipientPurgePending) return null;
@@ -379,6 +465,9 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<FamilyState> _current() async => state.value ?? await future;
 
   Future<T> _changeFamily<T>(Future<T> Function() action) =>
+      _trackLocalWrite(() => _changeFamilyNow(action));
+
+  Future<T> _changeFamilyNow<T>(Future<T> Function() action) =>
       _serial(_current).then(
         (_) => ref
             .read(v2FamilyLockProvider)
@@ -844,7 +933,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     );
     if (identical(doc, current.doc)) return;
     await _store.saveDoc(doc);
-    state = AsyncData(current.copyWith(doc: doc));
+    state = AsyncData(current._withPublicChanges(doc: doc));
   });
 
   /// Dice de quién es este móvil («Yo», ADR 0004): [recipientId] es el id
@@ -1177,7 +1266,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     var next = current;
     if (changed) {
       await _store.saveDoc(merged);
-      next = current.copyWith(doc: _store.savedDoc(merged));
+      next = current._withPublicChanges(doc: _store.savedDoc(merged));
       // Lo que llega de fuera se anima en silencio (sin celebración).
       ref.read(remoteChangeProvider.notifier).bump();
       state = AsyncData(next);
@@ -1231,7 +1320,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     } else {
       await _store.saveDoc(next);
     }
-    state = AsyncData(current.copyWith(doc: _store.savedDoc(next)));
+    state = AsyncData(current._withPublicChanges(doc: _store.savedDoc(next)));
     return true;
   }
 
@@ -1662,7 +1751,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     );
     if (!identical(next, doc)) {
       await _store.saveDoc(next);
-      state = AsyncData(current.copyWith(doc: _store.savedDoc(next)));
+      state = AsyncData(current._withPublicChanges(doc: _store.savedDoc(next)));
     }
     return (result: GiftWriteResult.saved, savedId: gift.id);
   }
@@ -2049,7 +2138,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       doc = _store.savedDoc(doc);
     }
     state = AsyncData(
-      current.copyWith(
+      current._withPublicChanges(
         doc: doc,
         hiddenGiftIds: {...current.hiddenGiftIds}..remove(id),
       ),

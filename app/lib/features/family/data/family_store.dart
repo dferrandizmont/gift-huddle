@@ -1,8 +1,11 @@
 import 'dart:convert';
+import 'dart:developer' show Timeline, TimelineTask;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:cryptography/dart.dart' show DartSha256;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/platform/task_runner.dart';
@@ -48,6 +51,15 @@ const int kCommonFormatFloorUnknown = 2;
 const _nonceLength = 12;
 const _macLength = 16;
 final _aad = utf8.encode('regalos-doc:v1');
+final _slotsAad = utf8.encode('regalos-slots:v1');
+
+typedef _SlotsCache = ({
+  String namespace,
+  String? identity,
+  Hash keyFingerprint,
+  Uint8List bytes,
+  Future<SlotSet> slots,
+});
 
 /// No se puede leer lo guardado (clave local perdida, fichero dañado...).
 class FamilyStoreException implements Exception {
@@ -220,7 +232,8 @@ class FamilyStore {
   /// el mismo guardado de claves que usa el resto de la app: sus escrituras
   /// van en una sola cola, y con dos instancias purgar el llavero podría
   /// pisarse con guardarlo (revisión de seguridad, N5).
-  /// [runDocumentTask] se puede sustituir en pruebas con reloj simulado.
+  /// [runDocumentTask] también ejecuta proyecciones de la familia y se puede
+  /// sustituir en pruebas con reloj simulado.
   FamilyStore({
     required SecretStore secrets,
     required FileStore files,
@@ -234,6 +247,7 @@ class FamilyStore {
   final DeviceKeysStore _deviceKeys;
   final Future<T> Function<T>(Future<T> Function()) _runDocumentTask;
   static final _aes = AesGcm.with256bits();
+  _SlotsCache? _slotsCache;
   int? _loadedActivation;
   Hlc? _recoveryHlc;
 
@@ -245,11 +259,17 @@ class FamilyStore {
   Future<T> _inGeneration<T>(Future<T> Function() task) =>
       (_secrets as GenerationSecretStore).inGeneration(task);
 
+  /// Ejecuta un cálculo sobre datos de familia ya leídos.
+  Future<T> runFamilyTask<T>(Future<T> Function() task) =>
+      _runDocumentTask(task);
+
   /// Lee lo guardado, o `null` si es el primer arranque.
   ///
   /// Lanza [FamilyStoreException] si hay datos pero no se pueden leer.
   Future<StoredFamily?> load() => _inGeneration(() async {
-    _loadedActivation = await _activation();
+    final activation = await _activation();
+    if (_loadedActivation != activation) _slotsCache = null;
+    _loadedActivation = activation;
     if (!await isTransferred()) await finishSelfPersonChange();
     final rawIdentity = await _secrets.read(_identityKey);
     if (rawIdentity == null) {
@@ -769,27 +789,71 @@ class FamilyStore {
   }
 
   /// Guarda los slots de sorpresas (ya verificados) que tiene este móvil.
-  Future<void> saveSlots(SlotSet slots) => _inGeneration(
-    () async => _writeEncrypted(
-      _slotsFile,
-      utf8.encode('regalos-slots:v1'),
-      utf8.encode(jsonEncode(slots.toJson())),
-    ),
-  );
+  Future<void> saveSlots(SlotSet slots) => _inGeneration(() async {
+    _slotsCache = null;
+    try {
+      await _writeEncrypted(
+        _slotsFile,
+        _slotsAad,
+        utf8.encode(jsonEncode(slots.toJson())),
+      );
+    } finally {
+      _slotsCache = null;
+    }
+  });
 
   /// Los slots guardados con [saveSlots] (vacío si no hay).
   Future<SlotSet> readSlots() => _inGeneration(() async {
-    final json = await _readEncrypted(
-      _slotsFile,
-      utf8.encode('regalos-slots:v1'),
+    final bytes = await _files.read(_slotsFile);
+    if (bytes == null) {
+      _slotsCache = null;
+      return SlotSet.empty;
+    }
+    // Un segundo almacén puede escribir en el mismo fichero. Se comprueban
+    // sus bytes y la identidad/clave del espacio fijado antes de reutilizarlo.
+    final selector = _secrets as GenerationSecretStore;
+    final namespace = await selector.prefix();
+    final identity = await _secrets.read(_identityKey);
+    final localKey = await _secrets.read(_localKeyKey);
+    if (localKey == null) {
+      _slotsCache = null;
+      throw const FamilyStoreException('falta la clave local');
+    }
+    final keyFingerprint = const DartSha256().hashSync(utf8.encode(localKey));
+    final cached = _slotsCache;
+    if (cached != null &&
+        cached.namespace == namespace &&
+        cached.identity == identity &&
+        cached.keyFingerprint == keyFingerprint &&
+        listEquals(cached.bytes, bytes)) {
+      return cached.slots;
+    }
+    final snapshot = Uint8List.fromList(bytes);
+    final entry = (
+      namespace: namespace,
+      identity: identity,
+      keyFingerprint: keyFingerprint,
+      bytes: snapshot,
+      slots: _decodeSlots(snapshot, localKey),
     );
+    _slotsCache = entry;
+    try {
+      return await entry.slots;
+    } on Object {
+      if (identical(_slotsCache?.slots, entry.slots)) _slotsCache = null;
+      rethrow;
+    }
+  });
+
+  static Future<SlotSet> _decodeSlots(Uint8List bytes, String localKey) async {
+    final json = await _decrypt(bytes, localKey, _slotsAad);
     if (json == null) return SlotSet.empty;
     try {
       return SlotSet.fromLocalStoreJson(json);
     } catch (_) {
       throw const FamilyStoreException('slots de sorpresas dañados');
     }
-  });
+  }
 
   /// Guarda lo que recuerda el ciclo de la clave común (ADR 0005, B3):
   /// llavero común, intención de reparto y revisión, en una sola escritura
@@ -1589,9 +1653,10 @@ class FamilyStore {
       });
 
   /// Guarda solo la identidad.
-  Future<void> saveIdentity(FamilyIdentity identity) => _inGeneration(
-    () async => _secrets.write(_identityKey, jsonEncode(identity.toJson())),
-  );
+  Future<void> saveIdentity(FamilyIdentity identity) => _inGeneration(() async {
+    _slotsCache = null;
+    await _secrets.write(_identityKey, jsonEncode(identity.toJson()));
+  });
 
   /// Guarda una familia entera. La identidad va la última: es la que hace
   /// que la familia exista.
@@ -1629,6 +1694,7 @@ class FamilyStore {
         'generación conservada para recuperación',
       );
     }
+    _slotsCache = null;
     await _files.delete('family.protection');
     // Los bytes de los comunes retenidos, antes de perder la clave local que
     // abre su índice.
@@ -1871,16 +1937,31 @@ class FamilyStore {
     final nonceEnd = _magic.length + _nonceLength;
     final macStart = bytes.length - _macLength;
     try {
-      final plain = await _aes.decrypt(
-        SecretBox(
-          Uint8List.sublistView(bytes, nonceEnd, macStart),
-          nonce: Uint8List.sublistView(bytes, _magic.length, nonceEnd),
-          mac: Mac(Uint8List.sublistView(bytes, macStart)),
-        ),
-        secretKey: SecretKey(decodeBase64Url(localKey)),
-        aad: aad,
-      );
-      return jsonDecode(utf8.decode(plain));
+      final timeline = TimelineTask()
+        ..start(
+          'FamilyStore._decrypt AES-GCM',
+          arguments: {'algorithm': _aes.runtimeType.toString()},
+        );
+      final List<int> plain;
+      try {
+        plain = await _aes.decrypt(
+          SecretBox(
+            Uint8List.sublistView(bytes, nonceEnd, macStart),
+            nonce: Uint8List.sublistView(bytes, _magic.length, nonceEnd),
+            mac: Mac(Uint8List.sublistView(bytes, macStart)),
+          ),
+          secretKey: SecretKey(decodeBase64Url(localKey)),
+          aad: aad,
+        );
+      } finally {
+        timeline.finish();
+      }
+      Timeline.startSync('FamilyStore._decrypt JSON');
+      try {
+        return jsonDecode(utf8.decode(plain));
+      } finally {
+        Timeline.finishSync();
+      }
     } on SecretBoxAuthenticationError {
       throw const FamilyStoreException(
         'no se puede descifrar el documento (clave local perdida)',

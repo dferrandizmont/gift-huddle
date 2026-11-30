@@ -122,7 +122,8 @@ class StoredSyncV2Local
   Future<SlotSet> slots() => store.readSlots();
 
   @override
-  Future<void> saveSlots(SlotSet slots) => store.saveSlots(slots);
+  Future<void> saveSlots(SlotSet slots, {bool preservesProjection = false}) =>
+      store.saveSlots(slots);
 
   @override
   Future<SurpriseKeyring> updateKeyring(
@@ -133,8 +134,11 @@ class StoredSyncV2Local
   Future<FamilyDoc?> readScope(String personId) => store.readScope(personId);
 
   @override
-  Future<void> saveScope(String personId, FamilyDoc scope) =>
-      store.saveScope(personId, scope);
+  Future<void> saveScope(
+    String personId,
+    FamilyDoc scope, {
+    bool preservesProjection = false,
+  }) => store.saveScope(personId, scope);
 
   @override
   Future<void> deleteScope(String personId) => store.deleteScope(personId);

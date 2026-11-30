@@ -5140,4 +5140,22 @@ class AppLocalizationsEn extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get webUpdateAvailable => 'A new version of Gift Huddle is available.';
+
+  @override
+  String get webUpdateAction => 'Update';
+
+  @override
+  String get webUpdateLater => 'Later';
+
+  @override
+  String webVersionLabel(String version) {
+    return 'Version $version';
+  }
+
+  @override
+  String get webUpdateBlocked =>
+      'Close what you are editing, then tap Update again.';
 }

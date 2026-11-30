@@ -15,17 +15,22 @@ import '../features/settings/application/locale_provider.dart';
 import '../features/sharing/presentation/share_dialogs.dart';
 import '../features/sync/presentation/peer_connected_listener.dart';
 import '../features/web_device/application/web_app_provider.dart';
+import '../features/web_device/application/web_version_check.dart';
 import '../features/web_device/presentation/web_operation_guard.dart';
+import '../features/web_device/presentation/web_update_notice.dart';
 import '../l10n/app_localizations.dart';
 import 'root_navigator.dart';
 import 'router.dart';
 
 /// Raíz de la app: tema «Tareas», idiomas, navegación y bloqueo.
 class RegalosApp extends ConsumerWidget {
-  const RegalosApp({super.key, this.webSession = false});
+  const RegalosApp({super.key, this.webSession = false, this.versionCheck});
 
   /// The outer web session owns covering, invitations and locking.
   final bool webSession;
+
+  /// El aviso flotante de versión nueva de la web (el de la página entera).
+  final WebVersionCheck? versionCheck;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -67,27 +72,33 @@ class RegalosApp extends ConsumerWidget {
       // de interfaz (hasta 1,3 en monitores grandes): así escalan también las
       // hojas, los diálogos y los avisos.
       builder: (context, child) {
+        final check = versionCheck;
+        Widget notice(Widget content) => check == null
+            ? content
+            : WebUpdateNoticeLayer(check: check, child: content);
         final app = FocusRingOverlay(
-          child: WebOperationGuard(
-            child: webSession
-                ? child ?? const SizedBox()
-                : LockGate(
-                    child: TransferredGate(
-                      child: IncomingShareListener(
-                        navigatorKey: rootNavigatorKey,
-                        child: RecoveryFileListener(
+          child: notice(
+            WebOperationGuard(
+              child: webSession
+                  ? child ?? const SizedBox()
+                  : LockGate(
+                      child: TransferredGate(
+                        child: IncomingShareListener(
                           navigatorKey: rootNavigatorKey,
-                          child: PeerConnectedListener(
+                          child: RecoveryFileListener(
                             navigatorKey: rootNavigatorKey,
-                            child: OwnGiftsNoticeListener(
+                            child: PeerConnectedListener(
                               navigatorKey: rootNavigatorKey,
-                              child: child ?? const SizedBox(),
+                              child: OwnGiftsNoticeListener(
+                                navigatorKey: rootNavigatorKey,
+                                child: child ?? const SizedBox(),
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
+            ),
           ),
         );
         return web ? UiScale(child: app) : app;

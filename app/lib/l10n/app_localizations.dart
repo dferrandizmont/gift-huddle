@@ -8343,6 +8343,36 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'{count, plural, one{Un cambio en un deseo cogido espera a que se actualicen los demás móviles de la familia.} other{{count} cambios en deseos cogidos esperan a que se actualicen los demás móviles de la familia.}}'**
   String webPlansHeld(int count);
+
+  /// Aviso flotante de la web cuando se ha publicado una versión nueva mientras la pestaña seguía abierta.
+  ///
+  /// In es, this message translates to:
+  /// **'Hay una versión nueva de Gift Huddle.'**
+  String get webUpdateAvailable;
+
+  /// Botón del aviso de versión nueva de la web: recarga la página con la versión nueva.
+  ///
+  /// In es, this message translates to:
+  /// **'Actualizar'**
+  String get webUpdateAction;
+
+  /// Botón del aviso de versión nueva de la web: lo cierra hasta que haya otra versión distinta.
+  ///
+  /// In es, this message translates to:
+  /// **'Luego'**
+  String get webUpdateLater;
+
+  /// Lo que lee un lector de pantalla en la etiqueta discreta de la web con la versión que está abierta (por ejemplo «Versión 1.0.7 (48)»). En pantalla solo se ve «1.0.7 (48)».
+  ///
+  /// In es, this message translates to:
+  /// **'Versión {version}'**
+  String webVersionLabel(String version);
+
+  /// Línea del aviso de versión nueva de la web cuando «Actualizar» no ha recargado porque hay un editor, una hoja o un diálogo abiertos, o un guardado en curso.
+  ///
+  /// In es, this message translates to:
+  /// **'Cierra lo que estás editando y vuelve a pulsar Actualizar.'**
+  String get webUpdateBlocked;
 }
 
 class _AppLocalizationsDelegate

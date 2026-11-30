@@ -12,6 +12,7 @@ import '../application/web_sync_engine.dart'
 import 'failed_attempts_notice.dart';
 import 'set_aside_notice.dart';
 import 'web_secrets_notice.dart';
+import 'web_version_label.dart';
 
 /// Lo que enseña la línea discreta de estado de la web.
 enum WebSyncIndicator {
@@ -129,15 +130,23 @@ class WebRailStatus extends ConsumerWidget {
     if (!ref.watch(webAppProvider)) return const SizedBox.shrink();
     final state = ref.watch(webDeviceStateProvider);
     final indicator = webSyncIndicatorOf(state, saving: saving);
-    if (!webSyncInRail(indicator)) return const SizedBox.shrink();
-    return WebSyncLine(indicator: indicator, inRail: true);
+    // Bajo el estado de guardado, la versión abierta (una fila propia).
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (webSyncInRail(indicator))
+          WebSyncLine(indicator: indicator, inRail: true),
+        const WebVersionLine(centered: true),
+      ],
+    );
   }
 }
 
 /// El estado de guardado al pie de la barra lateral del tablero de la web de
 /// escritorio (`reglas-escritorio.md`, M1): un punto y el texto, alineados a la
 /// izquierda. Con [compact] (la barra plegada a un raíl), solo el punto.
-/// «Sin confirmar» no sale aquí: lo dice la franja de arriba.
+/// «Sin confirmar» no sale aquí: lo dice la franja de arriba. Debajo, la
+/// versión abierta ([WebVersionLine]).
 ///
 /// Fuera de la web no ocupa nada.
 class WebSidebarStatus extends ConsumerWidget {
@@ -152,8 +161,16 @@ class WebSidebarStatus extends ConsumerWidget {
     if (!ref.watch(webAppProvider)) return const SizedBox.shrink();
     final state = ref.watch(webDeviceStateProvider);
     final indicator = webSyncIndicatorOf(state);
-    if (!webSyncInRail(indicator)) return const SizedBox.shrink();
-    return WebSyncLine(indicator: indicator, inSidebar: true, compact: compact);
+    // Bajo el estado de guardado, la versión abierta (una fila propia).
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (webSyncInRail(indicator))
+          WebSyncLine(indicator: indicator, inSidebar: true, compact: compact),
+        WebVersionLine(compact: compact),
+      ],
+    );
   }
 }
 

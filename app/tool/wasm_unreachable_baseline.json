@@ -363,7 +363,7 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "FamilyController._changeFamily closure at package:regalos/features/family/application/family_controller.dart inner": {
+  "FamilyController._changeFamilyNow closure at package:regalos/features/family/application/family_controller.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -395,6 +395,14 @@
     "count": 4,
     "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
   },
+  "FamilyController._installV2 inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "FamilyController._markUnpaired inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "FamilyController._observeLifecycle": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -419,6 +427,10 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
+  "FamilyController._reloadStoredCandidate inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "FamilyController._requireFamily inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -427,13 +439,21 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "FamilyController._serialCommonWrite closure at package:regalos/features/family/application/family_controller.dart inner": {
+  "FamilyController._serial closure at package:regalos/features/family/application/family_controller.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "FamilyController._serialCommonWrite inner": {
+  "FamilyController._serialCommonWriteNow closure at package:regalos/features/family/application/family_controller.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "FamilyController._serialCommonWriteNow inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "FamilyController._trackLocalWrite inner": {
+    "count": 4,
+    "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
   },
   "FamilyController._undoPendingDelete inner": {
     "count": 1,
@@ -475,6 +495,14 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
+  "FamilyController.finishPendingV2 closure at package:regalos/features/family/application/family_controller.dart inner": {
+    "count": 2,
+    "why": "kind-reviewed: try whose paths all return/throw ×2"
+  },
+  "FamilyController.finishPendingV2 closure own at package:regalos/features/family/application/family_controller.dart inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "FamilyController.flushPendingDeletes inner": {
     "count": 2,
     "why": "kind-reviewed: loop that only exits by branching ×1; try whose paths all return/throw ×1"
@@ -491,10 +519,6 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "FamilyController.markUnpaired closure at package:regalos/features/family/application/family_controller.dart inner": {
-    "count": 1,
-    "why": "kind-reviewed: try whose paths all return/throw ×1"
-  },
   "FamilyController.mergeRemote inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -504,10 +528,6 @@
     "why": "kind-reviewed: try whose paths all return/throw ×2"
   },
   "FamilyController.publishDeviceNameWithinLock closure at package:regalos/features/family/application/family_controller.dart inner": {
-    "count": 1,
-    "why": "kind-reviewed: try whose paths all return/throw ×1"
-  },
-  "FamilyController.reloadStoredCandidate closure at package:regalos/features/family/application/family_controller.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -530,6 +550,10 @@
   "FamilyController.setSelfRecipient closure at package:regalos/features/family/application/family_controller.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "FamilyController.switchStoredGenerationWithinLock closure at package:regalos/features/family/application/family_controller.dart inner": {
+    "count": 4,
+    "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
   },
   "FamilyController.undoDeleteGift closure at package:regalos/features/family/application/family_controller.dart inner": {
     "count": 1,
@@ -599,6 +623,10 @@
     "count": 2,
     "why": "kind-reviewed: loop that only exits by branching ×1; try whose paths all return/throw ×1"
   },
+  "FamilyStore._encrypt inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "FamilyStore._listId inner": {
     "count": 1,
     "why": "WAT reviewed, web 1.0.7: The identity read and parse moved into _storedListId. The remaining async try exits by return or throw."
@@ -612,6 +640,10 @@
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "FamilyStore._pendingRetained inner": {
+    "count": 3,
+    "why": "kind-reviewed: try whose paths all return/throw ×3"
+  },
+  "FamilyStore._readDocTask closure at package:regalos/features/family/data/family_store.dart inner": {
     "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×3"
   },
@@ -638,6 +670,10 @@
   "FamilyStore._retainedHashes inner": {
     "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×3"
+  },
+  "FamilyStore._saveDoc inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "FamilyStore._scopePeople inner": {
     "count": 2,
@@ -716,7 +752,7 @@
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "FamilyStore.load closure at package:regalos/features/family/data/family_store.dart inner": {
-    "count": 5,
+    "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×5"
   },
   "FamilyStore.markCommonKeys closure at package:regalos/features/family/data/family_store.dart inner": {
@@ -875,10 +911,6 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "FamilyStore.saveDoc closure at package:regalos/features/family/data/family_store.dart inner": {
-    "count": 1,
-    "why": "kind-reviewed: try whose paths all return/throw ×1"
-  },
   "FamilyStore.saveFamily closure at package:regalos/features/family/data/family_store.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -946,6 +978,10 @@
   "FamilyStore.setRecoveryRemovalPending closure at package:regalos/features/family/data/family_store.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "FamilyView.possibleDuplicates": {
+    "count": 1,
+    "why": "kind-reviewed: if whose branches all return/throw ×1"
   },
   "FoldTracker.settle": {
     "count": 1,
@@ -1023,11 +1059,19 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "GenerationStore._prepare inner": {
+  "GenerationStore._localGenerationDoc inner": {
     "count": 3,
+    "why": "kind-reviewed: try whose paths all return/throw ×3"
+  },
+  "GenerationStore._prepare inner": {
+    "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×3 (recounted, web 1.0.6 (2026-11-22))"
   },
   "GenerationStore._prepared inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "GenerationStore._saveOwnRegistry inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -1279,6 +1323,10 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
+  "MemoryFileStore.delete inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "MemoryFileStore.listNames inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -1288,10 +1336,6 @@
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "MemoryFileStore.writeAtomic inner": {
-    "count": 1,
-    "why": "kind-reviewed: try whose paths all return/throw ×1"
-  },
-  "MemorySecretStore.delete inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -1579,7 +1623,7 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "PersonProtectionActions|_protectionSerial closure at package:regalos/features/family/application/person_protection.dart inner": {
+  "PersonProtectionActions|_protectionSerialNow closure at package:regalos/features/family/application/person_protection.dart inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -2799,6 +2843,10 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
+  "WebPendingWork.settle inner": {
+    "count": 4,
+    "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
+  },
   "WebSecrets.refresh inner": {
     "count": 7,
     "why": "WAT reviewed, web 1.0.6 (2026-11-22): 6 async try regions (do ends in br to the state block, catch stores the exception and br) and the state loop; the other traps follow Error._throwWithCurrentStackTrace/_throwErrorWithoutDetails/_throwNullCheckErrorWithCurrentStack. No real call replaced"
@@ -2819,11 +2867,11 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "WebSyncController.expectPeer inner": {
+  "WebSyncController.credentials inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "WebSyncController.previewRemoveDevice inner": {
+  "WebSyncController.removeDevice inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -2927,6 +2975,14 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×9; loop that only exits by branching ×1"
   },
+  "WebVersionCheck.check inner": {
+    "count": 6,
+    "why": "kind-reviewed: try whose paths all return/throw ×5; loop that only exits by branching ×1"
+  },
+  "WebVersionCheck.update inner": {
+    "count": 6,
+    "why": "kind-reviewed: try whose paths all return/throw ×5; loop that only exits by branching ×1"
+  },
   "WebWishService._guard inner": {
     "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×3"
@@ -2975,18 +3031,6 @@
     "count": 5,
     "why": "kind-reviewed: try whose paths all return/throw ×4; loop that only exits by branching ×1"
   },
-  "_BackPriorityState.build": {
-    "count": 1,
-    "why": "kind-reviewed: widget build the web never creates ×1"
-  },
-  "_BackPriorityState.dispose": {
-    "count": 1,
-    "why": "kind-reviewed: widget build the web never creates ×1"
-  },
-  "_BackPriorityState.initState": {
-    "count": 1,
-    "why": "kind-reviewed: widget build the web never creates ×1"
-  },
   "_BoardSettingsScreenState._goTo inner": {
     "count": 4,
     "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
@@ -3010,6 +3054,22 @@
   "_BrowserSessionPlatform.dispose inner": {
     "count": 2,
     "why": "kind-reviewed: loop that only exits by branching ×1; try whose paths all return/throw ×1"
+  },
+  "_BrowserVersionPlatform._clean inner": {
+    "count": 8,
+    "why": "kind-reviewed: try whose paths all return/throw ×7; loop that only exits by branching ×1"
+  },
+  "_BrowserVersionPlatform._guarded inner": {
+    "count": 5,
+    "why": "kind-reviewed: try whose paths all return/throw ×4; loop that only exits by branching ×1"
+  },
+  "_BrowserVersionPlatform.fingerprint closure at package:regalos/features/web_device/application/web_version_platform_web.dart inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
+  "_BrowserVersionPlatform.publishedBuildId closure at package:regalos/features/web_device/application/web_version_platform_web.dart inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "_CapsuleOutput.writeBytes": {
     "count": 1,
@@ -3191,7 +3251,7 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "_NoSecrets.write inner": {
+  "_NoSecrets.delete inner": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
@@ -3222,6 +3282,10 @@
   "_OnboardingScreenState._finish inner": {
     "count": 6,
     "why": "kind-reviewed: try whose paths all return/throw ×6"
+  },
+  "_OwnGiftsNoticeListenerState._check": {
+    "count": 1,
+    "why": "kind-reviewed: widget build the web never creates ×1"
   },
   "_OwnGiftsNoticeListenerState.build": {
     "count": 1,
@@ -3531,10 +3595,6 @@
     "count": 7,
     "why": "kind-reviewed: try whose paths all return/throw ×7"
   },
-  "_RevealLayer.build": {
-    "count": 1,
-    "why": "reviewed: LockGate child (lock_gate.dart), only built on the phone (app.dart, !webSession): never called on the web"
-  },
   "_ReviewSheetState._after inner": {
     "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×3"
@@ -3639,6 +3699,10 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
+  "_WebBootstrapState._prepareReload inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "_WebChangePinSheetState._submit inner": {
     "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×3"
@@ -3691,9 +3755,9 @@
     "count": 1,
     "why": "WAT reviewed (2026-11-17): recovery.dart:334 (recovery/capsule KDF), real DartArgon2id.deriveKey call; both await suspensions, success/default completion and Dart/JS error catches branch to outer $block4. The unreachable immediately after the async try has no fallthrough path."
   },
-  "_argon2id inner_28105": {
+  "_argon2id inner_39536": {
     "count": 1,
-    "why": "WAT reviewed, web 1.0.7: Renumbered from _27955. DartArgon2id.deriveKey and SecretKey.extractBytes are called. Success and both catches exit the async try via the completion block."
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "_assignPlanToPerson inner": {
     "count": 5,
@@ -3727,6 +3791,10 @@
     "count": 4,
     "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
   },
+  "_deriveHash inner": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
+  },
   "_inflateLimited": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -3734,6 +3802,10 @@
   "_isRepeated": {
     "count": 1,
     "why": "kind-reviewed: if whose branches all return/throw ×1"
+  },
+  "_jsonObject": {
+    "count": 1,
+    "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
   "_needsWarning inner": {
     "count": 3,
@@ -3766,6 +3838,10 @@
   "_retryPendingRevocations inner": {
     "count": 4,
     "why": "kind-reviewed: try whose paths all return/throw ×3; loop that only exits by branching ×1"
+  },
+  "_safely inner": {
+    "count": 3,
+    "why": "kind-reviewed: try whose paths all return/throw ×3"
   },
   "_sealCapsule inner": {
     "count": 1,
@@ -3859,10 +3935,6 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "closure wrapper at package:regalos/features/family/presentation/own_gifts_notice_listener.dart trampoline": {
-    "count": 1,
-    "why": "reviewed, web 1.0.6 (2026-11-22): closure of OwnGiftsNoticeListener (phone builder only, app.dart !webSession), never created on the web"
-  },
   "closure wrapper at package:regalos/features/recovery/presentation/recovery_file_check_screen.dart trampoline": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
@@ -3947,14 +4019,6 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "finishPendingV2 closure own at package:regalos/features/sync/application/generation_v2.dart inner": {
-    "count": 1,
-    "why": "kind-reviewed: try whose paths all return/throw ×1"
-  },
-  "finishPendingV2 inner": {
-    "count": 2,
-    "why": "kind-reviewed: try whose paths all return/throw ×2"
-  },
   "giftRecipientAccessProvider closure at package:regalos/features/family/application/protection_providers.dart inner": {
     "count": 3,
     "why": "kind-reviewed: try whose paths all return/throw ×3 (recounted, web 1.0.6 (2026-11-22))"
@@ -4007,7 +4071,7 @@
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },
-  "main inner_3876": {
+  "main inner_3888": {
     "count": 1,
     "why": "kind-reviewed: try whose paths all return/throw ×1"
   },

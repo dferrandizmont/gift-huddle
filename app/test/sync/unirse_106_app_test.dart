@@ -129,11 +129,16 @@ void main() {
 
   /// Lo que pinta el móvil (la vista autorizada).
   Future<Set<String>> shown(FakePhone p) async {
-    await p.container.read(authorizedProjectionProvider.future);
-    return {
-      for (final g in p.container.read(familyFullViewProvider).allGifts)
-        g.title,
-    };
+    final container = p.container;
+    late FamilyView painted;
+    // Otra vuelta puede invalidar el registro mientras vuelve el worker.
+    // Comprueba la vista cuando la proyección vigente se haya publicado.
+    await eventually(() {
+      painted = container.read(familyFullViewProvider);
+      return !container.read(authorizedProjectionProvider).isLoading;
+    }, reason: 'la proyección autorizada se ha publicado');
+    await container.read(authorizedProjectionProvider.future);
+    return {for (final g in painted.allGifts) g.title};
   }
 
   /// A: familia con Aritz (su móvil), Nora y Leo, y un regalo para cada uno.

@@ -4,6 +4,16 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.9 · 2026-11-30
+
+- After you unlock the app, it opens without stutter and the list appears smoothly.
+- Entering the list is faster, with the same animation.
+- Gifts no longer vanish for a moment when the app syncs, when you delete a gift, when you undo a deletion, or when the Undo time runs out.
+- A gift or wish editor that is open keeps your draft while the app syncs.
+- The web now tells you when a new version has been published while the tab is open: a floating notice with "Update" and "Later" (hides it until another version appears), on the lock screen and inside the app. On a phone or a tablet in portrait it sits above the "+" button. "Update" only reloads the page when nothing is open for editing (no gift or wish editor, sheet or dialog, and no save in progress); otherwise it asks you to close what you are editing and press it again.
+- The web shows which version is open (for example "1.0.8 (49)") in small muted text: at the foot of the side rail and sidebar inside the app, and bottom left on the lock screen. Phone-sized windows do not show it.
+- If saving a wish or a wish plan fails, the editor no longer stays stuck on "Saving": your text is kept and you can try again.
+
 ## 1.0.8 · 2026-11-27
 
 - The "Who gives" tab opens faster with long lists.

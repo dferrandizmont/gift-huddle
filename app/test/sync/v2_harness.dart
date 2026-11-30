@@ -192,7 +192,10 @@ class MemoryV2Phone implements SyncV2Local {
   Future<SlotSet> slots() async => slotSet;
 
   @override
-  Future<void> saveSlots(SlotSet slots) async => slotSet = slots;
+  Future<void> saveSlots(
+    SlotSet slots, {
+    bool preservesProjection = false,
+  }) async => slotSet = slots;
 
   @override
   Future<SurpriseKeyring> updateKeyring(
@@ -207,8 +210,11 @@ class MemoryV2Phone implements SyncV2Local {
   Future<FamilyDoc?> readScope(String personId) async => scopes[personId];
 
   @override
-  Future<void> saveScope(String personId, FamilyDoc scope) async =>
-      scopes[personId] = scope;
+  Future<void> saveScope(
+    String personId,
+    FamilyDoc scope, {
+    bool preservesProjection = false,
+  }) async => scopes[personId] = scope;
 
   @override
   Future<void> deleteScope(String personId) async => scopes.remove(personId);

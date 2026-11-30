@@ -1424,5 +1424,10 @@
   "wishProblemBlockFull": "No hi cap res més a les sorpreses de {name}.",
   "wishProblemFailed": "No s'ha pogut desar. Torna-ho a provar.",
   "wishProblemDevicesNeedUpdate": "Per agafar desigs, tots els mòbils de la família necessiten l'última versió.",
-  "webPlansHeld": "{count, plural, one{Un canvi en un desig agafat espera que s'actualitzin els altres mòbils de la família.} other{{count} canvis en desigs agafats esperen que s'actualitzin els altres mòbils de la família.}}"
+  "webPlansHeld": "{count, plural, one{Un canvi en un desig agafat espera que s'actualitzin els altres mòbils de la família.} other{{count} canvis en desigs agafats esperen que s'actualitzin els altres mòbils de la família.}}",
+  "webUpdateAvailable": "Hi ha una versió nova de Gift Huddle.",
+  "webUpdateAction": "Actualitza",
+  "webUpdateLater": "Més tard",
+  "webVersionLabel": "Versió {version}",
+  "webUpdateBlocked": "Tanca el que estàs editant i torna a prémer Actualitza."
 }

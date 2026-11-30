@@ -1424,5 +1424,10 @@
   "wishProblemBlockFull": "There's no more room in {name}'s surprises.",
   "wishProblemFailed": "Could not save. Try again.",
   "wishProblemDevicesNeedUpdate": "To take wishes, every phone in the family needs the latest version.",
-  "webPlansHeld": "{count, plural, one{One change to a taken wish is waiting until the other phones in the family are updated.} other{{count} changes to taken wishes are waiting until the other phones in the family are updated.}}"
+  "webPlansHeld": "{count, plural, one{One change to a taken wish is waiting until the other phones in the family are updated.} other{{count} changes to taken wishes are waiting until the other phones in the family are updated.}}",
+  "webUpdateAvailable": "A new version of Gift Huddle is available.",
+  "webUpdateAction": "Update",
+  "webUpdateLater": "Later",
+  "webVersionLabel": "Version {version}",
+  "webUpdateBlocked": "Close what you are editing, then tap Update again."
 }

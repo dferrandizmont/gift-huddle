@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
@@ -121,6 +122,80 @@ void main() {
     year: year,
     includeArchived: true,
     ownPeople: ownPeople,
+  );
+
+  test(
+    'recomposing open scopes follows the current common and wish plans',
+    () async {
+      final c = clockOf(family.nora.id, 500);
+      final before = common
+          .set(c, Collections.gifts, 'moved', giftFields('leo', 'Tren'))
+          .set(c, Collections.gifts, 'deleted', giftFields('leo', 'Cuento'));
+      final commonAfter = before
+          .removeWish(c, noraWishes, bike)
+          .doc
+          .set(c, Collections.gifts, 'moved', {'recipientId': 'aritz'})
+          .delete(c, Collections.gifts, 'deleted');
+      final slots = await slotsOf(
+        scopeFor([bike]).merge(scopeWith(c, ['Bloques'])),
+      );
+      final keyring = family.authorizedKeyring;
+      final view = family.viewOf(family.aritz);
+      const ownPeople = {'aritz'};
+      const hidden = {'s0'};
+      final previous = await project(
+        family.aritz,
+        slots: slots,
+        keyring: keyring,
+        doc: before,
+      );
+      final full = await projectAuthorized(
+        common: commonAfter,
+        slots: slots,
+        keyring: keyring,
+        view: view,
+        ownPeople: ownPeople,
+        hiddenGiftIds: hidden,
+      );
+      final composed = composeAuthorized(
+        common: commonAfter,
+        opened: previous.openedScopes,
+        slots: slots,
+        keyPeople: keyring.people,
+        view: view,
+        currentYear: clock.now().year,
+        ownPeople: ownPeople,
+        hiddenGiftIds: hidden,
+      );
+
+      expect(
+        composed.openedScopes['nora'],
+        same(previous.openedScopes['nora']),
+      );
+      expect(composed.doc.canonicalJson(), full.doc.canonicalJson());
+      expect(composed.doc.record(Collections.gifts, 'moved'), isNull);
+      expect(
+        composed.doc.record(Collections.gifts, 'deleted')?.isDeleted,
+        isTrue,
+      );
+      expect(composed.secretGiftIds, full.secretGiftIds);
+      expect(composed.planGiftIds, {'p-$bike'});
+      expect(composed.planGiftIds, full.planGiftIds);
+      expect(
+        composed.plansByWish[bike]?.map((plan) => plan.planId),
+        full.plansByWish[bike]?.map((plan) => plan.planId),
+      );
+      expect(composed.lockedBlocks, [const SecretBlock('aritz')]);
+      expect(composed.lockedBlocks, full.lockedBlocks);
+      expect(composed.view.gifts.map((g) => g.id), ['p-$bike']);
+      expect(
+        composed
+            .wishPlanRowsFor('nora')
+            .firstWhere((r) => r.sourceWishId == bike)
+            .state,
+        WishPlanState.removedFromList,
+      );
+    },
   );
 
   group('el móvil de Nora (la persona)', () {

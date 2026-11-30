@@ -33,6 +33,16 @@ void main() {
   testWidgets('this phone + a web, remove the web: Settings says «Solo este»', (
     tester,
   ) async {
+    Future<void> waitForRow(Finder row) async {
+      for (var i = 0; i < 200 && row.evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(row, findsOneWidget);
+    }
+
     final handle = tester.ensureSemantics();
     phoneSize(tester);
     final worker = FakeWorkerV2();
@@ -98,16 +108,7 @@ void main() {
     addTearDown(a.dispose);
 
     await tester.pumpWidget(screenApp(a.container, const SettingsScreen()));
-    for (var i = 0; i < 6; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump(const Duration(milliseconds: 150));
-    }
-    expect(
-      find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. 2')),
-      findsOneWidget,
-    );
+    await waitForRow(find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. 2')));
 
     // «Quitar» goes through these actions. Work the screen started while
     // pumping (a sync round under the v2 lock) runs in the test zone, so the
@@ -130,19 +131,13 @@ void main() {
     }
     expect(failure, isNull);
     expect(removed, isTrue);
-    for (var i = 0; i < 6; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump(const Duration(milliseconds: 150));
-    }
+    await waitForRow(_row('Solo este'));
     expect(
       (await tester.runAsync(
         () => a.container.read(familyDeviceRowsProvider.future),
       ))!,
       hasLength(1),
     );
-    expect(_row('Solo este'), findsOneWidget);
     expect(
       find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. \d')),
       findsNothing,

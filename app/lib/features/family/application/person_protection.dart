@@ -146,7 +146,10 @@ class _ProtectionContext {
 /// Application actions use the v2 lock before the controller queue, in the
 /// same order as sync. The UI imports family_controller.dart for this API.
 extension PersonProtectionActions on FamilyController {
-  Future<T> _protectionSerial<T>(Future<T> Function() action) async {
+  Future<T> _protectionSerial<T>(Future<T> Function() action) =>
+      _trackLocalWrite(() => _protectionSerialNow(action));
+
+  Future<T> _protectionSerialNow<T>(Future<T> Function() action) async {
     await _current();
     return _protectionRef
         .read(v2FamilyLockProvider)
@@ -282,14 +285,16 @@ extension PersonProtectionActions on FamilyController {
       }
       if (scope != null) local[person] = scope;
     }
-    return projectAuthorized(
-      common: doc,
-      slots: ctx.slots,
-      keyring: ctx.keyring,
-      view: ctx.view,
-      localScopes: local,
-      ownPeople: ctx.ownHidden,
-      alone: ctx.alone,
+    return _store.runFamilyTask(
+      authorizedProjectionTask(
+        common: doc,
+        slots: ctx.slots,
+        keyring: ctx.keyring,
+        view: ctx.view,
+        localScopes: local,
+        ownPeople: ctx.ownHidden,
+        alone: ctx.alone,
+      ),
     );
   }
 
@@ -760,6 +765,7 @@ extension PersonProtectionActions on FamilyController {
     SurpriseKeyShare? share,
     SlotSet? preparedSlots,
     Map<String, Map<String, Object?>> additionalScopes = const {},
+    String? deletedGiftId,
   }) async {
     final opened = await ctx.open(person);
     final resolvedPending = _livePending(scope.merge(opened.doc), pending);
@@ -812,10 +818,29 @@ extension PersonProtectionActions on FamilyController {
     });
     await _store.recoverProtectionOperation();
     final current = await _current();
+    final tombstone = deletedGiftId == null
+        ? null
+        : result.scope.record(Collections.gifts, deletedGiftId);
+    final sameAuthorization =
+        tombstone?.isDeleted == true &&
+        rejected == 0 &&
+        policy == opened.authenticatedPolicy;
     _protectionState = AsyncData(
-      current.copyWith(
+      current._copyWith(
         doc: common,
         protectionRevision: current.protectionRevision + 1,
+        authorizationRevision: sameAuthorization
+            ? current.authorizationRevision
+            : null,
+        protectedGiftTombstones: sameAuthorization
+            ? {
+                ...current.protectedGiftTombstones,
+                person:
+                    (current.protectedGiftTombstones[person] ??
+                            FamilyDoc.empty(common.listId))
+                        .merge(_recordsDoc(common.listId, [tombstone!])),
+              }
+            : null,
       ),
     );
     return reason;
@@ -1311,6 +1336,7 @@ extension PersonProtectionActions on FamilyController {
       ),
       opened.effective(publishedPolicy(current.doc, person)),
       (await _store.readOverflow(person)).where((r) => r.id != id).toList(),
+      deletedGiftId: id,
     );
     return true;
   }
@@ -1359,7 +1385,7 @@ extension PersonProtectionActions on FamilyController {
     if (otherPeople.length != current.otherDevicePeople.length ||
         !otherPeople.containsAll(current.otherDevicePeople)) {
       _protectionState = AsyncData(
-        current.copyWith(otherDevicePeople: otherPeople),
+        current._withPublicChanges(otherDevicePeople: otherPeople),
       );
     }
     // 1.0.6: toda persona con un dispositivo en la familia tiene sus regalos
@@ -1674,7 +1700,8 @@ extension PersonProtectionActions on FamilyController {
       _protectionSerial(
         () => _wishPlanWrite(
           person,
-          (scope, clock, ctx, _, _) => scope.deletePlan(clock, ctx.view, planId),
+          (scope, clock, ctx, _, _) =>
+              scope.deletePlan(clock, ctx.view, planId),
           existingPlanId: planId,
         ),
       );

@@ -148,8 +148,9 @@ class DeviceKeysStore {
   /// de un llavero leído antes (hallazgo 11).
   Future<SurpriseKeyring> updateKeyring(
     String listId,
-    SurpriseKeyring Function(SurpriseKeyring current) update,
-  ) => _serial(() async {
+    SurpriseKeyring Function(SurpriseKeyring current) update, {
+    void Function()? onChange,
+  }) => _serial(() async {
     _guard();
     final stored = await _readStoredKeyring();
     final current = stored == null || stored.listId != listId
@@ -157,7 +158,14 @@ class DeviceKeysStore {
         : stored.keyring;
     final excluded = stored?.excluded;
     var next = update(current);
-    if (excluded != null) next = next.without(excluded);
+    if (excluded != null && next.people.contains(excluded)) {
+      next = next.without(excluded);
+    }
+    if (onChange != null &&
+        !identical(current, next) &&
+        jsonEncode(current.toJson()) != jsonEncode(next.toJson())) {
+      onChange();
+    }
     await _writeKeyring(listId, next, excluded);
     return next;
   });

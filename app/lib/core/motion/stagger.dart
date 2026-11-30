@@ -57,11 +57,26 @@ class StaggerScope extends StatefulWidget {
   /// ahora (los que no están ocultos ni parados por una pestaña o una ruta de
   /// encima), con [delay] de retardo base sobre el suyo.
   ///
+  /// [step], [flight] y [maxItems] sustituyen, solo en esta repetición, al
+  /// retardo entre bloques, a lo que dura el vuelo de cada uno y a cuántos
+  /// tienen retardo propio (del [maxItems] en adelante entran con el último).
+  /// Sin ellos, la repetición usa los del ámbito.
+  ///
   /// Con «Reducir movimiento» no hace nada: ahí no hay cascada.
-  static void replayVisible({Duration delay = Duration.zero}) {
+  static void replayVisible({
+    Duration delay = Duration.zero,
+    Duration? step,
+    Duration? flight,
+    int? maxItems,
+  }) {
     for (final scope in _live.toList()) {
       if (scope.mounted && scope.isVisible) {
-        scope.replay(delay: delay);
+        scope.replay(
+          delay: delay,
+          step: step,
+          flight: flight,
+          maxItems: maxItems,
+        );
       }
     }
   }
@@ -81,14 +96,15 @@ class StaggerScopeState extends State<StaggerScope>
     animationBehavior: AnimationBehavior.preserve,
   );
 
-  /// El retardo extra de la última repetición.
+  /// El retardo extra y los ajustes de la última repetición.
   final _StaggerTiming _timing = _StaggerTiming();
 
   Duration get _total =>
       _timing.extra +
       widget.delay +
-      widget.step * (widget.maxItems - 1) +
-      RegalosSprings.flightDuration;
+      _timing.stepOr(widget.step) *
+          (_timing.maxItemsOr(widget.maxItems) - 1) +
+      _timing.flightOr(RegalosSprings.flightDuration);
 
   /// Si la pantalla se ve ahora (sus animaciones no están paradas).
   bool get isVisible => TickerMode.getValuesNotifier(context).value.enabled;
@@ -112,10 +128,22 @@ class StaggerScopeState extends State<StaggerScope>
   /// Vuelve a lanzar la entrada de todos los bloques que ya estaban, con
   /// [delay] más de retardo. Los bloques que llegaron después de la primera
   /// entrada no se mueven.
-  void replay({Duration delay = Duration.zero}) {
+  ///
+  /// [step], [flight] y [maxItems] (ver [StaggerScope.replayVisible]) solo
+  /// valen para esta repetición; la próxima los vuelve a fijar o los quita.
+  void replay({
+    Duration delay = Duration.zero,
+    Duration? step,
+    Duration? flight,
+    int? maxItems,
+  }) {
     if (!mounted || RegalosMotion.of(context).reduce) {
       return;
     }
+    _timing
+      ..step = step
+      ..flight = flight
+      ..maxItems = maxItems;
     _timing.extra = delay;
     _controller
       ..duration = _total
@@ -143,6 +171,14 @@ class StaggerScopeState extends State<StaggerScope>
 /// Lo que cambia entre una entrada y su repetición.
 class _StaggerTiming {
   Duration extra = Duration.zero;
+  Duration? step;
+  Duration? flight;
+  int? maxItems;
+
+  Duration stepOr(Duration normal) => step ?? normal;
+  Duration flightOr(Duration normal) => flight ?? normal;
+  int maxItemsOr(int normal) =>
+      maxItems == null ? normal : (maxItems! < normal ? maxItems! : normal);
 }
 
 class _StaggerData extends InheritedWidget {
@@ -224,13 +260,15 @@ class _StaggerItemState extends State<StaggerItem> {
     if (_reduce) {
       return (elapsed / RegalosMotion.fade.inMicroseconds).clamp(0.0, 1.0);
     }
+    final timing = data.timing;
     final start =
-        (data.timing.extra +
+        (timing.extra +
                 data.delay +
-                data.step * widget.index.clamp(0, data.maxItems - 1))
+                timing.stepOr(data.step) *
+                    widget.index.clamp(0, timing.maxItemsOr(data.maxItems) - 1))
             .inMicroseconds;
-    final t = ((elapsed - start) / RegalosSprings.flightDuration.inMicroseconds)
-        .clamp(0.0, 1.0);
+    final flight = timing.flightOr(RegalosSprings.flightDuration);
+    final t = ((elapsed - start) / flight.inMicroseconds).clamp(0.0, 1.0);
     return RegalosCurves.flight.transform(t);
   }
 

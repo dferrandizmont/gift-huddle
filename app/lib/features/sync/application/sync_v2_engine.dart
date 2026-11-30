@@ -516,7 +516,7 @@ abstract interface class SyncV2Local {
   Future<SlotSet> slots();
 
   /// Guarda los slots.
-  Future<void> saveSlots(SlotSet slots);
+  Future<void> saveSlots(SlotSet slots, {bool preservesProjection = false});
 
   /// Cambia el llavero dentro de su cola.
   Future<SurpriseKeyring> updateKeyring(
@@ -527,7 +527,11 @@ abstract interface class SyncV2Local {
   Future<FamilyDoc?> readScope(String personId);
 
   /// Guarda la copia local del ámbito secreto de una persona.
-  Future<void> saveScope(String personId, FamilyDoc scope);
+  Future<void> saveScope(
+    String personId,
+    FamilyDoc scope, {
+    bool preservesProjection = false,
+  });
 
   /// Borra la copia local del ámbito secreto de una persona.
   Future<void> deleteScope(String personId);
@@ -761,6 +765,7 @@ class _Restart implements Exception {
 Future<void> _retryPendingRevocations({
   required SyncV2Transport transport,
   required SyncV2Local local,
+  void Function()? onRegistryChange,
 }) async {
   var state = await local.readState();
   final anchor = RegistryAnchor(
@@ -800,9 +805,10 @@ Future<void> _retryPendingRevocations({
       raw,
       anchor: anchor,
     );
-    await local.saveRegistry(
-      await (await local.registry()).merge(operation, anchor: anchor),
-    );
+    final current = await local.registry();
+    final merged = await current.merge(operation, anchor: anchor);
+    if (!current.sameAs(merged)) onRegistryChange?.call();
+    await local.saveRegistry(merged);
   }
   final restoredView = state.revocationOperations.isEmpty
       ? before
@@ -892,6 +898,8 @@ class SyncV2Engine {
     this.maxRestarts = 3,
     this.commonV2Ready = kCommonV2Ready,
     this.readOnly = false,
+    this.onRegistryChange,
+    this.onRevoked,
   });
 
   /// La API v2.
@@ -911,6 +919,12 @@ class SyncV2Engine {
   /// Recovery runs the same signature/key/slot checks on isolated stores,
   /// stopping before revocations, rotation, reconciliation or publication.
   final bool readOnly;
+
+  /// Signals a registry content change before it is saved.
+  final void Function()? onRegistryChange;
+
+  /// Signals loss of access before any writes or waits following detection.
+  final void Function()? onRevoked;
 
   /// Cómo acabó cada intención de retirar un acceso sin respaldo en la
   /// última vuelta que la procesó.
@@ -1052,6 +1066,7 @@ class SyncV2Engine {
       try {
         return await _once(round);
       } on V2RevokedException {
+        onRevoked?.call();
         await _rememberServiceFailure(revoked: true);
         rethrow;
       } on V2GenerationFullException {
@@ -1059,6 +1074,7 @@ class SyncV2Engine {
         rethrow;
       } on V2ForbiddenException catch (e) {
         if (e.code == 'revoked') {
+          onRevoked?.call();
           await _rememberServiceFailure(revoked: true);
           throw const V2RevokedException();
         }
@@ -1150,12 +1166,14 @@ class SyncV2Engine {
             );
           }
           final registry = await before.merge(remote, anchor: _anchor);
-          await local.saveRegistry(registry);
           final view = await registry.viewFor(
             me: _auth.deviceId,
             mySigningKey: local.keys.publicKeys.signing,
             livePeople: livePeopleOf(await local.common()),
           );
+          if (view.revokedByOthers) onRevoked?.call();
+          if (!before.sameAs(registry)) onRegistryChange?.call();
+          await local.saveRegistry(registry);
           if (view.revokedByOthers) throw const V2RevokedException();
           state = state.copyWith(
             version: snap.version,
@@ -1221,7 +1239,11 @@ class SyncV2Engine {
     final auth = _auth;
     final me = auth.deviceId;
     if (!readOnly) {
-      await _retryPendingRevocations(transport: transport, local: local);
+      await _retryPendingRevocations(
+        transport: transport,
+        local: local,
+        onRegistryChange: onRegistryChange,
+      );
       await _retryPendingUnbackedRevocations();
     }
     var state = await local.readState();
@@ -1308,7 +1330,8 @@ class SyncV2Engine {
     // 1. Los slots de esta misma versión: solo los que han cambiado. Con
     // `412` la instantánea se ha movido y se descarta lo leído.
     var common = await local.common();
-    var localSlots = await local.slots();
+    var savedSlots = await local.slots();
+    var localSlots = savedSlots;
     final fetched = <SealedSlot>[];
     final slotVersions = <String, int>{};
     final ignored = <String, IgnoredSlot>{};
@@ -1462,12 +1485,13 @@ class SyncV2Engine {
         'registro no válido',
       );
     }
-    final registry = await (await local.registry()).merge(
+    final previousRegistry = await local.registry();
+    final registry = await previousRegistry.merge(
       remoteRegistry,
       anchor: _anchor,
     );
     if (readOnly) {
-      final previous = (await local.registry()).toLocalStoreJson();
+      final previous = previousRegistry.toLocalStoreJson();
       final remote = remoteRegistry.toLocalStoreJson();
       final actual = registry.toLocalStoreJson();
       for (final field in [
@@ -1490,12 +1514,14 @@ class SyncV2Engine {
         }
       }
     }
-    await local.saveRegistry(registry);
     var view = await registry.viewFor(
       me: me,
       mySigningKey: local.keys.publicKeys.signing,
       livePeople: livePeopleOf(common),
     );
+    if (view.revokedByOthers) onRevoked?.call();
+    if (!previousRegistry.sameAs(registry)) onRegistryChange?.call();
+    await local.saveRegistry(registry);
     if (!readOnly && view.selfRevoked) {
       await retireDeviceNames(local, [me]);
     }
@@ -1539,7 +1565,11 @@ class SyncV2Engine {
           pendingRevocations: {...state.pendingRevocations, ...revoke},
         ),
       );
-      await _retryPendingRevocations(transport: transport, local: local);
+      await _retryPendingRevocations(
+        transport: transport,
+        local: local,
+        onRegistryChange: onRegistryChange,
+      );
       // POST /revoke cambia la versión de la instantánea.
       throw const _Restart();
     }
@@ -1657,7 +1687,12 @@ class SyncV2Engine {
         }
         await local.deleteScope(person);
       }
-      localSlots = localSlots.withoutPeople(tombstoned);
+      final retainedSlots = localSlots.withoutPeople(tombstoned);
+      if (!identical(retainedSlots, localSlots)) {
+        localSlots = retainedSlots;
+        // The common merge can already have removed these slots on disk.
+        savedSlots = await local.slots();
+      }
       fetched.removeWhere((slot) => tombstoned.contains(slot.header.personId));
     }
 
@@ -1700,7 +1735,7 @@ class SyncV2Engine {
       if (refused != 0 || unreadableAuthorized) {
         throw const V2RecoveryIncompleteException('invalid_slot');
       }
-      await local.saveSlots(merged);
+      if (!savedSlots.sameAs(merged)) await local.saveSlots(merged);
       final ring = await local.updateKeyring((k) => k);
       final people = {
         ...ring.people,
@@ -1964,11 +1999,15 @@ class SyncV2Engine {
 
     // Application migrations must see this snapshot before a policy is
     // signed or the common is sealed. Repeat this on every 412 restart.
-    await local.saveSlots(localSlots);
+    if (!savedSlots.sameAs(localSlots)) {
+      await local.saveSlots(localSlots);
+    }
+    savedSlots = localSlots;
     if (local case final ProtectionSyncLocal protection) {
       await protection.reconcileProtectionBeforePublish();
       common = await local.common();
       localSlots = await local.slots();
+      savedSlots = localSlots;
       state = await local.readState();
     }
 
@@ -2034,6 +2073,7 @@ class SyncV2Engine {
     // Personas con algún buzón recogido en esta vuelta: siguen en `deferred`
     // hasta que su slot entre (B5), para declarar `s[web]` cuanto antes.
     final collectedPeople = <String>{};
+    var republishedSlotsPreserveProjection = true;
     for (final person in order) {
       if (!view.selfEntitled(person) || frozen.contains(person)) continue;
       if (tombstoned.contains(person)) continue;
@@ -2153,7 +2193,19 @@ class SyncV2Engine {
         }
         final (withMine, _) = await localSlots.merge([result.slot], view: view);
         localSlots = withMine;
-        await local.saveScope(person, result.scope);
+        // With every writer readable, the local scope participates in the
+        // projection. Resealing can keep it visible if both the merged scope
+        // and its authenticated policy will still be the same.
+        final preservesProjection =
+            opened.unreadableWriters.isEmpty &&
+            result.slot.header.policy == opened.authenticatedPolicy &&
+            result.scope.canonicalJson() == scope.canonicalJson();
+        republishedSlotsPreserveProjection &= preservesProjection;
+        await local.saveScope(
+          person,
+          result.scope,
+          preservesProjection: preservesProjection,
+        );
         changes.add(
           V2SlotChange(personId: person, deviceId: me, data: result.slot.bytes),
         );
@@ -2188,7 +2240,12 @@ class SyncV2Engine {
     // «se puede borrar». Solo se cambian los propios, y siempre con datos.
     // Los abandonados siguen ocupando sitio: la presión sale por
     // `renewSuggested`.
-    await local.saveSlots(localSlots);
+    if (!identical(savedSlots, localSlots) && !savedSlots.sameAs(localSlots)) {
+      await local.saveSlots(
+        localSlots,
+        preservesProjection: republishedSlotsPreserveProjection,
+      );
+    }
 
     // 8. Credenciales que el registro no respalda (para la fase 3).
     final unbacked = [

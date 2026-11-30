@@ -649,10 +649,6 @@ void main() {
         );
         expect(tester.widget<Text>(help).data, contains('no está al día'));
         expect(tester.takeException(), isNull);
-        // Deja terminar los reintentos de los proveedores dependientes.
-        for (var i = 0; i < 4; i++) {
-          await tester.pump(const Duration(seconds: 1));
-        }
       }, size: tall);
     }
 

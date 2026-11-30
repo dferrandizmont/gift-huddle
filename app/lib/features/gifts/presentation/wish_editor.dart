@@ -33,6 +33,7 @@ import '../../family/application/wish_service.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/protection_texts.dart';
 import '../../web_device/application/web_app_provider.dart';
+import '../../web_device/application/web_pending_work.dart';
 import 'gift_actions.dart';
 import 'gift_editor_screen.dart'
     show giftEditorAsDialogProvider, kPickerNone, occasionPickerOptions;
@@ -147,6 +148,17 @@ void _closeWithNotice(BuildContext context, String? text) {
 
 /// La pregunta del editor de regalos al cerrar con cambios sin guardar: los
 /// mismos textos y el mismo diálogo.
+/// Una escritura de deseos que, si lanza (un fallo de IndexedDB, por ejemplo),
+/// cuenta como «no hecha»: el editor sale de «guardando», conserva el borrador
+/// y enseña el aviso de siempre.
+Future<WishResult> _safely(Future<WishResult> Function() action) async {
+  try {
+    return await action();
+  } on Object {
+    return const WishResult.failed(WishProblem.failed);
+  }
+}
+
 Future<bool> _confirmDiscard(BuildContext context, {bool wish = false}) {
   final l10n = AppLocalizations.of(context);
   return showRegalosConfirm(
@@ -399,10 +411,14 @@ class _WishEditorState extends ConsumerState<WishEditor> {
   bool _busy = false;
   bool _closing = false;
   late final String _initial;
+  Object? _workToken;
+  WebPendingWork? _pendingWork;
 
   @override
   void initState() {
     super.initState();
+    _pendingWork = ref.read(webPendingWorkProvider);
+    _workToken = _pendingWork!.register(() => _busy);
     // Un borrador cuenta como cambios sin guardar: nada se guarda hasta
     // pulsar «Guardar».
     _initial = widget.initialDraft == null
@@ -434,6 +450,8 @@ class _WishEditorState extends ConsumerState<WishEditor> {
 
   @override
   void dispose() {
+    final token = _workToken;
+    if (token != null) _pendingWork?.unregister(token);
     _title.dispose();
     _size.dispose();
     _url.dispose();
@@ -481,9 +499,11 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     setState(() => _busy = true);
     final service = ref.read(wishServiceProvider);
     final old = widget.wish;
-    final result = old == null
-        ? await service.createOwn(_patch())
-        : await service.edit(old.id, _patch());
+    final result = await _safely(
+      () => old == null
+          ? service.createOwn(_patch())
+          : service.edit(old.id, _patch()),
+    );
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);
@@ -507,7 +527,9 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     );
     if (!ok || !mounted) return;
     setState(() => _busy = true);
-    final result = await ref.read(wishServiceProvider).remove(wish.id);
+    final result = await _safely(
+      () => ref.read(wishServiceProvider).remove(wish.id),
+    );
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);
@@ -1008,9 +1030,14 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     Navigator.of(context).pop();
   }
 
+  Object? _workToken;
+  WebPendingWork? _pendingWork;
+
   @override
   void initState() {
     super.initState();
+    _pendingWork = ref.read(webPendingWorkProvider);
+    _workToken = _pendingWork!.register(() => _busy);
     _planned = TextEditingController();
     _actual = TextEditingController();
   }
@@ -1038,6 +1065,8 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
 
   @override
   void dispose() {
+    final token = _workToken;
+    if (token != null) _pendingWork?.unregister(token);
     _planned.dispose();
     _actual.dispose();
     _store.dispose();
@@ -1114,9 +1143,11 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     if (_busy) return;
     if (_invalidForm()) return;
     setState(() => _busy = true);
-    final result = await ref
-        .read(wishServiceProvider)
-        .editPlan(widget.person, widget.plan.planId, _patch());
+    final result = await _safely(
+      () => ref
+          .read(wishServiceProvider)
+          .editPlan(widget.person, widget.plan.planId, _patch()),
+    );
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);
@@ -1160,14 +1191,12 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     // Lo escrito y sin guardar pasa al plan antes de convertirlo, y de él a la
     // sorpresa (que copia el plan): no se pierde.
     if (carryEdits && _signature() != _initial) {
-      result = await service.editPlan(
-        widget.person,
-        widget.plan.planId,
-        _patch(),
+      result = await _safely(
+        () => service.editPlan(widget.person, widget.plan.planId, _patch()),
       );
       if (!mounted) return;
     }
-    if (result.ok) result = await run(service);
+    if (result.ok) result = await _safely(() => run(service));
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);

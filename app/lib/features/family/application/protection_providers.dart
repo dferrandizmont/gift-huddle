@@ -1,3 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:developer' show TimelineTask;
+
+import 'package:clock/clock.dart';
+import 'package:cryptography/dart.dart' show DartSha256;
+import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/access_policy.dart';
@@ -10,10 +17,15 @@ import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
 import '../../../core/sync/wish_plan.dart';
 import '../../sync/application/sync_controller.dart'
-    show localRegistryReadProvider, localRegistryViewProvider;
+    show
+        localRegistryReadProvider,
+        localRegistryViewProvider,
+        syncProjectionRevokedProvider,
+        syncProjectionWriteProvider;
 import '../../sync/data/sync_transport_v2.dart' show kV2MaxSlotsPerWriter;
 import '../data/device_keys_store.dart';
 import '../data/family_store.dart';
+import 'authorized_projection_task.dart';
 import 'family_controller.dart';
 
 enum PersonProtectionStatus { unprotected, requested, active }
@@ -147,46 +159,146 @@ final _ownHiddenOfDevice = Provider<Set<String>>((ref) {
   );
 });
 
-final authorizedProjectionProvider = FutureProvider<AuthorizedProjection?>((
+class _ProjectionInputs {
+  _ProjectionInputs(
+    this.view,
+    this.slots,
+    this.keyring,
+    this.scopes,
+    this.revoked,
+  );
+
+  final RegistryView view;
+  final SlotSet slots;
+  final SurpriseKeyring keyring;
+  final Map<String, FamilyDoc> scopes;
+  final bool revoked;
+
+  ({Set<String> ownPeople, bool alone}) screenFor(FamilyIdentity? identity) {
+    final paired = identity?.paired ?? false;
+    return (
+      ownPeople: ownHiddenPeople(
+        view: view,
+        selfRecipientId: identity?.selfRecipientId,
+        paired: paired,
+        formerSelf: identity?.formerSelf ?? const <String>{},
+      ),
+      alone: ownProtectionLifted(view: view, paired: paired),
+    );
+  }
+
+  late final _keyringRevision = const DartSha256().hashSync(
+    utf8.encode(jsonEncode(keyring.toJson())),
+  );
+  late final _scopeContents = {
+    for (final e in scopes.entries) e.key: e.value.canonicalJson(),
+  };
+
+  bool samePermissions(
+    _ProjectionInputs other, {
+    bool verifiedWrites = false,
+  }) =>
+      identical(this, other) ||
+      (revoked == other.revoked &&
+          view.self.recordDigest == other.view.self.recordDigest &&
+          setEquals(view.livePeople, other.view.livePeople) &&
+          view.registry.sameAs(other.view.registry) &&
+          _keyringRevision == other._keyringRevision &&
+          // Un slot nuevo también puede cambiar la política autenticada.
+          (verifiedWrites ||
+              (identical(slots, other.slots) &&
+                  mapEquals(_scopeContents, other._scopeContents))));
+}
+
+final _projectionInputsProvider = FutureProvider<_ProjectionInputs?>((
   ref,
 ) async {
-  final family = ref.watch(familyControllerProvider).value;
-  if (!ref.read(familyStoreProvider).supportsSecretScopes) return null;
-  final view = await ref.watch(localRegistryViewProvider.future);
-  if (family == null || view == null) return null;
+  ref.watch(
+    familyControllerProvider.select(
+      (state) => (
+        state.value?.authorizationRevision,
+        state.value?.protectedGiftTombstones,
+      ),
+    ),
+  );
+  final family = ref.read(familyControllerProvider).value;
   final store = ref.read(familyStoreProvider);
+  if (family == null || !store.supportsSecretScopes) return null;
+  final updatingList = ref.watch(
+    syncProjectionWriteProvider.select((write) => write.updatingList),
+  );
+  if (updatingList == family.doc.listId) {
+    // Los editores esperan la autorización vigente mientras se escriben los
+    // ámbitos. Al terminar, el estado de sincronización invalida esta lectura.
+    final pending = Completer<_ProjectionInputs?>();
+    ref.onDispose(() => pending.complete(null));
+    return pending.future;
+  }
+  // Sin una vista verificada no hay ámbitos que abrir ni revocación que leer.
+  // Conserva el tipo de error del registro para la política de reintentos.
+  final view = await ref.watch(localRegistryViewProvider.future);
+  if (view == null) return null;
+  final revoked = await ref.watch(syncProjectionRevokedProvider.future);
   final slots = await store.readSlots();
   final keyring = await ref
       .read(deviceKeysStoreProvider)
       .readKeyring(family.doc.listId);
   final local = <String, FamilyDoc>{};
-  for (final person in keyring.people) {
-    if (!view.selfEntitled(person)) continue;
-    final scope = await store.readScope(person);
-    if (scope != null) local[person] = scope;
+  if (!revoked) {
+    for (final person in keyring.people) {
+      if (!view.selfEntitled(person)) continue;
+      final scope = await store.readScope(person);
+      if (scope != null) local[person] = scope;
+    }
   }
-  final identity = family.identity;
-  return projectAuthorized(
-    common: family.doc,
-    slots: slots,
-    keyring: keyring,
-    view: view,
-    includeArchived: true,
-    hiddenGiftIds: family.hiddenGiftIds,
-    localScopes: local,
-    ownPeople: ownHiddenPeople(
-      view: view,
-      selfRecipientId: identity?.selfRecipientId,
-      paired: identity?.paired ?? false,
-      formerSelf: identity?.formerSelf ?? const <String>{},
-    ),
-    alone: ownProtectionLifted(view: view, paired: identity?.paired ?? false),
-  );
+  return _ProjectionInputs(view, slots, keyring, local, revoked);
+});
+
+final authorizedProjectionProvider = FutureProvider<AuthorizedProjection?>((
+  ref,
+) async {
+  final family = ref.watch(familyControllerProvider).value;
+  if (family == null || !ref.read(familyStoreProvider).supportsSecretScopes) {
+    return null;
+  }
+  final timeline = TimelineTask()..start('authorizedProjectionProvider');
+  try {
+    final inputs = await ref.watch(_projectionInputsProvider.future);
+    if (inputs == null) return null;
+    final _ProjectionInputs(:view, :slots, :keyring, :scopes, :revoked) =
+        inputs;
+    timeline.instant('projection inputs ready');
+    final store = ref.read(familyStoreProvider);
+    final (:ownPeople, :alone) = inputs.screenFor(family.identity);
+    return await store.runFamilyTask(
+      authorizedProjectionTask(
+        common: family.doc,
+        slots: slots,
+        keyring: keyring,
+        view: view,
+        includeArchived: true,
+        hiddenGiftIds: family.hiddenGiftIds,
+        localScopes: scopes,
+        allowSecretScopes: !revoked,
+        ownPeople: ownPeople,
+        alone: alone,
+      ),
+    );
+  } finally {
+    timeline.finish();
+  }
 });
 
 /// La última proyección que se pintó y de quién era.
 class _RetainedProjection {
-  String? key;
+  (String, String, String?, bool, String, String)? viewer;
+  _ProjectionInputs? inputs;
+  FamilyDoc? common;
+  Set<String>? hiddenGiftIds;
+  Object? familyAuthorization;
+  Object? syncAuthorization;
+  (String, Object)? syncRevision;
+  Map<String, FamilyDoc>? protectedGiftTombstones;
   AuthorizedProjection? value;
 }
 
@@ -194,39 +306,128 @@ final _retainedProjection = Provider<_RetainedProjection>(
   (ref) => _RetainedProjection(),
 );
 
-/// La proyección que se pinta (1.0.6, QA m5): la nueva y, mientras se vuelve a
-/// calcular (por ejemplo tras «Sincronizar ahora»), la última del mismo móvil
-/// y la misma persona, para que las pantallas no se vacíen un segundo. Si
-/// cambia quién mira (otra persona, otra lista, otro estado de ocultación) o
-/// falla, no se reutiliza nada: nunca se enseña lo de otro espectador.
+/// Mientras termina el isolate, compone el común vigente con los ámbitos
+/// ya abiertos si los permisos de este espectador siguen vigentes.
 final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
+  final current = ref.watch(familyControllerProvider);
+  if (current.isLoading || current.hasError) return null;
+  final family = current.value;
   final projected = ref.watch(authorizedProjectionProvider);
-  final identity = ref.watch(familyControllerProvider).value?.identity;
+  final write = ref.watch(syncProjectionWriteProvider);
+  final updating =
+      write.updatingList != null && write.updatingList == family?.doc.listId;
+  final identity = family?.identity;
   final own = ref.watch(ownHiddenPeopleProvider);
-  final key = identity == null
+  final viewer = identity == null
       ? null
-      : [
+      : (
           identity.listId,
           identity.node,
-          identity.selfRecipientId ?? '',
+          identity.selfRecipientId,
+          identity.paired,
           ([...identity.formerSelf]..sort()).join(','),
           ([...own]..sort()).join(','),
-        ].join('|');
+        );
+  final registry = ref.watch(localRegistryViewProvider);
+  final revoked = ref.watch(syncProjectionRevokedProvider);
+  final currentInputs = ref.watch(_projectionInputsProvider);
+  final inputsKnown =
+      !registry.isLoading &&
+      !registry.hasError &&
+      registry.hasValue &&
+      !revoked.isLoading &&
+      !revoked.hasError &&
+      revoked.hasValue &&
+      !currentInputs.isLoading &&
+      !currentInputs.hasError &&
+      currentInputs.hasValue;
+  final inputs = currentInputs.value;
   final retained = ref.read(_retainedProjection);
-  if (!projected.isLoading && !projected.hasError) {
+  if (!updating && !projected.isLoading && !projected.hasError && inputsKnown) {
     final value = projected.value;
     retained
-      ..key = value == null ? null : key
+      ..viewer = viewer
+      ..inputs = inputs
+      ..common = family?.doc
+      ..hiddenGiftIds = family?.hiddenGiftIds
+      ..familyAuthorization = family?.authorizationRevision
+      ..syncAuthorization = write.authorizationRevision
+      ..syncRevision = write.revision
+      ..protectedGiftTombstones = family?.protectedGiftTombstones
       ..value = value;
     return value;
   }
-  if (projected.isLoading &&
-      !projected.hasError &&
-      key != null &&
-      retained.key == key) {
-    return retained.value;
+  final previousInputs = retained.inputs;
+  final previousCommon = retained.common;
+  final previous = retained.value;
+  if ((!projected.isLoading && !updating) ||
+      projected.hasError ||
+      currentInputs.hasError ||
+      family == null ||
+      viewer == null ||
+      retained.viewer != viewer ||
+      previousInputs == null ||
+      previousCommon == null ||
+      previous == null) {
+    return null;
   }
-  return null;
+  final newTombstones =
+      family.protectedGiftTombstones != retained.protectedGiftTombstones;
+  final resealed = write.revision?.$1 == family.doc.listId &&
+      write.revision != retained.syncRevision;
+  // El borrado local solo añade lápidas y el resellado verificado conserva
+  // los ámbitos. Una escritura incierta invalida esta autorización retenida.
+  final verifiedWrites =
+      family.authorizationRevision == retained.familyAuthorization &&
+      write.authorizationRevision == retained.syncAuthorization &&
+      (resealed || newTombstones) &&
+      !registry.isLoading &&
+      !registry.hasError &&
+      identical(registry.value, previousInputs.view) &&
+      !revoked.isLoading &&
+      !revoked.hasError &&
+      revoked.value == previousInputs.revoked;
+  if (inputsKnown && !updating) {
+    if (inputs == null ||
+        !inputs.samePermissions(previousInputs, verifiedWrites: verifiedWrites)) {
+      return null;
+    }
+  } else if (!verifiedWrites) {
+    return null;
+  }
+  final common = family.doc;
+  if (identical(common, previousCommon) &&
+      !newTombstones &&
+      setEquals(family.hiddenGiftIds, retained.hiddenGiftIds)) {
+    return previous;
+  }
+  if (common.listId != previousCommon.listId ||
+      syncProtocolOf(common) != syncProtocolOf(previousCommon) ||
+      !mapEquals(
+        publishedPolicies(common),
+        publishedPolicies(previousCommon),
+      )) {
+    return null;
+  }
+  final (:ownPeople, :alone) = previousInputs.screenFor(identity);
+  return composeAuthorized(
+    common: common,
+    opened: previous.openedScopes,
+    slots: previousInputs.slots,
+    keyPeople: previousInputs.keyring.people,
+    view: previousInputs.view,
+    currentYear: clock.now().year,
+    includeArchived: true,
+    hiddenGiftIds: family.hiddenGiftIds,
+    localScopes: {
+      ...previousInputs.scopes,
+      if (newTombstones)
+        for (final e in family.protectedGiftTombstones.entries)
+          e.key: previousInputs.scopes[e.key]?.merge(e.value) ?? e.value,
+    },
+    ownPeople: ownPeople,
+    alone: alone,
+  );
 });
 
 /// The only application document intended for derived views.
@@ -242,7 +443,8 @@ final projectedFamilyDocProvider = Provider<FamilyDoc>((ref) {
     family.doc,
     awaitingV2:
         store.supportsSecretScopes &&
-        syncProtocolOf(family.doc) == kSyncProtocolV2,
+        (syncProtocolOf(family.doc) == kSyncProtocolV2 ||
+            ref.watch(localRegistryReadProvider).value?.hasV2Identity == true),
     ownPeople: ref.watch(ownHiddenPeopleProvider),
     // La web (1.0.6): lo que abre ya viene en su documento.
     opened: store.openedSecretPeople ?? const <String>{},

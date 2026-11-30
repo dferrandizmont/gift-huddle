@@ -385,7 +385,8 @@ class OpenedSlot {
 
 /// Un slot sellado: opaco para quien no tiene la clave de sorpresas.
 class SealedSlot {
-  SealedSlot._(this.bytes, this.header, this._headerLength);
+  SealedSlot._(Uint8List bytes, this.header, this._headerLength)
+    : bytes = bytes.asUnmodifiableView();
 
   /// Los bytes del slot (no se modifican).
   final Uint8List bytes;

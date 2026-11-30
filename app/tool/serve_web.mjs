@@ -1,4 +1,5 @@
 // Minimal Cloudflare Pages static hosting for local CSP checks. No dependencies.
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -110,10 +111,23 @@ const server = createServer(async (req, res) => {
       res.writeHead(404).end();
       return;
     }
+    const body = await readFile(file.path);
+    // Like Cloudflare static assets: a strong ETag per file (hash of its
+    // contents) and 304 when the browser already has it. The in-page "new
+    // version" check relies on the ETag of main.dart.js.
+    const etag = `"${createHash('sha256').update(body).digest('hex').slice(0, 32)}"`;
+    res.setHeader('ETag', etag);
     res.setHeader('Content-Type', mime[extname(file.path)] ?? 'application/octet-stream');
-    res.setHeader('Content-Length', file.size);
+    // If-None-Match uses the weak comparison: W/"abc" matches "abc".
+    const weak = value => value.trim().replace(/^W\//i, '');
+    const candidates = String(req.headers['if-none-match'] ?? '').split(',').map(weak);
+    if (candidates.includes(etag) || candidates.includes('*')) {
+      res.writeHead(304).end();
+      return;
+    }
+    res.setHeader('Content-Length', body.length);
     if (req.method === 'HEAD') res.writeHead(200).end();
-    else res.writeHead(200).end(await readFile(file.path));
+    else res.writeHead(200).end(body);
   } catch (error) {
     console.error(error.message);
     res.writeHead(error instanceof URIError ? 400 : 500).end();

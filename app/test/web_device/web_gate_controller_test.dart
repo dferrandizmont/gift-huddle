@@ -225,6 +225,41 @@ void main() {
     );
   }
 
+  test('an approved enrollment is pending until it is written', () async {
+    await gate.eraseComputer();
+    expect(gate.enrollmentPending, isFalse, reason: 'nothing approved yet');
+    await reachPin();
+    expect(gate.enrollmentPending, isTrue, reason: 'choosing the PIN');
+    await gate.choosePin('123456');
+    expect(gate.view, isA<WebGateOpen>());
+    expect(gate.enrollmentPending, isFalse, reason: 'identity written');
+  });
+
+  test(
+    'still pending when another tab holds the lock and the screen is "other tab"',
+    () async {
+      await gate.eraseComputer();
+      await reachPin();
+      // Another tab has the exclusive lock: the enrollment cannot start.
+      final holder = FakeSessionPlatform(locks);
+      final lease = await holder.acquire(wait: false);
+      expect(lease, isNotNull);
+      await gate.choosePin('123456');
+      expect(gate.view, isA<WebGateOtherTab>());
+      expect(
+        gate.enrollmentPending,
+        isTrue,
+        reason: 'approved but not written: a reload would lose it',
+      );
+      expect((await h.store.read()).pending, isNull);
+      expect((await h.store.read()).current, isNull);
+      await lease!.release();
+      // Cancelling the pairing ends the protection.
+      await gate.restartPairing();
+      expect(gate.enrollmentPending, isFalse);
+    },
+  );
+
   test(
     'pagehide during prepare before local write leaves an aborted enrollment',
     () async {

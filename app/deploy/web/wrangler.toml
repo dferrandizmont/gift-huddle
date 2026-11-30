@@ -1,5 +1,9 @@
 # Gift Huddle web (ADR 0003 §9): only static assets, no script, no logs.
-# Build first: cd app && flutter build web --release --wasm --no-web-resources-cdn --pwa-strategy=none
+# Build first: cd app && sh tool/build_web.sh
+# (tool/build_web.sh runs flutter build web --release --wasm --no-web-resources-cdn --pwa-strategy=none
+#  with --dart-define=WEB_BUILD_ID/WEB_VERSION/WEB_BUILD_NUMBER and writes build/web/build.json, which the
+#  open page polls to offer "Update". Do not deploy a build made without it: the page falls back to
+#  version.json + ETag.)
 # (--wasm: skwasm, multithreaded thanks to COEP in web/_headers; dart2js stays as fallback.)
 # Deploy:      cd app/deploy/web && wrangler deploy
 name = "gifthuddle-app"

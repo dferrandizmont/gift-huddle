@@ -123,6 +123,9 @@ class _FakeWishService implements WishService {
   final List<VisibleWishPatch> suggestPatches = [];
   WishResult next = const WishResult.ok();
 
+  /// Si es verdadero, la siguiente escritura lanza (un fallo de IndexedDB).
+  bool throwNext = false;
+
   @override
   bool get canSuggest => true;
 
@@ -131,6 +134,10 @@ class _FakeWishService implements WishService {
 
   Future<WishResult> _do(String call) async {
     calls.add(call);
+    if (throwNext) {
+      throwNext = false;
+      throw StateError('indexeddb');
+    }
     return next;
   }
 
@@ -390,6 +397,42 @@ void main() {
         expect(find.text('Sorpresas'), findsOneWidget);
         expect(find.text('Aún no has apuntado ningún deseo'), findsOneWidget);
         expect(tester.takeException(), isNull);
+      },
+      overrides: _overrides(
+        service,
+        reader: 'nora',
+        wishes: const [],
+        own: true,
+      ),
+    );
+
+    screenTest(
+      'una escritura que lanza no deja el editor «guardando»: el borrador '
+      'sigue y se puede reintentar',
+      (tester, phone) async {
+        service.calls.clear();
+        service.throwNext = true;
+        await _openNora(tester, phone);
+        await tester.tap(find.byTooltip('Añadir deseo'));
+        await settle(tester);
+        await tester.enterText(find.byType(TextField).first, 'Patines');
+        await tester.tap(find.text('Guardar'));
+        await settle(tester);
+        expect(service.calls, ['create:Patines']);
+        // El editor sigue abierto, con lo escrito, y Guardar vuelve a valer.
+        expect(find.text('Nuevo deseo'), findsOneWidget);
+        expect(find.text('Patines'), findsOneWidget);
+        expect(
+          find.text('No se ha podido guardar. Inténtalo de nuevo.'),
+          findsWidgets,
+        );
+        // El aviso se va solo y Guardar vuelve a valer.
+        await tester.pump(const Duration(seconds: 8));
+        await settle(tester);
+        await tester.tap(find.text('Guardar'));
+        await settle(tester);
+        expect(service.calls, ['create:Patines', 'create:Patines']);
+        expect(find.text('Nuevo deseo'), findsNothing);
       },
       overrides: _overrides(
         service,

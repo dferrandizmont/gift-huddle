@@ -13,6 +13,7 @@ configurations.all {
 
 // Última actualización privada del paquete antiguo para obtener la recuperación.
 val legacyAppId = project.findProperty("legacyAppId") == "true"
+val perfAppId = project.findProperty("perfAppId") == "true"
 
 // Firma de release: android/key.properties (fuera de git) apunta a la clave de subida
 // fuera del repositorio. Sin ella, la release solo se firma con la clave de depuración
@@ -47,6 +48,13 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Solo los usa src/profile/AndroidManifest.xml (perfilado, 30-11).
+        manifestPlaceholders["perfLabel"] =
+            if (perfAppId) "GH Perf" else "Gift Huddle"
+        manifestPlaceholders["perfImpeller"] =
+            project.findProperty("perfImpeller") as String? ?: "true"
+        manifestPlaceholders["perfBackend"] =
+            project.findProperty("perfBackend") as String? ?: "vulkan"
     }
 
     // La puente solo se abre desde el lanzador; los enlaces y documentos son
@@ -67,6 +75,11 @@ android {
     }
 
     buildTypes {
+        // Perfilado (30-11): -PperfAppId=true instala la build de perfil al
+        // lado de la app de verdad (es.gifthuddle.android.perf).
+        matching { it.name == "profile" }.configureEach {
+            if (perfAppId) applicationIdSuffix = ".perf"
+        }
         release {
             signingConfig = when {
                 hasReleaseKey -> signingConfigs.getByName("release")

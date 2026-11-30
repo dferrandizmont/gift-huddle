@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
@@ -11,6 +14,7 @@ import 'package:regalos/features/family/domain/family_errors.dart';
 import 'package:regalos/features/sharing/application/incoming_share.dart';
 import 'package:regalos/features/sharing/application/pairing_service.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
+import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 
 import '../helpers/memory_stores.dart';
 
@@ -60,6 +64,39 @@ void main() {
     for (final p in phones) {
       p.dispose();
     }
+  });
+
+  test('exportar en v1 espera la fusión que tiene el cerrojo', () async {
+    final phone = track(await phoneWithFamily('Aritz'));
+    final before = await stateOf(phone);
+    final remote = before.doc.set(
+      HlcClock(node: 'nora', last: before.doc.maxStamp),
+      Collections.gifts,
+      'g2',
+      gift('g2', title: 'Tren').toFields(),
+    );
+    final locked = Completer<void>();
+    final release = Completer<void>();
+    final merge = phone.container.read(v2FamilyLockProvider).run(() async {
+      locked.complete();
+      await release.future;
+      return ctl(phone).mergeRemoteWithinLock(remote, fromNode: 'nora');
+    });
+    await locked.future;
+    final exported = share(phone).buildEnvelope();
+    // Deja que la exportación se ponga en cola antes de completar la fusión.
+    await Future<void>.delayed(Duration.zero);
+    release.complete();
+    await merge;
+
+    final opened = await open(
+      await exported,
+      key: ctl(phone).familyKey!,
+      expectedListId: before.doc.listId,
+      acceptFileVersion: true,
+    );
+    final doc = FamilyDoc.fromJson(opened.doc);
+    expect(doc.record(Collections.gifts, 'g2')?['title'], 'Tren');
   });
 
   test('B4: tras el corte al formato 2 un .regalos antiguo no entra ni se '

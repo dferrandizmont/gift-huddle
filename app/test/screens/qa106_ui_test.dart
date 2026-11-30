@@ -13,7 +13,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/device/device_name.dart'
     show suggestedDeviceNameProvider;
 import 'package:regalos/core/platform/gifts_secure_scope.dart';
+import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/family_doc.dart' show FamilyDoc;
+import 'package:regalos/core/sync/pairing_v2.dart' show SyncIdentityV2;
 import 'package:regalos/core/sync/protected_doc.dart' show AuthorizedProjection;
 import 'package:regalos/core/widgets/budget_meter.dart';
 import 'package:regalos/core/widgets/filter_pill.dart';
@@ -21,6 +23,8 @@ import 'package:regalos/core/widgets/secret_block.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/application/self_person_gate.dart';
+import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/sharing/presentation/pairing_qr_view.dart';
 import 'package:regalos/features/sync/presentation/person_picker.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
@@ -62,7 +66,45 @@ void main() {
       'mientras recarga, lo que se pinta sigue siendo la última proyección',
       (tester, phone) async {
         await seedSample(tester, phone);
+        await tester.runAsync(() async {
+          final store = phone.container.read(familyStoreProvider);
+          final identity = (await store.load())!.identity;
+          final keys = await phone.container
+              .read(deviceKeysStoreProvider)
+              .create();
+          final record = await DeviceRecord.create(
+            keys: keys,
+            listId: identity.listId,
+            deviceId: identity.node,
+            personId: 'aritz',
+          );
+          await store.saveRegistry(
+            await DeviceRegistry.empty(identity.listId).withRecord(record),
+          );
+          await store.saveSyncV2(
+            SyncIdentityV2(
+              listId: identity.listId,
+              deviceId: identity.node,
+              syncId: 'AAAAAAAAAAAAAAAAAAAAAA',
+            ),
+          );
+        });
         await pumpRegalos(tester, phone);
+        final painted = Completer<void>();
+        final subscription = phone.container.listen(
+          projectedFamilyDocProvider,
+          (_, doc) {
+            if (doc.listId == 'proyectada' && !painted.isCompleted) {
+              painted.complete();
+            }
+          },
+          fireImmediately: true,
+        );
+        try {
+          await driveAsync(tester, () => painted.future);
+        } finally {
+          subscription.close();
+        }
         // La proyección de prueba se reconoce por el id de su lista.
         expect(
           phone.container.read(projectedFamilyDocProvider).listId,
@@ -71,6 +113,10 @@ void main() {
         // Sincronizar ahora: la proyección se vuelve a calcular y no acaba.
         phone.container.read(_tick.notifier).bump();
         await tester.pump();
+        expect(
+          phone.container.read(authorizedProjectionProvider).isLoading,
+          isTrue,
+        );
         expect(
           phone.container.read(projectedFamilyDocProvider).listId,
           'proyectada',

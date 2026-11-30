@@ -56,6 +56,7 @@ import '../../family/presentation/protection_texts.dart';
 import '../../web_board/application/gift_editor_panel.dart';
 import '../../web_board/application/web_board.dart';
 import '../../web_device/application/web_app_provider.dart';
+import '../../web_device/application/web_pending_work.dart';
 import '../application/delivered_arm.dart';
 import '../application/person_completion.dart';
 import '../domain/store_from_url.dart';
@@ -537,9 +538,18 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
   /// botón «Añadir regalo»).
   bool get _choosing => _isNew && widget.chooseRecipient;
 
+  Object? _workToken;
+  WebPendingWork? _pendingWork;
+
+  /// Si guarda o borra ahora: «Actualizar» de la web espera a que acabe (y no
+  /// recarga mientras el editor esté abierto).
+  bool get _working => _busy || _deleting;
+
   @override
   void initState() {
     super.initState();
+    _pendingWork = ref.read(webPendingWorkProvider);
+    _workToken = _pendingWork!.register(() => _working);
     _plannedFocus.addListener(() => _tidyPrice(_planned, _plannedFocus));
     _actualFocus.addListener(() => _tidyPrice(_actual, _actualFocus));
     final g = widget.gift;
@@ -624,6 +634,8 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
 
   @override
   void dispose() {
+    final token = _workToken;
+    if (token != null) _pendingWork?.unregister(token);
     // Otro editor del panel ya pudo ocupar el sitio: solo se suelta lo propio.
     final panel = _panelRef;
     if (panel != null && panel.dirtyCheck == _isDirty) {
@@ -1377,8 +1389,8 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
   /// ejemplo), el editor se cierra solo, sin guardar y retirando el
   /// formulario, con un aviso. El regalo tiene que estar vivo en la vista
   /// autorizada: una lápida en el común (el regalo pasó a un ámbito secreto)
-  /// tampoco vale. Mientras la proyección carga o falla, o se está guardando,
-  /// no se decide nada y los campos no se pintan.
+  /// tampoco vale. El cierre espera a que la proyección termine sin error
+  /// y a que no haya un guardado en curso.
   void _checkAuthorization() {
     if (!mounted || _revoked || _closing) {
       return;
@@ -1478,12 +1490,13 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     final view = ref.watch(familyFullViewProvider);
     final projectionAsync = ref.watch(authorizedProjectionProvider);
     final projection = projectionAsync.value;
-    // Con la autorización incierta (la proyección carga o falla, o se está
-    // guardando) un regalo que ya existe no pinta sus campos.
-    final uncertain =
-        widget.gift != null &&
-        (projectionAsync.isLoading ||
-            projectionAsync.hasError ||
+    // La vista autorizada también puede ser provisional mientras carga.
+    // Comprueba el regalo aquí, antes del cierre que se decide tras pintar.
+    final gift = widget.gift;
+    final hideForm =
+        gift != null &&
+        (projectionAsync.hasError ||
+            !view.allGifts.any((g) => g.id == gift.id) ||
             (_busy && !_saved));
     final labels = OccasionLabels(l10n, view.recipientsById);
     final people = view.recipients;
@@ -2093,7 +2106,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     );
     // Los campos del panel miden lo mismo que los de la hoja: 48 de alto, del
     // tema.
-    final body = uncertain ? const SizedBox.expand() : bodyList;
+    final body = hideForm ? const SizedBox.expand() : bodyList;
     // Esc cierra el editor, como la «x» de la cabecera (la hoja no se cierra
     // tocando fuera: tiene datos sin guardar). Ya guardado o guardando, no. El
     // foco es de la tarjeta desde que se abre (en un regalo nuevo lo toma el

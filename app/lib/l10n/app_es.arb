@@ -6753,5 +6753,30 @@
         "type": "int"
       }
     }
+  },
+  "webUpdateAvailable": "Hay una versión nueva de Gift Huddle.",
+  "@webUpdateAvailable": {
+    "description": "Aviso flotante de la web cuando se ha publicado una versión nueva mientras la pestaña seguía abierta."
+  },
+  "webUpdateAction": "Actualizar",
+  "@webUpdateAction": {
+    "description": "Botón del aviso de versión nueva de la web: recarga la página con la versión nueva."
+  },
+  "webUpdateLater": "Luego",
+  "@webUpdateLater": {
+    "description": "Botón del aviso de versión nueva de la web: lo cierra hasta que haya otra versión distinta."
+  },
+  "webVersionLabel": "Versión {version}",
+  "@webVersionLabel": {
+    "description": "Lo que lee un lector de pantalla en la etiqueta discreta de la web con la versión que está abierta (por ejemplo «Versión 1.0.7 (48)»). En pantalla solo se ve «1.0.7 (48)».",
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "webUpdateBlocked": "Cierra lo que estás editando y vuelve a pulsar Actualizar.",
+  "@webUpdateBlocked": {
+    "description": "Línea del aviso de versión nueva de la web cuando «Actualizar» no ha recargado porque hay un editor, una hoja o un diálogo abiertos, o un guardado en curso."
   }
 }

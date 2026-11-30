@@ -9,6 +9,7 @@ import 'package:regalos/core/motion/shared_axis_switcher.dart';
 import 'package:regalos/core/motion/sheen.dart';
 import 'package:regalos/core/motion/stagger.dart';
 import 'package:regalos/core/motion/step_segments.dart';
+import 'package:regalos/core/motion/unlock_cascade.dart';
 import 'package:regalos/core/motion/success_mark.dart';
 import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/core/widgets/budget_meter.dart';
@@ -362,6 +363,38 @@ void main() {
         expect(moving(tester, find.byType(StaggerScope)), isEmpty);
       },
     );
+
+    testWidgets('con paso, vuelo y tope propios la cascada se comprime y '
+        'la entrada normal no cambia', (tester) async {
+      await pumpThemed(tester, scope());
+      await tester.pumpAndSettle();
+      StaggerScope.replayVisible(
+        delay: UnlockCascade.baseDelay,
+        step: UnlockCascade.step,
+        flight: UnlockCascade.flight,
+        maxItems: UnlockCascade.maxItems,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(opacityOf(tester, 0), 0);
+      // Pasados el retardo base y 60 ms de vuelo, la primera fila se lee y
+      // la tercera va detrás.
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(opacityOf(tester, 0), greaterThan(0.7));
+      expect(opacityOf(tester, 0), greaterThan(opacityOf(tester, 2)));
+      // Con tres filas acaba a 40 + 20 + 130 = 190 ms.
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(opacityOf(tester, 2), 1);
+      expect(moving(tester, find.byType(StaggerScope)), isEmpty);
+      // Una repetición sin ajustes vuelve a los tiempos del ámbito (571 ms de
+      // vuelo): a los 200 ms aún le falta.
+      StaggerScope.replayVisible();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(opacityOf(tester, 2), lessThan(0.99));
+      await tester.pumpAndSettle();
+      expect(opacityOf(tester, 2), 1);
+    });
 
     testWidgets('no toca una pantalla que no se ve (animaciones paradas)', (
       tester,

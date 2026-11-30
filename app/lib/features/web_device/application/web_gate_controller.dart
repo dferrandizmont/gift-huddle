@@ -110,6 +110,15 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   static const _comparingTolerance = 2;
   bool _damaged = false;
   int _viewRevision = 0;
+
+  /// Si hay un emparejamiento aprobado cuya identidad aún solo está en
+  /// memoria: el móvil ya lo aprobó pero no se ha escrito en este ordenador
+  /// (se elige el PIN, se guarda o la escritura no pudo empezar porque otra
+  /// pestaña tiene el candado). Es independiente de la pantalla que se vea:
+  /// recargar ahora perdería el alta. Acaba al escribirse (la puerta suelta el
+  /// emparejamiento) o al cancelarlo.
+  bool get enrollmentPending => guest?.joined != null;
+
   bool get persistenceDenied => vault.persistenceGranted == false;
   int get lastUnlockFailedAttempts => vault.lastUnlockFailedAttempts;
 

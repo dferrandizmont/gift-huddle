@@ -30,6 +30,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:developer' show TimelineTask;
 import 'dart:math' show max;
 import 'dart:typed_data';
 
@@ -689,14 +690,14 @@ Future<PublishedSlot> publishScope({
   };
   final rejected = <String, SlotVersion>{
     for (final e in previous?.rejectedInboxes.entries ??
-        const <MapEntry<String, SlotVersion>>[])
+            const <MapEntry<String, SlotVersion>>[])
       if (!extraSeen.containsKey(e.key) && seen[e.key] == e.value)
         e.key: e.value,
     ...extraRejected,
   };
   final planInboxSeen = <String, SlotVersion>{
     for (final e in previous?.planInboxSeen.entries ??
-        const <MapEntry<String, SlotVersion>>[])
+            const <MapEntry<String, SlotVersion>>[])
       if (!extraSeen.containsKey(e.key) && seen[e.key] == e.value)
         e.key: e.value,
     ...extraPlanInboxSeen,
@@ -1345,6 +1346,7 @@ FamilyDoc tombstoneRecipientWishPlans(
 /// registro secreto sustituye al común del mismo id); los de los que no
 /// puede abrir no existen para él, y de cada persona protegida cuyo bloque no
 /// puede abrir solo queda un [SecretBlock].
+/// Con [allowSecretScopes] desactivado aún se aplican las políticas del ámbito.
 Future<AuthorizedProjection> projectAuthorized({
   required FamilyDoc common,
   required SlotSet slots,
@@ -1356,12 +1358,73 @@ Future<AuthorizedProjection> projectAuthorized({
   Map<String, FamilyDoc> localScopes = const {},
   Set<String> ownPeople = const <String>{},
   bool alone = false,
+  bool allowSecretScopes = true,
 }) async {
+  final timeline = TimelineTask()..start('projectAuthorized');
+  try {
+    final keyPeople = keyring.people;
+    final opened = <String, OpenedScope>{};
+    if (allowSecretScopes) {
+      for (final person in keyPeople.toList()..sort()) {
+        if (common.record(Collections.recipients, person)?.isDeleted == true) {
+          continue;
+        }
+        timeline.start('projectAuthorized.openScope');
+        try {
+          final scope = await openScope(
+            personId: person,
+            slots: slots,
+            keyring: keyring,
+            view: view,
+          );
+          if (scope != null) opened[person] = scope;
+        } finally {
+          timeline.finish();
+        }
+      }
+    }
+    return composeAuthorized(
+      common: common,
+      opened: opened,
+      slots: slots,
+      keyPeople: keyPeople,
+      view: view,
+      currentYear: clock.now().year,
+      year: year,
+      includeArchived: includeArchived,
+      hiddenGiftIds: hiddenGiftIds,
+      localScopes: localScopes,
+      ownPeople: ownPeople,
+      alone: alone,
+    );
+  } finally {
+    timeline.finish();
+  }
+}
+
+/// Compone el común vigente con los ámbitos que ya se han abierto.
+/// [opened], [slots], [keyPeople] y [view] deben corresponder a los mismos
+/// permisos. No abre slots ni verifica firmas.
+/// [currentYear] se usa en los planes que ya no tienen deseo en el común.
+AuthorizedProjection composeAuthorized({
+  required FamilyDoc common,
+  required Map<String, OpenedScope> opened,
+  required SlotSet slots,
+  required Set<String> keyPeople,
+  required RegistryView view,
+  required int currentYear,
+  int? year,
+  bool includeArchived = false,
+  Set<String> hiddenGiftIds = const <String>{},
+  Map<String, FamilyDoc> localScopes = const {},
+  Set<String> ownPeople = const <String>{},
+  bool alone = false,
+}) {
   final published = publishedPolicies(common);
   final people = <String>{
     ...published.keys,
     ...slots.people,
-    ...keyring.people,
+    ...keyPeople,
   }.toList()..sort();
   final gifts = <String, SyncRecord>{...?common.collections[Collections.gifts]};
   final planGifts = <String, SyncRecord>{};
@@ -1375,25 +1438,20 @@ Future<AuthorizedProjection> projectAuthorized({
       if (Wish.fromRecord(record) case final Wish wish) wish.id: wish,
   };
   final locked = <SecretBlock>[];
-  final opened = <String, OpenedScope>{};
+  final visibleScopes = <String, OpenedScope>{};
   final policies = <String, PolicyState>{};
   for (final person in people) {
     if (common.record(Collections.recipients, person)?.isDeleted == true) {
       continue;
     }
-    final scope = await openScope(
-      personId: person,
-      slots: slots,
-      keyring: keyring,
-      view: view,
-    );
+    final scope = opened[person];
     if (scope == null) {
       final policy = lockedPolicy(
         common: common,
         slots: slots,
         view: view,
         personId: person,
-        hasKey: keyring.people.contains(person),
+        hasKey: keyPeople.contains(person),
         alone: alone,
       );
       if (published.containsKey(person) || policy != PolicyState.initial) {
@@ -1402,7 +1460,7 @@ Future<AuthorizedProjection> projectAuthorized({
       if (policy.hideOwnGifts) locked.add(SecretBlock(person));
       continue;
     }
-    opened[person] = scope;
+    visibleScopes[person] = scope;
     policies[person] = scope.effective(published[person]);
     final local = localScopes[person];
     final visibleScope = scope.unreadableWriters.isEmpty && local != null
@@ -1431,7 +1489,7 @@ Future<AuthorizedProjection> projectAuthorized({
         record,
         // Un plan no copia año ni ocasión: salen del deseo; si ya se quitó de
         // la lista, del año en curso.
-        year: wish?.year ?? clock.now().year,
+        year: wish?.year ?? currentYear,
         occasionId: wish?.occasionId,
       );
     }
@@ -1483,7 +1541,7 @@ Future<AuthorizedProjection> projectAuthorized({
     hiddenGiftIds: hiddenGiftIds,
     secretGiftIds: Set.unmodifiable(secretIds),
     lockedBlocks: List.unmodifiable(locked),
-    openedScopes: Map.unmodifiable(opened),
+    openedScopes: Map.unmodifiable(visibleScopes),
     policies: Map.unmodifiable(policies),
     plansByWish: {
       for (final e in plansByWish.entries)

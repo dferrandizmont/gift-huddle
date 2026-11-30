@@ -17,6 +17,7 @@ import '../../family/data/family_store.dart';
 import '../../family/domain/family_errors.dart';
 import '../../sync/application/app_sync_v2_local.dart';
 import '../../sync/application/exchange_v2.dart';
+import '../../sync/application/family_snapshot.dart';
 
 export '../../../core/platform/document_exchange.dart'
     show tempDirectoryProvider;
@@ -59,29 +60,32 @@ class ShareService {
   /// [ExchangeNotAllowedException] si este móvil aún no puede repartir la
   /// clave común (pendiente de aprobar).
   Future<Uint8List> buildEnvelope() async {
-    final state = await _ref.read(familyControllerProvider.future);
+    // La carga inicial puede necesitar la cola para terminar una recuperación.
+    await familySnapshot(_ref);
+    return _ref.read(v2FamilyLockProvider).run(_buildEnvelopeWithinLock);
+  }
+
+  Future<Uint8List> _buildEnvelopeWithinLock() async {
+    final state = await familySnapshot(_ref);
     final identity = state.identity;
     final key = _controller.familyKey;
     if (identity == null || key == null) {
       throw const NoFamilyException();
     }
-    if (await _cut()) {
-      return _v2((local) => ExchangeV2(local).export());
+    final cut = await _cut();
+    final local = await AppSyncV2Local.load(_ref);
+    if (cut && local != null) return ExchangeV2(local).export();
+    if (local == null &&
+        (cut || await _ref.read(familyStoreProvider).readSyncV2() != null)) {
+      throw const ExchangeNotReadyException(
+        'la familia v2 aún no está lista para exportar',
+      );
     }
     // Solo el común publicable: sin los regalos de las personas protegidas
     // (revisión de seguridad, lote 6, 2). Sin identidad v2 no hay protección posible.
-    final doc = await _ref.read(v2FamilyLockProvider).run<FamilyDoc>(() async {
-      final local = await AppSyncV2Local.load(_ref);
-      if (local != null) return publishableCommonFor(local);
-      // Una familia v2 sin lo local listo no se exporta sin filtrar.
-      if (await _ref.read(familyStoreProvider).readSyncV2() != null) {
-        throw const ExchangeNotReadyException(
-          'la familia v2 aún no está lista para exportar',
-        );
-      }
-      // Sin identidad v2 tampoco sale nada privado de los deseos.
-      return state.doc.wishBoundary();
-    });
+    final doc = local == null
+        ? state.doc.wishBoundary()
+        : await publishableCommonFor(local);
     return seal(
       doc: doc.toJson(),
       listId: identity.listId,

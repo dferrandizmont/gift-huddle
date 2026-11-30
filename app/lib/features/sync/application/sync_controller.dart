@@ -14,7 +14,6 @@ import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/recovery.dart';
 import '../../family/application/family_controller.dart';
-import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/generation_store.dart';
 import '../../family/data/recovery_store.dart';
@@ -39,6 +38,7 @@ import 'pairing_v2_controller.dart'
 import 'peer_connected.dart';
 import 'sync_v2_engine.dart';
 import 'v2_health.dart';
+import 'v2_health_provider.dart' show v2HealthProvider;
 import 'recovery_providers.dart';
 
 /// Listas en las que la persona apagó la sincronización (preferencias). Por
@@ -1386,10 +1386,22 @@ class SyncController extends Notifier<SyncStatus> {
       _closeWatch();
     }
     _v2Auth = auth;
-    // El motor guarda el registro antes de pasos que pueden fallar: si la
-    // vuelta llegó a empezar y no terminó bien, la vista se vuelve a leer
-    // igual (en `finally`).
-    var registryTouched = false;
+    var engineStarted = false;
+    var projectionChanged = false;
+    var projectionAuthorizationChanged = false;
+    void projectionWillChange({bool preservesProjection = false}) {
+      if (!ref.mounted ||
+          projectionAuthorizationChanged ||
+          (projectionChanged && preservesProjection)) {
+        return;
+      }
+      projectionChanged = true;
+      projectionAuthorizationChanged = !preservesProjection;
+      ref
+          .read(_syncProjectionStateProvider.notifier)
+          .startWrite(local.identity.listId, preservesProjection);
+    }
+
     try {
       if (await ref.read(familyStoreProvider).isTransferred()) {
         _stopTransferred();
@@ -1454,8 +1466,12 @@ class SyncController extends Notifier<SyncStatus> {
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: const {},
       );
+      if (view.revokedByOthers) {
+        await _markRemoved(local);
+        return true;
+      }
       final pending = await local.readState();
-      if (view.revokedByOthers || (pending.health?.revokedByOthers ?? false)) {
+      if (pending.health?.revokedByOthers ?? false) {
         await _markRemoved(local);
         return true;
       }
@@ -1491,7 +1507,12 @@ class SyncController extends Notifier<SyncStatus> {
           await ref.read(familyStoreProvider).clearRecoverySetup();
         }
       }
-      final engine = SyncV2Engine(transport: transport, local: local);
+      final engine = SyncV2Engine(
+        transport: transport,
+        local: local.trackProjectionChanges(projectionWillChange),
+        onRegistryChange: () => projectionWillChange(),
+        onRevoked: () => _noteRevoked(auth.syncId, auth.deviceId),
+      );
       final familyStore = ref.read(familyStoreProvider);
       if (await familyStore.recoveryPersonInvalidationPending()) {
         await _maintainRecoveryWithinLock();
@@ -1500,7 +1521,7 @@ class SyncController extends Notifier<SyncStatus> {
           return true;
         }
       }
-      registryTouched = true;
+      engineStarted = true;
       await engine.ensureCreated();
       final out = await engine.sync();
       if (await familyStore.recoveryActivationPending()) {
@@ -1516,10 +1537,6 @@ class SyncController extends Notifier<SyncStatus> {
       // Slots que no cupieron en el PUT: otra vuelta en seguida.
       if (out.morePending) _again = true;
       _failures = 0;
-      // Terminada la vuelta, el registro puede haber cambiado (otro móvil
-      // entró o salió): se vuelve a leer, una vez por vuelta.
-      registryTouched = false;
-      ref.invalidate(localRegistryReadProvider);
       state = SyncStatus(SyncPhase.synced, lastSyncAt: clock.now());
       if (out.view.paired || await familyStore.remoteSyncEnabled()) {
         _ensureWatch();
@@ -1591,8 +1608,16 @@ class SyncController extends Notifier<SyncStatus> {
     } on Object {
       _fail(SyncIssue.unknown, retry: true);
     } finally {
-      if (registryTouched && ref.mounted) {
-        ref.invalidate(localRegistryReadProvider);
+      if (ref.mounted) {
+        if (projectionChanged) {
+          if (projectionAuthorizationChanged) {
+            ref.invalidate(localRegistryReadProvider);
+          }
+          ref.read(_syncProjectionStateProvider.notifier).finishWrite();
+        }
+        // A round can change health (e.g. a blocked common) with the same
+        // authorization inputs.
+        if (engineStarted) ref.invalidate(v2HealthProvider);
       }
     }
     return false;
@@ -2028,10 +2053,13 @@ class SyncController extends Notifier<SyncStatus> {
           _stopTransferred();
         } else if (event is SyncRevokedEvent) {
           // v2: han revocado este móvil. Deja de escuchar y de subir.
+          if (v2Auth != null) _noteRevoked(v2Auth.syncId, v2Auth.deviceId);
           _closeWatch();
           await _withLoadedFamilyLock(() async {
             final local = await AppSyncV2Local.load(ref);
-            if (local != null && local.identity.syncId == v2Auth?.syncId) {
+            if (local != null &&
+                local.identity.syncId == v2Auth?.syncId &&
+                local.identity.deviceId == v2Auth?.deviceId) {
               await _markRemoved(local);
             }
           });
@@ -2075,6 +2103,7 @@ class SyncController extends Notifier<SyncStatus> {
   /// Conserva el motivo también si el servicio cortó antes de bajar la firma.
   /// No renueva la generación: el aviso y la copia local sobreviven al cierre.
   Future<void> _markRemoved(AppSyncV2Local local) async {
+    _noteRevoked(local.identity.syncId, local.identity.deviceId);
     _again = false;
     _resetSession();
     _v2Auth = null;
@@ -2091,8 +2120,16 @@ class SyncController extends Notifier<SyncStatus> {
       );
     }
     if (!ref.mounted) return;
-    ref.invalidate(localRegistryReadProvider);
+    ref.invalidate(v2HealthProvider);
     state = SyncStatus(SyncPhase.removed, lastSyncAt: state.lastSyncAt);
+  }
+
+  void _noteRevoked(String syncId, String deviceId) {
+    if (!ref.mounted) return;
+    final device = (syncId: syncId, deviceId: deviceId);
+    if (ref.read(_syncProjectionStateProvider).revokedDevice == device) return;
+    ref.read(_syncProjectionStateProvider.notifier).setRevoked(device);
+    ref.invalidate(localRegistryReadProvider);
   }
 
   void _closeWatch() {
@@ -2171,15 +2208,95 @@ Future<Uint8List> _sealOffThread(
   );
 }
 
+typedef _SyncDevice = ({String syncId, String deviceId});
+typedef SyncProjectionWrite = ({
+  String? updatingList,
+  (String, Object)? revision,
+  Object authorizationRevision,
+});
+typedef _SyncProjectionState = ({
+  SyncProjectionWrite write,
+  _SyncDevice? revokedDevice,
+});
+
+class _SyncProjectionStatus extends Notifier<_SyncProjectionState> {
+  @override
+  _SyncProjectionState build() => (
+    write: (
+      updatingList: null,
+      revision: null,
+      authorizationRevision: Object(),
+    ),
+    revokedDevice: null,
+  );
+
+  void startWrite(String listId, bool preservesProjection) => state = (
+    write: (
+      updatingList: listId,
+      revision: (listId, Object()),
+      authorizationRevision: preservesProjection
+          ? state.write.authorizationRevision
+          : Object(),
+    ),
+    revokedDevice: state.revokedDevice,
+  );
+
+  void finishWrite() => state = (
+    write: (
+      updatingList: null,
+      revision: state.write.revision,
+      authorizationRevision: state.write.authorizationRevision,
+    ),
+    revokedDevice: state.revokedDevice,
+  );
+
+  void setRevoked(_SyncDevice device) =>
+      state = (write: state.write, revokedDevice: device);
+}
+
+final _syncProjectionStateProvider =
+    NotifierProvider<_SyncProjectionStatus, _SyncProjectionState>(
+      _SyncProjectionStatus.new,
+    );
+
+/// A fresh projection waits for writes to finish. Only content-preserving
+/// writes keep the authorization revision of the last verified snapshot.
+final syncProjectionWriteProvider = Provider<SyncProjectionWrite>(
+  (ref) =>
+      ref.watch(_syncProjectionStateProvider.select((value) => value.write)),
+);
+
+/// The service can confirm removal before this phone sees the signed record.
+final syncProjectionRevokedProvider = FutureProvider<bool>((ref) async {
+  final revokedDevice = ref.watch(
+    _syncProjectionStateProvider.select((value) => value.revokedDevice),
+  );
+  final store = ref.read(familyStoreProvider);
+  final registry = await ref.watch(localRegistryReadProvider.future);
+  final view = registry.snapshot?.view;
+  if (view == null) return false;
+  if (view.revokedByOthers) return true;
+  final identity = await store.readSyncV2();
+  if (identity == null || identity.listId != view.listId) return true;
+  if ((syncId: identity.syncId, deviceId: identity.deviceId) == revokedDevice) {
+    return true;
+  }
+  final saved = V2SyncState.fromJson(await store.readSyncV2State());
+  return saved.health?.revokedByOthers ?? false;
+});
+
 /// Lectura compartida del registro local tras recuperar la operación pendiente.
 ///
-/// Se vuelve a leer cuando cambia la familia y cuando se invalida a mano:
-/// al terminar una vuelta de sincronización v2 (solo ahí, no en cada fase),
-/// al quitar un móvil, al salir y al terminar un emparejamiento. No depende
-/// de `syncControllerProvider` (que la invalida).
+/// Se vuelve a leer cuando cambia la autorización de la familia o se invalida
+/// a mano al cambiar las entradas en una vuelta v2, quitar un móvil, salir o
+/// terminar un emparejamiento.
 final localRegistryReadProvider = FutureProvider<LocalRegistryRead>(
   (ref) async {
-    await ref.watch(familyControllerProvider.future);
+    await ref.watch(
+      familyControllerProvider.selectAsync(
+        (family) => family.authorizationRevision,
+      ),
+    );
     final store = ref.read(familyStoreProvider);
     // Como AppSyncV2Local.load: sin identidad v2 no hay operación de
     // protección que recuperar, y entrar en la cola de la familia aquí
@@ -2193,10 +2310,7 @@ final localRegistryReadProvider = FutureProvider<LocalRegistryRead>(
     final family = await familySnapshot(ref);
     return store.readLocalRegistry(family.doc);
   },
-  retry: (count, error) =>
-      error is RegistryException || error is DeviceKeysStoreException
-      ? null
-      : familyRetry(count, error),
+  retry: familyRetry,
 );
 
 /// Vista local usada para los datos de móviles y la proyección autorizada.

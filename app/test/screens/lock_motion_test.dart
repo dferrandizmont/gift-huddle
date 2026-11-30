@@ -183,19 +183,25 @@ void main() {
       expect(dotScale(tester), 1);
     });
 
-    testWidgets('debajo, la app no aparece entera: las filas entran a 24 ms '
-        'con 140 ms de retardo base', (tester) async {
+    testWidgets('debajo, la app no aparece entera: las filas entran a 10 ms '
+        'con 40 ms de retardo base y asientan en unos 240 ms', (tester) async {
       await pumpGate(tester, phone, child: app());
       await typePin(tester, '4821');
       await settle(tester);
       // Espera los 80 ms del primer latido y arranca el desbloqueo.
       await tester.pump(const Duration(milliseconds: 90));
-      await tester.pump(const Duration(milliseconds: 40));
-      // Dentro del retardo base de 140 ms aún no se ve ninguna fila.
+      await tester.pump(const Duration(milliseconds: 10));
+      // Dentro del retardo base de 40 ms aún no se ve ninguna fila.
       expect(opacityOf(tester, 0), 0);
       expect(opacityOf(tester, 2), 0);
-      await tester.pump(const Duration(milliseconds: 260));
+      // A los 100 ms del arranque la primera fila ya se lee casi entera y la
+      // tercera va detrás.
+      await tester.pump(const Duration(milliseconds: 90));
+      expect(opacityOf(tester, 0), greaterThan(0.7));
       expect(opacityOf(tester, 0), greaterThan(opacityOf(tester, 2)));
+      // A los 250 ms ya está todo asentado (antes tardaba unos 930).
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(opacityOf(tester, 2), 1);
       await tester.pumpAndSettle();
       expect(opacityOf(tester, 2), 1);
     });
