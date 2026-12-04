@@ -552,10 +552,15 @@ void main() {
         await _scrollEditorTo(tester, find.text('Eliminar regalo'));
         await tapText(tester, 'Eliminar regalo');
         await tapText(tester, 'Eliminar');
-        expect(find.text('«Patinete» eliminado'), findsOneWidget);
+        expect(find.text('Se eliminará «Patinete»'), findsOneWidget);
+        expect(find.text('Deshacer'), findsOneWidget);
+        expect(find.text('Patinete'), findsOneWidget);
         final bar = _snackRect(tester);
         expect(bar.width, 480);
         expect(bar.center.dx, _area(tester).center.dx);
+        await flushDeletes(tester, phone);
+        await settle(tester);
+        expect(find.text('Patinete'), findsNothing);
         expect(tester.takeException(), isNull);
       },
       sizes: const [kTabletPortrait],

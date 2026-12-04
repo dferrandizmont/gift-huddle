@@ -20,6 +20,7 @@ import '../../../core/widgets/status_checkbox.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/common_v4_notices.dart' show visiblePendingSecretGiftIdsProvider;
 import '../../family/presentation/family_texts.dart';
 import '../../gifts/presentation/gift_actions.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
@@ -1039,7 +1040,7 @@ class BoardGiftRow extends ConsumerWidget {
     // Un regalo en secreto cambiado en la web que el móvil de su persona aún no
     // ha recogido (1.0.6): la marca va primero, para que no la corte el «…».
     final pending = ref
-        .watch(webPendingSecretGiftIdsProvider)
+        .watch(visiblePendingSecretGiftIdsProvider)
         .contains(gift.id);
     final parts = <String>[
       if (pending) l10n.webSecretsPending,

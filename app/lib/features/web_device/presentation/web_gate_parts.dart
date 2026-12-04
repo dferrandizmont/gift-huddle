@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../core/motion/shake.dart';
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/settings_icons.dart';
+import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 
 /// Ancho de la columna de la puerta en escritorio.
@@ -80,13 +83,22 @@ class WebGatePane extends StatelessWidget {
 /// Título de una pantalla de la puerta, con [body] opcional debajo.
 class WebGateHeading extends StatelessWidget {
   /// Crea el título.
-  const WebGateHeading({super.key, required this.title, this.body});
+  const WebGateHeading({
+    super.key,
+    required this.title,
+    this.body,
+    this.announceBody = false,
+  });
 
   /// El título.
   final String title;
 
   /// La explicación.
   final String? body;
+
+  /// Si la explicación es una novedad que el lector de pantalla debe leer al
+  /// aparecer (por ejemplo, que la otra pestaña no se cerró).
+  final bool announceBody;
 
   @override
   Widget build(BuildContext context) {
@@ -100,7 +112,13 @@ class WebGateHeading extends StatelessWidget {
         ),
         if (body != null) ...[
           const SizedBox(height: 8),
-          Text(body!, style: t.styles.body.copyWith(color: t.textSecondary)),
+          Semantics(
+            liveRegion: announceBody,
+            child: Text(
+              body!,
+              style: t.styles.body.copyWith(color: t.textSecondary),
+            ),
+          ),
         ],
       ],
     );
@@ -189,6 +207,51 @@ class WebGateWaiting extends StatelessWidget {
           const SizedBox(width: 8),
           Flexible(child: Text(text, style: t.styles.meta)),
         ],
+      ),
+    );
+  }
+}
+
+/// Un aviso en un bloque suave con un icono de información: lo que la persona
+/// debe saber antes de pulsar (por ejemplo, que otra pestaña se va a cerrar).
+class WebGateNote extends StatelessWidget {
+  /// Crea el aviso.
+  const WebGateNote({super.key, required this.text});
+
+  /// El aviso.
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = RegalosTokens.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(color: t.soft, borderRadius: RegalosShape.card),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: StrokeIcon(
+                SettingsIcons.info,
+                size: 18,
+                color: t.ink,
+                strokeWidth: 1.9,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Semantics(
+                container: true,
+                child: Text(
+                  text,
+                  style: t.styles.meta.copyWith(color: t.textOnSoft),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -312,35 +375,49 @@ class _WebPinFieldState extends State<WebPinField> {
       borderRadius: RegalosShape.field,
       borderSide: BorderSide(color: c, width: w),
     );
-    return TextField(
-      controller: widget.controller,
-      focusNode: widget.focusNode,
-      readOnly: !widget.enabled,
-      autofocus: widget.autofocus,
-      obscureText: !_visible,
-      // Ni sugerencias ni autocorrección: es un secreto.
-      enableSuggestions: false,
-      autocorrect: false,
-      enableIMEPersonalizedLearning: false,
-      keyboardType: TextInputType.visiblePassword,
-      textInputAction: widget.textInputAction,
-      style: t.styles.rowTitle,
-      onChanged: (_) => widget.onChanged?.call(),
-      onSubmitted: (_) => widget.onSubmitted?.call(),
-      decoration: InputDecoration(
-        labelText: widget.label,
-        enabledBorder: border(borderColor),
-        focusedBorder: border(widget.error ? t.danger : t.ink, 2),
-        suffixIcon: Padding(
-          padding: const EdgeInsets.only(right: 4),
-          child: TextButton(
-            onPressed: widget.enabled
-                ? () => setState(() => _visible = !_visible)
-                : null,
-            child: Text(_visible ? l10n.webGatePinHide : l10n.webGatePinShow),
+    const ignoreUndo = DoNothingAndStopPropagationTextIntent();
+    return Shortcuts(
+      shortcuts: const {
+        SingleActivator(LogicalKeyboardKey.keyZ, control: true): ignoreUndo,
+        SingleActivator(LogicalKeyboardKey.keyZ, meta: true): ignoreUndo,
+        SingleActivator(LogicalKeyboardKey.keyY, control: true): ignoreUndo,
+        SingleActivator(LogicalKeyboardKey.keyZ, control: true, shift: true):
+            ignoreUndo,
+        SingleActivator(LogicalKeyboardKey.keyZ, meta: true, shift: true):
+            ignoreUndo,
+      },
+      child: TextField(
+        controller: widget.controller,
+        focusNode: widget.focusNode,
+        readOnly: !widget.enabled,
+        autofocus: widget.autofocus,
+        obscureText: !_visible,
+        // Flutter web otherwise keeps a dormant autofill form for this field.
+        autofillHints: null,
+        // Ni sugerencias ni autocorrección: es un secreto.
+        enableSuggestions: false,
+        autocorrect: false,
+        enableIMEPersonalizedLearning: false,
+        keyboardType: TextInputType.visiblePassword,
+        textInputAction: widget.textInputAction,
+        style: t.styles.rowTitle,
+        onChanged: (_) => widget.onChanged?.call(),
+        onSubmitted: (_) => widget.onSubmitted?.call(),
+        decoration: InputDecoration(
+          labelText: widget.label,
+          enabledBorder: border(borderColor),
+          focusedBorder: border(widget.error ? t.danger : t.ink, 2),
+          suffixIcon: Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: TextButton(
+              onPressed: widget.enabled
+                  ? () => setState(() => _visible = !_visible)
+                  : null,
+              child: Text(_visible ? l10n.webGatePinHide : l10n.webGatePinShow),
+            ),
           ),
+          suffixIconConstraints: const BoxConstraints(minHeight: 44),
         ),
-        suffixIconConstraints: const BoxConstraints(minHeight: 44),
       ),
     );
   }

@@ -3,6 +3,7 @@
 // móvil de la propia persona no recibe nada de lo que hacen los demás.
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/device_registry.dart';
@@ -19,8 +20,10 @@ import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/application/gift_search.dart';
+import 'package:regalos/features/family/application/remote_change.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/presentation/secret_blocks.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
@@ -37,6 +40,25 @@ final _localProvider = FutureProvider<AppSyncV2Local?>(
 
 const _syncId = 'AAAAAAAAAAAAAAAAAAAAAA';
 const _wish = 'wbike';
+
+class _FailingSecrets extends MemorySecretStore {
+  String? unreadableKey;
+  String? unwritableKey;
+
+  @override
+  Future<String?> read(String key) async {
+    if (key == unreadableKey) {
+      throw const DeviceKeysStoreException('storage unavailable');
+    }
+    return super.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == unwritableKey) throw StateError('storage unavailable');
+    await super.write(key, value);
+  }
+}
 
 class _Phone {
   _Phone(this.phone, this.member);
@@ -63,6 +85,9 @@ class _Phone {
 }
 
 void main() {
+  setUpAll(() => newFamiliesStartInCommonV4 = true);
+  tearDownAll(() => newFamiliesStartInCommonV4 = false);
+
   TestWidgetsFlutterBinding.ensureInitialized();
   late Family family;
   late FamilyKey familyKey;
@@ -86,8 +111,11 @@ void main() {
     bool withKey = false,
     SlotSet? slots,
     DeviceRegistry? registry,
+    bool commonV4 = false,
+    String? localPersonId,
+    MemorySecretStore? secrets,
   }) async {
-    final fake = FakePhone();
+    final fake = FakePhone(secrets: secrets);
     addTearDown(fake.dispose);
     final p = _Phone(fake, member);
     final keys = fake.container.read(deviceKeysStoreProvider);
@@ -99,7 +127,7 @@ void main() {
           node: member.id,
           deviceName: member.self ?? 'Móvil',
           paired: true,
-          selfRecipientId: member.self,
+          selfRecipientId: localPersonId ?? member.self,
         ),
         key: familyKey,
         doc: doc ?? common,
@@ -111,6 +139,9 @@ void main() {
     await p.store.saveRegistry(registry ?? family.registry);
     if (withKey) await keys.saveKeyring(kListId, family.authorizedKeyring);
     if (slots != null) await p.store.saveSlots(slots);
+    if (commonV4) {
+      await p.store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+    }
     await fake.container.read(familyControllerProvider.future);
     return p;
   }
@@ -176,6 +207,527 @@ void main() {
     expect(w.ok, isTrue, reason: '${w.error} ${w.authorError}');
     await a.controller.mergeRemote(n.common, fromNode: family.nora.id);
   }
+
+  group('RG 4', () {
+    test('a local person cannot open gifts when the registry fails', () async {
+      final hw = _FailingSecrets();
+      final stamp = HlcClock(node: family.aritz.id);
+      final doc =
+          writePublishedPolicy(
+                common,
+                stamp,
+                'nora',
+                const PolicyState(hideOwnGifts: true, rev: 1),
+              )
+              .set(
+                stamp,
+                Collections.gifts,
+                'late',
+                giftFields('nora', 'Álbum'),
+              )
+              .set(
+                stamp,
+                Collections.gifts,
+                'ordinary',
+                giftFields('aritz', 'Libro'),
+              );
+      final n = await install(
+        family.nora,
+        doc: doc,
+        commonV4: true,
+        localPersonId: 'leo',
+        secrets: hw,
+      );
+      final identity = (await n.store.load())!.identity;
+      expect(identity.formerSelf, isEmpty);
+      expect(identity.selfRecipientId, 'leo');
+      hw.unreadableKey = kDeviceKeysSecret;
+      final view = (await n.controller.currentPersonView())!;
+      expect(view.canWrite, isFalse);
+      expect(view.toFamilyView().allGifts, isEmpty);
+    });
+
+    test('an ordinary gift and a surprise with opposite recipients stay out of reach', () async {
+      const id = 'conflict';
+      final stamp = HlcClock(node: family.aritz.id);
+      final doc = common
+          .set(stamp, Collections.gifts, id, giftFields('leo', 'Libro'))
+          .set(stamp, Collections.surprises, id, giftFields('nora', 'Álbum'));
+      final n = await install(family.nora, doc: doc, commonV4: true);
+      final a = await install(family.aritz, doc: doc, commonV4: true);
+      final draft = Gift.fromRecord(doc.record(Collections.gifts, id)!)!;
+      for (final phone in [n, a]) {
+        expect(
+          (await phone.controller.currentPersonView())!.giftRecord(id),
+          isNull,
+        );
+        expect(
+          await phone.controller.upsertGiftResult(draft, original: draft),
+          GiftWriteResult.giftUnavailable,
+        );
+        expect(await phone.controller.deleteGiftWithUndo(id), isFalse);
+        await phone.controller.deleteGift(id);
+        expect((await phone.store.load())!.doc.sameContents(doc), isTrue);
+      }
+    });
+
+    test('a hidden recipient conflict preserves both originals and merges public gifts', () async {
+      const id = 'conflict';
+      final local = common.set(
+        HlcClock(node: family.aritz.id),
+        Collections.surprises,
+        id,
+        giftFields('nora', 'Álbum'),
+      );
+      final stamp = HlcClock(node: family.leo.id);
+      final remote = common.set(
+        stamp,
+        Collections.surprises,
+        id,
+        giftFields('leo', 'Libro'),
+      );
+      final n = await install(family.nora, doc: local, commonV4: true);
+      final batch = remote.set(
+        stamp,
+        Collections.gifts,
+        'public',
+        giftFields('aritz', 'Botas'),
+      );
+      final signal = n.c.read(remoteChangeProvider);
+      final summary = await n.controller.mergeRemote(
+        batch,
+        fromNode: family.leo.id,
+      );
+      expect(summary.giftsAdded, 1);
+      expect(n.c.read(remoteChangeProvider), signal + 1);
+      n.phone.restart();
+      await n.c.read(familyControllerProvider.future);
+      final stored = (await n.store.load())!.doc;
+      expect(stored.record(Collections.gifts, 'public')?['title'], 'Botas');
+      expect(stored.record(Collections.surprises, id), isNull);
+      final archived = stored.record(Collections.surpriseConflicts, id)!;
+      Map<String, Object?> originalFields(FamilyDoc source) => {
+        for (final field
+            in source.record(Collections.surprises, id)!.fields.entries)
+          field.key: [field.value.value, field.value.stamp.pack()],
+      };
+      expect(
+        archived.fields.values.map(
+          (field) => jsonDecode(field.value as String),
+        ),
+        unorderedEquals([originalFields(local), originalFields(remote)]),
+      );
+      expect(batch.merge(local).sameContents(stored), isTrue);
+      final afterRestart = n.c.read(remoteChangeProvider);
+      final replay = await n.controller.mergeRemote(
+        remote,
+        fromNode: family.leo.id,
+      );
+      expect(replay.docChanged, isFalse);
+      expect(n.c.read(remoteChangeProvider), afterRestart);
+      expect((await n.controller.currentPersonView())!.giftRecord(id), isNull);
+    });
+
+    test(
+      'joining a legacy family replaces the local floor across restart',
+      () async {
+        final storage = _FailingSecrets();
+        final fake = FakePhone(secrets: storage);
+        addTearDown(fake.dispose);
+        var c = fake.container;
+        var controller = c.read(familyControllerProvider.notifier);
+        await controller.createFamily(deviceName: 'Nora');
+        await controller.upsertRecipient(
+          const Recipient(
+            id: 'nora',
+            name: 'Nora',
+            colorIndex: 0,
+            archived: false,
+          ),
+        );
+        final old = (await c.read(familyControllerProvider.future)).identity!;
+        final store = c.read(familyStoreProvider);
+        expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
+        Future<JoinResult> join() => controller.joinFamily(
+          payload: PairingPayload(
+            listId: kListId,
+            key: familyKey,
+            deviceName: 'Leo',
+          ),
+          replace: true,
+        );
+        storage.unwritableKey = legacyFamilyNamespaceKey;
+        await expectLater(join(), throwsStateError);
+        final source = (await store.load())!;
+        expect(source.identity.listId, old.listId);
+        expect(source.doc.record(Collections.recipients, 'nora'), isNotNull);
+        expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
+
+        storage.unwritableKey = null;
+        final joined = await join();
+        expect(joined.replacedFamily, isTrue);
+        fake.restart();
+        c = fake.container;
+        final reloaded = await c.read(familyControllerProvider.future);
+        controller = c.read(familyControllerProvider.notifier);
+        expect(reloaded.identity!.listId, kListId);
+        expect(reloaded.identity!.node, isNot(old.node));
+        expect(reloaded.doc.listId, kListId);
+        expect(reloaded.doc.recordsIn(Collections.recipients), isEmpty);
+        expect(
+          await c.read(familyStoreProvider).readCommonFormatFloor(),
+          kSimpleEnvelopeVersion,
+        );
+        expect(await controller.currentPersonView(), isNull);
+      },
+    );
+
+    test('concurrent reservations, withdrawal and giver deletion', () async {
+      final a = await install(family.aritz, commonV4: true);
+      final n = await install(family.nora, commonV4: true);
+      await noraWrites(a, n);
+      final l = await install(family.leo, doc: a.common, commonV4: true);
+      final wishBefore = a.common.record(Collections.wishes, _wish);
+      expect(
+        (await a.controller.editVisibleWish(
+          _wish,
+          const VisibleWishPatch(title: 'Otro'),
+        )).error,
+        WishError.notWishOwner,
+      );
+      expect(
+        (await a.controller.claimWish(
+          _wish,
+          planId: 'pa',
+          giverId: 'nosotros',
+        )).ok,
+        isTrue,
+      );
+      expect((await l.controller.claimWish(_wish, planId: 'pl')).ok, isTrue);
+      await a.controller.mergeRemote(l.common, fromNode: family.leo.id);
+      expect(
+        (await a.controller.wishPlanRows('nora')).single.state,
+        WishPlanState.conflictingClaims,
+      );
+      expect(
+        (await a.controller.editWishPlan(
+          'nora',
+          'pl',
+          const PrivatePlanPatch(actualCents: 500),
+        )).write.error,
+        WishPlanError.notClaimant,
+      );
+      await l.controller.mergeRemote(a.common, fromNode: family.aritz.id);
+      expect((await l.controller.releaseWishPlan('nora', 'pl')).ok, isTrue);
+      await a.controller.mergeRemote(l.common, fromNode: family.leo.id);
+      expect(
+        (await a.controller.editWishPlan(
+          'nora',
+          'pa',
+          const PrivatePlanPatch(actualCents: 750),
+        )).ok,
+        isTrue,
+      );
+      expect(
+        a.common.record(Collections.wishes, _wish)!.fields,
+        wishBefore!.fields,
+      );
+
+      final oldSignal = n.c.read(remoteChangeProvider);
+      final update = await n.controller.mergeRemote(
+        a.common,
+        fromNode: family.aritz.id,
+      );
+      expect(update.docChanged, isFalse);
+      expect(n.c.read(remoteChangeProvider), oldSignal);
+      expect(n.common.record(Collections.wishPlans, 'pa'), isNotNull);
+      expect((await n.controller.wishPlanRows('nora')), isEmpty);
+      expect(
+        (await n.controller.deleteWishPlan('nora', 'pa')).write.error,
+        WishPlanError.notEntitled,
+      );
+
+      final impact = await a.controller.giverAliasDeleteImpact('nosotros');
+      await a.controller.deleteGiverAlias('nosotros', expectedImpact: impact);
+      expect(a.common.record(Collections.wishPlans, 'pa')!['giverId'], isNull);
+      expect((await n.controller.removeWish(_wish)).ok, isTrue);
+      await a.controller.mergeRemote(n.common, fromNode: family.nora.id);
+      final row = (await a.controller.wishPlanRows('nora')).single;
+      expect(row.state, WishPlanState.removedFromList);
+      expect(row.plans.single.actualCents, 750);
+      final converted = await a.controller.convertWishPlanToSurprise(
+        'nora',
+        'pa',
+        year: 2026,
+        giftId: 'converted',
+      );
+      expect(converted.ok, isTrue);
+      expect(
+        a.common.record(Collections.surprises, 'converted')!['actualCents'],
+        750,
+      );
+      expect(a.common.record(Collections.wishPlans, 'pa')!.isDeleted, isTrue);
+      expect(a.common.record(Collections.wishes, _wish)!.isDeleted, isTrue);
+    });
+
+    test('hidden IDs and stale editors cannot change surprises', () async {
+      final stamp = HlcClock(node: family.aritz.id);
+      final start = common.set(
+        stamp,
+        Collections.gifts,
+        'visible-before',
+        giftFields('nora', 'Libro'),
+      );
+      final a = await install(family.aritz, doc: start, commonV4: true);
+      await a.controller.activateProtection('nora');
+      final n = await install(family.nora, doc: a.common, commonV4: true);
+      final draft = Gift.fromRecord(
+        start.record(Collections.gifts, 'visible-before')!,
+      )!;
+      expect(
+        await n.controller.upsertGiftResult(draft, original: draft),
+        GiftWriteResult.giftUnavailable,
+      );
+      expect(
+        await n.controller.setGiftGiver(draft.id, 'nosotros'),
+        GiftWriteResult.giftUnavailable,
+      );
+      expect(await n.controller.deleteGiftWithUndo(draft.id), isFalse);
+      await n.controller.deleteGift(draft.id);
+      expect(n.common.sameContents(a.common), isTrue);
+      final oldSignal = n.c.read(remoteChangeProvider);
+      final late = a.common.set(
+        stamp,
+        Collections.gifts,
+        'late',
+        giftFields('nora', 'Álbum'),
+      );
+      final summary = await n.controller.mergeRemote(
+        late,
+        fromNode: family.aritz.id,
+      );
+      expect(summary.docChanged, isFalse);
+      expect(summary.giftsAdded, 0);
+      expect(n.c.read(remoteChangeProvider), oldSignal);
+      expect(n.common.record(Collections.gifts, 'late'), isNotNull);
+      expect(
+        (await n.controller.currentPersonView())!.giftRecord('late'),
+        isNull,
+      );
+
+      expect(await a.controller.deleteGiftWithUndo(draft.id), isTrue);
+      expect(
+        (await a.controller.currentPersonView())!.giftRecord(draft.id),
+        isNull,
+      );
+      a.phone.restart();
+      await a.c.read(familyControllerProvider.future);
+      expect(
+        await a.controller.visiblePendingGiftDeletes(reopenedOnly: true),
+        contains(draft.id),
+      );
+      // Si falla la lectura del registro, el editor de antes pierde acceso.
+      await a.store.saveRegistry(DeviceRegistry.empty(kListId));
+      expect(await a.controller.visiblePendingGiftDeletes(), isEmpty);
+      expect(await a.controller.undoDeleteGift(draft.id), isFalse);
+      await a.store.saveRegistry(family.registry);
+      expect(await a.controller.undoDeleteGift(draft.id), isTrue);
+      expect(
+        (await a.controller.currentPersonView())!.giftRecord(draft.id),
+        isNotNull,
+      );
+      expect(await a.controller.deleteGiftWithUndo(draft.id), isTrue);
+      await a.controller.flushPendingDeletes();
+      expect(
+        a.common.record(Collections.surprises, draft.id)!.isDeleted,
+        isTrue,
+      );
+    });
+
+    test(
+      'person deletion tombstones gifts, surprises, wishes and plans',
+      () async {
+        final c = HlcClock(node: family.aritz.id);
+        final doc = common
+            .set(c, Collections.gifts, 'ordinary', giftFields('leo', 'Álbum'))
+            .set(
+              c,
+              Collections.surprises,
+              'surprise',
+              giftFields('leo', 'Botas'),
+            )
+            .set(c, Collections.wishes, _wish, {
+              'recipientId': 'leo',
+              'authorPersonId': 'leo',
+              'suggested': false,
+              'title': 'Bicicleta',
+              'year': 2026,
+            })
+            .set(c, Collections.wishPlans, 'plan', {
+              'recipientId': 'leo',
+              'sourceWishId': _wish,
+              'claimantPersonId': 'nora',
+              'title': 'Bicicleta',
+              'status': 'decided',
+            });
+        final a = await install(
+          family.aritz,
+          doc: doc,
+          commonV4: true,
+          registry: await registryOf([family.aritz, family.nora]),
+        );
+        final impact = await a.controller.recipientDeleteImpact('leo');
+        await a.controller.deleteRecipient('leo', expectedImpact: impact);
+        final reloaded = (await a.store.load())!.doc;
+        for (final (collection, id) in [
+          (Collections.recipients, 'leo'),
+          (Collections.gifts, 'ordinary'),
+          (Collections.surprises, 'surprise'),
+          (Collections.wishes, _wish),
+          (Collections.wishPlans, 'plan'),
+        ]) {
+          expect(reloaded.record(collection, id)!.isDeleted, isTrue);
+        }
+      },
+    );
+
+    test(
+      'an expired deletion follows a publication delivered in parts',
+      () async {
+        final a = await install(family.aritz, commonV4: true);
+        await a.controller.activateProtection('nora');
+        const id = 'secret';
+        final gift = Gift(
+          id: id,
+          recipientId: 'nora',
+          title: 'Libro',
+          status: GiftStatus.decided,
+          rawStatus: GiftStatus.decided.name,
+          surprise: true,
+          year: 2026,
+        );
+        expect(await a.controller.upsertGift(gift), isTrue);
+        expect(await a.controller.deleteGiftWithUndo(id), isTrue);
+
+        final publisher = await install(
+          family.leo,
+          doc: a.common,
+          commonV4: true,
+        );
+        await publisher.controller.deactivateProtection('nora');
+        final publishedId = publishedGiftId(
+          listId: kListId,
+          personId: 'nora',
+          giftId: id,
+          salt: '',
+          rev: 0,
+        );
+        final publication = publisher.common;
+        final firstPart = FamilyDoc(
+          listId: kListId,
+          collections: {...publication.collections, Collections.gifts: {}},
+        );
+        await a.controller.mergeRemote(firstPart, fromNode: family.leo.id);
+        a.phone.restart();
+        await a.c.read(familyControllerProvider.future);
+        await a.controller.flushPendingDeletes();
+        final signal = a.c.read(remoteChangeProvider);
+        final summary = await a.controller.mergeRemote(
+          publication,
+          fromNode: family.leo.id,
+        );
+        expect(summary.docChanged, isFalse);
+        expect(a.c.read(remoteChangeProvider), signal);
+        expect(
+          a.common.record(Collections.gifts, publishedId)?.isDeleted,
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'a confirmed deletion blocks publication that has yet to arrive',
+      () async {
+        var now = DateTime.now();
+        await withClock(Clock(() => now), () async {
+          final a = await install(family.aritz, commonV4: true);
+          await a.controller.activateProtection('nora');
+          const id = 'secret';
+          final gift = Gift.fromRecord(
+            common
+                .set(
+                  HlcClock(node: family.aritz.id),
+                  Collections.surprises,
+                  id,
+                  giftFields('nora', 'Libro'),
+                )
+                .record(Collections.surprises, id)!,
+          )!;
+          expect(await a.controller.upsertGift(gift), isTrue);
+          final publisher = await install(
+            family.leo,
+            doc: a.common,
+            commonV4: true,
+          );
+          expect(await a.controller.deleteGiftWithUndo(id), isTrue);
+          await publisher.controller.deactivateProtection('nora');
+          final publishedId = publishedGiftId(
+            listId: kListId,
+            personId: 'nora',
+            giftId: id,
+            salt: '',
+            rev: 0,
+          );
+          expect(
+            publisher.common.record(Collections.gifts, publishedId)?.isDeleted,
+            isFalse,
+          );
+          now = now.add(FamilyController.undoWindow);
+          await a.controller.flushPendingDeletes(expiredOnly: true);
+          expect(a.common.record(Collections.surprises, id)?.isDeleted, isTrue);
+          a.phone.restart();
+          await a.c.read(familyControllerProvider.future);
+          final signal = a.c.read(remoteChangeProvider);
+          final summary = await a.controller.mergeRemote(
+            publisher.common,
+            fromNode: family.leo.id,
+          );
+          expect(summary.docChanged, isFalse);
+          expect(a.c.read(remoteChangeProvider), signal);
+          expect(
+            a.common.record(Collections.gifts, publishedId)?.isDeleted,
+            isTrue,
+          );
+        });
+      },
+    );
+  });
+
+  test(
+    'legacy automatic sync saves the common when the keyring is unreadable',
+    () async {
+      final hw = _FailingSecrets();
+      final a = await install(family.aritz, withKey: true, secrets: hw);
+      final remote = common.set(
+        HlcClock(node: family.leo.id),
+        Collections.gifts,
+        'public',
+        giftFields('nora', 'Libro'),
+      );
+      final signal = a.c.read(remoteChangeProvider);
+      hw.unreadableKey = kSurpriseKeysSecret;
+      await a.controller.mergeCommon(remote, fromNode: family.leo.id);
+      expect(
+        (await a.store.load())!.doc.record(
+          Collections.gifts,
+          'public',
+        )?['title'],
+        'Libro',
+      );
+      expect(a.common.record(Collections.gifts, 'public')?['title'], 'Libro');
+      expect(a.c.read(remoteChangeProvider), signal);
+    },
+  );
 
   group('crear, editar y quitar', () {
     test('Nora crea, edita y quita su deseo; nadie más', () async {
@@ -339,49 +891,49 @@ void main() {
       expect(byDescription.wishes, isEmpty);
     });
 
-    test('con un móvil de la 1.0.6 en la familia no se escribe ningún plan: '
-        'error tipado, nada en el bloque, y se puede en cuanto se actualiza',
-        () async {
-      final (a, n) = await aritzAndNora(leoIsOld: true);
-      await noraWrites(a, n);
-      final before = await a.store.readScope('nora');
-      final claim = await a.controller.claimWish(_wish, planId: 'p1');
-      expect(claim.write.error, WishPlanError.devicesNeedUpdate);
-      expect(claim.pendingReason, isNull);
-      expect(
-        (await a.store.readScope('nora'))?.canonicalJson(),
-        before?.canonicalJson(),
-      );
-      expect(
-        (await a.store.readScope('nora'))?.collections[ScopeCollections
-            .wishPlans],
-        isNull,
-      );
-      // Las demás acciones sobre planes tampoco escriben nada.
-      expect(
-        (await a.controller.editWishPlan(
-          'nora',
-          'p1',
-          const PrivatePlanPatch(status: GiftStatus.bought),
-        )).write.error,
-        WishPlanError.devicesNeedUpdate,
-      );
-      expect(
-        (await a.controller.releaseWishPlan('nora', 'p1')).write.error,
-        WishPlanError.devicesNeedUpdate,
-      );
-      // Leo actualiza y vuelve a publicar su slot (ahora con «wp»).
-      await leoPublishes(a, revision: 2);
-      final retry = await a.controller.claimWish(_wish, planId: 'p1');
-      expect(retry.write.error, isNull, reason: '${retry.write.error}');
-      expect(
-        (await a.store.readScope('nora'))!.record(
-          ScopeCollections.wishPlans,
-          'p1',
-        ),
-        isNotNull,
-      );
-    });
+    test(
+      'con un móvil de la 1.0.6 en la familia no se escribe ningún plan: '
+      'error tipado, nada en el bloque, y se puede en cuanto se actualiza',
+      () async {
+        final (a, n) = await aritzAndNora(leoIsOld: true);
+        await noraWrites(a, n);
+        final before = await a.store.readScope('nora');
+        final claim = await a.controller.claimWish(_wish, planId: 'p1');
+        expect(claim.write.error, WishPlanError.devicesNeedUpdate);
+        expect(claim.pendingReason, isNull);
+        expect(
+          (await a.store.readScope('nora'))?.canonicalJson(),
+          before?.canonicalJson(),
+        );
+        expect(
+          (await a.store.readScope('nora'))
+              ?.collections[ScopeCollections.wishPlans],
+          isNull,
+        );
+        // Las demás acciones sobre planes tampoco escriben nada.
+        expect(
+          (await a.controller.editWishPlan(
+            'nora',
+            'p1',
+            const PrivatePlanPatch(status: GiftStatus.bought),
+          )).write.error,
+          WishPlanError.devicesNeedUpdate,
+        );
+        expect(
+          (await a.controller.releaseWishPlan('nora', 'p1')).write.error,
+          WishPlanError.devicesNeedUpdate,
+        );
+        // Leo actualiza y vuelve a publicar su slot (ahora con «wp»).
+        await leoPublishes(a, revision: 2);
+        final retry = await a.controller.claimWish(_wish, planId: 'p1');
+        expect(retry.write.error, isNull, reason: '${retry.write.error}');
+        expect(
+          (await a.store.readScope('nora'))!
+              .record(ScopeCollections.wishPlans, 'p1'),
+          isNotNull,
+        );
+      },
+    );
 
     test('Nora no ve sus planes en Presupuesto al sincronizar', () async {
       final clock = HlcClock(node: family.aritz.id);

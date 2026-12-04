@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
@@ -15,6 +16,8 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/storage_providers.dart';
+import 'package:regalos/features/sync/application/family_devices.dart'
+    as devices;
 import 'package:regalos/features/sync/application/recovery_providers.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
@@ -151,6 +154,196 @@ void main() {
       expect(time.nonPeriodicTimerCount + time.periodicTimerCount, 0);
     });
   });
+
+  test('online cancels long network backoff once', () async {
+    await _withFakeTimers((time) async {
+      var reads = 0;
+      var offline = true;
+      final sockets = <StreamController<SyncEvent>>[];
+      final engine = WebSyncEngine(
+        transport: SyncV2Client(
+          base: h.client.base,
+          sendRequest: (method, uri, {body, headers = const {}}) {
+            reads++;
+            if (offline) {
+              throw const SyncTransportException(
+                SyncFailure.network,
+                'offline',
+              );
+            }
+            return Future.value(snapshot);
+          },
+          openSocket: (_, _) {
+            final socket = StreamController<SyncEvent>();
+            sockets.add(socket);
+            return socket.stream;
+          },
+        ),
+        vault: h.vault,
+        queue: h.queue,
+        commonV2Ready: false,
+        now: time.now,
+      );
+      engine.start();
+      await time.elapse(Duration.zero);
+      for (final seconds in [5, 15, 45, 120]) {
+        await time.elapse(Duration(seconds: seconds));
+      }
+      expect(reads, 5);
+      offline = false;
+      engine.online();
+      engine.online();
+      await time.elapse(const Duration(milliseconds: 100));
+      expect(reads, 6);
+      expect(sockets, hasLength(1));
+      sockets.last.add(const SyncOpenEvent());
+      await time.elapse(Duration.zero);
+      expect(reads, 7);
+      engine.online();
+      await time.elapse(Duration.zero);
+      expect(sockets, hasLength(1));
+      engine.stop();
+      for (final socket in sockets) {
+        socket.close();
+      }
+      await time.elapse(Duration.zero);
+    });
+  });
+
+  test(
+    'failed online read followed by resume socket open keeps retry',
+    () async {
+      await _withFakeTimers((time) async {
+        var reads = 0;
+        var offline = true;
+        final sockets = <StreamController<SyncEvent>>[];
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: (method, uri, {body, headers = const {}}) {
+              reads++;
+              if (offline) {
+                throw const SyncTransportException(
+                  SyncFailure.network,
+                  'offline',
+                );
+              }
+              return Future.value(snapshot);
+            },
+            openSocket: (_, _) {
+              final socket = StreamController<SyncEvent>();
+              sockets.add(socket);
+              return socket.stream;
+            },
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          commonV2Ready: false,
+          now: time.now,
+        );
+        engine.start();
+        await time.elapse(Duration.zero);
+        engine.resume();
+        await time.elapse(Duration.zero);
+        engine.online();
+        await time.elapse(Duration.zero);
+        expect(reads, 2);
+        sockets.last.add(const SyncOpenEvent());
+        await time.elapse(Duration.zero);
+        expect(reads, 3);
+        offline = false;
+        await time.elapse(const Duration(seconds: 5));
+        expect(reads, 4);
+        engine.stop();
+        for (final socket in sockets) {
+          socket.close();
+        }
+        await time.elapse(Duration.zero);
+      });
+    },
+  );
+
+  test('socket opens and online preserve server failure progression', () async {
+    await _withFakeTimers((time) async {
+      var reads = 0;
+      final notices = StreamController<SyncEvent>();
+      final engine = WebSyncEngine(
+        transport: SyncV2Client(
+          base: h.client.base,
+          sendRequest: (method, uri, {body, headers = const {}}) {
+            reads++;
+            throw const SyncTransportException(SyncFailure.server, 'server');
+          },
+          openSocket: (_, _) => notices.stream,
+        ),
+        vault: h.vault,
+        queue: h.queue,
+        commonV2Ready: false,
+        now: time.now,
+      );
+      engine.start();
+      await time.elapse(Duration.zero);
+      await time.elapse(const Duration(seconds: 5));
+      expect(reads, 2);
+      engine.online();
+      notices.add(const SyncOpenEvent());
+      await time.elapse(const Duration(seconds: 15));
+      expect(reads, 3);
+      await time.elapse(const Duration(seconds: 44));
+      expect(reads, 3);
+      await time.elapse(const Duration(seconds: 1));
+      expect(reads, 4);
+      engine.stop();
+      notices.close();
+      await time.elapse(Duration.zero);
+    });
+  });
+
+  test(
+    'socket reopening clears network backoff and resets sync failures',
+    () async {
+      await _withFakeTimers((time) async {
+        var reads = 0;
+        var offline = true;
+        final notices = StreamController<SyncEvent>();
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: (method, uri, {body, headers = const {}}) {
+              reads++;
+              if (offline) {
+                throw const SyncTransportException(
+                  SyncFailure.network,
+                  'offline',
+                );
+              }
+              return Future.value(snapshot);
+            },
+            openSocket: (_, _) => notices.stream,
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          commonV2Ready: false,
+          now: time.now,
+        );
+        engine.start();
+        await time.elapse(Duration.zero);
+        await time.elapse(const Duration(seconds: 5));
+        expect(reads, 2);
+        notices.add(const SyncOpenEvent());
+        await time.elapse(Duration.zero);
+        expect(reads, 3);
+        offline = false;
+        await time.elapse(const Duration(seconds: 4));
+        expect(reads, 3);
+        await time.elapse(const Duration(seconds: 1));
+        expect(reads, 4);
+        engine.stop();
+        notices.close();
+        await time.elapse(Duration.zero);
+      });
+    },
+  );
 
   test(
     'backup never queues behind a slow sync and stops with the session',
@@ -440,6 +633,8 @@ void main() {
         await time.elapse(const Duration(seconds: 1));
         visible = true;
         engine.resume();
+        await time.elapse(Duration.zero);
+        engine.online();
         await time.elapse(Duration.zero);
         sockets.last.add(const SyncOpenEvent());
         sockets.last.add(const SyncVersionEvent(999));
@@ -824,6 +1019,11 @@ void main() {
         ],
         anchor: (await h.phone.view()).anchor,
       );
+      h.worker.addCredentialForTesting(
+        kV2Sync,
+        b.deviceId,
+        keys.serviceCredential,
+      );
       await h.publish(registry: registry.toJson());
       await h.engine.sync();
       expect((h.vault.opened.data['roots'] as List).length, 2);
@@ -870,6 +1070,65 @@ void main() {
     expect(h.engine.status, WebSyncStatus.pending);
     expect(h.worker.calls['PUT common'], isNull);
     expect(await h.queue.entries(), hasLength(1));
+  });
+
+  test('removing a pending phone preserves its identified web until explicit removal', () async {
+    final sponsor = h.phone;
+    final webId = h.engine.auth.deviceId;
+    final reviewer = await MemoryV2Phone.create(
+      'nora-phone',
+      'nora',
+      7,
+      familyKey: sponsor.familyKey,
+      doc: sponsor.doc,
+    );
+    await vouchAll([sponsor, reviewer]);
+    h.worker.addCredentialForTesting(
+      kV2Sync,
+      reviewer.identity.deviceId,
+      reviewer.keys.serviceCredential,
+    );
+    await h.publish();
+    await h.engine.sync();
+    sponsor.reg = (await changePerson(
+      registry: sponsor.reg,
+      view: await sponsor.view(),
+      myKeys: sponsor.keys,
+      personId: 'nora',
+    )).registry;
+    await h.publish();
+    reviewer.reg = sponsor.reg;
+    final pending = await reviewer.view();
+    expect(pending.member(webId), isNull);
+    expect(
+      pending.pending.map((d) => d.deviceId),
+      contains(sponsor.identity.deviceId),
+    );
+
+    V2SyncOutcome? outcome;
+    await devices.removeDevice(
+      transport: h.client,
+      local: reviewer,
+      deviceId: sponsor.identity.deviceId,
+      onSynced: (result) => outcome = result,
+    );
+    final after = await reviewer.view();
+    expect(after.device(webId), isNull);
+    expect(outcome!.unbackedCredentials, isNot(contains(webId)));
+    expect(h.worker.devicesOf(kV2Sync)[webId], isFalse);
+    final row = (await devices.familyDeviceRows(after))
+        .singleWhere((r) => r.deviceId == webId);
+    expect(row.isWeb, isTrue);
+    expect(row.isInactiveWeb, isTrue);
+    expect(row.personId, h.webPerson);
+
+    await devices.removeDevice(
+      transport: h.client,
+      local: reviewer,
+      deviceId: webId,
+    );
+    expect(h.worker.devicesOf(kV2Sync)[webId], isTrue);
+    expect((await reviewer.view()).inactiveWebs, isEmpty);
   });
 
   test(
@@ -1071,6 +1330,41 @@ void main() {
     },
   );
 
+  test('a committed large web PUT with a lost response is sent once', () async {
+    final before = h.engine.candidate!;
+    final random = Random(23);
+    final notes = base64Encode(
+      List.generate(96 * 1024, (_) => random.nextInt(256)),
+    );
+    final after = before.set(
+      HlcClock(node: h.engine.auth.deviceId, last: before.maxStamp),
+      Collections.gifts,
+      'gift',
+      {'notes': notes},
+    );
+    await h.engine.save(before, after);
+    var lost = false;
+    h.worker.tamper = (method, uri, response) {
+      if (!lost && method == 'PUT' && uri.path.endsWith('/common')) {
+        expect(response.status, 200);
+        lost = true;
+        throw const SyncTransportException(
+          SyncFailure.network,
+          'lost response',
+        );
+      }
+      return response;
+    };
+    await h.engine.sync();
+    expect(lost, isTrue);
+    expect(h.worker.calls['PUT common'], 1);
+    expect(
+      (await h.remote()).record(Collections.gifts, 'gift')!['notes'],
+      notes,
+    );
+    expect(await h.queue.entries(), isEmpty);
+  });
+
   group('activity (status line hint)', () {
     test('idle when nothing waits; uploading while admitted entries are '
         'unconfirmed; idle again once acked', () async {
@@ -1119,6 +1413,52 @@ void main() {
       await h.engine.sync().catchError((Object _) {});
       expect(h.engine.status, WebSyncStatus.disconnected);
       expect(h.engine.activity, isNot(WebSyncActivity.offline));
+    });
+
+    test('HTML during sync preserves pairing and retries before a Worker 404 '
+        'disconnects the web', () async {
+      var instant = DateTime.utc(2026);
+      final engine = WebSyncEngine(
+        transport: h.client,
+        vault: h.vault,
+        queue: h.queue,
+        now: () => instant,
+      );
+      addTearDown(engine.stop);
+      final header = h.vault.opened.header;
+      final path = '/v2/lists/${header.syncId}';
+      var attempts = 0;
+      h.worker.tamper = (method, uri, r) {
+        if (method != 'GET' || uri.path != path) return r;
+        attempts++;
+        return SyncResponse(
+          attempts == 2 ? 410 : 404,
+          const {},
+          Uint8List.fromList(
+            utf8.encode(
+              attempts < 3 ? '<html>Not found</html>' : '{"error":"not_found"}',
+            ),
+          ),
+        );
+      };
+      await engine.requestSync();
+      expect(engine.status, isNot(WebSyncStatus.disconnected));
+      expect(h.vault.opened.header.syncId, header.syncId);
+      expect(h.vault.opened.header.deviceId, header.deviceId);
+      expect(attempts, 1);
+      await engine.requestSync();
+      expect(attempts, 1, reason: 'waits before retrying');
+
+      instant = instant.add(const Duration(seconds: 5));
+      await engine.requestSync();
+      expect(attempts, 2);
+      expect(engine.status, isNot(WebSyncStatus.disconnected));
+      expect(h.vault.opened.header.deviceId, header.deviceId);
+
+      instant = instant.add(const Duration(seconds: 15));
+      await engine.requestSync();
+      expect(attempts, 3);
+      expect(engine.status, WebSyncStatus.disconnected);
     });
   });
 

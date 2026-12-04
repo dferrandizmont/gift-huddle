@@ -2,7 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'storage.dart';
 import 'storage_memory.dart'
-    if (dart.library.io) 'storage_native.dart'
+    if (dart.library.io) 'listable_storage_native.dart'
     if (dart.library.js_interop) 'storage_memory.dart'
     as platform;
 

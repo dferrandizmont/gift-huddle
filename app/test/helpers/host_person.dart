@@ -1,7 +1,22 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
+import 'package:regalos/features/sync/application/surprise_migration.dart';
 
 import 'memory_stores.dart';
+
+Future<void> acceptRg4PrivacyNotice(FakePhone phone) =>
+    phone.container.refresh(_acceptRg4PrivacyNotice);
+
+final _acceptRg4PrivacyNotice = Provider<Future<void>>((ref) async {
+  final floor = await ref.read(familyStoreProvider).readCommonFormatFloor();
+  if (floor == kCommonEnvelopeV4Version) {
+    await SurpriseMigration.accept(await ensureV2Family(ref));
+  }
+});
 
 /// La persona de los móviles que las pruebas conectan sin que importe de
 /// quién son (1.0.6: ningún móvil entra sin persona). Solo regala: no tiene

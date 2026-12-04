@@ -63,6 +63,7 @@ import 'package:archive/archive.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:meta/meta.dart';
 
+import '../platform/task_runner.dart';
 import 'access_policy.dart';
 import 'device_keys.dart';
 import 'envelope.dart'
@@ -394,6 +395,12 @@ class SealedSlot {
   /// La cabecera leída (sin autenticar hasta [verifySignature] u [open]).
   final SlotHeader header;
 
+  /// La firma del contenido sellado.
+  Uint8List get signature => Uint8List.sublistView(
+    bytes,
+    bytes.length - _signatureLength,
+  ).asUnmodifiableView();
+
   final int _headerLength;
 
   static final AesGcm _aes = AesGcm.with256bits();
@@ -495,16 +502,31 @@ class SealedSlot {
     Map<String, SlotVersion> seen = const <String, SlotVersion>{},
     Map<String, SlotVersion> rejected = const <String, SlotVersion>{},
     Map<String, SlotVersion> planInboxSeen = const <String, SlotVersion>{},
-  }) => _seal(
-    writerKeys: writerKeys,
-    writer: writer,
-    revision: revision,
-    key: key,
-    policy: policy,
-    doc: doc,
-    seen: seen,
-    rejected: rejected,
-    planInboxSeen: planInboxSeen,
+  }) => runTask(
+    taskWith(
+      (
+        writerKeys,
+        writer,
+        revision,
+        key,
+        policy,
+        doc,
+        seen,
+        rejected,
+        planInboxSeen,
+      ),
+      (input) => _seal(
+        writerKeys: input.$1,
+        writer: input.$2,
+        revision: input.$3,
+        key: input.$4,
+        policy: input.$5,
+        doc: input.$6,
+        seen: input.$7,
+        rejected: input.$8,
+        planInboxSeen: input.$9,
+      ),
+    ),
   );
 
   /// Igual que [seal] con el nonce dado: SOLO para pruebas y vectores fijos.
@@ -646,11 +668,18 @@ class SealedSlot {
 
   /// Si la firma es del escritor, con su clave pública [signingKey]. No
   /// necesita la clave de sorpresas.
-  Future<bool> verifySignature(List<int> signingKey) => verifyDeviceSignature(
+  Future<bool> verifySignature(List<int> signingKey) => runTask(
+    taskWith((
+      this,
+      signingKey,
+    ), (input) => input.$1._verifySignature(input.$2)),
+  );
+
+  Future<bool> _verifySignature(List<int> signingKey) => verifyDeviceSignature(
     message: _signedMessage(
       Uint8List.sublistView(bytes, 0, bytes.length - _signatureLength),
     ),
-    signature: Uint8List.sublistView(bytes, bytes.length - _signatureLength),
+    signature: signature,
     signingPublicKey: signingKey,
   );
 
@@ -664,7 +693,20 @@ class SealedSlot {
     required String expectedListId,
     required SurpriseKey key,
     required List<int> signingKey,
-  }) async {
+  }) => runTask(
+    taskWith((
+      this,
+      expectedListId,
+      key,
+      signingKey,
+    ), (input) => input.$1._open(input.$2, input.$3, input.$4)),
+  );
+
+  Future<OpenedSlot> _open(
+    String expectedListId,
+    SurpriseKey key,
+    List<int> signingKey,
+  ) async {
     if (header.listId != expectedListId) {
       throw const SlotWrongScopeException('el slot es de otra lista');
     }
@@ -673,7 +715,7 @@ class SealedSlot {
         header.kid != key.kid) {
       throw const SlotWrongScopeException('el slot es de otro ámbito o época');
     }
-    if (!await verifySignature(signingKey)) {
+    if (!await _verifySignature(signingKey)) {
       throw const SlotAuthException('firma no válida');
     }
     final nonceEnd = _headerLength + _nonceLength;
@@ -694,7 +736,7 @@ class SealedSlot {
     } on SecretBoxAuthenticationError {
       throw const SlotAuthException('clave equivocada o slot manipulado');
     }
-    final padded = Uint8List.fromList(plain);
+    final padded = plain is Uint8List ? plain : Uint8List.fromList(plain);
     final length = ByteData.sublistView(padded).getUint32(0);
     if (length > kSlotPlainBytes - _lengthPrefix) {
       throw const SlotFormatException('relleno no válido');

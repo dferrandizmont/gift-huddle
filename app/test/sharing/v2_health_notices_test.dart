@@ -11,9 +11,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:regalos/core/motion/success_mark.dart';
-import 'package:regalos/core/sync/device_registry.dart' show RegistryChange;
+import 'package:regalos/core/sync/device_registry.dart'
+    show RegistryChange, changePerson;
 import 'package:regalos/core/sync/model.dart';
-import 'package:regalos/core/theme/theme.dart';
+import 'package:regalos/core/sync/protected_doc.dart';
+import 'package:regalos/core/theme/theme.dart' hide GiftStatus;
 import 'package:regalos/features/sharing/presentation/share_screen.dart';
 import 'package:regalos/features/sync/application/family_device_actions.dart'
     as device_actions;
@@ -27,8 +29,12 @@ import 'package:regalos/features/sync/application/sync_v2_engine.dart'
 import 'package:regalos/features/sync/application/v2_health_provider.dart';
 import 'package:regalos/features/sync/application/v2_resolution_actions.dart';
 import 'package:regalos/l10n/app_localizations.dart';
+import 'package:regalos/l10n/app_localizations_ca.dart';
+import 'package:regalos/l10n/app_localizations_en.dart';
 
 import '../helpers/fake_sync_server.dart';
+import '../helpers/memory_stores.dart' show FakePhone;
+import '../sync/fixtures/family_1010_migration.dart';
 import '../sync/invite_approval_view_test.dart' show phoneSize;
 import '../sync/sync_harness.dart';
 import 'family_devices_list_test.dart' show markV2;
@@ -95,9 +101,32 @@ class _Resolution implements V2ResolutionActions {
 class _Preview implements FamilyDeviceActions {
   bool selfWouldWait = false;
 
+  /// Lo que se le ha pedido: `approve id digest`, `remove id`.
+  final calls = <String>[];
+
+  /// Se llama al aprobar o quitar bien: la real refresca el registro, y el
+  /// móvil deja de estar por revisar y de pausar la sincronización.
+  void Function()? onSuccess;
+
   @override
   Future<DeviceRemovalPreview> previewRemoval(String deviceId) async =>
       DeviceRemovalPreview(selfWouldWait: selfWouldWait);
+
+  @override
+  Future<void> approve(String deviceId, {String? recordDigest}) async {
+    calls.add('approve $deviceId $recordDigest');
+    onSuccess?.call();
+  }
+
+  @override
+  Future<List<DeviceReviewItem>> remove(
+    String deviceId, {
+    bool selfWaitAccepted = false,
+  }) async {
+    calls.add('remove $deviceId');
+    onSuccess?.call();
+    return const [];
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();
@@ -113,6 +142,18 @@ class _HealthState extends Notifier<V2Health> {
 }
 
 final _healthState = NotifierProvider<_HealthState, V2Health>(_HealthState.new);
+
+/// Lo que hay por revisar, que cambia al aprobar o quitar.
+class _ReviewState extends Notifier<DeviceReview> {
+  @override
+  DeviceReview build() => DeviceReview.empty;
+
+  void set(DeviceReview review) => state = review;
+}
+
+final _reviewState = NotifierProvider<_ReviewState, DeviceReview>(
+  _ReviewState.new,
+);
 
 class _RemovedSync extends SyncController {
   @override
@@ -135,6 +176,9 @@ Future<(_Resolution, _Preview)> _open(
   bool reduceMotion = false,
   double textScale = 1,
   Brightness brightness = Brightness.light,
+  DeviceReview review = DeviceReview.empty,
+  bool noraListed = true,
+  bool withGift = false,
 }) async {
   phoneSize(tester);
   _routes = [];
@@ -152,13 +196,33 @@ Future<(_Resolution, _Preview)> _open(
         ),
       );
     }
+    if (withGift) {
+      await a.family.upsertGift(
+        const Gift(
+          id: 'bufanda',
+          recipientId: 'leo',
+          title: 'Bufanda azul',
+          status: GiftStatus.idea,
+          rawStatus: 'idea',
+          surprise: false,
+          year: 2026,
+        ),
+      );
+    }
     await markV2(a);
   });
   addTearDown(a.dispose);
   final preview = _Preview();
   final resolution = _Resolution(preview);
   a.c.read(_healthState.notifier).set(health);
-  resolution.onSuccess = () => a.c.read(_healthState.notifier).set(V2Health());
+  a.c.read(_reviewState.notifier).set(review);
+  void resolved() {
+    a.c.read(_healthState.notifier).set(V2Health());
+    a.c.read(_reviewState.notifier).set(DeviceReview.empty);
+  }
+
+  resolution.onSuccess = resolved;
+  preview.onSuccess = resolved;
   final router = GoRouter(
     routes: [
       GoRoute(path: '/', builder: (_, _) => const ShareScreen()),
@@ -182,10 +246,12 @@ Future<(_Resolution, _Preview)> _open(
           familyDeviceRowsProvider.overrideWith(
             (ref) async => [
               _self,
-              if (!ref.watch(_healthState).revokedByOthers) _nora,
+              if (!ref.watch(_healthState).revokedByOthers && noraListed) _nora,
             ],
           ),
-          deviceReviewProvider.overrideWith((ref) async => DeviceReview.empty),
+          deviceReviewProvider.overrideWith(
+            (ref) async => ref.watch(_reviewState),
+          ),
           v2HealthProvider.overrideWith((ref) async => ref.watch(_healthState)),
           v2ResolutionActionsProvider.overrideWithValue(resolution),
           familyDeviceActionsProvider.overrideWithValue(preview),
@@ -215,6 +281,29 @@ Future<(_Resolution, _Preview)> _open(
   await _settle(tester);
   return (resolution, preview);
 }
+
+/// Nora pide pasar a Leo y su ficha aún no la avala nadie.
+const _noraAsksLeo = DeviceReviewItem(
+  deviceId: 'n',
+  personId: 'leo',
+  reason: DeviceReviewReason.personChanged,
+  recordDigest: 'd1',
+);
+
+/// Lo que ve Aritz cuando el último común lo escribió el móvil de Nora.
+V2Health _pausedByNora({bool unshared = true}) => V2Health(
+  commonBlocked: true,
+  commonPendingWriter: 'n',
+  commonUnshared: unshared,
+  pausedFromPerson: 'nora',
+  pausedToPerson: 'leo',
+);
+
+const _pausedBody =
+    'La sincronización de la lista familiar está en pausa. El móvil de Nora '
+    'pide cambiar a Leo. Revisa la petición para reanudarla.';
+const _unsharedLine =
+    'Tus cambios están guardados en este móvil y aún no se han compartido.';
 
 Future<void> _settle(WidgetTester tester) async {
   for (var i = 0; i < 8; i++) {
@@ -330,6 +419,249 @@ void main() {
       expect(find.text('Conectar otra vez'), findsOneWidget);
       expect(find.text('Acceso sin identificar'), findsNothing);
       await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  group('sincronización en pausa por un móvil pendiente', () {
+    final item = DeviceReview(const [_noraAsksLeo]);
+
+    testWidgets('dice qué móvil pide qué cambio, con la segunda frase si hay '
+        'ediciones sin compartir, y no enseña regalos ni números', (
+      tester,
+    ) async {
+      await _open(tester, _pausedByNora(), review: item, withGift: true);
+      expect(find.text('Sincronización en pausa'), findsOneWidget);
+      expect(find.text(_pausedBody), findsOneWidget);
+      expect(find.text(_unsharedLine), findsOneWidget);
+      expect(find.text('Revisar móvil'), findsOneWidget);
+      // Es el mismo móvil: la tarjeta general no lo cuenta otra vez.
+      expect(find.text('Hay móviles por revisar'), findsNothing);
+      // Ni regalos ni recuentos en el aviso.
+      expect(find.textContaining('Bufanda'), findsNothing);
+      for (final text in [
+        _pausedBody,
+        _unsharedLine,
+        'Sincronización en pausa',
+      ]) {
+        expect(RegExp(r'\d').hasMatch(text), isFalse, reason: text);
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('sin ediciones locales sin compartir no añade la segunda '
+        'frase', (tester) async {
+      await _open(tester, _pausedByNora(unshared: false), review: item);
+      expect(find.text(_pausedBody), findsOneWidget);
+      expect(find.text(_unsharedLine), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('sin saber de quién a quién cambia, el aviso es genérico', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        V2Health(commonBlocked: true, commonPendingWriter: 'n'),
+        review: item,
+      );
+      expect(
+        find.text(
+          'La sincronización de la lista familiar está en pausa. Un móvil '
+          'espera tu aprobación. Revisa la petición para reanudarla.',
+        ),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('«Revisar móvil» abre la petición de ese móvil, con aprobar '
+        'y quitar', (tester) async {
+      await _open(tester, _pausedByNora(), review: item, noraListed: false);
+      await _tapText(tester, 'Revisar móvil');
+      expect(find.text('¿Este móvil es de Leo?'), findsOneWidget);
+      expect(find.text('Sí, es de Leo'), findsOneWidget);
+      expect(find.text('Quitar este móvil'), findsOneWidget);
+      // No es la bandeja general ni el detalle del móvil.
+      expect(find.text('Todo revisado'), findsNothing);
+      expect(find.text('Aprobar este móvil'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('«Revisar móvil» abre el pendiente con un slot congelado '
+        'y quitarlo avisa de los cambios en espera', (tester) async {
+      final (health, review) = (await tester.runAsync(() async {
+        final family = await Family1010Migration.create();
+        final writer = family.aritz;
+        final reviewer = family.leo;
+        final (slots, rejected) = await SlotSet.verified([
+          family.aritzBranch,
+        ], view: writer.view);
+        expect(rejected, 0);
+        final changed = await changePerson(
+          registry: family.registry,
+          view: writer.view,
+          myKeys: writer.phone.keys,
+          personId: 'leo',
+        );
+        final view = await reviewer.phone.viewOf(changed.registry);
+        final scope = await openScope(
+          personId: 'nora',
+          slots: slots,
+          keyring: reviewer.surpriseKeys,
+          view: view,
+        );
+        expect(scope!.frozenWriters, contains(writer.phone.id));
+        expect(view.pending.map((d) => d.deviceId), contains(writer.phone.id));
+        final health = V2Health(
+          commonBlocked: true,
+          commonPendingWriter: writer.phone.id,
+          pausedFromPerson: 'aritz',
+          pausedToPerson: 'leo',
+          frozenWriterDeviceIds: [family.nora.phone.id, ...scope.frozenWriters],
+        );
+        final phone = FakePhone(
+          extraOverrides: [
+            localRegistryViewProvider.overrideWith((ref) async => view),
+            v2HealthProvider.overrideWith((ref) async => health),
+          ],
+        );
+        addTearDown(phone.dispose);
+        final review = await phone.container.read(deviceReviewProvider.future);
+        expect(review.items.first.deviceId, family.nora.phone.id);
+        expect(review.of(writer.phone.id)?.reason, DeviceReviewReason.frozen);
+        return (health, review);
+      }))!;
+      await _open(tester, health, review: review, noraListed: false);
+      await _tapText(tester, 'Revisar móvil');
+      expect(find.text('¿Este móvil es de Leo?'), findsOneWidget);
+      await _tapText(tester, 'Quitar este móvil');
+      expect(
+        find.textContaining('mientras esperaba la aprobación'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('aprobar el cambio: pide aprobar ese móvil y el aviso '
+        'desaparece', (tester) async {
+      final (_, preview) = await _open(
+        tester,
+        _pausedByNora(),
+        review: item,
+        noraListed: false,
+      );
+      await _tapText(tester, 'Revisar móvil');
+      await _tapText(tester, 'Sí, es de Leo');
+      expect(preview.calls, ['approve n d1']);
+      await _settle(tester);
+      expect(find.text('Móvil aprobado'), findsOneWidget);
+      expect(find.text('Sincronización en pausa'), findsNothing);
+      expect(find.text(_pausedBody), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('quitar el acceso: el diálogo avisa de lo que el móvil hizo '
+        'mientras esperaba y, al confirmar, el aviso desaparece', (
+      tester,
+    ) async {
+      final (_, preview) = await _open(
+        tester,
+        _pausedByNora(),
+        review: item,
+        noraListed: false,
+      );
+      await _tapText(tester, 'Revisar móvil');
+      await _tapText(tester, 'Quitar este móvil');
+      expect(find.text('¿Quitar este móvil?'), findsOneWidget);
+      expect(
+        find.textContaining(
+          'Lo que ese móvil hizo mientras esperaba la aprobación puede no '
+          'llegar',
+        ),
+        findsOneWidget,
+      );
+      expect(preview.calls, isEmpty);
+      await _tapText(tester, 'Quitar móvil');
+      expect(preview.calls, ['remove n']);
+      await _settle(tester);
+      expect(find.text('Sincronización en pausa'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('quitar un móvil que ya está aprobado no lleva esa frase', (
+      tester,
+    ) async {
+      await _open(tester, V2Health());
+      await _tapText(tester, 'Nora');
+      await _tapText(tester, 'Quitar este móvil');
+      expect(find.text('¿Quitar este móvil?'), findsOneWidget);
+      expect(find.textContaining('mientras esperaba'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('control: sin pausa solo sale la petición normal', (
+      tester,
+    ) async {
+      await _open(tester, V2Health(), review: item, noraListed: false);
+      expect(find.text('Sincronización en pausa'), findsNothing);
+      expect(find.text('Revisar móvil'), findsNothing);
+      expect(find.text('Hay móviles por revisar'), findsOneWidget);
+      expect(find.text('Revisar móviles'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('si otro móvil quitó este, solo sale ese aviso', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        V2Health(
+          revokedByOthers: true,
+          commonBlocked: true,
+          commonPendingWriter: 'n',
+        ),
+        review: item,
+      );
+      expect(find.text('Han quitado este móvil de la familia'), findsOneWidget);
+      expect(find.text('Sincronización en pausa'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('también sale sin movimiento y en modo oscuro', (tester) async {
+      await _open(
+        tester,
+        _pausedByNora(),
+        review: item,
+        reduceMotion: true,
+        brightness: Brightness.dark,
+        textScale: 1.6,
+      );
+      expect(find.text(_pausedBody), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    test('los textos están en catalán e inglés', () {
+      final ca = AppLocalizationsCa();
+      final en = AppLocalizationsEn();
+      expect(
+        ca.healthPausedBody('Nora', 'Leo'),
+        contains('El mòbil de Nora demana canviar a Leo'),
+      );
+      expect(
+        en.healthPausedBody('Nora', 'Leo'),
+        contains("Nora's phone is asking to switch to Leo"),
+      );
+      expect(ca.healthPausedUnshared, isNotEmpty);
+      expect(en.healthPausedUnshared, isNotEmpty);
+      expect(
+        ca.deviceRemoveConfirmBodyPending,
+        isNot(ca.deviceRemoveConfirmBody),
+      );
+      expect(
+        en.deviceRemoveConfirmBodyPending,
+        contains('while waiting for approval'),
+      );
     });
   });
 

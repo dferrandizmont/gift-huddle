@@ -8,12 +8,21 @@ import 'storage.dart';
 /// One atomic secure-store record selects the active namespace. The original
 /// generation keeps its existing filenames; adopting it never copies secrets.
 const generationDirectoryKey = 'family.generations';
+const legacyFamilyNamespaceKey = 'family.legacyNamespace';
 const renewalJournalEncryptionKey = 'family.renewalJournalKey';
+const recoveryWorkspaceAgeFile = 'family.recoveryWorkspaceAge';
 
 void checkGenerationId(String id) {
   if (!RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(id)) {
     throw const FormatException('invalid generation id');
   }
+}
+
+Future<String> legacyFamilyPrefix(SecretStore secrets) async {
+  final id = await secrets.read(legacyFamilyNamespaceKey);
+  if (id == null) return '';
+  checkGenerationId(id);
+  return 'generation.$id.';
 }
 
 /// Only durable recovery material triggers an update. Ordinary document,
@@ -39,6 +48,7 @@ bool isRecoveryMaterialSecret(String key) => const {
   'family.syncV2State',
   'family.commonKeysMarker',
   'family.commonFormatFloor',
+  'family.commonKeyMode',
   'family.v1ProofKey',
   'family.legacyV1',
   'family.pendingV2',
@@ -72,6 +82,9 @@ class GenerationDirectory {
 
   /// syncId -> {listId, legacy}. Entries are never removed automatically.
   final Map<String, ({String listId, bool legacy})> entries;
+
+  String prefixFor(String id) =>
+      storagePrefixes[id] ?? (entries[id]!.legacy ? '' : 'generation.$id.');
 
   static Future<GenerationDirectory?> read(SecretStore secrets) async {
     final raw = await secrets.read(generationDirectoryKey);
@@ -198,7 +211,7 @@ class GenerationStorageQueue {
 
 /// null selects the active generation dynamically; a syncId pins a handle.
 /// [inGeneration] pins the selector throughout a compound operation.
-/// Without a directory the active handle reads the unchanged legacy layout.
+/// Before v2 adoption, the active handle reads the installed legacy namespace.
 class GenerationSecretStore implements SecretStore {
   GenerationSecretStore(this.root, {this.syncId}) : recoveryStaging = false {
     if (syncId != null) checkGenerationId(syncId!);
@@ -255,14 +268,13 @@ class GenerationSecretStore implements SecretStore {
     final pinned = prefixes?[(root, syncId)];
     if (pinned != null) return pinned;
     final directory = await GenerationDirectory.read(root);
-    if (directory == null && syncId == null) return '';
+    if (directory == null && syncId == null) return legacyFamilyPrefix(root);
     final id = syncId ?? directory?.active;
     final entry = directory?.entries[id];
     if (id == null || entry == null) {
       throw const FormatException('generation not registered');
     }
-    return directory!.storagePrefixes[id] ??
-        (entry.legacy ? '' : 'generation.$id.');
+    return directory!.prefixFor(id);
   }
 
   @override

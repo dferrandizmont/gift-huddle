@@ -117,15 +117,15 @@ Rect viewfinderRect(WidgetTester tester) =>
         as Rect;
 
 void main() {
-  tabletScreenTest('los cinco pasos van en una columna de 520 y ningún botón '
+  tabletScreenTest('los seis pasos van en una columna de 520 y ningún botón '
       'es más ancho', (tester, phone, size) async {
     await pumpRegalos(tester, phone);
     final column = columnOf(size, RegalosLayout.onboardingColumn);
 
     // 1. Bienvenida.
     expectStep(tester, size, 'Te damos la bienvenida a Gift Huddle');
-    expect(find.text('Paso 1 de 5'), findsOneWidget);
-    expectInColumn(tester, size, find.text('Paso 1 de 5'));
+    expect(find.text('Paso 1 de 6'), findsOneWidget);
+    expectInColumn(tester, size, find.text('Paso 1 de 6'));
     final start = tester.getRect(find.widgetWithText(FilledButton, 'Empezar'));
     // El botón ocupa la columna menos sus márgenes de 20, centrado.
     expect(start.left, column.left + 20);
@@ -152,18 +152,28 @@ void main() {
     expect(next.right, column.right - 20);
     await tapText(tester, 'Siguiente');
 
-    // 3. Quién regala.
+    // 3. Quién eres: su botón también ocupa la columna.
+    expectStep(tester, size, '¿Quién eres tú?');
+    expectInColumn(tester, size, find.text('Escribir mi nombre'));
+    await tester.tap(find.text('Nora'));
+    await settle(tester);
+    final pick = tester.getRect(find.widgetWithText(FilledButton, 'Siguiente'));
+    expect(pick.left, column.left + 20);
+    expect(pick.right, column.right - 20);
+    await tapText(tester, 'Siguiente');
+
+    // 4. Quién regala.
     expectStep(tester, size, '¿Quién regala?');
     await tapLabel(tester, 'Añadir Abuelos');
     expectStep(tester, size, '¿Quién regala?');
     await tapText(tester, 'Siguiente');
 
-    // 4. Ocasiones.
+    // 5. Ocasiones.
     expectStep(tester, size, '¿Cuándo hay regalos?');
     expectInColumn(tester, size, find.byType(CheckboxListTile));
     await tapText(tester, 'Siguiente');
 
-    // 5. PIN: crear uno abre el teclado centrado; se deja para luego.
+    // 6. PIN: crear uno abre el teclado centrado; se deja para luego.
     expectStep(tester, size, 'Bloquea la app');
     final create = tester.getRect(
       find.widgetWithText(FilledButton, 'Crear PIN'),
@@ -203,6 +213,8 @@ void main() {
       await addPerson(tester, 'Nora');
       expectStep(tester, size, '¿A quién le regaláis?');
       await tapText(tester, 'Siguiente');
+      expectStep(tester, size, '¿Quién eres tú?');
+      await chooseSelfInFirstRun(tester, 'Nora');
       expectStep(tester, size, '¿Quién regala?');
       await tapText(tester, 'Siguiente');
       expectStep(tester, size, '¿Cuándo hay regalos?');
@@ -314,7 +326,10 @@ void main() {
           find.widgetWithText(TextField, 'Nombre de este móvil'),
         );
         final intro = tester.getRect(
-          find.text('Apunta la cámara al código QR del otro móvil.'),
+          find.text(
+            'Apunta la cámara al código QR del otro móvil. Quien te invita elige '
+            'quién eres en este móvil.',
+          ),
         );
         final header = tester.getRect(find.text('Escanear el QR'));
 
@@ -426,7 +441,10 @@ void main() {
           find.widgetWithText(TextField, 'Nombre de este móvil'),
         );
         final intro = tester.getRect(
-          find.text('Apunta la cámara al código QR del otro móvil.'),
+          find.text(
+            'Apunta la cámara al código QR del otro móvil. Quien te invita elige '
+            'quién eres en este móvil.',
+          ),
         );
         // Frase en la cabecera, campo y cámara, de arriba abajo.
         expect(intro.bottom, lessThan(field.top));

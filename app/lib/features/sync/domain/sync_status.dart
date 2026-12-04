@@ -48,8 +48,14 @@ enum SyncIssue {
   /// La primera subida pasa del tamaño máximo de una primera subida (256 KiB).
   firstUploadTooLarge,
 
-  /// El servidor falla (`5xx`) o contesta algo raro.
+  /// La respuesta apunta a un fallo pasajero del servidor o del alojamiento.
   server,
+
+  /// La respuesta no cumple el protocolo y repetir la petición no la corrige.
+  protocol,
+
+  /// La familia requiere un formato posterior al que admite este móvil.
+  updateRequired,
 
   /// Demasiadas peticiones (`429`).
   rateLimited,
@@ -65,7 +71,7 @@ enum SyncIssue {
 @immutable
 class SyncStatus {
   /// Crea el estado.
-  const SyncStatus(this.phase, {this.lastSyncAt, this.issue});
+  const SyncStatus(this.phase, {this.lastSyncAt, this.issue, this.retryAt});
 
   /// Sin servidor.
   const SyncStatus.notConfigured() : this(SyncPhase.notConfigured);
@@ -79,6 +85,9 @@ class SyncStatus {
 
   /// Causa, solo con [SyncPhase.error].
   final SyncIssue? issue;
+
+  /// Plazo del servidor, cuando hay que esperar antes de volver a sincronizar.
+  final DateTime? retryAt;
 
   /// Si la sincronización está encendida (aunque siga a la espera del segundo
   /// móvil y todavía no hable con el servidor).
@@ -99,6 +108,7 @@ class SyncStatus {
     issue: phase != null && phase != SyncPhase.error
         ? null
         : (issue ?? this.issue),
+    retryAt: phase == null || phase == SyncPhase.error ? retryAt : null,
   );
 
   @override
@@ -106,10 +116,11 @@ class SyncStatus {
       other is SyncStatus &&
       other.phase == phase &&
       other.lastSyncAt == lastSyncAt &&
-      other.issue == issue;
+      other.issue == issue &&
+      other.retryAt == retryAt;
 
   @override
-  int get hashCode => Object.hash(phase, lastSyncAt, issue);
+  int get hashCode => Object.hash(phase, lastSyncAt, issue, retryAt);
 
   @override
   String toString() => 'SyncStatus($phase, $lastSyncAt, $issue)';

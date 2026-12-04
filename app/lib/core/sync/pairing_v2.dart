@@ -36,8 +36,10 @@ import 'package:cryptography/dart.dart';
 
 import 'device_keys.dart';
 import 'device_registry.dart';
-import 'envelope.dart' show FamilyKey, decodeBase64Url, encodeBase64Url;
+import 'envelope.dart';
+import 'family_candidate.dart' show kV2SyncIdPattern;
 import 'family_doc.dart';
+import 'family_envelope.dart' show kFamilyEnvelopeVersion;
 import 'hlc.dart';
 import 'hmac.dart';
 import 'model.dart' show Collections;
@@ -66,6 +68,12 @@ class PairingException implements Exception {
 
   @override
   String toString() => 'PairingException: $message';
+}
+
+/// Este móvil necesita la aprobación de otro antes de avalar un invitado.
+class PairingHostPendingException extends PairingException {
+  const PairingHostPendingException()
+    : super('esperando aprobación de otro móvil');
 }
 
 /// Huella del QR web (ADR 0003 §5): 16 bytes de SHA-256 del dominio,
@@ -147,6 +155,18 @@ const String kPairingSignatureField = 'ws';
 /// que la acompaña (base64url). Va firmado junto con la invitación.
 const String kPairingVerifierField = 'sv';
 
+const _commonSignatureField = 'commonSig';
+const _commonOfferDomain = 'gift-huddle-pairing-common-offer-v4';
+const _commonAnswerDomain = 'gift-huddle-pairing-common-answer-v4';
+const pairingCommonFormats = {
+  kSimpleEnvelopeVersion,
+  kFamilyEnvelopeVersion,
+  kCommonEnvelopeV4Version,
+};
+
+List<int> _commonSignatureBytes(String domain, Map<String, Object?> fields) =>
+    utf8.encode('$domain\u0000${canonicalJsonText(fields)}');
+
 /// Lo que enseña el anfitrión: su ficha y el compromiso de su nonce.
 class PairingOffer {
   PairingOffer._(
@@ -155,6 +175,9 @@ class PairingOffer {
     this.hostPicksPerson = false,
     this.wishProtocol = kWishProtocol,
     this.signature,
+    this.minCommonFormat,
+    this.syncId,
+    this.commonSignature,
   });
 
   /// El valor de [kWishProtocolField] tal cual llegó (null si falta, y
@@ -167,12 +190,22 @@ class PairingOffer {
   /// capacidad. Null mientras no se ha firmado ([PairingHost.signOffer]).
   final String? signature;
 
-  PairingOffer _signed(String sig) => PairingOffer._(
+  /// La capacidad del anfitrión, el suelo de la oferta y su generación.
+  int? get commonFormat =>
+      minCommonFormat == null ? null : kCommonEnvelopeV4Version;
+  final int? minCommonFormat;
+  final String? syncId;
+  final String? commonSignature;
+
+  PairingOffer _signed(String sig, {String? commonSig}) => PairingOffer._(
     host,
     commitment,
     hostPicksPerson: hostPicksPerson,
     wishProtocol: wishProtocol,
     signature: sig,
+    minCommonFormat: minCommonFormat,
+    syncId: syncId,
+    commonSignature: commonSig,
   );
 
   /// La ficha del anfitrión.
@@ -193,13 +226,21 @@ class PairingOffer {
   String get listId => host.listId;
 
   /// La oferta en JSON.
-  Map<String, Object?> toJson() => <String, Object?>{
+  Map<String, Object?> toJson() => {
+    ..._unsignedCommonJson(),
+    if (commonSignature != null) _commonSignatureField: commonSignature,
+  };
+
+  Map<String, Object?> _unsignedCommonJson() => <String, Object?>{
     'v': kPairingOfferVersion,
     'host': host.toJson(),
     'c': encodeBase64Url(commitment),
     if (hostPicksPerson) kHostPicksPersonField: 1,
     kWishProtocolField: wishProtocol,
     if (signature != null) kPairingSignatureField: signature,
+    if (commonFormat != null) 'commonFormat': commonFormat,
+    if (minCommonFormat != null) 'minCommonFormat': minCommonFormat,
+    if (syncId != null) 'syncId': syncId,
   };
 
   /// Lee [toJson] y comprueba la firma de la ficha. Lanza
@@ -231,6 +272,23 @@ class PairingOffer {
         wishProtocol: null,
       );
     }
+    final hasCommon =
+        json.containsKey('commonFormat') ||
+        json.containsKey('minCommonFormat') ||
+        json.containsKey('syncId') ||
+        json.containsKey(_commonSignatureField);
+    final floor = json['minCommonFormat'];
+    final syncId = json['syncId'];
+    final commonSig = json[_commonSignatureField];
+    if (hasCommon &&
+        (json['commonFormat'] != kCommonEnvelopeV4Version ||
+            floor is! int ||
+            !pairingCommonFormats.contains(floor) ||
+            syncId is! String ||
+            !kV2SyncIdPattern.hasMatch(syncId) ||
+            commonSig is! String)) {
+      throw const PairingException('capacidad del anfitrión no válida');
+    }
     final sig = json[kPairingSignatureField];
     final offer = PairingOffer._(
       host,
@@ -238,9 +296,23 @@ class PairingOffer {
       hostPicksPerson: json[kHostPicksPersonField] == 1,
       wishProtocol: _wishProtocolOf(json[kWishProtocolField]),
       signature: sig is String ? sig : null,
+      minCommonFormat: hasCommon ? floor as int : null,
+      syncId: hasCommon ? syncId as String : null,
+      commonSignature: hasCommon ? commonSig as String : null,
     );
     if (!await _verifySig(host.keys.signing, sig, offer._sigBytes())) {
       throw const PairingException('la firma de la oferta no vale');
+    }
+    if (hasCommon &&
+        !await _verifySig(
+          host.keys.signing,
+          commonSig,
+          _commonSignatureBytes(
+            _commonOfferDomain,
+            offer._unsignedCommonJson(),
+          ),
+        )) {
+      throw const PairingException('capacidad del anfitrión sin autenticar');
     }
     return offer;
   }
@@ -370,7 +442,15 @@ class PairingHost {
     String? guestPerson,
     String? expectedFingerprint,
     bool hostPicksPerson = false,
+    int? minCommonFormat,
+    String? syncId,
   }) {
+    if ((minCommonFormat == null) != (syncId == null) ||
+        (minCommonFormat != null &&
+            (!pairingCommonFormats.contains(minCommonFormat) ||
+                !kV2SyncIdPattern.hasMatch(syncId!)))) {
+      throw const PairingException('formato de la invitación no válido');
+    }
     final host = registry.recordByDigest(view.self.recordDigest)!;
     if (host.kind == DeviceKind.web) {
       throw const PairingException('una web no puede invitar');
@@ -410,6 +490,8 @@ class PairingHost {
         host,
         Uint8List.fromList(_commitmentOf(host, nonce)),
         hostPicksPerson: hostPicksPerson,
+        minCommonFormat: minCommonFormat,
+        syncId: syncId,
       ),
       nonce,
       expectWeb,
@@ -438,6 +520,15 @@ class PairingHost {
       throw const PairingException('esas claves no son las del anfitrión');
     }
     offer = offer._signed(encodeBase64Url(await keys.sign(offer._sigBytes())));
+    if (offer.commonFormat != null) {
+      final commonSig = await keys.sign(
+        _commonSignatureBytes(_commonOfferDomain, offer._unsignedCommonJson()),
+      );
+      offer = offer._signed(
+        offer.signature!,
+        commonSig: encodeBase64Url(commonSig),
+      );
+    }
   }
 
   final Uint8List _nonce;
@@ -496,6 +587,10 @@ class PairingHost {
     if (answer.wishProtocol != kWishProtocol) {
       throw const PairingGuestOutdatedException();
     }
+    if (offer.minCommonFormat == kCommonEnvelopeV4Version &&
+        answer.commonFormat != kCommonEnvelopeV4Version) {
+      throw const PairingGuestOutdatedException();
+    }
     if (expectWeb) {
       if (guest.kind != DeviceKind.web ||
           guest.personId != _guestPerson ||
@@ -545,6 +640,14 @@ class PairingHost {
     )) {
       throw const PairingException('la respuesta no está firmada');
     }
+    if (answer.commonFormat != null &&
+        !await _verifySig(
+          guest.keys.signing,
+          answer.commonSignature,
+          answer._commonSigBytes(offer, _inviteId ?? _boundInvite),
+        )) {
+      throw const PairingException('capacidad del invitado sin autenticar');
+    }
     if (vouch.by != guest.deviceId ||
         vouch.byRecord != guest.digest ||
         vouch.deviceId != host.deviceId ||
@@ -557,7 +660,7 @@ class PairingHost {
 
   /// El resumen de lo intercambiado en persona ([pairingTranscriptHash])
   /// para la invitación [inviteId]. Lanza [StateError] sin respuesta.
-  String transcriptHash(String inviteId) {
+  String transcriptHash(String inviteId, {bool bindCommon = false}) {
     final answer = _answer;
     if (answer == null) throw StateError('todavía no hay respuesta');
     return pairingTranscriptHash(
@@ -565,6 +668,7 @@ class PairingHost {
       offer: offer,
       answer: answer,
       hostNonce: _nonce,
+      bindCommon: bindCommon,
     );
   }
 
@@ -596,6 +700,8 @@ class PairingAnswer {
     this.wishProtocol = kWishProtocol,
     this.signature,
     this.verifier,
+    this.commonFormat,
+    this.commonSignature,
   });
 
   /// El verificador de la credencial de servicio del invitado
@@ -610,8 +716,10 @@ class PairingAnswer {
   /// la del anfitrión y el compromiso de su oferta, su nonce, la marca del
   /// anfitrión y la capacidad.
   final String? signature;
+  final int? commonFormat;
+  final String? commonSignature;
 
-  PairingAnswer _signed(String sig) => PairingAnswer._(
+  PairingAnswer _signed(String sig, {String? commonSig}) => PairingAnswer._(
     guest,
     vouchForHost,
     guestNonce,
@@ -619,7 +727,16 @@ class PairingAnswer {
     wishProtocol: wishProtocol,
     signature: sig,
     verifier: verifier,
+    commonFormat: commonFormat,
+    commonSignature: commonSig,
   );
+
+  List<int> _commonSigBytes(PairingOffer offer, String? inviteId) =>
+      _commonSignatureBytes(_commonAnswerDomain, {
+        ..._unsignedCommonJson(),
+        'inviteId': inviteId ?? '',
+        'offerSignature': offer.commonSignature,
+      });
 
   List<int> _sigBytes(PairingOffer offer, String? inviteId) => utf8.encode(
     '$_answerSigDomain\u0000'
@@ -651,7 +768,12 @@ class PairingAnswer {
   bool get withoutPerson => guest.personId == null;
 
   /// La respuesta en JSON.
-  Map<String, Object?> toJson() => <String, Object?>{
+  Map<String, Object?> toJson() => {
+    ..._unsignedCommonJson(),
+    if (commonSignature != null) _commonSignatureField: commonSignature,
+  };
+
+  Map<String, Object?> _unsignedCommonJson() => <String, Object?>{
     'v': kSyncProtocolV2,
     'guest': guest.toJson(),
     'vouch': vouchForHost.toJson(),
@@ -660,6 +782,7 @@ class PairingAnswer {
     kWishProtocolField: wishProtocol,
     if (signature != null) kPairingSignatureField: signature,
     if (verifier != null) kPairingVerifierField: verifier,
+    if (commonFormat != null) 'commonFormat': commonFormat,
   };
 
   /// Lee [toJson] (se comprueba en [PairingHost.receive] y en
@@ -667,6 +790,15 @@ class PairingAnswer {
   factory PairingAnswer.fromJson(Object? json) {
     if (json is! Map || json['v'] != kSyncProtocolV2) {
       throw const PairingException('respuesta no válida');
+    }
+    final hasCommon =
+        json.containsKey('commonFormat') ||
+        json.containsKey(_commonSignatureField);
+    final commonSig = json[_commonSignatureField];
+    if (hasCommon &&
+        (json['commonFormat'] != kCommonEnvelopeV4Version ||
+            commonSig is! String)) {
+      throw const PairingException('capacidad del invitado no válida');
     }
     try {
       return PairingAnswer._(
@@ -681,6 +813,8 @@ class PairingAnswer {
         verifier: json[kPairingVerifierField] is String
             ? json[kPairingVerifierField] as String
             : null,
+        commonFormat: hasCommon ? kCommonEnvelopeV4Version : null,
+        commonSignature: hasCommon ? commonSig as String : null,
       );
     } on RegistryException {
       throw const PairingException('respuesta no válida');
@@ -726,13 +860,18 @@ class PairingJoin {
   /// El resumen de lo intercambiado ([pairingTranscriptHash]) con la
   /// revelación [reveal], que tiene que casar con el compromiso (si no,
   /// [PairingException]).
-  String transcriptHash(String inviteId, PairingReveal reveal) {
+  String transcriptHash(
+    String inviteId,
+    PairingReveal reveal, {
+    bool bindCommon = false,
+  }) {
     codeFor(reveal);
     return pairingTranscriptHash(
       inviteId: inviteId,
       offer: offer,
       answer: answer,
       hostNonce: reveal.nonce,
+      bindCommon: bindCommon,
     );
   }
 }
@@ -766,8 +905,11 @@ String pairingTranscriptHash({
   required PairingOffer offer,
   required PairingAnswer answer,
   required List<int> hostNonce,
+  bool bindCommon = false,
 }) => _domainHash(
-  'gift-huddle-pairing-transcript-v2',
+  bindCommon
+      ? 'gift-huddle-pairing-transcript-v3'
+      : 'gift-huddle-pairing-transcript-v2',
   utf8.encode(
     canonicalJsonText({
       'i': inviteId,
@@ -780,6 +922,8 @@ String pairingTranscriptHash({
       // 1.0.7: la capacidad de las dos mitades entra en el resumen firmado.
       'wpo': offer.wishProtocol,
       'wpa': answer.wishProtocol,
+      if (bindCommon) 'cfo': offer.commonSignature,
+      if (bindCommon) 'cfa': answer.commonSignature,
     }),
   ),
 );
@@ -817,6 +961,7 @@ Future<PairingJoin> joinPairing({
   DeviceKind kind = DeviceKind.mobile,
   String? inviteId,
   List<int>? verifier,
+  bool supportsCommonV4 = false,
 }) async {
   if (deviceId == offer.host.deviceId) {
     throw const PairingException('ese id ya es el del anfitrión');
@@ -843,10 +988,15 @@ Future<PairingJoin> joinPairing({
     vouch,
     secureRandomBytes(kPairingNonceBytes),
     verifier: verifier == null ? null : encodeBase64Url(verifier),
+    commonFormat: supportsCommonV4 ? kCommonEnvelopeV4Version : null,
   );
-  final answer = unsigned._signed(
+  var answer = unsigned._signed(
     encodeBase64Url(await keys.sign(unsigned._sigBytes(offer, inviteId))),
   );
+  if (supportsCommonV4) {
+    final sig = await keys.sign(answer._commonSigBytes(offer, inviteId));
+    answer = answer._signed(answer.signature!, commonSig: encodeBase64Url(sig));
+  }
   return PairingJoin(
     registry: await DeviceRegistry.empty(offer.listId).withDeclarations(
       records: [mine, offer.host],
@@ -867,8 +1017,9 @@ Future<PairingJoin> joinPairing({
 /// compare el código ([PairingHost.code]) con el del invitado y confirme en
 /// su pantalla de quién es el móvil nuevo: añade su ficha y los dos avales.
 ///
-/// Lanza [PairingException] si no hay respuesta, si la oferta no es de la
-/// ficha actual de este móvil, si la ficha o el aval del invitado no valen,
+/// Lanza [PairingException] si el anfitrión espera aprobación, si no hay
+/// respuesta, si la oferta no es de la ficha actual de este móvil,
+/// si la ficha o el aval del invitado no valen,
 /// si el aval no es de la ficha actual de este móvil, o si el id ya existe
 /// con otras claves o está revocado.
 ///
@@ -886,6 +1037,7 @@ Future<RegistryChange> acceptPairing({
   bool guestWithoutPerson = false,
   String? confirmedPersonId,
 }) async {
+  if (!view.selfApproved) throw const PairingHostPendingException();
   final answer = session.answer;
   if (answer == null) {
     throw const PairingException('todavía no hay respuesta');

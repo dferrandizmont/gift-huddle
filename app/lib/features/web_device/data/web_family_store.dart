@@ -5,11 +5,13 @@ import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/pairing_v2.dart';
+import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/storage.dart';
 import '../application/pending_queue.dart';
 import '../application/vault_service.dart';
+import '../application/web_common.dart' show webCommonFloor;
 import '../application/web_sync_engine.dart';
 import 'web_device_keys_store.dart';
 
@@ -50,21 +52,60 @@ class WebFamilyStore extends FamilyStore {
   /// secret, key or content.
   bool get showsOwnSurprisesBlock => engine.showsOwnSurprisesBlock;
 
+  /// Authoritative [PersonView] for the web UI once in RG 4 (ADR 0011).
+  /// Null before RG 4 or before the first snapshot is opened.
+  PersonView? get personView => engine.personView;
+
+  /// Whether this web session is operating in RG 4.
+  bool get isCommonV4 => engine.isCommonV4;
+
+  /// Whether the user has explicitly accepted the RG 4 privacy notice on this
+  /// web (required before announcing `commonFormat: 4`).
+  bool get rg4PrivacyNoticeAccepted => engine.rg4PrivacyNoticeAccepted;
+
+  /// Whether the RG 4 privacy notice still needs acceptance before announcing
+  /// capability 4 (independent of surprises).
+  bool get rg4PrivacyNoticeRequired => engine.rg4PrivacyNoticeRequired;
+
+  /// Persists explicit acceptance of the RG 4 privacy notice.
+  Future<void> acceptRg4PrivacyNotice() => engine.acceptRg4PrivacyNotice();
+
+  FamilyDoc _requireCandidate() =>
+      engine.candidate ?? (throw StateError('No coherent web snapshot'));
+
   FamilyIdentity get identity => FamilyIdentity(
     listId: engine.listId,
     node: vault.opened.header.deviceId,
     deviceName: '',
     paired: true,
-    selfRecipientId: vault.opened.data['personId'] as String?,
+    selfRecipientId: engine.ownPersonId,
   );
   @override
   Future<StoredFamily?> load() async {
+    if (engine.candidate == null ||
+        (engine.isCommonV4 && engine.familyAccess != WebFamilyAccess.open)) {
+      return null;
+    }
+    final List<PendingEntry> entries;
+    try {
+      entries = await engine.queue.entries();
+    } on StateError {
+      if (engine.candidate == null) return null;
+      rethrow;
+    }
+    // Locking the session clears the candidate while the queue read waits.
     final doc = engine.candidate;
-    if (doc == null) throw StateError('No coherent web snapshot');
-    // Only the public actions of the queue: a change for an inbox (gifts or
-    // plans of another person) belongs to the private scope.
-    for (final entry in await engine.queue.entries()) {
-      if (entry.kind == PendingKind.publicChange && entry.inboxPerson == null) {
+    if (doc == null ||
+        (engine.isCommonV4 && engine.familyAccess != WebFamilyAccess.open)) {
+      return null;
+    }
+    // Only the public actions of the queue before RG 4, or admitted visible
+    // RG 4 entries after cutover: never leak hidden foreign timestamps.
+    for (final entry in entries) {
+      if ((engine.isCommonV4 && entry.commonV4 && !entry.setAside) ||
+          (!engine.isCommonV4 &&
+              entry.kind == PendingKind.publicChange &&
+              entry.inboxPerson == null)) {
         _remember(entry.delta.maxStamp);
       }
     }
@@ -78,11 +119,13 @@ class WebFamilyStore extends FamilyStore {
   }
 
   @override
-  FamilyDoc savedDoc(FamilyDoc requested) => engine.candidate!;
+  FamilyDoc savedDoc(FamilyDoc requested) => _requireCandidate();
   @override
   bool get durableGiftDeletes => true;
   @override
   bool get supportsRecovery => false;
+  @override
+  Future<int> readCommonFormatFloor() async => webCommonFloor(vault.opened.data);
   @override
   Set<String>? get openedSecretPeople =>
       engine.secrets.isOpen ? engine.secrets.openedPeople : null;
@@ -91,12 +134,18 @@ class WebFamilyStore extends FamilyStore {
   @override
   Set<String> get pendingSecretGiftIds => engine.pendingSecretGiftIds;
   @override
-  Set<String> get screenExtraHiddenPeople => engine.phonePeople;
+  Set<String> get screenExtraHiddenPeople =>
+      engine.isCommonV4 && engine.personView != null
+      ? engine.personView!.ownPeople
+      : engine.phonePeople;
   @override
   Future<void> assertWritable() async {
     // Web writes are gated by the open vault and checked again by the engine
     // when persisted. Mobile transfer and restore flags do not exist here.
     vault.opened;
+    if (engine.isCommonV4 && engine.familyAccess != WebFamilyAccess.open) {
+      throw const WebOperationException('restrictedDocument');
+    }
   }
 
   @override
@@ -127,6 +176,9 @@ class WebFamilyStore extends FamilyStore {
 
   @override
   Future<FamilyDoc> cascadeDoc(FamilyDoc displayed) async {
+    if (engine.isCommonV4) {
+      return engine.cascadeDocRg4();
+    }
     // Read deltas first: sync persists its confirmed snapshot before acking
     // them. Reading the snapshot first could miss a delta acked in between.
     final entries = await engine.queue.entries();
@@ -157,7 +209,7 @@ class WebFamilyStore extends FamilyStore {
       throw WebOperationException(operation);
   @override
   Future<void> saveDoc(FamilyDoc doc) async {
-    await engine.save(_displayed ?? engine.candidate!, doc);
+    await engine.save(_displayed ?? _requireCandidate(), doc);
     _remember(engine.publicStamp);
     _displayed = engine.candidate;
     onSaved?.call();
@@ -202,7 +254,7 @@ class WebFamilyStore extends FamilyStore {
   Future<Object?> readPendingV2() async => null;
   @override
   Future<RegistryView?> readDevicePersonView(FamilyDoc doc) async =>
-      engine.view;
+      engine.isCommonV4 ? engine.secrets.view : engine.view;
 
   @override
   Future<DeviceRegistry?> readRegistry({RegistryAnchor? anchor}) async =>

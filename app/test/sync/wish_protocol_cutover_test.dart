@@ -10,6 +10,7 @@ import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/exchange_file.dart';
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/features/sync/application/common_v2_cutover.dart'
     show kCommonFormatLatest;
 import 'package:regalos/core/sync/pairing_v2.dart';
@@ -33,7 +34,11 @@ Map<String, Object?> _rt(Map<String, Object?> json) =>
 Map<String, Object?> _old(Map<String, Object?> json) {
   final out = _rt(json)
     ..remove(kWishProtocolField)
-    ..remove(kPairingSignatureField);
+    ..remove(kPairingSignatureField)
+    ..remove('commonFormat')
+    ..remove('minCommonFormat')
+    ..remove('syncId')
+    ..remove('commonSig');
   if (out.containsKey('host')) out['v'] = kSyncProtocolV2;
   return out;
 }
@@ -400,23 +405,31 @@ void main() {
     bool isInvite(String method, Uri uri, String id) =>
         method == 'GET' && uri.path.contains('/invites/$id');
 
-    test('1.0.7 con 1.0.7: aprobación v5 con la capacidad firmada', () async {
-      final host = await startHost();
-      final guest = await openGuest(host.inviteId);
-      await guest.answer(personId: 'leo');
-      final code = (await host.poll())!.code;
-      expect(await guest.code(), code);
-      guest.confirmCode();
-      await host.confirm(confirmedPersonId: 'leo');
-      final got = await client.pollInviteResult(
-        host.inviteId,
-        credential: (await _keys(2)).serviceCredential,
-      ) as V2InviteApproved;
-      expect(kPairingPackageVersion, 5);
-      expect(got.package['v'], 5);
-      expect(got.package[kWishProtocolField], kWishProtocol);
-      expect(await guest.finish(), isNotNull);
-    });
+    test(
+      'dos clientes nuevos acreditan RG 4 e instalan el común RG 1',
+      () async {
+        final host = await startHost();
+        final guest = await openGuest(host.inviteId);
+        expect(guest.offer.commonFormat, 4);
+        expect(guest.offer.minCommonFormat, 1);
+        await guest.answer(personId: 'leo');
+        final code = (await host.poll())!.code;
+        expect(await guest.code(), code);
+        guest.confirmCode();
+        await host.confirm(confirmedPersonId: 'leo');
+        final got = await client.pollInviteResult(
+          host.inviteId,
+          credential: (await _keys(2)).serviceCredential,
+        ) as V2InviteApproved;
+        expect(got.package['v'], kPairingCommonPackageVersion);
+        expect(got.package['minCommonFormat'], 1);
+        expect(got.package['commonMode'], 0);
+        expect(got.package['personId'], 'leo');
+        expect(got.package['role'], 'device');
+        expect(got.package[kWishProtocolField], kWishProtocol);
+        expect((await guest.finish())?.commonFormat, 1);
+      },
+    );
 
     test('anfitrión 1.0.6 y invitado 1.0.7: sin capacidad en la oferta no '
         'hay respuesta ni credencial', () async {
@@ -547,10 +560,23 @@ void main() {
     );
 
     test(
-      'la aprobación v5 se firma con el dominio v5, fijado aparte',
+      'un invitado 1.0.10 recibe la aprobación heredada con su dominio v5',
       () async {
         final host = await startHost();
+        worker.tamper = (method, uri, r) {
+          if (uri.path.endsWith('/offer') && r.status == 200) {
+            final body = r.json();
+            final offer = (body['offer'] as Map).cast<String, Object?>()
+              ..remove('commonFormat')
+              ..remove('minCommonFormat')
+              ..remove('syncId')
+              ..remove('commonSig');
+            return _json(200, {...body, 'offer': offer}, r.headers);
+          }
+          return r;
+        };
         final guest = await openGuest(host.inviteId);
+        expect(guest.offer.commonFormat, isNull);
         await guest.answer(personId: 'leo');
         await host.poll();
         await guest.code();
@@ -561,6 +587,8 @@ void main() {
           credential: (await _keys(2)).serviceCredential,
         ) as V2InviteApproved;
         final package = got.package;
+        expect(package['v'], kPairingPackageVersion);
+        expect(await guest.finish(), isNotNull);
         final signature = decodeBase64Url(package['sig']! as String);
         List<int> bytes(String domain) => [
           ...utf8.encode(domain),
@@ -767,7 +795,7 @@ void main() {
     test('sobre clásico: 1.0.7 escribe la versión exterior 3 y el lector de '
         '1.0.6 (peekHeader/open sin la marca) lo rechaza antes de '
         'fusionar; 1.0.7 lee el 1 y el 3', () async {
-      final doc = <String, Object?>{'k': 1};
+      final doc = FamilyDoc.empty('list-1').toJson();
       Future<Uint8List> sealWith(int version) => seal(
         doc: doc,
         listId: 'list-1',
@@ -775,6 +803,7 @@ void main() {
         at: '',
         key: key,
         version: version,
+        pendingGiftTransfers: const {},
       );
       final v1 = await sealWith(1);
       final v3 = await sealWith(kFileEnvelopeVersion);

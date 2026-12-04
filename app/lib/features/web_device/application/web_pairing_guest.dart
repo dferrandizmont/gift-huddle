@@ -11,7 +11,8 @@ import '../../sync/application/pairing_v2_flow.dart';
 import '../../sync/data/sync_transport.dart';
 import '../../sync/data/sync_transport_v2.dart';
 import 'vault_service.dart';
-import 'web_common.dart' show webCommonInstall;
+import 'web_common.dart'
+    show acknowledgeWebCheckpoint, webCommonInstall, webPendingCheckpointField;
 import 'web_sync_engine.dart';
 
 /// In-memory identity until the user chooses a PIN after approval. Polling is
@@ -149,7 +150,9 @@ class WebPairingGuest {
   void cancel({V2WithdrawInvite? withdrawInvite}) {
     _cancelled = true;
     final pending = _guest ?? _answering;
-    if (pending != null && !_enrolling) unawaited(pending.withdraw(send: withdrawInvite));
+    if (pending != null && !_enrolling) {
+      unawaited(pending.withdraw(send: withdrawInvite));
+    }
   }
 
   /// Null before an offer; a pre-offer 404 is explicitly not expiration.
@@ -168,7 +171,9 @@ class WebPairingGuest {
     if (_guest == null) {
       final V2InviteOffer got;
       try {
-        got = await transport.getOffer(qr.inviteId, allowNotYet: true);
+        got = await withPairingFormatError(
+          transport.getOffer(qr.inviteId, allowNotYet: true),
+        );
       } on V2OfferNotYetException {
         // Antes de existir la invitación el Worker no la cuenta.
         return;
@@ -247,12 +252,13 @@ class WebPairingGuest {
       deviceId: result.identity.deviceId,
       // La caja nace del checkpoint verificado (B7, M1). Tras el corte,
       // `webCommonInstall` (B5) le pone la marca, el llavero del checkpoint
-      // y la base sellada solo en local en `snapshot.common`; antes del
-      // corte devuelve el mapa tal cual.
+      // y la base sellada solo en local en `snapshot.common`. El móvil del
+      // QR queda fijado desde el alta en cualquier formato.
       data: await webCommonInstall(
         {
           'listId': result.identity.listId,
-          'personId': personId,
+          'personId': result.personId,
+          webPendingCheckpointField: qr.inviteId,
           'credential': encodeBase64Url(keys.serviceCredential),
           'deviceKeys': keys.toJson(),
           'familyKey': result.familyKey.toBase64Url(),
@@ -261,6 +267,7 @@ class WebPairingGuest {
           'registryLocal': result.registry.toLocalStoreJson(),
         },
         commonFormat: result.commonFormat,
+        commonMode: result.commonMode,
         commonKeys: result.commonKeys,
         common: result.common,
         keys: keys,
@@ -270,8 +277,19 @@ class WebPairingGuest {
         syncId: result.identity.syncId,
       ),
     );
-    // B7: la caja ya tiene la base; la copia del Worker sobra.
-    await _guest?.releaseCheckpoint();
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        await acknowledgeWebCheckpoint(vault, transport, onRequest: pacer.sent);
+        break;
+      } on Object {
+        // The vault keeps the acknowledgement for the next sync.
+        if (attempt < 2) {
+          await Future<void>.delayed(
+            Duration(milliseconds: 100 * (attempt + 1)),
+          );
+        }
+      }
+    }
     _check();
   }
 }

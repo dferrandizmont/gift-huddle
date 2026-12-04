@@ -3,6 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 import AVFoundation
 import CommonCrypto
+import CryptoKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate,
@@ -15,6 +16,8 @@ import CommonCrypto
   private static let maxRecoveryBytes = 512
   private static let pinKdfQueue = DispatchQueue(
     label: "com.dferrandizmont.regalos.pin_kdf", qos: .userInitiated)
+  private static let ed25519Queue = DispatchQueue(
+    label: "com.dferrandizmont.regalos.ed25519", qos: .userInitiated)
 
   private var incomingChannel: FlutterMethodChannel?
   private var pendingFile: Data?
@@ -42,6 +45,7 @@ import CommonCrypto
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
     AppDelegate.registerPinKdf(messenger)
+    AppDelegate.registerEd25519(messenger)
     let channel = FlutterMethodChannel(
       name: "com.dferrandizmont.regalos/incoming",
       binaryMessenger: messenger
@@ -147,6 +151,54 @@ import CommonCrypto
       }
     }
     incomingChannel = channel
+  }
+
+  private static func registerEd25519(_ messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.dferrandizmont.regalos/ed25519", binaryMessenger: messenger)
+    channel.setMethodCallHandler { call, result in
+      let args = call.arguments as? [String: FlutterStandardTypedData]
+      let seed = args?["seed"]?.data
+      let message = args?["message"]?.data
+      let publicKey = args?["publicKey"]?.data
+      let signature = args?["signature"]?.data
+      let method = call.method
+      ed25519Queue.async {
+        do {
+          switch method {
+          case "publicKey":
+            guard let seed = seed, seed.count == 32
+            else { return result(FlutterError(code: "bad_args", message: nil, details: nil)) }
+            var seedBytes = [UInt8](seed)
+            defer {
+              _ = seedBytes.withUnsafeMutableBytes {
+                $0.initializeMemory(as: UInt8.self, repeating: 0)
+              }
+            }
+            let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seedBytes)
+            result(FlutterStandardTypedData(bytes: key.publicKey.rawRepresentation))
+          case "verify":
+            guard let publicKey = publicKey,
+              let signature = signature, signature.count == 64, let message = message
+            else { return result(false) }
+            verifyEd25519(
+              publicKey: publicKey, signature: signature, message: message, result: result)
+          default:
+            result(FlutterMethodNotImplemented)
+          }
+        } catch {
+          result(FlutterError(code: "ed25519_failed", message: nil, details: nil))
+        }
+      }
+    }
+  }
+
+  static func verifyEd25519(
+    publicKey: Data, signature: Data, message: Data, result: FlutterResult
+  ) {
+    guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+    else { return result(false) }
+    result(key.isValidSignature(signature, for: message))
   }
 
   private static func registerPinKdf(_ messenger: FlutterBinaryMessenger) {

@@ -647,7 +647,7 @@
   "@obWelcomeBody": {
     "description": "Qué es la app, en una frase."
   },
-  "obWelcomePrivacy": "Sin cuentas. Si sincronizáis dos móviles, la lista viaja cifrada y solo vuestros móviles pueden leerla.",
+  "obWelcomePrivacy": "Sin cuentas. Si sincronizáis dos móviles o conectáis la web, la lista viaja cifrada. El servidor no puede leerla.",
   "@obWelcomePrivacy": {
     "description": "Aviso de privacidad de la bienvenida."
   },
@@ -1666,7 +1666,7 @@
   "@showQrLabel": {
     "description": "Etiqueta accesible del código QR."
   },
-  "joinIntro": "Apunta la cámara al código QR del otro móvil.",
+  "joinIntro": "Apunta la cámara al código QR del otro móvil. Quien te invita elige quién eres en este móvil.",
   "@joinIntro": {
     "description": "Subtítulo de la pantalla de lectura."
   },
@@ -1802,7 +1802,7 @@
   "@syncStopError": {
     "description": "Error al dejar de sincronizar."
   },
-  "syncPrivacyNote": "El servidor guarda la lista cifrada con una clave que solo tienen vuestros móviles. No ve nombres, regalos ni precios, pero sí cuándo y desde qué IP se conecta cada móvil.",
+  "syncPrivacyNote": "La lista se cifra con una clave que solo tienen los dispositivos de tu familia. El servidor no ve nombres, regalos ni precios. Sí ve cuándo se conecta cada dispositivo y desde qué dirección IP.",
   "@syncPrivacyNote": {
     "description": "Nota de privacidad al pie de la pantalla de sincronización."
   },
@@ -1898,7 +1898,15 @@
   "@syncIssueServer": {
     "description": "Detalle del error: fallo del servidor."
   },
-  "syncIssueRateLimited": "Demasiadas peticiones seguidas. Se volverá a intentar en un momento.",
+  "syncIssueProtocol": "La respuesta del servidor no es compatible.",
+  "@syncIssueProtocol": {
+    "description": "La respuesta de sincronización no cumple el protocolo."
+  },
+  "syncIssueUpdateRequired": "Actualiza Gift Huddle para sincronizar esta lista.",
+  "@syncIssueUpdateRequired": {
+    "description": "La lista requiere una versión posterior de Gift Huddle."
+  },
+  "syncIssueRateLimited": "Demasiadas peticiones seguidas. Se volverá a intentar automáticamente.",
   "@syncIssueRateLimited": {
     "description": "Detalle del error: límite de peticiones."
   },
@@ -2393,6 +2401,15 @@
       }
     }
   },
+  "repartoSheetAllAssigned": "Ya no quedan regalos sin asignar para {person} aquí",
+  "@repartoSheetAllAssigned": {
+    "description": "Título de la hoja de «Sin asignar» cuando ya no queda ningún regalo sin quién regala en la vista (la ocasión elegida en Reparto).",
+    "placeholders": {
+      "person": {
+        "type": "String"
+      }
+    }
+  },
   "repartoSheetStartHint": "Apunta un regalo nuevo para empezar.",
   "@repartoSheetStartHint": {
     "description": "Texto de la hoja de una celda vacía cuando no hay nada que repartir."
@@ -2725,6 +2742,19 @@
         "type": "String"
       }
     }
+  },
+  "giftDeletePendingNotice": "Se eliminará «{name}»",
+  "@giftDeletePendingNotice": {
+    "description": "Aviso con Deshacer mientras el regalo sigue visible antes de confirmar el borrado en móvil.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "giftUndoUnavailable": "Ya no se puede deshacer la eliminación.",
+  "@giftUndoUnavailable": {
+    "description": "Aviso cuando ya no se puede cancelar un borrado de regalo."
   },
   "settingsSectionFamily": "Familia",
   "@settingsSectionFamily": {
@@ -3071,7 +3101,7 @@
   "@devicesFarTitle": {
     "description": "Opción de la hoja Conectar otro móvil: se envía un enlace de invitación."
   },
-  "devicesFarHint": "Envíale un enlace. Tú apruebas quién entra.",
+  "devicesFarHint": "Envíale un enlace y comprobad juntos el código.",
   "@devicesFarHint": {
     "description": "Frase de la opción Está lejos."
   },
@@ -3127,7 +3157,7 @@
   "@actionUnderstood": {
     "description": "Botón que cierra una explicación."
   },
-  "backupSubtitle": "Un fichero .gifthuddle cifrado con toda la lista.",
+  "backupSubtitle": "Un fichero .gifthuddle cifrado, sin regalos en secreto ni planes de compra.",
   "@backupSubtitle": {
     "description": "Subtítulo de la pantalla Copia de seguridad."
   },
@@ -3227,6 +3257,13 @@
   "@pairingV2HostFailed": {
     "description": "Error genérico en el móvil que invita."
   },
+  "pairingRateLimitWait": "Demasiados intentos. Espera un poco.",
+  "pairingRateLimitMinutes": "{minutes, plural, one{Demasiados intentos. Espera 1 minuto.} other{Demasiados intentos. Espera {minutes} minutos.}}",
+  "@pairingRateLimitMinutes": {
+    "placeholders": {
+      "minutes": {"type": "int"}
+    }
+  },
   "pairingV2NotReady": "Para continuar, hace falta conexión a internet y tener la sincronización encendida.",
   "@pairingV2NotReady": {
     "description": "Error cuando no hay servidor, sincronización apagada o red."
@@ -3273,7 +3310,7 @@
       }
     }
   },
-  "pairingV2ClaimBody": "Confírmalo solo si de verdad es su móvil: con él verá las sorpresas para los demás, nunca las suyas.",
+  "pairingV2ClaimBody": "Confírmalo solo si es su móvil. La app le mostrará las sorpresas para los demás y ocultará las suyas.",
   "@pairingV2ClaimBody": {
     "description": "Texto bajo el título del paso que confirma de quién es el móvil nuevo."
   },
@@ -3692,6 +3729,18 @@
   "@webGateRetry": {
     "description": "Botón que vuelve a comprobar si la web sigue suspendida."
   },
+  "webGateStorageUnavailable": "No se puede abrir el almacenamiento de este navegador.",
+  "@webGateStorageUnavailable": {
+    "description": "Título cuando falla el acceso al almacén local de la web."
+  },
+  "webGateStorageUnavailableBody": "Los cambios que aún no se han subido siguen guardados. Cierra otras pestañas de Gift Huddle, comprueba que el navegador permite a este sitio guardar datos (una ventana privada puede impedirlo) y vuelve a intentarlo.",
+  "@webGateStorageUnavailableBody": {
+    "description": "Explicación bajo el título cuando falla el almacén local de la web: los cambios sin subir siguen guardados y qué probar."
+  },
+  "webGateStartupDamagedBody": "No se ha borrado nada. Vuelve a intentarlo; si sigue igual, recarga la página.",
+  "@webGateStartupDamagedBody": {
+    "description": "Explicación bajo el título cuando los datos locales de la web no se pueden leer: no se ha borrado nada."
+  },
   "webGateDisconnectedTitle": "Este ordenador ya no está conectado",
   "@webGateDisconnectedTitle": {
     "description": "Título cuando la familia ha quitado este ordenador o la lista ya no existe."
@@ -3753,6 +3802,40 @@
   "webGateUseHere": "Usar aquí",
   "@webGateUseHere": {
     "description": "Botón que pasa el uso de la web a esta pestaña."
+  },
+  "webGateOtherTabLoseNote": "Al usar la web aquí se cierra la otra pestaña. Lo que no hayas guardado en ella, como un regalo a medio escribir, se perderá.",
+  "@webGateOtherTabLoseNote": {
+    "description": "Aviso en la pantalla de la pestaña duplicada: usar la web aquí cierra la otra pestaña y se pierde lo que se estuviera escribiendo sin guardar."
+  },
+  "webGateOtherTabTimedOut": "La otra pestaña no se ha cerrado y puede haberse colgado. Ciérrala o recárgala e inténtalo de nuevo.",
+  "@webGateOtherTabTimedOut": {
+    "description": "Explicación cuando la otra pestaña no soltó la web a tiempo (puede estar bloqueada); sustituye al texto normal."
+  },
+  "webGateUnlockTakeoverNote": "Al desbloquear se cierra la otra pestaña. Lo que no hayas guardado en ella se perderá.",
+  "@webGateUnlockTakeoverNote": {
+    "description": "Aviso bajo el título de desbloquear cuando se viene de «Usar aquí»: al desbloquear se cierra la otra pestaña."
+  },
+  "webGateTakeoverTitle": "Esperando a la otra pestaña",
+  "@webGateTakeoverTitle": {
+    "description": "Título mientras se espera a que la otra pestaña suelte la web."
+  },
+  "webGateTakeoverBody": "Se está cerrando para que puedas usar Gift Huddle aquí.",
+  "@webGateTakeoverBody": {
+    "description": "Explicación mientras se espera a que la otra pestaña se cierre."
+  },
+  "webGateTakeoverCountdown": "Si no se cierra, dejaremos de esperar en {seconds} s.",
+  "@webGateTakeoverCountdown": {
+    "description": "Cuenta atrás visible del plazo de espera; {seconds} son los segundos que faltan.",
+    "placeholders": {
+      "seconds": {
+        "type": "int",
+        "example": "12"
+      }
+    }
+  },
+  "webGateTakeoverCancel": "Cancelar",
+  "@webGateTakeoverCancel": {
+    "description": "Botón que deja de esperar a la otra pestaña."
   },
   "webGateLockedLabel": "Gift Huddle bloqueado",
   "@webGateLockedLabel": {
@@ -3878,6 +3961,11 @@
     "description": "Título de la fila de una web cuya persona no se conoce."
   },
   "devicesWebHint": "Ordenador conectado a esta familia",
+  "devicesWebUnconfirmedHint": "Este ordenador necesita un aval para ver los regalos en secreto",
+  "devicesWebInactiveHint": "Este ordenador ya no tiene un móvil que lo avale. Quítalo si no lo reconoces.",
+  "@devicesWebUnconfirmedHint": {
+    "description": "Estado de una web identificada que ha perdido su cadena activa de avales."
+  },
   "@devicesWebHint": {
     "description": "Frase de la fila de una web en Móviles de la familia."
   },
@@ -4096,7 +4184,7 @@
   "@healthRevokedTitle": {
     "description": "Título del aviso persistente de Móviles de la familia cuando otro móvil ha quitado este."
   },
-  "healthRevokedBody": "Tus datos siguen en este móvil. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.",
+  "healthRevokedBody": "Tus datos siguen en este móvil, y los cambios que no llegaron a subirse están solo aquí. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.",
   "@healthRevokedBody": {
     "description": "Cuerpo del aviso de móvil quitado por otro."
   },
@@ -4120,6 +4208,38 @@
   "healthFrozenBody": "No se ha perdido nada. Para ver las sorpresas, este móvil debe tener una persona de la familia asignada y estar aprobado por otro móvil de la familia.",
   "@healthFrozenBody": {
     "description": "Cuerpo del aviso de sorpresas congeladas."
+  },
+  "healthPausedTitle": "Sincronización en pausa",
+  "@healthPausedTitle": {
+    "description": "Título del aviso de Compartir cuando el último escritor del común es un móvil pendiente de aprobación."
+  },
+  "healthPausedBody": "La sincronización de la lista familiar está en pausa. El móvil de {current} pide cambiar a {requested}. Revisa la petición para reanudarla.",
+  "@healthPausedBody": {
+    "description": "Cuerpo del aviso de pausa: nombra a la persona que tenía el móvil que pide el cambio y a la persona que pide.",
+    "placeholders": {
+      "current": {
+        "type": "String"
+      },
+      "requested": {
+        "type": "String"
+      }
+    }
+  },
+  "healthPausedBodyGeneric": "La sincronización de la lista familiar está en pausa. Un móvil espera tu aprobación. Revisa la petición para reanudarla.",
+  "@healthPausedBodyGeneric": {
+    "description": "Cuerpo del aviso de pausa cuando no se sabe de quién a quién cambia el móvil pendiente."
+  },
+  "healthPausedUnshared": "Tus cambios están guardados en este móvil y aún no se han compartido.",
+  "@healthPausedUnshared": {
+    "description": "Frase que se añade al aviso de pausa si este móvil tiene ediciones sin compartir."
+  },
+  "healthPausedAction": "Revisar móvil",
+  "@healthPausedAction": {
+    "description": "Botón del aviso de pausa: abre la petición del móvil pendiente."
+  },
+  "deviceRemoveConfirmBodyPending": "Deja de recibir los cambios nuevos al momento. Lo que ya tiene guardado no se le puede borrar. Lo que ese móvil hizo mientras esperaba la aprobación puede no llegar. Lo que solo estaba en ese móvil puede perderse. No se puede deshacer.",
+  "@deviceRemoveConfirmBodyPending": {
+    "description": "Consecuencias de quitar un móvil que aún espera la aprobación."
   },
   "healthNamesAnd": "{head} y {last}",
   "@healthNamesAnd": {
@@ -4249,7 +4369,7 @@
       }
     }
   },
-  "protectionIntro": "Con la protección activa, {name} no ve en su móvil qué regalos hay para {name} ni cuántos son.",
+  "protectionIntro": "Con la protección activa, {name} no ve en su móvil qué regalos hay para {name} ni cuántos son. La app también oculta en el móvil y en la web los planes de compra de sus deseos.",
   "@protectionIntro": {
     "description": "Explicación de la protección de una persona.",
     "placeholders": {
@@ -4262,9 +4382,9 @@
   "@protectionEffectOthers": {
     "description": "Primera consecuencia de activar la protección."
   },
-  "protectionEffectKept": "La protección no puede retirar los regalos que ya habían llegado al móvil de {name}.",
+  "protectionEffectKept": "La app también oculta los regalos que ya habían llegado al móvil de {name}. En el nuevo formato, alguien que modifique la app o lea sus datos internos podría ver las sorpresas.",
   "@protectionEffectKept": {
-    "description": "Segunda consecuencia: lo ya recibido no se retira.",
+    "description": "Explica cómo se ocultan los regalos ya recibidos y el límite de esa protección en el nuevo formato.",
     "placeholders": {
       "name": {
         "type": "String"
@@ -4331,7 +4451,7 @@
       }
     }
   },
-  "protectionDeactivateBody": "Los regalos para {name} que estén disponibles en este móvil dejarán de estar en secreto. Se incluyen los de cualquier año y los pendientes en este móvil. Cuando se sincronicen los cambios, {name} podrá verlos en su móvil.",
+  "protectionDeactivateBody": "Los regalos en secreto para {name} que estén disponibles en este móvil pasarán a la lista de regalos compartidos. Se incluyen los de cualquier año y los pendientes en este móvil. Los planes de compra seguirán ocultos para {name}.",
   "@protectionDeactivateBody": {
     "description": "Cuerpo del diálogo de confirmación al desactivar.",
     "placeholders": {
@@ -4344,7 +4464,7 @@
   "@protectionDeactivateConfirm": {
     "description": "Botón rojo del diálogo al desactivar."
   },
-  "protectionCannotDeactivate": "Este móvil no puede desactivarla ahora: hace falta permiso y la clave actual de {name}.",
+  "protectionCannotDeactivate": "Este móvil no puede desactivarla ahora. Hace falta un móvil con acceso a los regalos en secreto de {name}.",
   "@protectionCannotDeactivate": {
     "description": "Aviso cuando este móvil no puede desactivar la protección.",
     "placeholders": {
@@ -4356,6 +4476,10 @@
   "protectionOnlyOthersChange": "Solo otra persona de la familia puede cambiarlo, desde su móvil.",
   "@protectionOnlyOthersChange": {
     "description": "Hoja de regalos en secreto en el móvil de la propia persona: no puede desactivarla ella."
+  },
+  "protectionWaitForGiftDeletion": "Espera a que termine el borrado pendiente o pulsa Deshacer antes de quitar la protección.",
+  "@protectionWaitForGiftDeletion": {
+    "description": "Aviso al intentar quitar la protección mientras queda pendiente el borrado de un regalo de esa persona."
   },
   "protectionChangeFailed": "No se ha podido cambiar la protección. No se ha modificado nada.",
   "@protectionChangeFailed": {
@@ -4459,7 +4583,7 @@
       }
     }
   },
-  "protectionReason_missingEpochKey": "Falta la clave actual de los regalos de {name}. Otro móvil con permiso tiene que darte acceso.",
+  "protectionReason_missingEpochKey": "Este móvil todavía no puede abrir los regalos en secreto de {name}. Sincroniza con otro móvil que tenga acceso.",
   "@protectionReason_missingEpochKey": {
     "description": "Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.",
     "placeholders": {
@@ -4495,7 +4619,7 @@
       }
     }
   },
-  "protectionReason_giftTooLarge": "Acorta las notas para poder guardar este regalo en secreto.",
+  "protectionReason_giftTooLarge": "Este regalo supera el límite del formato anterior. Está guardado en este móvil.",
   "@protectionReason_giftTooLarge": {
     "description": "Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.",
     "placeholders": {
@@ -4571,6 +4695,16 @@
   "@pendingGiftsRetryError": {
     "description": "Aviso cuando falla el reintento."
   },
+  "pendingGiftsAwaitingShare": "Guardado en el móvil, pendiente de compartir.",
+  "pendingGiftsShareNotice": "{count, plural, one{{count} regalo pendiente de compartir} other{{count} regalos pendientes de compartir}}",
+  "@pendingGiftsShareNotice": {
+    "description": "Aviso del número de regalos guardados que aún no se han compartido.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "pendingGiftsDoneTitle": "Todo guardado",
   "@pendingGiftsDoneTitle": {
     "description": "Título cuando ya no quedan pendientes."
@@ -4578,6 +4712,14 @@
   "pendingGiftsDoneBody": "Ya no queda ningún regalo pendiente.",
   "@pendingGiftsDoneBody": {
     "description": "Cuerpo cuando ya no quedan pendientes."
+  },
+  "pendingGiftsRemovedTitle": "Este móvil ya no está en la familia",
+  "@pendingGiftsRemovedTitle": {
+    "description": "Título de la hoja de pendientes cuando han quitado este móvil de la familia."
+  },
+  "pendingGiftsRemovedBody": "Los cambios que no llegaron a subirse siguen solo en este móvil.",
+  "@pendingGiftsRemovedBody": {
+    "description": "Mensaje genérico sobre los cambios locales tras quitar el móvil. No menciona personas, regalos ni cantidades."
   },
   "pendingGiftsNotice": "{count, plural, one{{count} regalo pendiente de guardar} other{{count} regalos pendientes de guardar}}",
   "@pendingGiftsNotice": {
@@ -4922,7 +5064,7 @@
   "@recoveryAbsentTitle": {
     "description": "Título del estado sin código en la pantalla Código de recuperación."
   },
-  "recoveryAbsentBody": "Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras podrás recuperar en otro móvil la parte de la lista que puedes ver y que se haya sincronizado.",
+  "recoveryAbsentBody": "Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.",
   "@recoveryAbsentBody": {
     "description": "Explicación del estado sin código: qué recupera y la copia cifrada con un solo móvil."
   },
@@ -5002,7 +5144,7 @@
   "@recoveryRotateTitle": {
     "description": "Título del primer paso al cambiar el código de recuperación."
   },
-  "recoveryIntroBody": "Verás 24 palabras. Con ellas puedes recuperar en otro móvil la lista y todo lo que ves en este.",
+  "recoveryIntroBody": "Verás 24 palabras. Con ellas puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.",
   "@recoveryIntroBody": {
     "description": "Explicación del primer paso al crear el código."
   },
@@ -6156,11 +6298,11 @@
       }
     }
   },
-  "pairingV2GuestAssigned": "Quien te invita ha elegido de quién es este móvil. Lo verás al entrar.",
+  "pairingV2GuestAssigned": "Quien te invita ha elegido quién eres en este móvil. Lo verás al entrar.",
   "@pairingV2GuestAssigned": {
     "description": "Texto fijo en el móvil que entra: no elige persona."
   },
-  "pairingV2GuestDoneFor": "Ya estás en la familia. Este móvil es de {name}: aquí no verás los regalos para {name}.",
+  "pairingV2GuestDoneFor": "Ya estás en la familia. Entras como {name}: en este móvil no verás los regalos para {name}.",
   "@pairingV2GuestDoneFor": {
     "description": "Hoja final del móvil que entra con persona.",
     "placeholders": {
@@ -6187,7 +6329,7 @@
       }
     }
   },
-  "protectionDeactivateHasDevice": "{name} tiene un móvil conectado: en él sus regalos seguirán sin verse. Si los desactivas, se verán en los dispositivos que no tienen la clave, como la web.",
+  "protectionDeactivateHasDevice": "{name} tiene un móvil conectado: en él sus regalos seguirán sin verse. La app también los ocultará en su web.",
   "@protectionDeactivateHasDevice": {
     "description": "Aviso al desactivar la protección de alguien con móvil.",
     "placeholders": {
@@ -6196,7 +6338,7 @@
       }
     }
   },
-  "ownGiftsAloneNotice": "Este móvil ya no está conectado a ningún otro. Los regalos para {name} que estaban en secreto no están en este móvil.",
+  "ownGiftsAloneNotice": "Este móvil ya no está conectado a ningún otro. La app sigue ocultando las sorpresas para {name}.",
   "@ownGiftsAloneNotice": {
     "description": "Aviso al quedarse solo.",
     "placeholders": {
@@ -6303,7 +6445,7 @@
   "@webSecretsSharedComputer": {
     "description": "Web (1.0.6): aviso al ver regalos en secreto."
   },
-  "webForgetPendingSecrets": "Hay cambios en regalos en secreto que tu móvil aún no ha recogido. Si olvidas este ordenador, se pierden.",
+  "webForgetPendingSecrets": "Tus cambios aún no se han confirmado en la lista familiar. Si olvidas este ordenador, puedes perderlos.",
   "@webForgetPendingSecrets": {
     "description": "Web (1.0.6): aviso antes de olvidar el ordenador con cambios sin recoger."
   },
@@ -6326,7 +6468,7 @@
       }
     }
   },
-  "webApproveSecretsNotice": "Ese ordenador podrá ver y cambiar los regalos en secreto de los demás. Confírmalo solo si lo conectaste tú.",
+  "webApproveSecretsNotice": "Ese ordenador abrirá la lista completa, como tu móvil: podrá ver y cambiar los regalos en secreto de los demás, y la app le ocultará los tuyos. Confírmalo solo si lo conectaste tú.",
   "@webApproveSecretsNotice": {
     "description": "Aviso al aprobar una web desde el móvil (B9, ADR 0009): al avalarla, ve y edita los regalos en secreto de los demás."
   },
@@ -6369,9 +6511,9 @@
       }
     }
   },
-  "ownGiftsAloneNoticeWeb": "Este ordenador ya no está conectado a ningún móvil de la familia. Los regalos para {name} que estaban en secreto no están en este ordenador.",
+  "ownGiftsAloneNoticeWeb": "Este ordenador ya no está conectado a ningún móvil de la familia. La app sigue ocultando las sorpresas para {name}.",
   "@ownGiftsAloneNoticeWeb": {
-    "description": "Aviso de una vez en la web: el ordenador ya no está conectado a ningún móvil y los regalos en secreto de su persona no están en él.",
+    "description": "Aviso al quedar el ordenador sin móviles conectados. La app sigue ocultando las sorpresas de su persona.",
     "placeholders": {
       "name": {
         "type": "String"
@@ -6754,6 +6896,39 @@
       }
     }
   },
+  "surprisesV4NoticeTitle": "Cómo se guardan las sorpresas",
+  "@surprisesV4NoticeTitle": {
+    "description": "Título del aviso de privacidad previo al envío con la clave familiar."
+  },
+  "surprisesV4NoticeBody": "Los dispositivos de tu familia recibirán la lista completa, cifrada con la clave familiar. En tu móvil y en la web, la app ocultará tus sorpresas y los planes de compra de tus deseos. Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría verlos. El servidor no puede leer la lista.",
+  "@surprisesV4NoticeBody": {
+    "description": "Explica qué reciben los dispositivos, qué oculta la app y qué puede leer el servidor, sin indicar si hay sorpresas."
+  },
+  "surprisesV4NoticeAccept": "Aceptar y continuar",
+  "@surprisesV4NoticeAccept": {
+    "description": "Botón que acepta el aviso de privacidad y permite continuar."
+  },
+  "surprisesV4NoticeLearnMore": "Más información",
+  "@surprisesV4NoticeLearnMore": {
+    "description": "Enlace del aviso a la explicación completa de privacidad."
+  },
+  "surprisesV4NoticeFailed": "No se ha podido guardar. Inténtalo de nuevo.",
+  "@surprisesV4NoticeFailed": {
+    "description": "Error del aviso de sorpresas cuando no se pudo registrar la aceptación; la hoja sigue abierta."
+  },
+  "pairingV2NoticeNeeded": "Antes de conectar otro dispositivo hay que leer el aviso sobre cómo se guardan las sorpresas.",
+  "@pairingV2NoticeNeeded": {
+    "description": "Fallo del emparejamiento cuando falta aceptar el aviso de sorpresas (RG 4)."
+  },
+  "pairingV2NoticeRead": "Leer el aviso",
+  "@pairingV2NoticeRead": {
+    "description": "Botón que vuelve a abrir el aviso de sorpresas desde el emparejamiento."
+  },
+  "surprisesV4Capacity": "No hay espacio en la lista familiar. Acorta las notas pendientes o libera espacio.",
+  "surprisesV4ChangesUnconfirmed": "Tus cambios aún no se han confirmado en la lista familiar.",
+  "@surprisesV4ChangesUnconfirmed": {
+    "description": "Estado de los cambios propios de quien regala, sin indicar qué se ha cambiado ni cuántos cambios hay."
+  },
   "webUpdateAvailable": "Hay una versión nueva de Gift Huddle.",
   "@webUpdateAvailable": {
     "description": "Aviso flotante de la web cuando se ha publicado una versión nueva mientras la pestaña seguía abierta."
@@ -6778,5 +6953,96 @@
   "webUpdateBlocked": "Cierra lo que estás editando y vuelve a pulsar Actualizar.",
   "@webUpdateBlocked": {
     "description": "Línea del aviso de versión nueva de la web cuando «Actualizar» no ha recargado porque hay un editor, una hoja o un diálogo abiertos, o un guardado en curso."
+  },
+  "identityWhoTitle": "¿Quién eres tú?",
+  "@identityWhoTitle": {
+    "description": "Título de la pregunta de quién eres, al crear la familia y al identificarse en una familia sin aprobaciones."
+  },
+  "identityWhoBody": "Elige tu nombre o escríbelo. Los regalos para ti quedan ocultos en este móvil. Después no se podrá cambiar.",
+  "@identityWhoBody": {
+    "description": "Explicación de la pregunta de quién eres: por qué se pregunta y que luego no se cambia."
+  },
+  "identityWhoWrite": "Escribir mi nombre",
+  "@identityWhoWrite": {
+    "description": "Opción que da de alta a la persona con el nombre que escribe quien se identifica."
+  },
+  "identityWhoError": "No se ha podido guardar. Inténtalo de nuevo.",
+  "@identityWhoError": {
+    "description": "Error al guardar quién eres."
+  },
+  "identityInviteBody": "Elige quién va a usar ese móvil. En él no se verán los regalos para esa persona y después no se podrá cambiar.",
+  "@identityInviteBody": {
+    "description": "Explicación de la pregunta del anfitrión sobre para quién es el móvil nuevo, en una familia sin aprobaciones."
+  },
+  "identityInviteNew": "Persona nueva",
+  "@identityInviteNew": {
+    "description": "Opción del anfitrión que da de alta a la persona del móvil nuevo."
+  },
+  "devicesPhoneOf": "Móvil de {name}",
+  "@devicesPhoneOf": {
+    "description": "Nombre de un móvil de la familia en la lista de dispositivos.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "identityPeerNoPerson": "Aún no ha elegido quién es",
+  "@identityPeerNoPerson": {
+    "description": "Estado de un móvil conectado que todavía no tiene persona."
+  },
+  "identitySelfFixedHint": "Para cambiarla, sal de la familia y vuelve a unirte.",
+  "@identitySelfFixedHint": {
+    "description": "Aclaración bajo «Este móvil es de» cuando la persona ya no se puede cambiar."
+  },
+  "identityWebChecking": "Comprobando el acceso de este ordenador…",
+  "@identityWebChecking": {
+    "description": "Mensaje de la web mientras comprueba su acceso a la familia."
+  },
+  "identityWebOpenAs": "Abierta como {name}",
+  "@identityWebOpenAs": {
+    "description": "Línea de la web con la persona de su móvil.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "identityWebNoPersonTitle": "Falta que el móvil elija quién es",
+  "@identityWebNoPersonTitle": {
+    "description": "Título de la web cuando el móvil que la emparejó no tiene persona."
+  },
+  "identityWebNoPersonBody": "Abre Gift Huddle en el móvil que emparejó este ordenador y elige tu nombre. Esta web se abrirá sola.",
+  "@identityWebNoPersonBody": {
+    "description": "Cuerpo de la web cuando el móvil que la emparejó no tiene persona."
+  },
+  "identityWebRevokedTitle": "Se quitó este acceso",
+  "@identityWebRevokedTitle": {
+    "description": "Título de la web cuando se ha quitado su acceso o el de su móvil."
+  },
+  "identityWebRevokedBody": "Este ordenador o el móvil que lo emparejó ya no está en la familia. Lo que no se subió sigue guardado y cifrado aquí.",
+  "@identityWebRevokedBody": {
+    "description": "Cuerpo de la web cuando se ha quitado su acceso o el de su móvil."
+  },
+  "identityWebRePairTitle": "Vuelve a emparejar este ordenador",
+  "@identityWebRePairTitle": {
+    "description": "Título de la web cuando hay que emparejarla otra vez desde el móvil."
+  },
+  "identityWebRePairBody": "Hay que emparejarlo otra vez desde el móvil. Lo que no se subió sigue guardado y cifrado aquí.",
+  "@identityWebRePairBody": {
+    "description": "Cuerpo de la web cuando hay que emparejarla otra vez desde el móvil."
+  },
+  "identityWebInactiveHint": "El móvil de este ordenador ya no está en la familia. Quítalo si no lo reconoces.",
+  "@identityWebInactiveHint": {
+    "description": "Estado de una web cuyo móvil ya no está en la familia (sin aprobaciones)."
+  },
+  "identityWebConnectNotice": "Ese ordenador se abrirá como {name}, igual que este móvil: no verá los regalos para {name}. Confírmalo solo si lo conectaste tú.",
+  "@identityWebConnectNotice": {
+    "description": "Aviso al comparar el número al conectar la web, en una familia sin aprobaciones.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
   }
 }

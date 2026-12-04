@@ -12,6 +12,7 @@ import 'package:regalos/features/sync/data/sync_config.dart';
 
 import '../helpers/fake_sync_server.dart';
 import '../helpers/memory_stores.dart';
+import '../helpers/host_person.dart' show acceptRg4PrivacyNotice;
 import '../helpers/pump_app.dart';
 import 'recovery_engine_test.dart' show RecoveryWorker;
 import 'recovery_file_flow_test.dart' show FakeExchange;
@@ -54,9 +55,12 @@ void main() {
     return (p, exchange);
   }
 
-  Future<void> create(FakePhone p) => p.container
-      .read(familyControllerProvider.notifier)
-      .createFamily(deviceName: 'Aritz');
+  Future<void> create(FakePhone p) async {
+    await p.container
+        .read(familyControllerProvider.notifier)
+        .createFamily(deviceName: 'Aritz');
+    await acceptRg4PrivacyNotice(p);
+  }
 
   test('saving with the picker confirms the delivered code', () async {
     final (p, _) = await phone();

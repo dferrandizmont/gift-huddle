@@ -21,6 +21,12 @@ export const TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 
 /** SQLite-backed Durable Objects cap a row at 2 MB; the envelope is split in smaller rows. */
 export const CHUNK_CHARS = 1_000_000;
+export const V2_MAX_MIGRATION_INVENTORY_BYTES = 256 * 1024;
+export const V2_MAX_MIGRATION_MANIFEST_BYTES = 8 * 1024 * 1024;
+export const V2_MAX_MIGRATION_REQUEST_BYTES = 4 * 1024;
+export const V2_MAX_MIGRATION_AAD_BYTES = 1024;
+export const V2_MAX_MIGRATION_SOURCE_BYTES = 2 * 1024 * 1024;
+export const V2_MAX_MIGRATION_SOURCE_BODY_BYTES = Math.ceil(V2_MAX_MIGRATION_SOURCE_BYTES / 3) * 4 + 128;
 /** Simultaneous WebSockets per list; the oldest one is closed beyond this. */
 export const MAX_SOCKETS = 16;
 
@@ -281,5 +287,7 @@ export const RECOVERY_RESERVATION_MS = 24 * 60 * 60 * 1000;
  * Deadline to read a request body outside the list lock. Generous on purpose:
  * the lock is not held while reading, and a 2 MiB body over a 1 Mbps mobile
  * uplink already takes about 17 s.
+ * The native and browser clients cap their upload allowance here and add
+ * their own allowance for the response headers.
  */
 export const V2_BODY_READ_DEADLINE_MS = 60_000;

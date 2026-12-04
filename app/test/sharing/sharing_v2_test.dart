@@ -243,7 +243,20 @@ void main() {
     await b.mergeCommon(opened.doc, fromNode: opened.fromNode);
     expect(b.giftTitles, containsAll({'Libro', 'Puzle'}));
     // Abrir.
-    b.addGift('g-leo', 'leo-guest', 'Cometa');
+    b.doc = b.doc.set(
+      b.clock,
+      Collections.gifts,
+      'g-leo',
+      const Gift(
+        id: 'g-leo',
+        recipientId: 'leo-guest',
+        title: 'Cometa',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: false,
+        year: 2026,
+      ).toFields(),
+    );
     final summary = await share().importEnvelopeBytes(
       await ExchangeV2(b).export(),
     );

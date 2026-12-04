@@ -1,23 +1,38 @@
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
+import '../../../core/sync/person_view.dart' show PersonView;
 import '../../sync/application/sync_controller.dart'
     show localRegistryViewProvider;
 import '../domain/next_occasion.dart';
 import 'family_controller.dart';
+import 'gift_logic.dart' show needsBuying;
 import 'protection_providers.dart';
 import 'wish_providers.dart' show webPlanGiftsProvider;
 
 export 'protection_providers.dart';
 export 'wish_providers.dart';
 
+/// La última familia pintada, para no emitir otra igual (RG 4).
+class _PaintedFamily {
+  FamilyState? value;
+}
+
+final _paintedFamily = Provider<_PaintedFamily>((ref) => _PaintedFamily());
+
 /// El estado ya cargado, o `null` mientras carga o si falló.
+///
+/// En RG 4 todo sale de la `PersonView` y solo se emite otro estado si lo que
+/// se ve cambia: un cambio ajeno que no toca lo visible no repinta nada ni
+/// avisa a nadie.
 final familyStateProvider = Provider<FamilyState?>((ref) {
   final current = ref.watch(familyControllerProvider).value;
   if (current == null) return null;
   final registry = ref.watch(localRegistryViewProvider);
-  return FamilyState(
+  final v4 = ref.watch(isCommonV4ViewProvider);
+  final next = FamilyState(
     doc: ref.watch(projectedFamilyDocProvider),
     identity: current.identity,
     hiddenGiftIds: current.hiddenGiftIds,
@@ -31,6 +46,17 @@ final familyStateProvider = Provider<FamilyState?>((ref) {
     plansByWish: ref.watch(projectedPlansByWishProvider),
     planGiftIds: ref.watch(projectedPlanGiftIdsProvider),
   );
+  final painted = ref.read(_paintedFamily);
+  final previous = painted.value;
+  if (v4 &&
+      previous != null &&
+      identical(previous.identity, next.identity) &&
+      setEquals(previous.hiddenGiftIds, next.hiddenGiftIds) &&
+      setEquals(previous.otherDevicePeople, next.otherDevicePeople) &&
+      PersonView.sameFamilyView(previous.view, next.view)) {
+    return previous;
+  }
+  return painted.value = next;
 });
 
 /// The People choices for a visible gift, including whether a protected
@@ -132,6 +158,13 @@ final giftsForProvider = Provider.family<List<Gift>, String>((
         plan,
   ]..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
 });
+
+/// Los totales que muestra la fila de una persona en la lista de Personas.
+final personGiftCountsProvider =
+    Provider.family<({int total, int pending}), String>((ref, personId) {
+      final gifts = ref.watch(giftsForProvider(personId));
+      return (total: gifts.length, pending: gifts.where(needsBuying).length);
+    });
 
 /// La rejilla de la familia (personas y quien regala activos, con la fila de
 /// «sin asignar» del modelo).
@@ -242,16 +275,13 @@ bool _sameItems<T>(List<T> a, List<T> b) {
   return true;
 }
 
-final _duplicateIdsProvider = Provider<List<(String, String, String)>>(
-  (ref) {
-    final inputs = ref.watch(familyViewProvider.select(_DuplicateInputs.new));
-    return [
-      for (final pair in inputs.view.possibleDuplicates())
-        (pair.recipientId, pair.first.id, pair.second.id),
-    ];
-  },
-  name: '_duplicateIdsProvider',
-);
+final _duplicateIdsProvider = Provider<List<(String, String, String)>>((ref) {
+  final inputs = ref.watch(familyViewProvider.select(_DuplicateInputs.new));
+  return [
+    for (final pair in inputs.view.possibleDuplicates())
+      (pair.recipientId, pair.first.id, pair.second.id),
+  ];
+}, name: '_duplicateIdsProvider');
 
 /// Pares de regalos casi iguales para la misma persona (personas activas).
 final duplicatesProvider = Provider<List<DuplicatePair>>((ref) {

@@ -4,8 +4,10 @@ import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/device_names.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/exchange_file.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
@@ -19,9 +21,13 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/gift_delete_store.dart';
 import 'package:regalos/features/family/domain/family_errors.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
+import 'package:regalos/features/sync/application/common_v2_cutover.dart';
+import 'package:regalos/features/sync/application/family_devices.dart'
+    as family_devices;
 import 'package:regalos/features/sync/application/generation_v2.dart';
 import 'package:regalos/features/sync/application/migration_v2.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
@@ -46,6 +52,14 @@ final _localProvider = FutureProvider<AppSyncV2Local?>(
 class ClosingDisk extends MemoryFileStore {
   String? failAt;
   String? failDeleteAt;
+  String? failReadAt;
+
+  @override
+  Future<Uint8List?> read(String name) async {
+    if (name == failReadAt) throw StateError('cannot read $name');
+    return super.read(name);
+  }
+
   @override
   Future<void> writeAtomic(String name, Uint8List bytes) async {
     if (name == failAt) {
@@ -120,6 +134,9 @@ class ProtectionPhone {
   }
 }
 
+Future<List<PendingProtectedGift>> _pendingGifts(ProviderContainer container) async =>
+    (await container.read(pendingProtectedGiftsProvider.future)).gifts;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Family family;
@@ -135,11 +152,25 @@ void main() {
     );
   });
 
+  test('a family created with the RG 4 switch has the local format from the start', () async {
+    final previous = newFamiliesStartInCommonV4;
+    newFamiliesStartInCommonV4 = true;
+    addTearDown(() => newFamiliesStartInCommonV4 = previous);
+    final phone = FakePhone(syncHost: '');
+    addTearDown(phone.dispose);
+    final container = phone.container;
+    await container.read(familyControllerProvider.future);
+    await container.read(familyControllerProvider.notifier).createFamily(deviceName: 'Aritz');
+    final store = container.read(familyStoreProvider);
+    expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
+  });
+
   Future<ProtectionPhone> install(
     Phone member, {
     MemoryFileStore? disk,
     MemorySecretStore? secrets,
     FamilyDoc? doc,
+    FamilyKey? familyKey,
     bool v2 = true,
     bool withKey = false,
     SlotSet? slots,
@@ -173,7 +204,7 @@ void main() {
           paired: true,
           selfRecipientId: member.self,
         ),
-        key: await FamilyKey.generate(),
+        key: familyKey ?? await FamilyKey.generate(),
         doc: doc ?? common,
       ),
     );
@@ -191,6 +222,11 @@ void main() {
     if (slots != null) await p.store.saveSlots(slots);
     await fake.container.read(familyControllerProvider.future);
     return p;
+  }
+
+  Future<AppSyncV2Local> localFor(ProtectionPhone p) async {
+    final loaded = await p.phone.container.read(_localProvider.future);
+    return loaded!;
   }
 
   Gift gift(
@@ -688,6 +724,7 @@ void main() {
         at: remote.maxStamp!.pack(),
         key: p.controller.familyKey!,
         version: kFileEnvelopeVersion,
+        pendingGiftTransfers: const {},
       );
       await p.phone.container
           .read(shareServiceProvider)
@@ -1430,13 +1467,22 @@ void main() {
     await a.controller.activateProtection('nora');
     await a.controller.upsertGift(gift('secret', cents: 2500));
     // A late public gift must never appear in the target's derived views.
-    final stale = a.common.set(
-      HlcClock(node: family.leo.id),
-      Collections.gifts,
-      'late',
-      gift('late').toFields(),
-    );
+    final staleClock = HlcClock(node: family.leo.id, last: a.common.maxStamp);
+    const published = PolicyState(hideOwnGifts: false, rev: 2);
+    final stale = writePublishedPolicy(
+      a.common,
+      staleClock,
+      'nora',
+      published,
+    ).set(staleClock, Collections.gifts, 'late', gift('late').toFields());
     final slots = await a.store.readSlots();
+    expect(publishedPolicy(stale, 'nora'), published);
+    expect(
+      slots
+          .authenticatedPolicy('nora', family.viewOf(family.leo))
+          ?.hideOwnGifts,
+      isTrue,
+    );
     final n = await install(family.nora, doc: stale, slots: slots);
     final noKey = await install(family.leo, doc: stale, slots: slots);
     final unassigned = await Phone.create('unassigned-phone', null, 4);
@@ -1486,6 +1532,7 @@ void main() {
       acceptFileVersion: true,
     );
     final exportedDoc = FamilyDoc.fromJson(exported.doc);
+    expect(exported.header.version, kFileEnvelopeVersion);
     expect(
       FamilyView.fromDoc(exportedDoc).gifts
           .where((g) => g.recipientId == 'nora'),
@@ -1568,11 +1615,13 @@ void main() {
       expect(p.common.record(Collections.gifts, 'extra'), isNull);
       // Leo aún no ha publicado su slot (podría ser un 1.0.5): de los 200
       // solo se comparten 64 y el resto también queda pendiente en local.
-      final pending = (await p.phone.container.read(
-        pendingProtectedGiftsProvider.future,
-      )).map((p) => p.gift.id).toList();
-      expect(pending, contains('extra'));
+      final pending = await _pendingGifts(p.phone.container);
+      expect(pending.map((p) => p.gift.id), contains('extra'));
       expect(pending, hasLength(1 + kMaxSurpriseGifts - kLegacySlotGifts));
+      expect(
+        pending.map((p) => p.reason),
+        everyElement(ProtectedPersonReason.blockFull),
+      );
       p.phone.restart();
       await p.phone.container.read(familyControllerProvider.future);
       await p.controller.deleteGift('g0');
@@ -1605,9 +1654,7 @@ void main() {
               .having((e) => e.savedLocally, 'saved', true),
         ),
       );
-      final pending = await p.phone.container.read(
-        pendingProtectedGiftsProvider.future,
-      );
+      final pending = await _pendingGifts(p.phone.container);
       expect(pending.single.gift.id, 'local');
       expect(pending.single.reason, ProtectedPersonReason.writerSlotsFull);
       p.phone.restart();
@@ -1718,19 +1765,309 @@ void main() {
       }
       await p.store.saveScope('nora', scope);
       await p.controller.retryPendingProtectedGifts('nora');
-      final pending = await p.phone.container.read(
-        pendingProtectedGiftsProvider.future,
-      );
+      final pending = await _pendingGifts(p.phone.container);
       expect(pending, hasLength(6));
       p.phone.restart();
       await p.phone.container.read(familyControllerProvider.future);
       expect(liveSurpriseGifts((await p.store.readScope('nora'))!), 70);
       expect(
-        await p.phone.container.read(pendingProtectedGiftsProvider.future),
+        await _pendingGifts(p.phone.container),
         hasLength(6),
       );
     },
   );
+
+  for (final pending in [false, true]) {
+    test(
+      'D1: ${pending ? 'retrying' : 'removing'} cuts access before name '
+      'cleanup reads the scope of a pending deletion',
+      () => withClock(Clock.fixed(clock.now()), () async {
+        final disk = ClosingDisk();
+        final p = await install(family.aritz, withKey: true, disk: disk);
+        final worker = FakeWorkerV2();
+        final transport = worker.client();
+        final before = await localFor(p);
+        await SyncV2Engine(transport: transport, local: before).ensureCreated();
+        final id = family.leo.id;
+        await p.controller.activateProtection('nora');
+        await p.controller.upsertGift(gift('g'));
+        expect(await p.controller.deleteGiftWithUndo('g'), isTrue);
+        final stamp = HlcClock(node: p.member.id, last: p.common.maxStamp);
+        final public = writePublishedPolicy(
+          withDeviceName(p.common, stamp, id, 'Leo'),
+          stamp,
+          'nora',
+          const PolicyState(hideOwnGifts: false, rev: 2),
+        );
+        // The public policy has arrived ahead of the signed scope revision.
+        await p.store.saveDoc(public);
+        p.phone.restart();
+        await p.phone.container.read(familyControllerProvider.future);
+        final local = await localFor(p);
+        final engine = SyncV2Engine(transport: transport, local: local);
+        expect(deviceNameIn(p.common, id), 'Leo');
+        expect(p.controller.pendingGiftDeleteDeadline('g'), isNotNull);
+        worker.addCredentialForTesting(
+          local.identity.syncId,
+          id,
+          family.leo.keys.serviceCredential,
+        );
+        // Keep the failure specific to the merge for the name tombstone.
+        await local.saveSlots(SlotSet.empty);
+        if (pending) {
+          final change = await revokeDevice(
+            registry: await local.registry(),
+            view: await family_devices.localView(local),
+            myKeys: local.keys,
+            deviceId: id,
+          );
+          await local.saveState(
+            (await local.readState()).copyWith(
+              pendingRevocations: {id},
+              revocationOperations: {id: change.registry.toJson()},
+            ),
+          );
+        }
+        disk.failReadAt = 'family.scope.nora';
+        final failure = throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            'cannot read family.scope.nora',
+          ),
+        );
+        await expectLater(
+          pending
+              ? engine.sync()
+              : family_devices.removeDevice(
+                  transport: transport,
+                  local: local,
+                  deviceId: id,
+                ),
+          failure,
+        );
+        expect(worker.devicesOf(local.identity.syncId)[id], isTrue);
+        expect((await local.readState()).pendingRevocations, isEmpty);
+        expect(deviceNameIn(p.common, id), 'Leo');
+        await expectLater(engine.sync(), failure);
+
+        disk.failReadAt = null;
+        await engine.sync();
+        expect(
+          p.common.record(Collections.meta, 'device:$id')?.isDeleted,
+          isTrue,
+        );
+      }),
+    );
+  }
+
+  test('D1: recovering Yo lets sync preserve a purged scope from a '
+      'cached slot before its replacement', () async {
+    const person = 'nora';
+    const policy = PolicyState(hideOwnGifts: true, rev: 1);
+    final disk = ClosingDisk();
+    final p = await install(
+      family.aritz,
+      disk: disk,
+      withKey: true,
+      doc: writePublishedPolicy(
+        common,
+        HlcClock(node: family.aritz.id, last: common.maxStamp),
+        person,
+        policy,
+      ),
+    );
+    final worker = FakeWorkerV2();
+    final transport = worker.client();
+    final local = await localFor(p);
+    final engine = SyncV2Engine(transport: transport, local: local);
+    await engine.ensureCreated();
+    await engine.sync();
+    final author = family.leo;
+    final authorAuth = V2Auth(
+      syncId: local.identity.syncId,
+      deviceId: author.id,
+      credential: author.keys.serviceCredential,
+    );
+    worker.addCredentialForTesting(
+      authorAuth.syncId,
+      author.id,
+      author.keys.serviceCredential,
+    );
+    Future<void> publish(int revision, FamilyDoc doc) async {
+      final snapshot =
+          (await transport.getList(authorAuth) as V2GetOk).snapshot;
+      final slot = await SealedSlot.seal(
+        writerKeys: author.keys,
+        writer: author.id,
+        revision: revision,
+        key: family.key,
+        policy: policy,
+        doc: doc,
+      );
+      expect(
+        await transport.putList(
+          authorAuth,
+          version: snapshot.version,
+          body: V2SnapshotUpload(
+            common: snapshot.common,
+            registry: snapshot.registry as Map<String, Object?>,
+            keyPackages: snapshot.keyPackages,
+            slots: [
+              V2SlotChange(
+                personId: person,
+                deviceId: author.id,
+                data: slot.bytes,
+              ),
+            ],
+          ),
+        ),
+        isA<V2WriteOk>(),
+      );
+    }
+
+    final giftScope = FamilyDoc.empty(kListId).set(
+      HlcClock(node: author.id),
+      Collections.gifts,
+      'g',
+      giftFields(person, 'Libro'),
+    );
+    await publish(1, giftScope);
+    await engine.sync();
+    final marker = '$person/${author.id}';
+    expect((await local.readState()).preservedDiskSlots, contains(marker));
+    expect(await p.store.readScope(person), isNotNull);
+
+    disk.failDeleteAt = 'family.scope.$person';
+    await expectLater(p.controller.changeSelfPerson(person), throwsStateError);
+    expect(
+      (await local.readState()).preservedDiskSlots,
+      isNot(contains(marker)),
+    );
+    p.phone.restart();
+    await p.phone.container.read(familyControllerProvider.future);
+    expect(await p.store.readSelfRecipient(), person);
+    expect(await p.store.readScope(person), isNull);
+
+    await p.controller.changeSelfPerson(family.aritz.self);
+    final reopened = await localFor(p);
+    final registry = await reopened.registry();
+    final newest = registry.recordByDigest(
+      (await family_devices.localView(reopened)).self.recordDigest,
+    )!;
+    final approved = await approveDevice(
+      registry: registry,
+      view: await author.viewOf(registry),
+      myKeys: author.keys,
+      record: newest,
+    );
+    await reopened.saveRegistry(approved.registry);
+    expect(
+      (await family_devices.localView(reopened)).selfEntitled(person),
+      isTrue,
+    );
+    await reopened.updateKeyring((_) => family.authorizedKeyring);
+    expect(
+      (await reopened.slots()).slotOf(person, author.id)?.header.revision,
+      1,
+    );
+    expect(await reopened.readScope(person), isNull);
+
+    await publish(2, FamilyDoc.empty(kListId));
+    await SyncV2Engine(transport: transport, local: reopened).sync();
+    expect(
+      (await reopened.slots()).slotOf(person, author.id)?.header.revision,
+      2,
+    );
+    expect(
+      (await reopened.readScope(person))
+          ?.record(Collections.gifts, 'g')?['title'],
+      'Libro',
+    );
+  });
+
+  test('D1: an accepted secret gift stays visible in the reopened app after removing its writer', () async {
+    const id = 'lento-qa';
+    final worker = FakeWorkerV2();
+    final transport = worker.client();
+    final key = await FamilyKey.generate();
+    final a = await install(family.aritz, withKey: true, familyKey: key);
+    await a.controller.activateProtection('nora');
+    final b = await install(
+      family.leo,
+      withKey: true,
+      familyKey: key,
+      doc: a.common,
+    );
+    final nora = await install(family.nora, familyKey: key, doc: a.common);
+    Future<AppSyncV2Local> local(ProtectionPhone p) async {
+      final loaded = await p.phone.container.read(_localProvider.future);
+      return loaded!;
+    }
+    Future<void> expectVisible() async {
+      final gift = (await b.projection()).view.gifts.singleWhere(
+        (g) => g.id == id,
+      );
+      expect(gift.title, 'Lento QA');
+      expect(gift.status, GiftStatus.decided);
+      expect((await b.store.load())!.doc.record(Collections.gifts, id), isNull);
+    }
+
+    final writer = await local(a);
+    final aEngine = SyncV2Engine(transport: transport, local: writer);
+    await aEngine.ensureCreated();
+    for (final p in [b, nora]) {
+      worker.addCredentialForTesting(
+        writer.identity.syncId,
+        p.member.id,
+        p.member.keys.serviceCredential,
+      );
+    }
+    final bEngine = SyncV2Engine(transport: transport, local: await local(b));
+    final noraEngine = SyncV2Engine(
+      transport: transport,
+      local: await local(nora),
+    );
+    await bEngine.sync();
+    await a.controller.upsertGift(gift(id, title: 'Lento QA'));
+    await a.controller.setGiftStatus(id, GiftStatus.decided);
+    await aEngine.sync();
+    await bEngine.sync();
+    await b.refresh();
+    await expectVisible();
+    expect(
+      (await b.store.readScope('nora'))!
+          .record(Collections.gifts, id)!['status'],
+      'decided',
+    );
+
+    final received = await (await local(b)).readMigrationJournal();
+    expect(received.originals.values, isNotEmpty);
+
+    b.phone.restart();
+    await b.phone.container.read(familyControllerProvider.future);
+    await family_devices.removeDevice(
+      transport: transport,
+      local: await local(b),
+      deviceId: a.member.id,
+    );
+    await b.refresh();
+    expect((await b.store.readSlots()).slotOf('nora', a.member.id), isNull);
+    final reopenedJournal = await (await local(b)).readMigrationJournal();
+    expect(reopenedJournal.originals.keys, containsAll(received.originals.keys));
+    await expectVisible();
+    await noraEngine.sync();
+    await nora.refresh();
+    expect(
+      (await nora.projection()).view.gifts.where((gift) => gift.id == id),
+      isEmpty,
+    );
+    expect(await nora.store.readScope('nora'), isNull);
+    expect(
+      (await nora.store.load())!.doc.record(Collections.gifts, id),
+      isNull,
+    );
+  });
 
   test(
     'secret status, undo, and committed deletion all use the writer slot',
@@ -1744,7 +2081,7 @@ void main() {
         GiftStatus.bought,
       );
       expect(await p.controller.deleteGiftWithUndo('g'), isTrue);
-      expect((await p.projection()).view.gifts, isEmpty);
+      expect((await p.projection()).view.gifts.single.status, GiftStatus.bought);
       expect(await p.controller.undoDeleteGift('g'), isTrue);
       expect((await p.projection()).view.gifts, hasLength(1));
       await p.controller.deleteGiftWithUndo('g');
@@ -1898,9 +2235,7 @@ void main() {
             ),
           ),
         );
-        final pending = (await p.phone.container.read(
-          pendingProtectedGiftsProvider.future,
-        )).single.gift;
+        final pending = (await _pendingGifts(p.phone.container)).single.gift;
         expect(pending.note, note);
         // The form changes only recipientId; the note must come from overflow.
         disk.failAt = 'family.doc';
@@ -1922,9 +2257,7 @@ void main() {
         );
         final moved = target == 'leo-guest'
             ? FamilyView.fromDoc(p.common).gifts.single
-            : (await p.phone.container.read(
-                pendingProtectedGiftsProvider.future,
-              )).single.gift;
+            : (await _pendingGifts(p.phone.container)).single.gift;
         expect(moved.recipientId, target);
         expect(moved.note, note);
         expect(moved.title, original.title);
@@ -1956,7 +2289,7 @@ void main() {
       await b.controller.deleteGift('g');
       await exchange(a, b);
       expect(
-        await a.phone.container.read(pendingProtectedGiftsProvider.future),
+        await _pendingGifts(a.phone.container),
         isEmpty,
       );
       await a.phone.container
@@ -1977,7 +2310,7 @@ void main() {
       await a.controller.retryPendingProtectedGifts('nora');
       expect((await a.projection()).view.gifts, isEmpty);
       expect(
-        await a.phone.container.read(pendingProtectedGiftsProvider.future),
+        await _pendingGifts(a.phone.container),
         isEmpty,
       );
       await a.controller.deactivateProtection('nora');
@@ -1987,15 +2320,24 @@ void main() {
 
   for (final undo in [false, true]) {
     test(
-      'deactivation resolves active Undo deletion (undone: $undo)',
+      'deactivation waits until the deletion is resolved (undone: $undo)',
       () async {
         final p = await install(family.aritz, withKey: true);
         await p.controller.activateProtection('nora');
         await p.controller.upsertGift(gift('g'));
         await p.controller.deleteGiftWithUndo('g');
+        expect(
+          await p.controller.setGiftStatus('g', GiftStatus.bought),
+          isFalse,
+        );
+        await expectLater(
+          p.controller.deactivateProtection('nora'),
+          throwsA(isA<GiftDeletionPendingException>()),
+        );
+        expect((await p.projection()).view.gifts.single.id, 'g');
         if (undo) expect(await p.controller.undoDeleteGift('g'), isTrue);
-        await p.controller.deactivateProtection('nora');
         await p.controller.flushPendingDeletes();
+        await p.controller.deactivateProtection('nora');
         expect(FamilyView.fromDoc(p.common).gifts, hasLength(undo ? 1 : 0));
         if (!undo) expect(await p.controller.undoDeleteGift('g'), isFalse);
         p.phone.restart();
@@ -2004,6 +2346,301 @@ void main() {
       },
     );
   }
+
+  test(
+    'Undo is durable before replaying a failed protection operation',
+    () async {
+      final disk = ClosingDisk();
+      final doc = common.set(
+        HlcClock(node: family.aritz.id, last: common.maxStamp),
+        Collections.gifts,
+        'g',
+        gift('g').toFields(),
+      );
+      final p = await install(family.aritz, disk: disk, withKey: true, doc: doc);
+      var now = DateTime.fromMillisecondsSinceEpoch(
+        clock.now().millisecondsSinceEpoch,
+      );
+      await withClock(Clock(() => now), () async {
+        expect(await p.controller.deleteGiftWithUndo('g'), isTrue);
+        disk.failAt = 'family.doc';
+        await expectLater(
+          p.controller.activateProtection('leo'),
+          throwsStateError,
+        );
+        expect(disk.files, contains('family.protection'));
+        disk.failAt = 'family.doc';
+
+        expect(await p.controller.undoDeleteGift('g'), isTrue);
+        expect(disk.failAt, 'family.doc');
+        expect(disk.files, contains('family.protection'));
+
+        disk.failAt = null;
+        now = now.add(FamilyController.undoWindow);
+        p.phone.restart();
+        await p.phone.container.read(familyControllerProvider.future);
+        await p.controller.flushPendingDeletes(expiredOnly: true);
+        expect(p.common.record(Collections.gifts, 'g')!.isDeleted, isFalse);
+        expect(disk.files, isNot(contains('family.protection')));
+      });
+    },
+  );
+
+  for (final alreadyPublished in [true, false]) {
+    for (final undo in [false, true]) {
+      test('pending deletion follows remote deactivation '
+          '(already published: $alreadyPublished, undone: $undo)', () async {
+        var now = DateTime.fromMillisecondsSinceEpoch(
+          clock.now().millisecondsSinceEpoch,
+        );
+        await withClock(Clock(() => now), () async {
+          final initial = alreadyPublished
+              ? common.set(
+                  HlcClock(node: family.aritz.id, last: common.maxStamp),
+                  Collections.gifts,
+                  'g',
+                  gift('g').toFields(),
+                )
+              : common;
+          final a = await install(family.aritz, withKey: true, doc: initial);
+          await a.controller.activateProtection('nora');
+          final b = await install(
+            family.leo,
+            withKey: true,
+            doc: a.common,
+            slots: await a.store.readSlots(),
+          );
+          if (!alreadyPublished) await a.controller.upsertGift(gift('g'));
+          expect(await a.controller.deleteGiftWithUndo('g'), isTrue);
+          final deadline = a.controller.pendingGiftDeleteDeadline('g')!;
+          if (alreadyPublished) {
+            // Simulate the older journal entry without publication metadata
+            // on a gift moved from the common to the protected scope.
+            final identity = (await a.store.load())!.identity;
+            await a.phone.container.read(giftDeleteStoreProvider).save(
+              identity,
+              {'g': GiftDeleteIntent(expiresAt: deadline, recipientId: 'nora')},
+            );
+            a.phone.restart();
+            await a.phone.container.read(familyControllerProvider.future);
+          }
+          final source = (await a.store.readScope('nora'))!
+              .record(Collections.gifts, 'g')!;
+          expect(source.isDeleted, isFalse);
+          if (alreadyPublished) {
+            expect(source[kPublishSaltField], isA<String>());
+          }
+
+          now = now.add(const Duration(seconds: 3));
+          await b.controller.deactivateProtection('nora');
+          expect(
+            FamilyView.fromDoc(b.common).gifts,
+            hasLength(alreadyPublished ? 1 : 0),
+          );
+          final id = publishedGiftId(
+            listId: kListId,
+            personId: 'nora',
+            giftId: 'g',
+            salt: (source[kPublishSaltField] as String?) ?? '',
+            rev: publishedPolicy(b.common, 'nora')!.rev,
+          );
+          await exchange(a, b);
+          if (alreadyPublished) {
+            expect(a.controller.pendingGiftDeleteDeadline(id), deadline);
+            expect(
+              await a.controller.setGiftStatus(id, GiftStatus.bought),
+              isFalse,
+            );
+          }
+          await a.phone.container
+              .read(v2FamilyLockProvider)
+              .run(a.controller.reconcileProtectedPeopleWithinLock);
+          expect(FamilyView.fromDoc(a.common).gifts.single.id, id);
+          expect(a.controller.pendingGiftDeleteDeadline(id), deadline);
+
+          if (undo) {
+            // The original Undo action still identifies the same intent.
+            expect(await a.controller.undoDeleteGift('g'), isTrue);
+          }
+          a.phone.restart();
+          await a.phone.container.read(familyControllerProvider.future);
+          expect(
+            a.controller.pendingGiftDeleteDeadline(id),
+            undo ? null : deadline,
+          );
+          if (!undo) expect(a.controller.reopenedGiftDeletes, {id: deadline});
+          now = deadline.subtract(const Duration(milliseconds: 1));
+          await a.controller.flushPendingDeletes(expiredOnly: true);
+          expect(a.common.record(Collections.gifts, id)!.isDeleted, isFalse);
+          now = deadline;
+          await a.controller.flushPendingDeletes(expiredOnly: true);
+          final saved = (await a.store.load())!.doc.record(
+            Collections.gifts,
+            id,
+          )!;
+          expect(saved.isDeleted, !undo);
+          expect(saved.hasTombstoneContent, isFalse);
+        });
+      });
+    }
+  }
+
+  test('a pending deletion follows the signed policy after RX filters the gift', () async {
+    final worker = FakeWorkerV2();
+    final transport = worker.client();
+    final initial = common.set(
+      HlcClock(node: family.aritz.id, last: common.maxStamp),
+      Collections.gifts,
+      'g',
+      gift('g').toFields(),
+    );
+    final a = await install(family.aritz, withKey: true, doc: initial);
+    await a.controller.activateProtection('nora');
+    final b = await install(
+      family.leo,
+      withKey: true,
+      doc: a.common,
+      slots: await a.store.readSlots(),
+    );
+    await a.store.raiseCommonFormatFloor(kCommonFormatLatest);
+    await b.store.raiseCommonFormatFloor(kCommonFormatLatest);
+    final localB = (await b.phone.container.read(_localProvider.future))!;
+    final engineB = SyncV2Engine(
+      transport: transport,
+      local: localB,
+      commonV2Ready: true,
+    );
+    await engineB.ensureCreated();
+    worker.addCredentialForTesting(
+      localB.identity.syncId,
+      family.aritz.id,
+      family.aritz.keys.serviceCredential,
+    );
+
+    var now = DateTime.fromMillisecondsSinceEpoch(
+      clock.now().millisecondsSinceEpoch,
+    );
+    await withClock(Clock(() => now), () async {
+      expect(await a.controller.deleteGiftWithUndo('g'), isTrue);
+      final deadline = a.controller.pendingGiftDeleteDeadline('g')!;
+      now = now.add(const Duration(seconds: 3));
+      await b.controller.deactivateProtection('nora');
+      final id = FamilyView.fromDoc(b.common).gifts.single.id;
+      final file = await b.phone.container
+          .read(shareServiceProvider)
+          .buildEnvelope();
+      expect(isExchangeFile(file), isTrue);
+      await a.phone.container
+          .read(shareServiceProvider)
+          .importEnvelopeBytes(file);
+      // The file carries the new public policy, while the local slot still
+      // authenticates protection. The public copy waits for a signed update.
+      expect(a.common.record(Collections.gifts, id), isNull);
+      expect(
+        (await a.store.readSlots()).authenticatedPolicy('nora', family.view)!
+            .hideOwnGifts,
+        isTrue,
+      );
+
+      now = deadline;
+      await a.controller.flushPendingDeletes(expiredOnly: true);
+      expect(await a.controller.undoDeleteGift('g'), isFalse);
+      expect(a.common.record(Collections.gifts, id), isNull);
+      a.phone.restart();
+      await a.phone.container.read(familyControllerProvider.future);
+      expect(a.controller.pendingGiftDeleteDeadline('g'), deadline);
+
+      await engineB.sync();
+      final localA = (await a.phone.container.read(_localProvider.future))!;
+      await SyncV2Engine(transport: transport, local: localA).sync();
+      final saved = (await a.store.load())!.doc.record(Collections.gifts, id)!;
+      expect(saved.isDeleted, isTrue);
+      expect(saved.hasTombstoneContent, isFalse);
+      expect((await a.projection()).view.gifts, isEmpty);
+      expect(a.controller.pendingGiftDeleteDeadline('g'), isNull);
+      await engineB.sync();
+      expect(b.common.record(Collections.gifts, id)!.isDeleted, isTrue);
+    });
+  });
+
+  test('a failed Undo blocks edits of a gift published by another phone', () async {
+    final disk = ClosingDisk();
+    final a = await install(family.aritz, disk: disk, withKey: true);
+    await a.controller.activateProtection('nora');
+    await a.controller.upsertGift(gift('g'));
+    final b = await install(
+      family.leo,
+      withKey: true,
+      doc: a.common,
+      slots: await a.store.readSlots(),
+    );
+    final now = DateTime.fromMillisecondsSinceEpoch(
+      clock.now().millisecondsSinceEpoch,
+    );
+    await withClock(Clock.fixed(now), () async {
+      expect(await a.controller.deleteGiftWithUndo('g'), isTrue);
+      final deadline = a.controller.pendingGiftDeleteDeadline('g')!;
+      final journal = disk.files.keys.singleWhere(
+        (name) => name.startsWith('family.giftDeletes.'),
+      );
+      disk.failAt = journal;
+      await expectLater(a.controller.undoDeleteGift('g'), throwsStateError);
+
+      await b.controller.deactivateProtection('nora');
+      final published = FamilyView.fromDoc(b.common).gifts.single;
+      await exchange(a, b);
+      expect(FamilyView.fromDoc(a.common).gifts.single.id, published.id);
+      expect(a.controller.pendingGiftDeleteDeadline(published.id), deadline);
+      expect(
+        await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+        isFalse,
+      );
+      expect(FamilyView.fromDoc(a.common).gifts.single.status, GiftStatus.idea);
+
+      expect(await a.controller.undoDeleteGift('g'), isTrue);
+      expect(
+        await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+        isTrue,
+      );
+      expect(a.controller.pendingGiftDeleteDeadline(published.id), isNull);
+    });
+  });
+
+  test('an interrupted merge cannot revive a published pending deletion', () async {
+    final disk = ClosingDisk();
+    final a = await install(family.aritz, disk: disk, withKey: true);
+    await a.controller.activateProtection('nora');
+    await a.controller.upsertGift(gift('g'));
+    final b = await install(
+      family.leo,
+      withKey: true,
+      doc: a.common,
+      slots: await a.store.readSlots(),
+    );
+    var now = DateTime.fromMillisecondsSinceEpoch(
+      clock.now().millisecondsSinceEpoch,
+    );
+    await withClock(Clock(() => now), () async {
+      expect(await a.controller.deleteGiftWithUndo('g'), isTrue);
+      final deadline = a.controller.pendingGiftDeleteDeadline('g')!;
+      await b.controller.deactivateProtection('nora');
+      final id = FamilyView.fromDoc(b.common).gifts.single.id;
+
+      disk.failAt = 'family.doc';
+      await expectLater(exchange(a, b), throwsStateError);
+      expect(a.common.record(Collections.gifts, id), isNull);
+      expect(a.controller.pendingGiftDeleteDeadline(id), deadline);
+
+      a.phone.restart();
+      await a.phone.container.read(familyControllerProvider.future);
+      now = deadline;
+      await a.controller.flushPendingDeletes(expiredOnly: true);
+      expect(a.common.record(Collections.gifts, id)!.isDeleted, isTrue);
+      await exchange(a, b);
+      expect(b.common.record(Collections.gifts, id)!.isDeleted, isTrue);
+      expect(b.common.record(Collections.gifts, id)!.hasTombstoneContent, isFalse);
+    });
+  });
 
   for (final requested in [false, true]) {
     test('app reconciles ${requested ? "requested" : "active"} protection before every upload', () async {

@@ -129,11 +129,8 @@ void main() {
       );
 
       // Aritz la aprueba: es el único que la aprobó.
-      await approveFamilyDevice(
-        transport: client,
-        local: aritz,
-        deviceId: 'nora-phone',
-      );
+      await approveFamilyDevice(local: aritz, deviceId: 'nora-phone');
+      await aritz.engine(client).sync();
       await nora.engine(client).sync();
       expect((await nora.view()).selfApproved, isTrue);
       expect(
@@ -155,11 +152,8 @@ void main() {
 
       // Con Leo también, ya no es el único.
       await leo.engine(client).sync();
-      await approveFamilyDevice(
-        transport: client,
-        local: leo,
-        deviceId: 'nora-phone',
-      );
+      await approveFamilyDevice(local: leo, deviceId: 'nora-phone');
+      await leo.engine(client).sync();
       await nora.engine(client).sync();
       expect(
         (await previewRemoval(
@@ -174,15 +168,28 @@ void main() {
   group('approveFamilyDevice', () {
     setUp(() => build(vouchEveryone: true));
 
+    test('RG 4 bloquea un aval manual a una ficha vigente', () async {
+      await noraChangesPerson();
+      await aritz.engine(client).sync();
+      aritz.formatFloor = kCommonEnvelopeV4Version;
+      final before = aritz.reg;
+      final view = await localView(aritz);
+      expect(view.member('nora-phone'), isNotNull);
+      await expectLater(
+        approveFamilyDevice(local: aritz, deviceId: 'nora-phone'),
+        throwsA(isA<RegistryException>()),
+      );
+      expect(aritz.reg.sameAs(before), isTrue);
+    });
+
     test(
-      'un pendiente: aprueba solo ese móvil y publica el registro',
+      'un pendiente: guarda solo su aval para que salga en la próxima vuelta',
       () async {
         await noraChangesPerson();
         await aritz.engine(client).sync();
         final before = await aritz.view();
         expect(before.pending, hasLength(1));
         final out = await approveFamilyDevice(
-          transport: client,
           local: aritz,
           deviceId: 'nora-phone',
         );
@@ -190,7 +197,9 @@ void main() {
         final after = await aritz.view();
         expect(after.pending, isEmpty);
         expect(after.member('nora-phone'), isNotNull);
-        // Leo ve la aprobación al sincronizar: se publicó.
+        await leo.engine(client).sync();
+        expect((await leo.view()).pending, hasLength(1));
+        await aritz.engine(client).sync();
         await leo.engine(client).sync();
         expect((await leo.view()).pending, isEmpty);
       },
@@ -198,19 +207,11 @@ void main() {
 
     test('no aprueba este móvil, uno revocado ni uno desconocido', () async {
       await expectLater(
-        approveFamilyDevice(
-          transport: client,
-          local: aritz,
-          deviceId: 'aritz-phone',
-        ),
+        approveFamilyDevice(local: aritz, deviceId: 'aritz-phone'),
         throwsA(isA<RegistryException>()),
       );
       await expectLater(
-        approveFamilyDevice(
-          transport: client,
-          local: aritz,
-          deviceId: 'otro-phone',
-        ),
+        approveFamilyDevice(local: aritz, deviceId: 'otro-phone'),
         throwsA(isA<RegistryException>()),
       );
       await removeDevice(
@@ -219,11 +220,7 @@ void main() {
         deviceId: 'nora-phone',
       );
       await expectLater(
-        approveFamilyDevice(
-          transport: client,
-          local: aritz,
-          deviceId: 'nora-phone',
-        ),
+        approveFamilyDevice(local: aritz, deviceId: 'nora-phone'),
         throwsA(isA<RegistryException>()),
       );
     });
@@ -249,7 +246,6 @@ void main() {
 
       await expectLater(
         approveFamilyDevice(
-          transport: client,
           local: aritz,
           deviceId: 'nora-phone',
           recordDigest: shown,
@@ -270,7 +266,6 @@ void main() {
 
       // Con la ficha que ahora se enseña, sí.
       await approveFamilyDevice(
-        transport: client,
         local: aritz,
         deviceId: 'nora-phone',
         recordDigest: current,
@@ -278,28 +273,31 @@ void main() {
       expect((await aritz.view()).member('nora-phone'), isNotNull);
     });
 
-    test('si la vuelta falla tras guardar el aval, sigue aprobado y se '
-        'publicará con conexión', () async {
+    test('un móvil pendiente no firma avales en el formato heredado', () async {
       await noraChangesPerson();
+      final before = nora.reg.toJson();
+      expect((await nora.view()).selfApproved, isFalse);
+      await expectLater(
+        approveFamilyDevice(local: nora, deviceId: 'leo-phone'),
+        throwsA(isA<RegistryException>()),
+      );
+      expect(nora.reg.toJson(), before);
+
       await aritz.engine(client).sync();
       final digest = (await aritz.view()).device('nora-phone')!.recordDigest;
-      final down = SyncV2Client(
-        base: client.base,
-        sendRequest: (method, uri, {body, headers = const {}}) async =>
-            throw StateError('sin vuelta'),
-      );
-      final out = await approveFamilyDevice(
-        transport: down,
+      final approved = await approveFamilyDevice(
         local: aritz,
         deviceId: 'nora-phone',
         recordDigest: digest,
       );
-      expect(out.rotates, isFalse);
-      expect((await aritz.view()).member('nora-phone'), isNotNull);
-      // La siguiente vuelta lo publica.
-      await aritz.engine(client).sync();
-      await leo.engine(client).sync();
-      expect((await leo.view()).pending, isEmpty);
+      expect(
+        approved.registry.vouches,
+        contains(
+          isA<Vouch>()
+              .having((v) => v.byRecord, 'byRecord', aritz.record.digest)
+              .having((v) => v.recordDigest, 'recordDigest', digest),
+        ),
+      );
     });
   });
 
@@ -321,17 +319,12 @@ void main() {
       final view = await aritz.view();
       expect(view.device('nora-phone'), isNull);
       await expectLater(
-        approveFamilyDevice(
-          transport: client,
-          local: aritz,
-          deviceId: 'nora-phone',
-        ),
+        approveFamilyDevice(local: aritz, deviceId: 'nora-phone'),
         throwsA(isA<RegistryException>()),
       );
       // Una ficha de otro móvil no vale para este.
       await expectLater(
         approveFamilyDevice(
-          transport: client,
           local: aritz,
           deviceId: 'nora-phone',
           recordDigest: aritz.record.digest,
@@ -340,7 +333,6 @@ void main() {
       );
 
       await approveFamilyDevice(
-        transport: client,
         local: aritz,
         deviceId: 'nora-phone',
         recordDigest: orphan.recordDigest,

@@ -1,6 +1,8 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
 
 import 'package:regalos/features/gifts/application/person_completion.dart';
 
@@ -36,33 +38,37 @@ void main() {
   final fake = FakeHaptics();
   setUp(fake.calls.clear);
 
-  screenTest('al completar a una persona con la casilla, la celebración sale', (
-    tester,
-    phone,
-  ) async {
-    await seedSample(tester, phone);
-    await pumpRegalos(tester, phone);
-    await _openNora(tester);
-    expect(find.bySemanticsLabel(RegExp('1 de 2 comprados')), findsOneWidget);
-    expect(_seal, findsNothing);
+  screenTest(
+    'al completar a una persona con la casilla, la celebración sale',
+    (tester, phone) async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _openNora(tester);
+      expect(find.bySemanticsLabel(RegExp('1 de 2 comprados')), findsOneWidget);
+      expect(_seal, findsNothing);
 
-    await tester.tap(find.bySemanticsLabel(_puzleLabel));
-    await tester.pump();
-    await _afterSave(tester, 400);
+      await tester.tap(find.bySemanticsLabel(_puzleLabel));
+      await tester.pump();
+      await waitForGiftStatus(tester, phone, _puzle, GiftStatus.bought);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
 
-    // En marcha: la onda del anillo, el sello y la háptica de logro.
-    expect(_ripple, findsOneWidget);
-    expect(_seal, findsOneWidget);
-    // La casilla y, con el sello, el éxito (que anula la de la casilla).
-    expect(fake.log, ['light+160', 'success+250']);
-    expect(fake.calls.last.supersede, isTrue);
+      // En marcha: la onda del anillo, el sello y la háptica de logro.
+      expect(_ripple, findsOneWidget);
+      expect(_seal, findsOneWidget);
+      // La casilla y, con el sello, el éxito (que anula la de la casilla).
+      expect(fake.log, ['light+160', 'success+250']);
+      expect(fake.calls.last.supersede, isTrue);
 
-    await tester.pump(const Duration(seconds: 2));
-    await tester.pumpAndSettle();
-    expect(_ripple, findsNothing);
-    expect(_seal, findsOneWidget);
-    expect(find.textContaining('Todo comprado para'), findsOneWidget);
-  }, inlineDocumentTasks: true, overrides: [fake.provide]);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(_ripple, findsNothing);
+      expect(_seal, findsOneWidget);
+      expect(find.textContaining('Todo comprado para'), findsOneWidget);
+    },
+    inlineDocumentTasks: true,
+    overrides: [fake.provide],
+  );
 
   screenTest('si la completa un cambio que llega de fuera, no se celebra', (
     tester,
@@ -89,27 +95,31 @@ void main() {
     expect(find.textContaining('Todo comprado para'), findsOneWidget);
   }, overrides: [fake.provide]);
 
-  screenTest('con «Reducir movimiento» no hay onda, pero sí sello y háptica', (
-    tester,
-    phone,
-  ) async {
-    tester.platformDispatcher.accessibilityFeaturesTestValue =
-        const FakeAccessibilityFeatures(disableAnimations: true);
-    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
-    await seedSample(tester, phone);
-    await pumpRegalos(tester, phone);
-    await _openNora(tester);
+  screenTest(
+    'con «Reducir movimiento» no hay onda, pero sí sello y háptica',
+    (tester, phone) async {
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _openNora(tester);
 
-    await tester.tap(find.bySemanticsLabel(_puzleLabel));
-    await tester.pump();
-    await _afterSave(tester, 100);
-    expect(_ripple, findsNothing);
-    expect(fake.log, ['light+0', 'success+0']);
+      await tester.tap(find.bySemanticsLabel(_puzleLabel));
+      await tester.pump();
+      await _afterSave(tester, 100);
+      expect(_ripple, findsNothing);
+      expect(fake.log, ['light+0', 'success+0']);
 
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(_ripple, findsNothing);
-    expect(_seal, findsOneWidget);
-  }, inlineDocumentTasks: true, overrides: [fake.provide]);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(_ripple, findsNothing);
+      expect(_seal, findsOneWidget);
+    },
+    inlineDocumentTasks: true,
+    overrides: [fake.provide],
+  );
 
   screenTest('deshacer lo comprado quita el sello', (tester, phone) async {
     await seedSample(tester, phone);
@@ -150,33 +160,40 @@ void main() {
     tester,
     phone,
   ) async {
-    await seedSample(tester, phone);
-    await pumpRegalos(tester, phone);
-    await tapText(tester, 'Aritz');
-    await tapText(tester, 'Patinete');
-    await tester.scrollUntilVisible(
-      find.text('Eliminar regalo'),
-      200,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await settle(tester);
-    await tapText(tester, 'Eliminar regalo');
-    expect(find.text('¿Eliminar «Patinete»?'), findsOneWidget);
+    var now = kToday;
+    await withClock(Clock(() => now), () async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await tapText(tester, 'Aritz');
+      await tapText(tester, 'Patinete');
+      await tester.scrollUntilVisible(
+        find.text('Eliminar regalo'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await settle(tester);
+      await tapText(tester, 'Eliminar regalo');
+      expect(find.text('¿Eliminar «Patinete»?'), findsOneWidget);
 
-    // Confirmar: el dato se borra al momento, la tarjeta baja y la fila se
-    // pliega (se quita de la lista cuando acaba).
-    await tester.tap(find.text('Eliminar').last);
-    await _afterSave(tester, 120);
-    expect(
-      (await familyState(
-        tester,
-        phone,
-      )).view.gifts.where((g) => g.title == 'Patinete'),
-      isEmpty,
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Patinete'), findsNothing);
-    expect(find.text('Nuevo regalo'), findsNothing);
+      // Confirmar: la tarjeta baja y el regalo sigue en la lista mientras
+      // dura «Deshacer»; al vencer se guarda la lápida y la fila se pliega.
+      await tester.tap(find.text('Eliminar').last);
+      await _afterSave(tester, 120);
+      expect(find.text('Se eliminará «Patinete»'), findsWidgets);
+      now = now.add(FamilyController.undoWindow);
+      await tester.pump(FamilyController.undoWindow);
+      await settle(tester);
+      expect(
+        (await familyState(
+          tester,
+          phone,
+        )).view.gifts.where((g) => g.title == 'Patinete'),
+        isEmpty,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Patinete'), findsNothing);
+      expect(find.text('Nuevo regalo'), findsNothing);
+    });
   }, size: const Size(390, 1500));
 
   screenTest('el editor sube como tarjeta y guardar la cierra', (

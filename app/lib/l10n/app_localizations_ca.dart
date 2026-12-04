@@ -505,7 +505,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get obWelcomePrivacy =>
-      'Sense comptes. Si sincronitzeu dos mòbils, la llista viatja xifrada i només els vostres mòbils la poden llegir.';
+      'Sense comptes. Si sincronitzeu dos mòbils o connecteu la web, la llista viatja xifrada. El servidor no la pot llegir.';
 
   @override
   String get obDeviceNameLabel => 'Nom d\'aquest mòbil';
@@ -1224,7 +1224,8 @@ class AppLocalizationsCa extends AppLocalizations {
   String get showQrLabel => 'Codi QR per connectar un altre mòbil';
 
   @override
-  String get joinIntro => 'Apunta la càmera al codi QR de l\'altre mòbil.';
+  String get joinIntro =>
+      'Apunta la càmera al codi QR de l\'altre mòbil. Qui et convida tria qui ets en aquest mòbil.';
 
   @override
   String get scannerWaitingPermission => 'Esperant el permís de la càmera…';
@@ -1344,7 +1345,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get syncPrivacyNote =>
-      'El servidor guarda la llista xifrada amb una clau que només tenen els vostres mòbils. No veu noms, regals ni preus, però sí quan i des de quina IP es connecta cada mòbil.';
+      'La llista es xifra amb una clau que només tenen els dispositius de la família. El servidor no veu noms, regals ni preus. Sí que veu quan es connecta cada dispositiu i des de quina adreça IP.';
 
   @override
   String get syncStatusNotConfigured =>
@@ -1416,8 +1417,15 @@ class AppLocalizationsCa extends AppLocalizations {
       'El servidor no respon bé. Es tornarà a provar.';
 
   @override
+  String get syncIssueProtocol => 'La resposta del servidor no és compatible.';
+
+  @override
+  String get syncIssueUpdateRequired =>
+      'Actualitza Gift Huddle per sincronitzar aquesta llista.';
+
+  @override
   String get syncIssueRateLimited =>
-      'Massa peticions seguides. Es tornarà a provar d\'aquí un moment.';
+      'Massa peticions seguides. Es tornarà a provar automàticament.';
 
   @override
   String get syncIssueUnreadable =>
@@ -1787,6 +1795,11 @@ class AppLocalizationsCa extends AppLocalizations {
   }
 
   @override
+  String repartoSheetAllAssigned(String person) {
+    return 'Ja no queden regals sense assignar per a $person aquí';
+  }
+
+  @override
   String get repartoSheetStartHint => 'Apunta un regal nou per començar.';
 
   @override
@@ -2030,6 +2043,14 @@ class AppLocalizationsCa extends AppLocalizations {
   String giftDeletedNotice(String name) {
     return '«$name» eliminat';
   }
+
+  @override
+  String giftDeletePendingNotice(String name) {
+    return 'S\'eliminarà «$name»';
+  }
+
+  @override
+  String get giftUndoUnavailable => 'Ja no es pot desfer l\'eliminació.';
 
   @override
   String get settingsSectionFamily => 'Família';
@@ -2288,7 +2309,7 @@ class AppLocalizationsCa extends AppLocalizations {
   String get devicesFarTitle => 'És lluny';
 
   @override
-  String get devicesFarHint => 'Envia-li un enllaç. Tu aproves qui hi entra.';
+  String get devicesFarHint => 'Envia-li un enllaç i comproveu junts el codi.';
 
   @override
   String get devicesSendNow => 'Enviar la llista ara';
@@ -2334,7 +2355,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get backupSubtitle =>
-      'Un fitxer .gifthuddle xifrat amb tota la llista.';
+      'Un fitxer .gifthuddle xifrat, sense regals en secret ni plans de compra.';
 
   @override
   String get backupSaveTitle => 'Desar una còpia';
@@ -2420,6 +2441,20 @@ class AppLocalizationsCa extends AppLocalizations {
       'No s\'ha pogut connectar l\'altre mòbil. Torna-ho a provar.';
 
   @override
+  String get pairingRateLimitWait => 'Massa intents. Espera una mica.';
+
+  @override
+  String pairingRateLimitMinutes(int minutes) {
+    String _temp0 = intl.Intl.pluralLogic(
+      minutes,
+      locale: localeName,
+      other: 'Massa intents. Espera $minutes minuts.',
+      one: 'Massa intents. Espera 1 minut.',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get pairingV2NotReady =>
       'Per continuar, cal connexió a internet i tenir la sincronització encesa.';
 
@@ -2461,7 +2496,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get pairingV2ClaimBody =>
-      'Confirma-ho només si de debò és el seu mòbil: hi veurà les sorpreses per als altres, mai les seves.';
+      'Confirma-ho només si és el seu mòbil. L\'app li mostrarà les sorpreses per als altres i amagarà les seves.';
 
   @override
   String pairingV2ClaimYes(String name) {
@@ -2801,6 +2836,18 @@ class AppLocalizationsCa extends AppLocalizations {
   String get webGateRetry => 'Reintentar';
 
   @override
+  String get webGateStorageUnavailable =>
+      'No es pot obrir l’emmagatzematge d’aquest navegador.';
+
+  @override
+  String get webGateStorageUnavailableBody =>
+      'Els canvis que encara no s\'han pujat continuen desats. Tanca les altres pestanyes de Gift Huddle, comprova que el navegador permet a aquest lloc desar dades (una finestra privada pot impedir-ho) i torna-ho a provar.';
+
+  @override
+  String get webGateStartupDamagedBody =>
+      'No s\'ha esborrat res. Torna-ho a provar; si continua igual, recarrega la pàgina.';
+
+  @override
   String get webGateDisconnectedTitle =>
       'Aquest ordinador ja no està connectat';
 
@@ -2862,6 +2909,33 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get webGateUseHere => 'Fer servir aquí';
+
+  @override
+  String get webGateOtherTabLoseNote =>
+      'En fer servir la web aquí es tanca l\'altra pestanya. El que no hi hagis desat, com un regal a mig escriure, es perdrà.';
+
+  @override
+  String get webGateOtherTabTimedOut =>
+      'L\'altra pestanya no s\'ha tancat i pot haver-se penjat. Tanca-la o recarrega-la i torna-ho a provar.';
+
+  @override
+  String get webGateUnlockTakeoverNote =>
+      'En desbloquejar es tanca l\'altra pestanya. El que no hi hagis desat es perdrà.';
+
+  @override
+  String get webGateTakeoverTitle => 'Esperant l\'altra pestanya';
+
+  @override
+  String get webGateTakeoverBody =>
+      'Es tanca perquè puguis fer servir Gift Huddle aquí.';
+
+  @override
+  String webGateTakeoverCountdown(int seconds) {
+    return 'Si no es tanca, deixarem d\'esperar d\'aquí a $seconds s.';
+  }
+
+  @override
+  String get webGateTakeoverCancel => 'Cancel·lar';
 
   @override
   String get webGateLockedLabel => 'Gift Huddle bloquejat';
@@ -2977,6 +3051,14 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get devicesWebHint => 'Ordinador connectat a aquesta família';
+
+  @override
+  String get devicesWebUnconfirmedHint =>
+      'Aquest ordinador necessita un aval per veure els regals en secret';
+
+  @override
+  String get devicesWebInactiveHint =>
+      'Aquest ordinador ja no té cap mòbil que l’avali. Treu-lo si no el reconeixes.';
 
   @override
   String get devicesConnectWeb => 'Connectar la web';
@@ -3160,7 +3242,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get healthRevokedBody =>
-      'Les teves dades continuen en aquest mòbil. Perquè es torni a sincronitzar, connecta\'l de nou en persona amb un altre mòbil de la família.';
+      'Les teves dades continuen en aquest mòbil, i els canvis que no s\'han arribat a pujar només són aquí. Perquè es torni a sincronitzar, connecta\'l de nou en persona amb un altre mòbil de la família.';
 
   @override
   String get healthRevokedAction => 'Tornar a connectar';
@@ -3175,7 +3257,30 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get healthFrozenBody =>
-      'No s\'ha perdut res. Les sorpreses es tornaran a veure quan s\'hagi triat de qui és aquest mòbil i un altre mòbil de la família l\'aprovi.';
+      'No s\'ha perdut res. Per veure les sorpreses, aquest mòbil ha de tenir una persona de la família assignada i estar aprovat per un altre mòbil de la família.';
+
+  @override
+  String get healthPausedTitle => 'Sincronització en pausa';
+
+  @override
+  String healthPausedBody(String current, String requested) {
+    return 'La sincronització de la llista familiar està en pausa. El mòbil de $current demana canviar a $requested. Revisa la petició per reprendre-la.';
+  }
+
+  @override
+  String get healthPausedBodyGeneric =>
+      'La sincronització de la llista familiar està en pausa. Un mòbil espera la teva aprovació. Revisa la petició per reprendre-la.';
+
+  @override
+  String get healthPausedUnshared =>
+      'Els teus canvis estan desats en aquest mòbil i encara no s\'han compartit.';
+
+  @override
+  String get healthPausedAction => 'Revisar mòbil';
+
+  @override
+  String get deviceRemoveConfirmBodyPending =>
+      'Deixa de rebre els canvis nous a l\'instant. El que ja té desat no se li pot esborrar. El que aquell mòbil ha fet mentre esperava l\'aprovació pot no arribar. El que només era en aquell mòbil es pot perdre. No es pot desfer.';
 
   @override
   String healthNamesAnd(String head, String last) {
@@ -3269,7 +3374,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionIntro(String name) {
-    return 'Amb la protecció activa, $name no veu al seu mòbil quins regals hi ha per a $name ni quants n\'hi ha.';
+    return 'Amb la protecció activa, $name no veu al mòbil quins regals li preparen ni quants n\'hi ha. L\'app també amaga al mòbil i a la web els plans de compra dels seus desigs.';
   }
 
   @override
@@ -3278,7 +3383,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionEffectKept(String name) {
-    return 'La protecció no pot retirar els regals que ja havien arribat al mòbil de $name.';
+    return 'L\'app també amaga els regals que ja havien arribat al mòbil de $name. En el format nou, si algú modifica l\'app o en llegeix les dades internes, podria veure les sorpreses.';
   }
 
   @override
@@ -3322,7 +3427,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionDeactivateBody(String name) {
-    return 'Els regals per a $name que estiguin disponibles en aquest mòbil deixaran d\'estar en secret. S\'hi inclouen els de qualsevol any i els que hi ha pendents en aquest mòbil. Quan se sincronitzin els canvis, $name els podrà veure al seu mòbil.';
+    return 'Els regals en secret per a $name que estiguin disponibles en aquest mòbil passaran a la llista de regals compartits. S\'hi inclouen els de qualsevol any i els pendents en aquest mòbil. Els plans de compra continuaran amagats per a $name.';
   }
 
   @override
@@ -3330,12 +3435,16 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionCannotDeactivate(String name) {
-    return 'Aquest mòbil no pot desactivar-la ara: cal permís i la clau actual de $name.';
+    return 'Aquest mòbil no la pot desactivar ara. Cal un mòbil amb accés als regals en secret de $name.';
   }
 
   @override
   String get protectionOnlyOthersChange =>
       'Només una altra persona de la família ho pot canviar, des del seu mòbil.';
+
+  @override
+  String get protectionWaitForGiftDeletion =>
+      'Espera que acabi l\'eliminació pendent o prem Desfer abans de treure la protecció.';
 
   @override
   String get protectionChangeFailed =>
@@ -3400,7 +3509,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionReason_missingEpochKey(String name) {
-    return 'Falta la clau actual dels regals de $name. Un altre mòbil amb permís t\'ha de donar accés.';
+    return 'Aquest mòbil encara no pot obrir els regals en secret de $name. Sincronitza amb un altre mòbil que hi tingui accés.';
   }
 
   @override
@@ -3420,7 +3529,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionReason_giftTooLarge(String name) {
-    return 'Escurça les notes per poder desar aquest regal en secret.';
+    return 'Aquest regal supera el límit del format anterior. Està desat en aquest mòbil.';
   }
 
   @override
@@ -3474,10 +3583,32 @@ class AppLocalizationsCa extends AppLocalizations {
       'No s\'ha pogut reintentar. Els regals continuen desats en aquest mòbil.';
 
   @override
+  String get pendingGiftsAwaitingShare =>
+      'Desat al mòbil, pendent de compartir.';
+
+  @override
+  String pendingGiftsShareNotice(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count regals pendents de compartir',
+      one: '$count regal pendent de compartir',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get pendingGiftsDoneTitle => 'Tot desat';
 
   @override
   String get pendingGiftsDoneBody => 'Ja no queda cap regal pendent.';
+
+  @override
+  String get pendingGiftsRemovedTitle => 'Aquest mòbil ja no és a la família';
+
+  @override
+  String get pendingGiftsRemovedBody =>
+      'Els canvis que no s\'han arribat a pujar continuen només en aquest mòbil.';
 
   @override
   String pendingGiftsNotice(int count) {
@@ -3745,7 +3876,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get recoveryAbsentBody =>
-      'Quan crees el codi, l\'app desa una còpia xifrada per sincronitzar, encara que només tinguis aquest mòbil. Amb les 24 paraules podràs recuperar en un altre mòbil la part de la llista que pots veure i que s\'hagi sincronitzat.';
+      'Quan crees el codi, l\'app desa una còpia xifrada per sincronitzar, encara que només tinguis aquest mòbil. Amb les 24 paraules pots recuperar la llista sincronitzada en un altre mòbil amb els mateixos permisos.';
 
   @override
   String get recoveryAbsentWarn =>
@@ -3813,7 +3944,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get recoveryIntroBody =>
-      'Veuràs 24 paraules. Et serviran per recuperar en un altre mòbil la llista i tot el que veus en aquest.';
+      'Veuràs 24 paraules. Amb aquestes paraules pots recuperar la llista sincronitzada en un altre mòbil amb els mateixos permisos.';
 
   @override
   String get recoveryRotateBody =>
@@ -4732,11 +4863,11 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get pairingV2GuestAssigned =>
-      'Qui et convida ha triat de qui és aquest mòbil. Ho veuràs en entrar.';
+      'Qui et convida ha triat qui ets en aquest mòbil. Ho veuràs en entrar.';
 
   @override
   String pairingV2GuestDoneFor(String name) {
-    return 'Ja ets a la família. Aquest mòbil és de $name: aquí no veuràs els regals per a $name.';
+    return 'Ja ets a la família. Entres com a $name: en aquest mòbil no veuràs els regals per a $name.';
   }
 
   @override
@@ -4751,12 +4882,12 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String protectionDeactivateHasDevice(String name) {
-    return '$name té un mòbil connectat: s\'hi continuaran sense veure els seus regals. Si els desactives, es veuran als dispositius que no tenen la clau, com el web.';
+    return '$name té un mòbil connectat i els seus regals hi continuaran amagats. L\'app també els amagarà a la seva web.';
   }
 
   @override
   String ownGiftsAloneNotice(String name) {
-    return 'Aquest mòbil ja no està connectat a cap altre. Els regals per a $name que estaven en secret no són en aquest mòbil.';
+    return 'Aquest mòbil ja no està connectat a cap altre. L\'app continua amagant les sorpreses per a $name.';
   }
 
   @override
@@ -4837,7 +4968,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get webForgetPendingSecrets =>
-      'Hi ha canvis en regals en secret que el teu mòbil encara no ha recollit. Si oblides aquest ordinador, es perden.';
+      'Els teus canvis encara no s\'han confirmat a la llista familiar. Si oblides aquest ordinador, els pots perdre.';
 
   @override
   String webSecretsDropped(int count) {
@@ -4859,7 +4990,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get webApproveSecretsNotice =>
-      'Aquest ordinador podrà veure i canviar els regals en secret dels altres. Confirma-ho només si el vas connectar tu.';
+      'Aquest ordinador obrirà la llista completa, com el teu mòbil: podrà veure i canviar els regals en secret dels altres, i l\'app li amagarà els teus. Confirma-ho només si el vas connectar tu.';
 
   @override
   String webSecretsHeld(String names) {
@@ -4890,7 +5021,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String ownGiftsAloneNoticeWeb(String name) {
-    return 'Aquest ordinador ja no està connectat a cap mòbil de la família. Els regals per a $name que estaven en secret no són en aquest ordinador.';
+    return 'Aquest ordinador ja no està connectat a cap mòbil de la família. L\'app continua amagant les sorpreses per a $name.';
   }
 
   @override
@@ -5176,6 +5307,38 @@ class AppLocalizationsCa extends AppLocalizations {
   }
 
   @override
+  String get surprisesV4NoticeTitle => 'Com es desen les sorpreses';
+
+  @override
+  String get surprisesV4NoticeBody =>
+      'Els dispositius de la família rebran la llista completa, xifrada amb la clau familiar. Al teu mòbil i a la web, l\'app amagarà les teves sorpreses i els plans de compra dels teus desigs. Si algú modifica l\'app o en llegeix les dades internes en un dispositiu de la família, els podria veure. El servidor no pot llegir la llista.';
+
+  @override
+  String get surprisesV4NoticeAccept => 'Acceptar i continuar';
+
+  @override
+  String get surprisesV4NoticeLearnMore => 'Més informació';
+
+  @override
+  String get surprisesV4NoticeFailed =>
+      'No s\'ha pogut desar. Torna-ho a provar.';
+
+  @override
+  String get pairingV2NoticeNeeded =>
+      'Abans de connectar un altre dispositiu cal llegir l\'avís sobre com es guarden les sorpreses.';
+
+  @override
+  String get pairingV2NoticeRead => 'Llegir l\'avís';
+
+  @override
+  String get surprisesV4Capacity =>
+      'No hi ha espai a la llista familiar. Escurça les notes pendents o allibera espai.';
+
+  @override
+  String get surprisesV4ChangesUnconfirmed =>
+      'Els teus canvis encara no s\'han confirmat a la llista familiar.';
+
+  @override
   String get webUpdateAvailable => 'Hi ha una versió nova de Gift Huddle.';
 
   @override
@@ -5192,4 +5355,74 @@ class AppLocalizationsCa extends AppLocalizations {
   @override
   String get webUpdateBlocked =>
       'Tanca el que estàs editant i torna a prémer Actualitza.';
+
+  @override
+  String get identityWhoTitle => 'Qui ets tu?';
+
+  @override
+  String get identityWhoBody =>
+      'Tria el teu nom o escriu-lo. Els regals per a tu queden amagats en aquest mòbil. Després no es podrà canviar.';
+
+  @override
+  String get identityWhoWrite => 'Escriure el meu nom';
+
+  @override
+  String get identityWhoError => 'No s\'ha pogut desar. Torna-ho a provar.';
+
+  @override
+  String get identityInviteBody =>
+      'Tria qui farà servir aquest mòbil. Al seu mòbil no es veuran els regals per a aquesta persona i després no es podrà canviar.';
+
+  @override
+  String get identityInviteNew => 'Persona nova';
+
+  @override
+  String devicesPhoneOf(String name) {
+    return 'Mòbil de $name';
+  }
+
+  @override
+  String get identityPeerNoPerson => 'Encara no ha triat qui és';
+
+  @override
+  String get identitySelfFixedHint =>
+      'Per canviar-la, surt de la família i torna a unir-t\'hi.';
+
+  @override
+  String get identityWebChecking => 'Comprovant l\'accés d\'aquest ordinador…';
+
+  @override
+  String identityWebOpenAs(String name) {
+    return 'Oberta com a $name';
+  }
+
+  @override
+  String get identityWebNoPersonTitle => 'Falta que el mòbil triï qui és';
+
+  @override
+  String get identityWebNoPersonBody =>
+      'Obre Gift Huddle al mòbil que va emparellar aquest ordinador i tria el teu nom. Aquesta web s\'obrirà sola.';
+
+  @override
+  String get identityWebRevokedTitle => 'S\'ha retirat aquest accés';
+
+  @override
+  String get identityWebRevokedBody =>
+      'Aquest ordinador o el mòbil que el va emparellar ja no és a la família. El que no s\'ha pujat continua desat i xifrat aquí.';
+
+  @override
+  String get identityWebRePairTitle => 'Torna a emparellar aquest ordinador';
+
+  @override
+  String get identityWebRePairBody =>
+      'Cal emparellar-lo un altre cop des del mòbil. El que no s\'ha pujat continua desat i xifrat aquí.';
+
+  @override
+  String get identityWebInactiveHint =>
+      'El mòbil d\'aquest ordinador ja no és a la família. Treu-lo si no el reconeixes.';
+
+  @override
+  String identityWebConnectNotice(String name) {
+    return 'Aquest ordinador s\'obrirà com a $name, igual que aquest mòbil: no veurà els regals per a $name. Confirma-ho només si l\'has connectat tu.';
+  }
 }

@@ -219,8 +219,10 @@ class SecretBlockCard extends StatelessWidget {
     return Semantics(
       container: true,
       button: onTap != null,
+      // El lector de pantalla dice lo mismo que se ve: con otro título (el
+      // bloque «Sorpresas» de la propia persona) no dice «regalos en secreto».
       label: note == null
-          ? secretBlockLabel(l10n, name, web: web)
+          ? secretBlockLabel(l10n, name, web: web, title: title)
           : '${title ?? l10n.secretBlockTitle(name)}. $note',
       excludeSemantics: true,
       onTap: onTap,

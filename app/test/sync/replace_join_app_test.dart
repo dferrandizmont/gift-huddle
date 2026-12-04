@@ -22,6 +22,8 @@ import 'package:regalos/features/family/application/self_person_gate.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/lock/application/lock_gate_state.dart';
 import 'package:regalos/features/lock/presentation/lock_screen.dart';
+import 'package:regalos/features/sync/application/app_sync_v2_local.dart'
+    show v2FamilyLockProvider;
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/replace_join_hold.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
@@ -34,6 +36,7 @@ import 'package:regalos/l10n/app_localizations.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
+import '../helpers/host_person.dart' show acceptRg4PrivacyNotice;
 import '../helpers/pump_app.dart';
 import '../helpers/screens.dart';
 import 'sync_harness.dart';
@@ -60,6 +63,7 @@ Future<FakePhone> _host(List<Override> overrides) async {
     );
   }
   await a.container.read(selfPersonGateActionsProvider).choose('a-aritz');
+  await acceptRg4PrivacyNotice(a);
   await a.container
       .read(pairingV2HostProvider.notifier)
       .start(guestPerson: 'a-nora');
@@ -141,49 +145,59 @@ void main() {
               PairingV2GuestPhase.compare,
       reason: 'los dos enseñan el código',
     );
-    // Lo que hace la vista al desmontarse (el router la sacaba al quedarse
-    // sin familia): reposar el emparejamiento en un microtask, en plena
-    // instalación.
-    var resets = 0;
+    final oldList = b.container.read(familyControllerProvider).value!.doc.listId;
     final hold = b.container.read(replaceJoinHoldProvider);
-    var heldWhileEmpty = true;
+    final lists = <String?>[];
     b.container.listen(familyControllerProvider, (_, next) {
-      if (next.value?.hasFamily == false) {
-        heldWhileEmpty = heldWhileEmpty && hold.value;
-        expect(guest.installing, isTrue);
-        scheduleMicrotask(() {
-          resets++;
-          guest
-            ..reset()
-            ..cancel();
-          // Y otra invitación abierta encima: no pisa la que se instala.
-          unawaited(guest.begin('BBBBBBBBBBBBBBBBBBBBBB'));
-        });
-      }
+      final family = next.value;
+      lists.add(family?.hasFamily == true ? family!.doc.listId : null);
     });
     final phases = <PairingV2GuestPhase>[];
     b.container.listen(
       pairingV2GuestProvider,
       (_, next) => phases.add(next.phase),
     );
-    guest.confirmCode();
-    await host.container.read(pairingV2HostProvider.notifier).confirm();
+    // Pausa el cambio de generación mientras la pantalla se desmonta.
+    final releaseInstall = Completer<void>();
+    final blocker = b.container.read(v2FamilyLockProvider).run(
+      () => releaseInstall.future,
+    );
+    try {
+      guest.confirmCode();
+      await host.container.read(pairingV2HostProvider.notifier).confirm();
+      await eventually(
+        () => guest.installing,
+        reason: 'ha empezado la instalación',
+      );
+      expect(
+        b.container.read(familyControllerProvider).value!.doc.listId,
+        oldList,
+      );
+      guest
+        ..reset()
+        ..cancel();
+      await guest.begin('BBBBBBBBBBBBBBBBBBBBBB');
+    } finally {
+      releaseInstall.complete();
+      await blocker;
+    }
     await eventually(
       () =>
           b.container.read(pairingV2GuestProvider).phase ==
           PairingV2GuestPhase.done,
       reason: '«hecho» aunque la vista se cerró',
     );
-    expect(resets, 1, reason: 'la instalación pasó por la lista vacía');
+    final family = b.container.read(familyControllerProvider).value!;
+    expect(family.doc.listId, isNot(oldList));
+    expect(lists, isNotEmpty);
+    expect(lists, everyElement(isIn([oldList, family.doc.listId])));
     expect(phases, [
       PairingV2GuestPhase.waitingApproval,
       PairingV2GuestPhase.done,
     ], reason: 'ni reposo, ni cancelado, ni otra invitación a medias');
     expect(guest.claimDone(), isTrue);
     expect(guest.claimDone(), isFalse, reason: 'una sola vez');
-    expect(heldWhileEmpty, isTrue, reason: 'el router no va a la bienvenida');
     expect(hold.value, isFalse, reason: 'se suelta al acabar');
-    final family = b.container.read(familyControllerProvider).value!;
     expect(family.hasFamily, isTrue);
     expect(family.identity!.selfRecipientId, 'a-nora');
     expect(b.container.read(pairingV2GuestProvider).assignedPersonId, 'a-nora');
@@ -327,9 +341,7 @@ void main() {
               matchCode.evaluate().isNotEmpty,
           'los dos enseñan el código y se puede pulsar «Coinciden»',
         );
-        // La causa de M1: al borrar la lista de este móvil, el router mandaba
-        // a la bienvenida y, al instalar la nueva, de vuelta a Personas; las
-        // cuatro pestañas se desmontaban y se volvían a montar a medias.
+        // El cambio de generación conserva las pestañas montadas.
         final router = phone.container.read(routerProvider);
         final visited = <String>[];
         void onRoute() =>
@@ -361,17 +373,6 @@ void main() {
             }
           }
         });
-        final hold = phone.container.read(replaceJoinHoldProvider);
-        if (close != _Close.no) {
-          // Quien cierra la pantalla de unirse a media instalación.
-          void onHold() {
-            if (!hold.value) return;
-            hold.removeListener(onHold);
-            rootNavigatorKey.currentState!.pop();
-          }
-
-          hold.addListener(onHold);
-        }
         await tester.tap(matchCode);
         await tester.pump();
         expect(guest(), PairingV2GuestPhase.waitingApproval);
@@ -379,11 +380,19 @@ void main() {
           () => host.container.read(pairingV2HostProvider.notifier).confirm(),
         );
         if (close != _Close.no) {
+          final guestController = phone.container.read(
+            pairingV2GuestProvider.notifier,
+          );
+          await until(
+            () => guestController.installing,
+            'ha empezado la instalación',
+          );
+          rootNavigatorKey.currentState!.pop();
           // La pantalla de antes se desmonta del todo (fuera también su
           // transición de salida) antes de que acabe la instalación.
           await until(
             () =>
-                hold.value &&
+                guestController.installing &&
                 find
                     .byType(JoinInviteScreen, skipOffstage: false)
                     .evaluate()
@@ -444,7 +453,7 @@ void main() {
         expect(find.text('Móviles conectados'), findsOneWidget);
         expect(
           find.text(
-            'Ya estás en la familia. Este móvil es de Nora: aquí no verás '
+            'Ya estás en la familia. Entras como Nora: en este móvil no verás '
             'los regalos para Nora.',
           ),
           findsOneWidget,
@@ -494,14 +503,22 @@ void main() {
         expect(tester.takeException(), isNull);
         await until(
           () =>
-              phone.container.read(syncControllerProvider).phase == SyncPhase.synced,
+              phone.container.read(syncControllerProvider).phase ==
+              SyncPhase.synced,
           'la sincronización posterior al emparejamiento',
         );
+        // El estado sincronizado puede llegar con otra vuelta ya en cola.
+        var syncFinished = false;
+        unawaited(
+          phone.container
+              .read(syncControllerProvider.notifier)
+              .waitForCurrentSync()
+              .then((_) => syncFinished = true),
+        );
+        await until(() => syncFinished, 'las escrituras de esa sincronización');
       },
       size: size,
-      // Como en el móvil, guardar tarda: entre borrar la lista de este móvil
-      // e instalar la nueva pasan fotogramas (sin espera, todo cabía en uno y
-      // el router nunca veía la app sin familia).
+      // Deja tiempo para desmontar la pantalla mientras se prepara el destino.
       writeDelay: const Duration(milliseconds: 150),
       syncHost: null,
       overrides: [

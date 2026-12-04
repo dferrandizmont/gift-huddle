@@ -46,6 +46,7 @@ import 'package:regalos/features/sync/data/sync_transport.dart'
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
@@ -85,6 +86,8 @@ class _PauseLocalPreparation extends MemoryFileStore {
 }
 
 void main() {
+  // Reproduce las invitaciones, los ámbitos y las reglas de protección de 1.0.6.
+  setUp(useLegacyFamilyFormat);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late FakeWorkerV2 worker;
@@ -168,7 +171,12 @@ void main() {
   }
 
   /// A invita a [b] para [person]: B no elige nada.
-  Future<void> invite(FakePhone a, FakePhone b, String person) async {
+  Future<void> invite(
+    FakePhone a,
+    FakePhone b,
+    String person, {
+    bool hostPending = false,
+  }) async {
     final host = a.container.read(pairingV2HostProvider.notifier);
     await host.start(guestPerson: person);
     final state = a.container.read(pairingV2HostProvider);
@@ -191,8 +199,14 @@ void main() {
               PairingV2GuestPhase.compare,
       reason: 'los dos enseñan el código',
     );
-    guest.confirmCode();
     await host.confirm();
+    if (hostPending) {
+      final rejected = a.container.read(pairingV2HostProvider);
+      expect(rejected.phase, PairingV2HostPhase.failed);
+      expect(rejected.hostPending, isTrue);
+      return;
+    }
+    guest.confirmCode();
     expect(
       a.container.read(pairingV2HostProvider).phase,
       PairingV2HostPhase.done,
@@ -372,8 +386,8 @@ void main() {
   });
 
   test(
-    'un móvil v2 solo cuya ficha ya salió del móvil: elige persona, queda '
-    'pendiente y el aval del invitado lo aprueba antes de proteger',
+    'un móvil v2 solo cuya ficha ya salió del móvil queda pendiente y '
+    'no puede aprobar al invitado',
     () async {
       final a = await owner();
       // A pasa a v2 (una invitación que cancela) y su ficha sale del móvil
@@ -391,15 +405,12 @@ void main() {
       expect(result, ChangeSelfPersonResult.pendingApproval);
       a.container.invalidate(localRegistryReadProvider);
       expect((await viewOf(a)).selfApproved, isFalse);
-      // Conecta el móvil de Nora: el aval del invitado aprueba a A dentro de
-      // `confirm` y ahí se ponen en secreto los regalos de Nora.
+      // La aprobación tiene que venir de otro móvil que ya esté en la familia.
       final c = await phone();
-      await invite(a, c, 'nora');
+      await invite(a, c, 'nora', hostPending: true);
       a.container.invalidate(localRegistryReadProvider);
-      expect((await viewOf(a)).selfApproved, isTrue);
-      final common = c.container.read(familyControllerProvider).value!.doc;
-      expect(publishedPolicy(common, 'nora')?.hideOwnGifts, isTrue);
-      expect(await shown(c), isNot(contains('Libro')));
+      expect((await viewOf(a)).selfApproved, isFalse);
+      expect(await c.container.read(familyStoreProvider).readSyncV2(), isNull);
     },
   );
 

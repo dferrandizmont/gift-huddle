@@ -14,6 +14,8 @@ import 'package:regalos/features/lock/data/biometrics.dart';
 import 'package:regalos/features/lock/data/pin_vault.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
+import 'package:regalos/features/sync/presentation/who_are_you_gate.dart'
+    show selfPersonRequiredProvider;
 
 import 'dart:io';
 
@@ -98,6 +100,7 @@ class FakePhone {
     this.syncHost = '',
     Duration writeDelay = Duration.zero,
     MonotonicNow? monotonic,
+    this.asksSelfPerson = false,
   }) : monotonic = monotonic ?? _monotonicFromClock,
        secrets = secrets ?? MemorySecretStore(),
        files = files ?? MemoryFileStore(writeDelay: writeDelay),
@@ -110,6 +113,11 @@ class FakePhone {
 
   /// Más sustituciones de providers (por ejemplo, el lector de QR).
   final List<Override> extraOverrides;
+
+  /// Si la app pregunta «¿Quién eres tú?» a un móvil sin persona en una
+  /// familia RG 4 (la hoja única de tras el corte). Por defecto no: las
+  /// pruebas que siembran una familia sin persona no la quieren encima.
+  final bool asksSelfPerson;
 
   /// El servidor de sincronización: vacío por defecto, para que ninguna
   /// prueba hable con el de verdad (`kDefaultSyncHost`). `null` si
@@ -133,6 +141,7 @@ class FakePhone {
     retry: familyRetry,
     overrides: [
       if (prefs != null) sharedPreferencesProvider.overrideWithValue(prefs!),
+      if (!asksSelfPerson) selfPersonRequiredProvider.overrideWithValue(false),
       ...extraOverrides,
       if (syncHost != null) syncHostProvider.overrideWithValue(syncHost!),
       secretStoreProvider.overrideWithValue(secrets),

@@ -12,8 +12,12 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../../core/platform/task_runner.dart';
 import '../../../core/sync/device_keys.dart' show kSyncIdPattern;
 import '../../../core/sync/envelope.dart' show decodeBase64Url, encodeBase64Url;
+import '../../../core/sync/family_candidate.dart'
+    show decodeCanonicalBase64Url, isFamilyHash, isJsonInt, isRecordDigest;
+import '../../../core/sync/legacy_contribution.dart';
 import '../../../core/sync/protected_doc.dart' show kMaxSlotsPerList;
 import '../../../core/sync/renewal_protocol.dart';
 import 'sync_transport.dart';
@@ -32,6 +36,9 @@ const int kWsClosedGone = 4404;
 /// Worker): con todo lo demás en su tope cabe en los 5 MiB que lee el Worker.
 /// Los que no caben salen en la vuelta siguiente.
 const int kV2MaxSlotsPerPut = 10;
+
+/// Maximum UTF-8 JSON size of a first upload (MAX_FIRST_UPLOAD_BYTES).
+const int kV2MaxCreateBytes = 256 * 1024;
 
 /// Slots guardados en la lista desde los que conviene renovar
 /// (`V2_WARN_SLOTS` del Worker). Nadie borra los slots de otro (B2): los
@@ -196,6 +203,7 @@ class V2Snapshot {
     required this.devices,
     this.capacity,
     this.minCommonFormat = 1,
+    this.commonMode,
     this.slotCapacitySupported = false,
   });
 
@@ -224,6 +232,9 @@ class V2Snapshot {
   /// El formato mínimo del común que acepta esta generación (ADR 0005, B4);
   /// 1 si el servidor no lo dice.
   final int minCommonFormat;
+
+  /// Mode fixed by the Worker when the generation first publishes RG 4.
+  final int? commonMode;
 
   /// Si el Worker admite el anuncio `slotCapacity` (1.0.6): sin él, el tope
   /// de la lista es el de siempre, 64.
@@ -310,6 +321,7 @@ class V2SnapshotUpload {
     required this.keyPackages,
     this.slots = const <V2SlotChange>[],
     this.minCommonFormat,
+    this.migrationCoverageVersion,
     this.inviteCopy = false,
   });
 
@@ -329,19 +341,170 @@ class V2SnapshotUpload {
   /// mismo `PUT` (ADR 0005, B4): [common] tiene que ser de ese formato.
   final int? minCommonFormat;
 
+  /// Version of the manifest whose coverage the finalizer checked by
+  /// reopening the RG 4 candidate. The same version goes in `If-Match`.
+  final int? migrationCoverageVersion;
+
   /// Creation only: expire an invitation-only server copy after 24 hours,
   /// unless another device is approved or a recovery capsule is published.
   final bool inviteCopy;
 
-  Map<String, Object?> _json({String? deviceId}) => <String, Object?>{
-    'deviceId': ?deviceId,
-    'common': encodeBase64Url(common),
-    'registry': registry,
-    'keyPackages': keyPackages,
-    'slots': [for (final s in slots) s.toJson()],
-    'minCommonFormat': ?minCommonFormat,
-    if (deviceId != null && inviteCopy) 'inviteCopy': true,
-  };
+  int createBytes(String deviceId) =>
+      utf8.encode(jsonEncode(toJson(deviceId: deviceId))).length;
+
+  /// Wire body, which can be persisted in the migration journal before a cut.
+  Map<String, Object?> toJson({String? deviceId, String? encodedCommon}) =>
+      <String, Object?>{
+        'deviceId': ?deviceId,
+        'common': encodedCommon ?? encodeBase64Url(common),
+        'registry': registry,
+        'keyPackages': keyPackages,
+        'slots': [for (final s in slots) s.toJson()],
+        'minCommonFormat': ?minCommonFormat,
+        if (deviceId == null && migrationCoverageVersion != null)
+          'migrationCoverage': '"$migrationCoverageVersion"',
+        if (deviceId != null && inviteCopy) 'inviteCopy': true,
+      };
+}
+
+sealed class V2MigrationResult<T> {
+  const V2MigrationResult();
+}
+
+final class V2MigrationOk<T> extends V2MigrationResult<T> {
+  const V2MigrationOk(this.version, this.value);
+
+  final int version;
+  final T value;
+}
+
+final class V2MigrationStale<T> extends V2MigrationResult<T> {
+  const V2MigrationStale(this.current);
+
+  final int? current;
+}
+
+final class V2MigrationMissing<T> extends V2MigrationResult<T> {
+  const V2MigrationMissing();
+}
+
+final class V2MigrationException implements Exception {
+  const V2MigrationException(this.status, this.code);
+
+  final int status;
+  final String code;
+
+  @override
+  String toString() => 'V2MigrationException($status, $code)';
+}
+
+/// Re-read the list and migration metadata before resending a durable write.
+final class V2MigrationResponseLost extends SyncTransportException {
+  const V2MigrationResponseLost(this.version, this.cause)
+    : super(SyncFailure.network, 'Migration write response unconfirmed');
+
+  final int? version;
+  final SyncTransportException cause;
+}
+
+final class V2MigrationSourceRef {
+  const V2MigrationSourceRef._(this.sourceId, this.descriptor);
+
+  final String sourceId;
+  final Map<String, Object?> descriptor;
+
+  int get revision => descriptor['revision'] as int;
+  String get sha256 => descriptor['sha256'] as String;
+
+  factory V2MigrationSourceRef.fromDescriptor(
+    Map<String, Object?> descriptor,
+  ) => V2MigrationSourceRef._fromJson({
+    'sourceId': legacyMigrationDigest(descriptor),
+    'descriptor': descriptor,
+  });
+
+  factory V2MigrationSourceRef._fromJson(Map<String, Object?> json) {
+    final descriptor = SyncV2Client._map(json['descriptor'], 'descriptor');
+    final id = SyncV2Client._migrationHash(json['sourceId']);
+    SyncV2Client._migrationHash(descriptor['sha256']);
+    final listId = descriptor['listId'];
+    final syncId = descriptor['syncId'];
+    if (listId is! String ||
+        !kSyncIdPattern.hasMatch(listId) ||
+        syncId is! String ||
+        decodeCanonicalBase64Url(syncId, length: 16) == null ||
+        !isJsonInt(descriptor['revision']) ||
+        id != legacyMigrationDigest(descriptor)) {
+      throw const FormatException('Invalid migration source descriptor');
+    }
+    return V2MigrationSourceRef._(id, Map.unmodifiable(descriptor));
+  }
+}
+
+final class V2MigrationRow {
+  const V2MigrationRow({
+    required this.source,
+    required this.available,
+    this.version,
+    this.retirementVersion,
+  });
+
+  final V2MigrationSourceRef source;
+  final bool available;
+  final int? version;
+  final int? retirementVersion;
+}
+
+final class V2MigrationInventoryStatus {
+  const V2MigrationInventoryStatus(this.signed, {required this.stale});
+
+  final SignedLegacyInventory signed;
+  final bool stale;
+}
+
+final class V2MigrationRequest {
+  const V2MigrationRequest({
+    required this.source,
+    required this.requestId,
+    required this.requestedBy,
+    required this.requestedByRecord,
+    required this.assignedTo,
+    required this.assignedRecord,
+    this.contributionSha256,
+  });
+
+  final V2MigrationSourceRef source;
+  final String requestId;
+  final String requestedBy;
+  final String requestedByRecord;
+  final String assignedTo;
+  final String assignedRecord;
+  final String? contributionSha256;
+}
+
+final class V2MigrationManifest {
+  const V2MigrationManifest({
+    required this.closed,
+    required this.common,
+    required this.slots,
+    required this.inventories,
+    required this.requests,
+    required this.cancelledInboxes,
+  });
+
+  final bool closed;
+  final V2MigrationRow? common;
+  final List<V2MigrationRow> slots;
+  final List<V2MigrationInventoryStatus> inventories;
+  final List<V2MigrationRequest> requests;
+  final List<V2MigrationRow> cancelledInboxes;
+}
+
+final class V2MigrationReceipt {
+  const V2MigrationReceipt({this.requestId, this.contributionSha256});
+
+  final String? requestId;
+  final String? contributionSha256;
 }
 
 /// Un cambio de slot en un `PUT`.
@@ -634,6 +797,12 @@ class V2RevokeStaleException implements Exception {
   String toString() => 'V2RevokeStaleException';
 }
 
+/// The Worker stopped reading the body before attempting to commit it.
+final class V2UploadReadTimeout extends SyncTransportException {
+  const V2UploadReadTimeout({super.retryAfter})
+    : super(SyncFailure.server, 'upload body read deadline');
+}
+
 // --------------------------------------------------------------- interfaz
 
 /// Lo que la app necesita de la API v2.
@@ -667,13 +836,14 @@ abstract interface class SyncV2Transport {
     required Uint8List common,
   });
 
-  /// `PUT S/slots/{personId}/{deviceId} {data}` con `If-Match: "version"`
+  /// `PUT S/slots/{personId}/{deviceId} {data, commonFormat}` con `If-Match: "version"`
   /// (1.0.6, ADR 0009): el buzón de una web, solo con su credencial y su
   /// propio id. Con [data] null lo quita.
   Future<V2WriteResult> putWebSlot(
     V2Auth auth, {
     required int version,
     required String personId,
+    required int commonFormat,
     required Uint8List? data,
   });
 
@@ -682,11 +852,11 @@ abstract interface class SyncV2Transport {
   Future<V2WriteResult> createList(V2Auth auth, V2SnapshotUpload body);
 
   /// `GET S`, con `If-None-Match` si se da [ifNoneMatch].
-  /// Con [requireWorkerError], se valida el cuerpo de `401`, `404` y `410`.
+  /// Se valida el cuerpo de `401`, `404` y `410` por defecto.
   Future<V2GetResult> getList(
     V2Auth auth, {
     int? ifNoneMatch,
-    bool requireWorkerError = false,
+    bool requireWorkerError = true,
   });
 
   /// `GET S/slots/{personId}/{deviceId}` con `If-Match: "version"`.
@@ -705,18 +875,57 @@ abstract interface class SyncV2Transport {
   });
 
   /// `DELETE S` con `If-Match: "version"`.
-  /// Con [requireWorkerError], se valida el cuerpo de `401`, `404` y `410`.
+  /// Se valida el cuerpo de `401`, `404` y `410` por defecto.
   Future<V2WriteResult> deleteList(
     V2Auth auth, {
     required int version,
     bool automaticRetirement = false,
-    bool requireWorkerError = false,
+    bool requireWorkerError = true,
   });
 
   /// `POST S/capability {commonFormat}` (ADR 0005, B4): este móvil anuncia
   /// que lee y escribe ese formato del común. Devuelve la versión (sube solo
   /// si cambia algo).
   Future<int> announceCommonFormat(V2Auth auth, int format);
+
+  /// Read migration metadata pinned to the version obtained from [getList].
+  Future<V2MigrationResult<V2MigrationManifest>> getMigration(
+    V2Auth auth, {
+    required int version,
+  });
+
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationInventory(
+    V2Auth auth, {
+    required int version,
+    required SignedLegacyInventory inventory,
+  });
+
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationRequest(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationSourceRef source,
+    required String assignedTo,
+    required String assignedRecord,
+  });
+
+  Future<V2MigrationResult<V2MigrationReceipt>> deleteMigrationRequest(
+    V2Auth auth, {
+    required int version,
+    required String sourceId,
+  });
+
+  Future<V2MigrationResult<LegacyContributionEnvelope>> getMigrationSource(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationRequest request,
+  });
+
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationSource(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationRequest request,
+    required LegacyContributionEnvelope envelope,
+  });
 
   /// `POST S/capability {slotCapacity: 2}`: esta credencial lee listas de
   /// hasta `kMaxSlotsPerList` slots (1.0.6). Devuelve la versión.
@@ -892,8 +1101,9 @@ class SyncV2Client implements SyncV2Transport {
   }
 
   /// Los fallos comunes a todas las rutas.
-  static Never _fail(SyncResponse r) {
+  static Never _fail(SyncResponse r, {bool requireWorkerError = false}) {
     final status = r.status;
+    if (requireWorkerError) _checkWorkerError(r);
     final code = _code(r) ?? 'HTTP $status';
     if (status == 409 && code.startsWith('renewal_')) {
       throw V2RenewalConflictException(code);
@@ -906,22 +1116,27 @@ class SyncV2Client implements SyncV2Transport {
       case 401:
         throw SyncTransportException(SyncFailure.unauthorized, code);
       case 403:
+        if (code == 'revoked' || code == 'credential_replaced') {
+          r.requireWorkerError(code);
+        }
         throw V2ForbiddenException(code);
       case 410:
         throw SyncTransportException(SyncFailure.unauthorized, code);
       case 413:
         throw SyncTransportException(SyncFailure.tooLarge, code);
       case 429:
-        final raw = r.headers['retry-after'];
-        final seconds = raw == null ? null : int.tryParse(raw.trim());
         throw SyncTransportException(
           SyncFailure.rateLimited,
           code,
-          retryAfter: seconds == null ? null : Duration(seconds: seconds),
+          retryAfter: r.retryAfter,
         );
     }
-    if (status >= 500) {
-      throw SyncTransportException(SyncFailure.server, code);
+    if (status == 408 || status >= 500) {
+      throw SyncTransportException(
+        SyncFailure.server,
+        code,
+        retryAfter: r.retryAfter,
+      );
     }
     // 400, 405, 415, 426, 428 y lo que no se espera: es un error del
     // cliente o del servidor, nunca se reintenta igual.
@@ -1126,6 +1341,7 @@ class SyncV2Client implements SyncV2Transport {
       headers: _authed(auth),
     );
     if (r.status == 404 || r.status == 410) {
+      _checkWorkerError(r);
       throw V2RenewalGoneException(retired: r.status == 410);
     }
     if (r.status != 200) _fail(r);
@@ -1153,6 +1369,7 @@ class SyncV2Client implements SyncV2Transport {
       headers: _authed(auth),
     );
     if (r.status == 404 || r.status == 410) {
+      _checkWorkerError(r);
       throw V2RenewalGoneException(retired: r.status == 410);
     }
     if (r.status != 200) _fail(r);
@@ -1217,7 +1434,8 @@ class SyncV2Client implements SyncV2Transport {
     return _write(r);
   }
 
-  V2WriteResult _write(SyncResponse r) {
+  V2WriteResult _write(SyncResponse r, {bool requireWorkerError = true}) {
+    if (requireWorkerError) _checkWorkerError(r);
     switch (r.status) {
       case 200:
       case 201:
@@ -1277,9 +1495,10 @@ class SyncV2Client implements SyncV2Transport {
     final r = await sendRequest(
       'PUT',
       _uri(_list(auth)),
-      body: body._json(deviceId: auth.deviceId),
+      body: body.toJson(deviceId: auth.deviceId),
       headers: _authed(auth, {'If-Match': _etag(0)}),
     );
+    if (r.status == 413) r.requireWorkerError(_code(r) ?? 'too_large');
     final result = _write(r);
     if (result is V2WriteOk && result.version != 1) {
       throw const SyncTransportException(
@@ -1294,7 +1513,7 @@ class SyncV2Client implements SyncV2Transport {
   Future<V2GetResult> getList(
     V2Auth auth, {
     int? ifNoneMatch,
-    bool requireWorkerError = false,
+    bool requireWorkerError = true,
   }) async {
     final r = await sendRequest(
       'GET',
@@ -1306,124 +1525,9 @@ class SyncV2Client implements SyncV2Transport {
     if (requireWorkerError) _checkWorkerError(r);
     switch (r.status) {
       case 200:
-        final json = r.json();
-        final version = _versioned(r, json);
-        final packages = json['keyPackages'];
-        final slots = json['slots'];
-        final devices = json['devices'];
-        if (packages is! List || slots is! List || devices is! List) {
-          throw const SyncTransportException(
-            SyncFailure.protocol,
-            'instantánea incompleta',
-          );
-        }
-        // Antes de bajar nada: un manifiesto más largo que el tope no vale.
-        if (slots.length > kMaxSlotsPerList) {
-          throw const SyncTransportException(
-            SyncFailure.protocol,
-            'demasiados slots',
-          );
-        }
-        final refs = <V2SlotRef>[];
-        final seen = <String>{};
-        for (final raw in slots) {
-          final s = _map(raw, 'slot');
-          final person = s['personId'];
-          final device = s['deviceId'];
-          if (person is! String ||
-              device is! String ||
-              !kSyncIdPattern.hasMatch(person) ||
-              !kSyncIdPattern.hasMatch(device)) {
-            throw const SyncTransportException(
-              SyncFailure.protocol,
-              'manifiesto no válido',
-            );
-          }
-          final ref = V2SlotRef(
-            personId: person,
-            deviceId: device,
-            version: _int(s['version'], 'version del slot'),
-          );
-          // Un slot no puede ser más nuevo que la instantánea ni repetirse.
-          if (ref.version > version || !seen.add(ref.key)) {
-            throw const SyncTransportException(
-              SyncFailure.protocol,
-              'manifiesto no válido',
-            );
-          }
-          refs.add(ref);
-        }
-        return V2GetOk(
-          V2Snapshot(
-            version: version,
-            common: _b64(json['common'], 'common'),
-            registry: json['registry'],
-            keyPackages: [for (final p in packages) _map(p, 'paquete')],
-            slots: List.unmodifiable(refs),
-            devices: List.unmodifiable([
-              for (final raw in devices)
-                () {
-                  final d = _map(raw, 'device');
-                  final id = d['deviceId'];
-                  if (id is! String || d['revoked'] is! bool) {
-                    throw const SyncTransportException(
-                      SyncFailure.protocol,
-                      'devices no válido',
-                    );
-                  }
-                  final by = d['approvedBy'];
-                  final role = d['role'] ?? 'device';
-                  if (role != 'device' && role != 'web') {
-                    throw const SyncTransportException(
-                      SyncFailure.protocol,
-                      'role',
-                    );
-                  }
-                  if (by != null &&
-                      (by is! String || !kSyncIdPattern.hasMatch(by))) {
-                    throw const SyncTransportException(
-                      SyncFailure.protocol,
-                      'approvedBy',
-                    );
-                  }
-                  final format = d['commonFormat'] ?? 1;
-                  if (format is! int || format < 1) {
-                    throw const SyncTransportException(
-                      SyncFailure.protocol,
-                      'commonFormat',
-                    );
-                  }
-                  final slotCapacity = d['slotCapacity'] ?? 1;
-                  if (slotCapacity is! int || slotCapacity < 1) {
-                    throw const SyncTransportException(
-                      SyncFailure.protocol,
-                      'slotCapacity',
-                    );
-                  }
-                  return V2Device(
-                    deviceId: id,
-                    revoked: d['revoked'] == true,
-                    approvedBy: by as String?,
-                    role: role as String,
-                    commonFormat: format,
-                    slotCapacity: slotCapacity,
-                  );
-                }(),
-            ]),
-            capacity: _capacity(json['capacity']),
-            minCommonFormat: () {
-              final min = json['minCommonFormat'] ?? 1;
-              if (min is! int || min < 1) {
-                throw const SyncTransportException(
-                  SyncFailure.protocol,
-                  'minCommonFormat',
-                );
-              }
-              return min;
-            }(),
-            slotCapacitySupported: json['slotCapacity'] == kV2SlotCapacity,
-          ),
-        );
+        return r.body.length > syncLargeUploadBytes
+            ? runTask(taskWith(r, _decodeSnapshot))
+            : _decodeSnapshot(r);
       case 304:
         if (ifNoneMatch == null) _fail(r);
         return const V2GetNotModified();
@@ -1431,6 +1535,136 @@ class SyncV2Client implements SyncV2Transport {
         return const V2GetNotFound();
     }
     _fail(r);
+  }
+
+  static V2GetResult _decodeSnapshot(SyncResponse r) {
+    final json = r.json();
+    final version = _versioned(r, json);
+    final packages = json['keyPackages'];
+    final slots = json['slots'];
+    final devices = json['devices'];
+    if (packages is! List || slots is! List || devices is! List) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'instantánea incompleta',
+      );
+    }
+    // Antes de bajar nada: un manifiesto más largo que el tope no vale.
+    if (slots.length > kMaxSlotsPerList) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'demasiados slots',
+      );
+    }
+    final refs = <V2SlotRef>[];
+    final seen = <String>{};
+    for (final raw in slots) {
+      final s = _map(raw, 'slot');
+      final person = s['personId'];
+      final device = s['deviceId'];
+      if (person is! String ||
+          device is! String ||
+          !kSyncIdPattern.hasMatch(person) ||
+          !kSyncIdPattern.hasMatch(device)) {
+        throw const SyncTransportException(
+          SyncFailure.protocol,
+          'manifiesto no válido',
+        );
+      }
+      final ref = V2SlotRef(
+        personId: person,
+        deviceId: device,
+        version: _int(s['version'], 'version del slot'),
+      );
+      // Un slot no puede ser más nuevo que la instantánea ni repetirse.
+      if (ref.version > version || !seen.add(ref.key)) {
+        throw const SyncTransportException(
+          SyncFailure.protocol,
+          'manifiesto no válido',
+        );
+      }
+      refs.add(ref);
+    }
+    return V2GetOk(
+      V2Snapshot(
+        version: version,
+        common: _b64(json['common'], 'common'),
+        registry: json['registry'],
+        keyPackages: [for (final p in packages) _map(p, 'paquete')],
+        slots: List.unmodifiable(refs),
+        devices: List.unmodifiable([
+          for (final raw in devices)
+            () {
+              final d = _map(raw, 'device');
+              final id = d['deviceId'];
+              if (id is! String || d['revoked'] is! bool) {
+                throw const SyncTransportException(
+                  SyncFailure.protocol,
+                  'devices no válido',
+                );
+              }
+              final by = d['approvedBy'];
+              final role = d['role'] ?? 'device';
+              if (role != 'device' && role != 'web') {
+                throw const SyncTransportException(
+                  SyncFailure.protocol,
+                  'role',
+                );
+              }
+              if (by != null &&
+                  (by is! String || !kSyncIdPattern.hasMatch(by))) {
+                throw const SyncTransportException(
+                  SyncFailure.protocol,
+                  'approvedBy',
+                );
+              }
+              final format = d['commonFormat'] ?? 1;
+              if (format is! int || format < 1) {
+                throw const SyncTransportException(
+                  SyncFailure.protocol,
+                  'commonFormat',
+                );
+              }
+              final slotCapacity = d['slotCapacity'] ?? 1;
+              if (slotCapacity is! int || slotCapacity < 1) {
+                throw const SyncTransportException(
+                  SyncFailure.protocol,
+                  'slotCapacity',
+                );
+              }
+              return V2Device(
+                deviceId: id,
+                revoked: d['revoked'] == true,
+                approvedBy: by as String?,
+                role: role as String,
+                commonFormat: format,
+                slotCapacity: slotCapacity,
+              );
+            }(),
+        ]),
+        capacity: _capacity(json['capacity']),
+        minCommonFormat: () {
+          final min = json['minCommonFormat'] ?? 1;
+          if (min is! int || min < 1) {
+            throw const SyncTransportException(
+              SyncFailure.protocol,
+              'minCommonFormat',
+            );
+          }
+          return min;
+        }(),
+        commonMode: () {
+          final mode = json['commonMode'];
+          if (mode == null) return null;
+          if (mode is int && (mode == 0 || mode == 1)) return mode;
+          throw const SyncTransportException(
+            SyncFailure.protocol,
+            'commonMode',
+          );
+        }(),
+        slotCapacitySupported: json['slotCapacity'] == kV2SlotCapacity,
+      ),
+    );
   }
 
   @override
@@ -1449,42 +1683,50 @@ class SyncV2Client implements SyncV2Transport {
     );
     switch (r.status) {
       case 200:
-        final json = r.json();
-        final got = _versioned(r, json);
-        if (got != version) {
-          // Un servidor que contesta con otra versión que la pedida mezcla
-          // instantáneas: no vale.
-          throw const SyncTransportException(
-            SyncFailure.protocol,
-            'slot de otra versión',
-          );
-        }
-        final slotVersion = _int(json['slotVersion'], 'slotVersion');
-        if (slotVersion > version) {
-          throw const SyncTransportException(
-            SyncFailure.protocol,
-            'slot del futuro',
-          );
-        }
-        final text = json['data'];
-        // La longitud, antes de decodificar (un slot tiene tamaño fijo).
-        if (text is String && text.length > kV2MaxSlotChars) {
-          throw const SyncTransportException(
-            SyncFailure.protocol,
-            'slot demasiado grande',
-          );
-        }
-        return V2SlotOk(
-          version: got,
-          slotVersion: slotVersion,
-          data: _b64(text, 'data'),
-        );
+        return r.body.length > syncLargeUploadBytes
+            ? runTask(taskWith((r, version), _decodeSlot))
+            : _decodeSlot((r, version));
       case 412:
         return const V2SlotStale();
       case 404:
+        r.requireWorkerError('not_found');
         return const V2SlotMissing();
     }
-    _fail(r);
+    _fail(r, requireWorkerError: true);
+  }
+
+  static V2SlotResult _decodeSlot((SyncResponse, int) input) {
+    final (r, version) = input;
+    final json = r.json();
+    final got = _versioned(r, json);
+    if (got != version) {
+      // Un servidor que contesta con otra versión que la pedida mezcla
+      // instantáneas: no vale.
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'slot de otra versión',
+      );
+    }
+    final slotVersion = _int(json['slotVersion'], 'slotVersion');
+    if (slotVersion > version) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'slot del futuro',
+      );
+    }
+    final text = json['data'];
+    // La longitud, antes de decodificar (un slot tiene tamaño fijo).
+    if (text is String && text.length > kV2MaxSlotChars) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'slot demasiado grande',
+      );
+    }
+    return V2SlotOk(
+      version: got,
+      slotVersion: slotVersion,
+      data: _b64(text, 'data'),
+    );
   }
 
   @override
@@ -1493,20 +1735,14 @@ class SyncV2Client implements SyncV2Transport {
     required int version,
     required V2SnapshotUpload body,
   }) async {
-    final r = await sendRequest(
-      'PUT',
-      _uri(_list(auth)),
-      body: body._json(),
-      headers: _authed(auth, {'If-Match': _etag(version)}),
-    );
-    final result = _write(r);
-    if (result is V2WriteOk && result.version <= version) {
-      throw const SyncTransportException(
-        SyncFailure.protocol,
-        'la versión no ha subido',
-      );
+    final coverage = body.migrationCoverageVersion;
+    if (coverage != null && coverage != version) {
+      throw ArgumentError.value(coverage, 'migrationCoverageVersion');
     }
-    return result;
+    final json = body.common.length > 32 * 1024 || body.slots.isNotEmpty
+        ? await runTask(taskWith(body, (upload) => upload.toJson()))
+        : body.toJson();
+    return _putSnapshot(auth, version, _list(auth), json);
   }
 
   @override
@@ -1514,21 +1750,72 @@ class SyncV2Client implements SyncV2Transport {
     V2Auth auth, {
     required int version,
     required Uint8List common,
-  }) async {
-    final r = await sendRequest(
-      'PUT',
-      _uri('${_list(auth)}/common'),
-      body: {'common': encodeBase64Url(common)},
-      headers: _authed(auth, {'If-Match': _etag(version)}),
-    );
-    final result = _write(r);
-    if (result is V2WriteOk && result.version <= version) {
-      throw const SyncTransportException(
-        SyncFailure.protocol,
-        'la versión no ha subido',
+  }) => _putSnapshot(auth, version, '${_list(auth)}/common', {
+    'common': encodeBase64Url(common),
+  });
+
+  Future<V2WriteResult> _putSnapshot(
+    V2Auth auth,
+    int version,
+    String path,
+    Map<String, Object?> body,
+  ) async {
+    final cuttingOver = body.containsKey('migrationCoverage');
+    var successfulResponse = false;
+    try {
+      final response = await sendRequest(
+        'PUT',
+        _uri(path),
+        body: body,
+        headers: _authed(auth, {'If-Match': _etag(version)}),
       );
+      if (response.status == 408 && _code(response) == 'bad_request') {
+        response.requireWorkerError('bad_request');
+        throw V2UploadReadTimeout(retryAfter: response.retryAfter);
+      }
+      if (cuttingOver && (response.status == 409 || response.status == 413)) {
+        _migrationFail(response);
+      }
+      successfulResponse = response.status == 200 || response.status == 201;
+      final result = _write(response);
+      if (result is V2WriteOk &&
+          (result.version <= version ||
+              (cuttingOver && response.headers['etag'] == null))) {
+        throw const SyncTransportException(
+          SyncFailure.protocol,
+          'la versión no ha subido',
+        );
+      }
+      return result;
+    } on SyncTransportException catch (error, stack) {
+      if (cuttingOver && (successfulResponse || _mayHaveCommitted(error))) {
+        throw V2MigrationResponseLost(version, error);
+      }
+      if (error is V2UploadReadTimeout ||
+          error.retryAfter != null ||
+          (error.failure != SyncFailure.network &&
+              error.failure != SyncFailure.server) ||
+          await runTask(
+                taskWith(body, (json) => utf8.encode(jsonEncode(json)).length),
+              ) <=
+              syncLargeUploadBytes) {
+        rethrow;
+      }
+      // The write may have committed even though the response was lost.
+      // An advanced version sends the caller through normal reconciliation.
+      final V2GetResult remote;
+      try {
+        remote = await getList(auth, ifNoneMatch: version);
+      } on SyncTransportException catch (checkError) {
+        if (checkError.retryAfter != null) rethrow;
+        Error.throwWithStackTrace(error, stack);
+      }
+      if (remote case V2GetOk(:final snapshot)
+          when snapshot.version > version) {
+        return V2WriteStale(snapshot.version);
+      }
+      rethrow;
     }
-    return result;
   }
 
   @override
@@ -1536,6 +1823,7 @@ class SyncV2Client implements SyncV2Transport {
     V2Auth auth, {
     required int version,
     required String personId,
+    required int commonFormat,
     required Uint8List? data,
   }) async {
     _checkPathId(personId);
@@ -1543,7 +1831,10 @@ class SyncV2Client implements SyncV2Transport {
     final r = await sendRequest(
       'PUT',
       _uri('${_list(auth)}/slots/$personId/${auth.deviceId}'),
-      body: {'data': data == null ? null : encodeBase64Url(data)},
+      body: {
+        'data': data == null ? null : encodeBase64Url(data),
+        'commonFormat': commonFormat,
+      },
       headers: _authed(auth, {'If-Match': _etag(version)}),
     );
     final result = _write(r);
@@ -1561,7 +1852,7 @@ class SyncV2Client implements SyncV2Transport {
     V2Auth auth, {
     required int version,
     bool automaticRetirement = false,
-    bool requireWorkerError = false,
+    bool requireWorkerError = true,
   }) async {
     final r = await sendRequest(
       'DELETE',
@@ -1572,20 +1863,356 @@ class SyncV2Client implements SyncV2Transport {
       }),
     );
     if (r.status == 204) return V2WriteOk(version);
-    if (requireWorkerError) _checkWorkerError(r);
-    return _write(r);
+    return _write(r, requireWorkerError: requireWorkerError);
   }
 
   @override
   Future<int> announceCommonFormat(V2Auth auth, int format) async {
-    final r = await sendRequest(
-      'POST',
-      _uri('${_list(auth)}/capability'),
-      body: {'commonFormat': format},
-      headers: _authed(auth),
+    var successfulResponse = false;
+    try {
+      final r = await sendRequest(
+        'POST',
+        _uri('${_list(auth)}/capability'),
+        body: {'commonFormat': format},
+        headers: _authed(auth),
+      );
+      if (r.status == 200) {
+        successfulResponse = true;
+        final version = _versioned(r, r.json());
+        if (format == 4 && r.headers['etag'] == null) {
+          throw const SyncTransportException(
+            SyncFailure.protocol,
+            'Missing capability ETag',
+          );
+        }
+        return version;
+      }
+      if (format == 4) _migrationFail(r);
+      _fail(r, requireWorkerError: true);
+    } on SyncTransportException catch (error) {
+      if (format == 4 && (successfulResponse || _mayHaveCommitted(error))) {
+        throw V2MigrationResponseLost(null, error);
+      }
+      rethrow;
+    }
+  }
+
+  static bool _mayHaveCommitted(SyncTransportException error) =>
+      error is! V2UploadReadTimeout &&
+      error.retryAfter == null &&
+      (error.failure == SyncFailure.network ||
+          error.failure == SyncFailure.server);
+
+  static Never _migrationFail(SyncResponse response) {
+    final code = _code(response);
+    if (response.status == 408 && code == 'bad_request') {
+      throw V2UploadReadTimeout(retryAfter: response.retryAfter);
+    }
+    if (code != null &&
+        (response.status == 400 || response.status == 409) &&
+        code.startsWith('common_format_')) {
+      throw V2CommonFormatException(code);
+    }
+    if (code != null && (response.status == 409 || response.status == 413)) {
+      throw V2MigrationException(response.status, code);
+    }
+    _fail(response, requireWorkerError: true);
+  }
+
+  static String _migrationHash(Object? value) {
+    if (value is String && isFamilyHash(value)) return value;
+    throw const FormatException('Invalid migration hash');
+  }
+
+  static String _migrationId(Object? value) {
+    if (value is String &&
+        decodeCanonicalBase64Url(value, length: 16) != null) {
+      return value;
+    }
+    throw const FormatException('Invalid migration request ID');
+  }
+
+  static String _migrationRecord(Object? value) {
+    if (value is String && isRecordDigest(value)) return value;
+    throw const FormatException('Invalid migration record');
+  }
+
+  static String _migrationDevice(Object? value) {
+    if (value is String && kSyncIdPattern.hasMatch(value)) return value;
+    throw const FormatException('Invalid migration device');
+  }
+
+  static V2MigrationRow _migrationRow(Object? value) {
+    final row = _map(value, 'migration row');
+    final available = row['available'];
+    if (available is! bool) {
+      throw const FormatException('Invalid migration row');
+    }
+    return V2MigrationRow(
+      source: V2MigrationSourceRef._fromJson(row),
+      available: available,
+      version: row['version'] == null
+          ? null
+          : _int(row['version'], 'slot version'),
+      retirementVersion: row['retirementVersion'] == null
+          ? null
+          : _int(row['retirementVersion'], 'retirement version'),
     );
-    if (r.status == 200) return _versioned(r, r.json());
-    _fail(r);
+  }
+
+  static V2MigrationRequest _migrationRequest(Object? value) {
+    final request = _map(value, 'migration request');
+    return V2MigrationRequest(
+      source: V2MigrationSourceRef._fromJson(request),
+      requestId: _migrationId(request['requestId']),
+      requestedBy: _migrationDevice(request['requestedBy']),
+      requestedByRecord: _migrationRecord(request['requestedByRecord']),
+      assignedTo: _migrationDevice(request['assignedTo']),
+      assignedRecord: _migrationRecord(request['assignedRecord']),
+      contributionSha256: request['contributionSha256'] == null
+          ? null
+          : _migrationHash(request['contributionSha256']),
+    );
+  }
+
+  Future<V2MigrationResult<T>> _migration<T>(
+    V2Auth auth,
+    String method,
+    String path,
+    int version,
+    T Function(Map<String, Object?>) decode, {
+    Map<String, Object?>? body,
+  }) async {
+    try {
+      final response = await sendRequest(
+        method,
+        _uri('${_list(auth)}/migration$path'),
+        headers: _authed(auth, {'If-Match': _etag(version)}),
+        body: body,
+      );
+      if (response.status == 412) {
+        response.requireWorkerError('precondition_failed');
+        return V2MigrationStale(etagVersion(response.headers['etag']));
+      }
+      if (response.status == 404) {
+        response.requireWorkerError('not_found');
+        return const V2MigrationMissing();
+      }
+      if (response.status != 200) _migrationFail(response);
+      try {
+        final input = (response, method, version, decode);
+        return response.body.length > syncLargeUploadBytes
+            ? await runTask(taskWith(input, _decodeMigration<T>))
+            : _decodeMigration(input);
+      } on FormatException catch (error) {
+        throw SyncTransportException(
+          method == 'GET' ? SyncFailure.protocol : SyncFailure.server,
+          error.message,
+        );
+      } on SyncTransportException catch (error) {
+        if (method == 'GET') rethrow;
+        throw V2MigrationResponseLost(version, error);
+      }
+    } on SyncTransportException catch (error) {
+      if (method != 'GET' &&
+          error is! V2MigrationResponseLost &&
+          _mayHaveCommitted(error)) {
+        throw V2MigrationResponseLost(version, error);
+      }
+      rethrow;
+    }
+  }
+
+  static V2MigrationOk<T> _decodeMigration<T>(
+    (SyncResponse, String, int, T Function(Map<String, Object?>)) input,
+  ) {
+    final (result, method, baseVersion, decode) = input;
+    final json = result.json();
+    final next = _versioned(result, json);
+    if (!isJsonInt(next) ||
+        result.headers['etag'] == null ||
+        (method == 'GET' ? next != baseVersion : next < baseVersion)) {
+      throw const FormatException('Invalid migration response version');
+    }
+    return V2MigrationOk(next, decode(json));
+  }
+
+  @override
+  Future<V2MigrationResult<V2MigrationManifest>> getMigration(
+    V2Auth auth, {
+    required int version,
+  }) => _migration(auth, 'GET', '', version, (json) {
+    List<T> read<T>(String field, T Function(Object?) parse) {
+      final values = json[field];
+      if (values is! List) throw FormatException('Invalid migration $field');
+      return List.unmodifiable(values.map(parse));
+    }
+
+    final closed = json['closed'];
+    final common = json['common'] == null
+        ? null
+        : _migrationRow(json['common']);
+    if (closed is! bool || closed != (common == null)) {
+      throw const FormatException('Invalid migration state');
+    }
+    final slots = read('slots', _migrationRow);
+    final cancelled = read('cancelledInboxes', _migrationRow);
+    final requests = read('requests', _migrationRequest);
+    final inventories = read('inventories', (value) {
+      final row = _map(value, 'migration inventory');
+      final stale = row['stale'];
+      if (stale is! bool) {
+        throw const FormatException('Invalid inventory status');
+      }
+      final signed = SignedLegacyInventory.fromJson({
+        'inventory': row['inventory'],
+        'sig': row['sig'],
+      });
+      if (signed.inventory.syncId != auth.syncId) {
+        throw const FormatException('Inventory belongs to another generation');
+      }
+      return V2MigrationInventoryStatus(signed, stale: stale);
+    });
+    final sources = [
+      if (common != null) common.source,
+      ...slots.map((r) => r.source),
+      ...cancelled.map((r) => r.source),
+      ...requests.map((r) => r.source),
+    ];
+    if (sources.any((r) => r.descriptor['syncId'] != auth.syncId)) {
+      throw const FormatException('Source belongs to another generation');
+    }
+    return V2MigrationManifest(
+      closed: closed,
+      common: common,
+      slots: slots,
+      cancelledInboxes: cancelled,
+      inventories: inventories,
+      requests: requests,
+    );
+  });
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationInventory(
+    V2Auth auth, {
+    required int version,
+    required SignedLegacyInventory inventory,
+  }) => _migration(
+    auth,
+    'PUT',
+    '/inventory',
+    version,
+    (_) => const V2MigrationReceipt(),
+    body: inventory.toJson(),
+  );
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationRequest(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationSourceRef source,
+    required String assignedTo,
+    required String assignedRecord,
+  }) => _migration(
+    auth,
+    'PUT',
+    '/requests/${source.sourceId}',
+    version,
+    (json) => V2MigrationReceipt(requestId: _migrationId(json['requestId'])),
+    body: {
+      'sourceRevision': source.revision,
+      'sourceSha256': source.sha256,
+      'assignedTo': _migrationDevice(assignedTo),
+      'assignedRecord': _migrationRecord(assignedRecord),
+    },
+  );
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> deleteMigrationRequest(
+    V2Auth auth, {
+    required int version,
+    required String sourceId,
+  }) => _migration(
+    auth,
+    'DELETE',
+    '/requests/${_migrationHash(sourceId)}',
+    version,
+    (_) => const V2MigrationReceipt(),
+  );
+
+  static void _checkContribution(
+    V2Auth auth,
+    V2MigrationRequest request,
+    LegacyContributionEnvelope envelope,
+  ) {
+    final h = envelope.header;
+    if (h.syncId != auth.syncId ||
+        h.listId != request.source.descriptor['listId'] ||
+        h.requestId != request.requestId ||
+        h.sourceId != request.source.sourceId ||
+        h.sourceRevision != request.source.revision ||
+        h.sourceSha256 != request.source.sha256 ||
+        h.from != request.assignedTo ||
+        h.fromRecord != request.assignedRecord) {
+      throw const FormatException('Contribution does not match request');
+    }
+  }
+
+  @override
+  Future<V2MigrationResult<LegacyContributionEnvelope>> getMigrationSource(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationRequest request,
+  }) => _migration(
+    auth,
+    'GET',
+    '/sources/${request.source.sourceId}',
+    version,
+    (json) {
+      final envelope = LegacyContributionEnvelope.fromJson(json['envelope']);
+      _checkContribution(auth, request, envelope);
+      if (json['requestId'] != request.requestId ||
+          envelope.sha256 != request.contributionSha256) {
+        throw const FormatException('Unexpected contribution bytes');
+      }
+      return envelope;
+    },
+  );
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationSource(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationRequest request,
+    required LegacyContributionEnvelope envelope,
+  }) async {
+    _checkContribution(auth, request, envelope);
+    if (auth.deviceId != request.assignedTo) {
+      throw ArgumentError('The contributor must be assigned to this request');
+    }
+    final (body, hash) = await runTask(
+      taskWith(envelope, (value) {
+        final json = value.toJson();
+        return (json, legacyMigrationDigest(json));
+      }),
+    );
+    return _migration(
+      auth,
+      'PUT',
+      '/sources/${request.source.sourceId}',
+      version,
+      (json) {
+        if (json['requestId'] != request.requestId ||
+            json['contributionSha256'] != hash) {
+          throw const FormatException('Unexpected contribution receipt');
+        }
+        return V2MigrationReceipt(
+          requestId: request.requestId,
+          contributionSha256: hash,
+        );
+      },
+      body: body,
+    );
   }
 
   @override
@@ -1612,17 +2239,17 @@ class SyncV2Client implements SyncV2Transport {
       }),
     );
     if (r.status == 200) return _versioned(r, r.json());
-    if (deviceId == auth.deviceId) _checkWorkerError(r);
     if (r.status == 412 && ifVersion != null) {
       throw const V2RevokeStaleException();
     }
     if (r.status == 404) {
+      r.requireWorkerError('not_found');
       throw const SyncTransportException(
         SyncFailure.protocol,
         'móvil desconocido',
       );
     }
-    _fail(r);
+    _fail(r, requireWorkerError: deviceId == auth.deviceId);
   }
 
   @override
@@ -1871,7 +2498,11 @@ class SyncV2Client implements SyncV2Transport {
           syncId: syncId,
         );
       case 404:
+        r.requireWorkerError('not_found');
         return const V2InviteGone();
+      case 410:
+        // El Worker devuelve 404 en esta ruta incluso si la lista se retiró.
+        throw UnconfirmedWorkerError(r.status, retryAfter: r.retryAfter);
     }
     _fail(r);
   }

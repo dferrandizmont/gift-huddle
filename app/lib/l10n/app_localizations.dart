@@ -901,7 +901,7 @@ abstract class AppLocalizations {
   /// Aviso de privacidad de la bienvenida.
   ///
   /// In es, this message translates to:
-  /// **'Sin cuentas. Si sincronizáis dos móviles, la lista viaja cifrada y solo vuestros móviles pueden leerla.'**
+  /// **'Sin cuentas. Si sincronizáis dos móviles o conectáis la web, la lista viaja cifrada. El servidor no puede leerla.'**
   String get obWelcomePrivacy;
 
   /// Campo con el nombre de este móvil.
@@ -2113,7 +2113,7 @@ abstract class AppLocalizations {
   /// Subtítulo de la pantalla de lectura.
   ///
   /// In es, this message translates to:
-  /// **'Apunta la cámara al código QR del otro móvil.'**
+  /// **'Apunta la cámara al código QR del otro móvil. Quien te invita elige quién eres en este móvil.'**
   String get joinIntro;
 
   /// Texto mientras el sistema pregunta por el permiso de cámara del lector de QR (sobre fondo negro, junto a un indicador).
@@ -2287,7 +2287,7 @@ abstract class AppLocalizations {
   /// Nota de privacidad al pie de la pantalla de sincronización.
   ///
   /// In es, this message translates to:
-  /// **'El servidor guarda la lista cifrada con una clave que solo tienen vuestros móviles. No ve nombres, regalos ni precios, pero sí cuándo y desde qué IP se conecta cada móvil.'**
+  /// **'La lista se cifra con una clave que solo tienen los dispositivos de tu familia. El servidor no ve nombres, regalos ni precios. Sí ve cuándo se conecta cada dispositivo y desde qué dirección IP.'**
   String get syncPrivacyNote;
 
   /// Estado: no hay servidor configurado.
@@ -2398,10 +2398,22 @@ abstract class AppLocalizations {
   /// **'El servidor no responde bien. Se volverá a intentar.'**
   String get syncIssueServer;
 
+  /// La respuesta de sincronización no cumple el protocolo.
+  ///
+  /// In es, this message translates to:
+  /// **'La respuesta del servidor no es compatible.'**
+  String get syncIssueProtocol;
+
+  /// La lista requiere una versión posterior de Gift Huddle.
+  ///
+  /// In es, this message translates to:
+  /// **'Actualiza Gift Huddle para sincronizar esta lista.'**
+  String get syncIssueUpdateRequired;
+
   /// Detalle del error: límite de peticiones.
   ///
   /// In es, this message translates to:
-  /// **'Demasiadas peticiones seguidas. Se volverá a intentar en un momento.'**
+  /// **'Demasiadas peticiones seguidas. Se volverá a intentar automáticamente.'**
   String get syncIssueRateLimited;
 
   /// Detalle del error: el sobre del servidor no se puede descifrar.
@@ -2992,6 +3004,12 @@ abstract class AppLocalizations {
   /// **'Hay regalos sin asignar para {person}. Toca «Sin asignar» en un regalo para elegir quién lo regala.'**
   String repartoSheetUnassignedHint(String person);
 
+  /// Título de la hoja de «Sin asignar» cuando ya no queda ningún regalo sin quién regala en la vista (la ocasión elegida en Reparto).
+  ///
+  /// In es, this message translates to:
+  /// **'Ya no quedan regalos sin asignar para {person} aquí'**
+  String repartoSheetAllAssigned(String person);
+
   /// Texto de la hoja de una celda vacía cuando no hay nada que repartir.
   ///
   /// In es, this message translates to:
@@ -3309,6 +3327,18 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'«{name}» eliminado'**
   String giftDeletedNotice(String name);
+
+  /// Aviso con Deshacer mientras el regalo sigue visible antes de confirmar el borrado en móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Se eliminará «{name}»'**
+  String giftDeletePendingNotice(String name);
+
+  /// Aviso cuando ya no se puede cancelar un borrado de regalo.
+  ///
+  /// In es, this message translates to:
+  /// **'Ya no se puede deshacer la eliminación.'**
+  String get giftUndoUnavailable;
 
   /// Primer grupo de Ajustes: personas, quién regala, ocasiones y archivo.
   ///
@@ -3775,7 +3805,7 @@ abstract class AppLocalizations {
   /// Frase de la opción Está lejos.
   ///
   /// In es, this message translates to:
-  /// **'Envíale un enlace. Tú apruebas quién entra.'**
+  /// **'Envíale un enlace y comprobad juntos el código.'**
   String get devicesFarHint;
 
   /// Fila de Móviles de la familia en una versión sin servidor: envía el fichero .gifthuddle al otro móvil.
@@ -3859,7 +3889,7 @@ abstract class AppLocalizations {
   /// Subtítulo de la pantalla Copia de seguridad.
   ///
   /// In es, this message translates to:
-  /// **'Un fichero .gifthuddle cifrado con toda la lista.'**
+  /// **'Un fichero .gifthuddle cifrado, sin regalos en secreto ni planes de compra.'**
   String get backupSubtitle;
 
   /// Fila de Copia de seguridad: abre la hoja de compartir con el fichero.
@@ -4006,6 +4036,18 @@ abstract class AppLocalizations {
   /// **'No se ha podido conectar el otro móvil. Inténtalo de nuevo.'**
   String get pairingV2HostFailed;
 
+  /// No description provided for @pairingRateLimitWait.
+  ///
+  /// In es, this message translates to:
+  /// **'Demasiados intentos. Espera un poco.'**
+  String get pairingRateLimitWait;
+
+  /// No description provided for @pairingRateLimitMinutes.
+  ///
+  /// In es, this message translates to:
+  /// **'{minutes, plural, one{Demasiados intentos. Espera 1 minuto.} other{Demasiados intentos. Espera {minutes} minutos.}}'**
+  String pairingRateLimitMinutes(int minutes);
+
   /// Error cuando no hay servidor, sincronización apagada o red.
   ///
   /// In es, this message translates to:
@@ -4069,7 +4111,7 @@ abstract class AppLocalizations {
   /// Texto bajo el título del paso que confirma de quién es el móvil nuevo.
   ///
   /// In es, this message translates to:
-  /// **'Confírmalo solo si de verdad es su móvil: con él verá las sorpresas para los demás, nunca las suyas.'**
+  /// **'Confírmalo solo si es su móvil. La app le mostrará las sorpresas para los demás y ocultará las suyas.'**
   String get pairingV2ClaimBody;
 
   /// Botón que confirma que el móvil nuevo es de esa persona.
@@ -4624,6 +4666,24 @@ abstract class AppLocalizations {
   /// **'Reintentar'**
   String get webGateRetry;
 
+  /// Título cuando falla el acceso al almacén local de la web.
+  ///
+  /// In es, this message translates to:
+  /// **'No se puede abrir el almacenamiento de este navegador.'**
+  String get webGateStorageUnavailable;
+
+  /// Explicación bajo el título cuando falla el almacén local de la web: los cambios sin subir siguen guardados y qué probar.
+  ///
+  /// In es, this message translates to:
+  /// **'Los cambios que aún no se han subido siguen guardados. Cierra otras pestañas de Gift Huddle, comprueba que el navegador permite a este sitio guardar datos (una ventana privada puede impedirlo) y vuelve a intentarlo.'**
+  String get webGateStorageUnavailableBody;
+
+  /// Explicación bajo el título cuando los datos locales de la web no se pueden leer: no se ha borrado nada.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha borrado nada. Vuelve a intentarlo; si sigue igual, recarga la página.'**
+  String get webGateStartupDamagedBody;
+
   /// Título cuando la familia ha quitado este ordenador o la lista ya no existe.
   ///
   /// In es, this message translates to:
@@ -4707,6 +4767,48 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Usar aquí'**
   String get webGateUseHere;
+
+  /// Aviso en la pantalla de la pestaña duplicada: usar la web aquí cierra la otra pestaña y se pierde lo que se estuviera escribiendo sin guardar.
+  ///
+  /// In es, this message translates to:
+  /// **'Al usar la web aquí se cierra la otra pestaña. Lo que no hayas guardado en ella, como un regalo a medio escribir, se perderá.'**
+  String get webGateOtherTabLoseNote;
+
+  /// Explicación cuando la otra pestaña no soltó la web a tiempo (puede estar bloqueada); sustituye al texto normal.
+  ///
+  /// In es, this message translates to:
+  /// **'La otra pestaña no se ha cerrado y puede haberse colgado. Ciérrala o recárgala e inténtalo de nuevo.'**
+  String get webGateOtherTabTimedOut;
+
+  /// Aviso bajo el título de desbloquear cuando se viene de «Usar aquí»: al desbloquear se cierra la otra pestaña.
+  ///
+  /// In es, this message translates to:
+  /// **'Al desbloquear se cierra la otra pestaña. Lo que no hayas guardado en ella se perderá.'**
+  String get webGateUnlockTakeoverNote;
+
+  /// Título mientras se espera a que la otra pestaña suelte la web.
+  ///
+  /// In es, this message translates to:
+  /// **'Esperando a la otra pestaña'**
+  String get webGateTakeoverTitle;
+
+  /// Explicación mientras se espera a que la otra pestaña se cierre.
+  ///
+  /// In es, this message translates to:
+  /// **'Se está cerrando para que puedas usar Gift Huddle aquí.'**
+  String get webGateTakeoverBody;
+
+  /// Cuenta atrás visible del plazo de espera; {seconds} son los segundos que faltan.
+  ///
+  /// In es, this message translates to:
+  /// **'Si no se cierra, dejaremos de esperar en {seconds} s.'**
+  String webGateTakeoverCountdown(int seconds);
+
+  /// Botón que deja de esperar a la otra pestaña.
+  ///
+  /// In es, this message translates to:
+  /// **'Cancelar'**
+  String get webGateTakeoverCancel;
 
   /// Etiqueta de accesibilidad de la tapa que oculta el contenido al bloquear.
   ///
@@ -4875,6 +4977,18 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Ordenador conectado a esta familia'**
   String get devicesWebHint;
+
+  /// Estado de una web identificada que ha perdido su cadena activa de avales.
+  ///
+  /// In es, this message translates to:
+  /// **'Este ordenador necesita un aval para ver los regalos en secreto'**
+  String get devicesWebUnconfirmedHint;
+
+  /// No description provided for @devicesWebInactiveHint.
+  ///
+  /// In es, this message translates to:
+  /// **'Este ordenador ya no tiene un móvil que lo avale. Quítalo si no lo reconoces.'**
+  String get devicesWebInactiveHint;
 
   /// Fila de Móviles de la familia que conecta la versión web.
   ///
@@ -5179,7 +5293,7 @@ abstract class AppLocalizations {
   /// Cuerpo del aviso de móvil quitado por otro.
   ///
   /// In es, this message translates to:
-  /// **'Tus datos siguen en este móvil. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.'**
+  /// **'Tus datos siguen en este móvil, y los cambios que no llegaron a subirse están solo aquí. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.'**
   String get healthRevokedBody;
 
   /// Botón del aviso de móvil quitado: lleva a unirse a la familia desde otro móvil.
@@ -5205,6 +5319,42 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'No se ha perdido nada. Para ver las sorpresas, este móvil debe tener una persona de la familia asignada y estar aprobado por otro móvil de la familia.'**
   String get healthFrozenBody;
+
+  /// Título del aviso de Compartir cuando el último escritor del común es un móvil pendiente de aprobación.
+  ///
+  /// In es, this message translates to:
+  /// **'Sincronización en pausa'**
+  String get healthPausedTitle;
+
+  /// Cuerpo del aviso de pausa: nombra a la persona que tenía el móvil que pide el cambio y a la persona que pide.
+  ///
+  /// In es, this message translates to:
+  /// **'La sincronización de la lista familiar está en pausa. El móvil de {current} pide cambiar a {requested}. Revisa la petición para reanudarla.'**
+  String healthPausedBody(String current, String requested);
+
+  /// Cuerpo del aviso de pausa cuando no se sabe de quién a quién cambia el móvil pendiente.
+  ///
+  /// In es, this message translates to:
+  /// **'La sincronización de la lista familiar está en pausa. Un móvil espera tu aprobación. Revisa la petición para reanudarla.'**
+  String get healthPausedBodyGeneric;
+
+  /// Frase que se añade al aviso de pausa si este móvil tiene ediciones sin compartir.
+  ///
+  /// In es, this message translates to:
+  /// **'Tus cambios están guardados en este móvil y aún no se han compartido.'**
+  String get healthPausedUnshared;
+
+  /// Botón del aviso de pausa: abre la petición del móvil pendiente.
+  ///
+  /// In es, this message translates to:
+  /// **'Revisar móvil'**
+  String get healthPausedAction;
+
+  /// Consecuencias de quitar un móvil que aún espera la aprobación.
+  ///
+  /// In es, this message translates to:
+  /// **'Deja de recibir los cambios nuevos al momento. Lo que ya tiene guardado no se le puede borrar. Lo que ese móvil hizo mientras esperaba la aprobación puede no llegar. Lo que solo estaba en ese móvil puede perderse. No se puede deshacer.'**
+  String get deviceRemoveConfirmBodyPending;
 
   /// Une los nombres de una lista: todos menos el último, y el último.
   ///
@@ -5359,7 +5509,7 @@ abstract class AppLocalizations {
   /// Explicación de la protección de una persona.
   ///
   /// In es, this message translates to:
-  /// **'Con la protección activa, {name} no ve en su móvil qué regalos hay para {name} ni cuántos son.'**
+  /// **'Con la protección activa, {name} no ve en su móvil qué regalos hay para {name} ni cuántos son. La app también oculta en el móvil y en la web los planes de compra de sus deseos.'**
   String protectionIntro(String name);
 
   /// Primera consecuencia de activar la protección.
@@ -5368,10 +5518,10 @@ abstract class AppLocalizations {
   /// **'Los demás móviles de la familia con permiso siguen viéndolos y editándolos.'**
   String get protectionEffectOthers;
 
-  /// Segunda consecuencia: lo ya recibido no se retira.
+  /// Explica cómo se ocultan los regalos ya recibidos y el límite de esa protección en el nuevo formato.
   ///
   /// In es, this message translates to:
-  /// **'La protección no puede retirar los regalos que ya habían llegado al móvil de {name}.'**
+  /// **'La app también oculta los regalos que ya habían llegado al móvil de {name}. En el nuevo formato, alguien que modifique la app o lea sus datos internos podría ver las sorpresas.'**
   String protectionEffectKept(String name);
 
   /// Tercera consecuencia: la confirmación la da un móvil con permiso.
@@ -5437,7 +5587,7 @@ abstract class AppLocalizations {
   /// Cuerpo del diálogo de confirmación al desactivar.
   ///
   /// In es, this message translates to:
-  /// **'Los regalos para {name} que estén disponibles en este móvil dejarán de estar en secreto. Se incluyen los de cualquier año y los pendientes en este móvil. Cuando se sincronicen los cambios, {name} podrá verlos en su móvil.'**
+  /// **'Los regalos en secreto para {name} que estén disponibles en este móvil pasarán a la lista de regalos compartidos. Se incluyen los de cualquier año y los pendientes en este móvil. Los planes de compra seguirán ocultos para {name}.'**
   String protectionDeactivateBody(String name);
 
   /// Botón rojo del diálogo al desactivar.
@@ -5449,7 +5599,7 @@ abstract class AppLocalizations {
   /// Aviso cuando este móvil no puede desactivar la protección.
   ///
   /// In es, this message translates to:
-  /// **'Este móvil no puede desactivarla ahora: hace falta permiso y la clave actual de {name}.'**
+  /// **'Este móvil no puede desactivarla ahora. Hace falta un móvil con acceso a los regalos en secreto de {name}.'**
   String protectionCannotDeactivate(String name);
 
   /// Hoja de regalos en secreto en el móvil de la propia persona: no puede desactivarla ella.
@@ -5457,6 +5607,12 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Solo otra persona de la familia puede cambiarlo, desde su móvil.'**
   String get protectionOnlyOthersChange;
+
+  /// Aviso al intentar quitar la protección mientras queda pendiente el borrado de un regalo de esa persona.
+  ///
+  /// In es, this message translates to:
+  /// **'Espera a que termine el borrado pendiente o pulsa Deshacer antes de quitar la protección.'**
+  String get protectionWaitForGiftDeletion;
 
   /// Aviso cuando falla pedir, activar o desactivar la protección.
   ///
@@ -5539,7 +5695,7 @@ abstract class AppLocalizations {
   /// Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.
   ///
   /// In es, this message translates to:
-  /// **'Falta la clave actual de los regalos de {name}. Otro móvil con permiso tiene que darte acceso.'**
+  /// **'Este móvil todavía no puede abrir los regalos en secreto de {name}. Sincroniza con otro móvil que tenga acceso.'**
   String protectionReason_missingEpochKey(String name);
 
   /// Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.
@@ -5563,7 +5719,7 @@ abstract class AppLocalizations {
   /// Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.
   ///
   /// In es, this message translates to:
-  /// **'Acorta las notas para poder guardar este regalo en secreto.'**
+  /// **'Este regalo supera el límite del formato anterior. Está guardado en este móvil.'**
   String protectionReason_giftTooLarge(String name);
 
   /// Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.
@@ -5644,6 +5800,18 @@ abstract class AppLocalizations {
   /// **'No se ha podido reintentar. Los regalos siguen guardados en este móvil.'**
   String get pendingGiftsRetryError;
 
+  /// No description provided for @pendingGiftsAwaitingShare.
+  ///
+  /// In es, this message translates to:
+  /// **'Guardado en el móvil, pendiente de compartir.'**
+  String get pendingGiftsAwaitingShare;
+
+  /// Aviso del número de regalos guardados que aún no se han compartido.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{{count} regalo pendiente de compartir} other{{count} regalos pendientes de compartir}}'**
+  String pendingGiftsShareNotice(int count);
+
   /// Título cuando ya no quedan pendientes.
   ///
   /// In es, this message translates to:
@@ -5655,6 +5823,18 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Ya no queda ningún regalo pendiente.'**
   String get pendingGiftsDoneBody;
+
+  /// Título de la hoja de pendientes cuando han quitado este móvil de la familia.
+  ///
+  /// In es, this message translates to:
+  /// **'Este móvil ya no está en la familia'**
+  String get pendingGiftsRemovedTitle;
+
+  /// Mensaje genérico sobre los cambios locales tras quitar el móvil. No menciona personas, regalos ni cantidades.
+  ///
+  /// In es, this message translates to:
+  /// **'Los cambios que no llegaron a subirse siguen solo en este móvil.'**
+  String get pendingGiftsRemovedBody;
 
   /// Aviso discreto con el número de regalos pendientes.
   ///
@@ -6097,7 +6277,7 @@ abstract class AppLocalizations {
   /// Explicación del estado sin código: qué recupera y la copia cifrada con un solo móvil.
   ///
   /// In es, this message translates to:
-  /// **'Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras podrás recuperar en otro móvil la parte de la lista que puedes ver y que se haya sincronizado.'**
+  /// **'Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.'**
   String get recoveryAbsentBody;
 
   /// Aviso del estado sin código.
@@ -6217,7 +6397,7 @@ abstract class AppLocalizations {
   /// Explicación del primer paso al crear el código.
   ///
   /// In es, this message translates to:
-  /// **'Verás 24 palabras. Con ellas puedes recuperar en otro móvil la lista y todo lo que ves en este.'**
+  /// **'Verás 24 palabras. Con ellas puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.'**
   String get recoveryIntroBody;
 
   /// Explicación del primer paso al cambiar el código.
@@ -7693,13 +7873,13 @@ abstract class AppLocalizations {
   /// Texto fijo en el móvil que entra: no elige persona.
   ///
   /// In es, this message translates to:
-  /// **'Quien te invita ha elegido de quién es este móvil. Lo verás al entrar.'**
+  /// **'Quien te invita ha elegido quién eres en este móvil. Lo verás al entrar.'**
   String get pairingV2GuestAssigned;
 
   /// Hoja final del móvil que entra con persona.
   ///
   /// In es, this message translates to:
-  /// **'Ya estás en la familia. Este móvil es de {name}: aquí no verás los regalos para {name}.'**
+  /// **'Ya estás en la familia. Entras como {name}: en este móvil no verás los regalos para {name}.'**
   String pairingV2GuestDoneFor(String name);
 
   /// Línea del bloque propio en el móvil de esa persona.
@@ -7717,13 +7897,13 @@ abstract class AppLocalizations {
   /// Aviso al desactivar la protección de alguien con móvil.
   ///
   /// In es, this message translates to:
-  /// **'{name} tiene un móvil conectado: en él sus regalos seguirán sin verse. Si los desactivas, se verán en los dispositivos que no tienen la clave, como la web.'**
+  /// **'{name} tiene un móvil conectado: en él sus regalos seguirán sin verse. La app también los ocultará en su web.'**
   String protectionDeactivateHasDevice(String name);
 
   /// Aviso al quedarse solo.
   ///
   /// In es, this message translates to:
-  /// **'Este móvil ya no está conectado a ningún otro. Los regalos para {name} que estaban en secreto no están en este móvil.'**
+  /// **'Este móvil ya no está conectado a ningún otro. La app sigue ocultando las sorpresas para {name}.'**
   String ownGiftsAloneNotice(String name);
 
   /// Título de la pregunta antes de invitar a otro dispositivo cuando este móvil no tiene persona.
@@ -7861,7 +8041,7 @@ abstract class AppLocalizations {
   /// Web (1.0.6): aviso antes de olvidar el ordenador con cambios sin recoger.
   ///
   /// In es, this message translates to:
-  /// **'Hay cambios en regalos en secreto que tu móvil aún no ha recogido. Si olvidas este ordenador, se pierden.'**
+  /// **'Tus cambios aún no se han confirmado en la lista familiar. Si olvidas este ordenador, puedes perderlos.'**
   String get webForgetPendingSecrets;
 
   /// Web (1.0.6): aviso de cambios en regalos en secreto que se han descartado porque ya no se podían aplicar.
@@ -7879,7 +8059,7 @@ abstract class AppLocalizations {
   /// Aviso al aprobar una web desde el móvil (B9, ADR 0009): al avalarla, ve y edita los regalos en secreto de los demás.
   ///
   /// In es, this message translates to:
-  /// **'Ese ordenador podrá ver y cambiar los regalos en secreto de los demás. Confírmalo solo si lo conectaste tú.'**
+  /// **'Ese ordenador abrirá la lista completa, como tu móvil: podrá ver y cambiar los regalos en secreto de los demás, y la app le ocultará los tuyos. Confírmalo solo si lo conectaste tú.'**
   String get webApproveSecretsNotice;
 
   /// Web (1.0.6): el servidor aún no acepta el buzón de cambios de esas personas; se reintenta.
@@ -7924,10 +8104,10 @@ abstract class AppLocalizations {
   /// **'En este ordenador no se ven los regalos para {name}. Solo otra persona de la familia puede cambiarlo, desde su móvil.'**
   String ownGiftsHiddenBodyWeb(String name);
 
-  /// Aviso de una vez en la web: el ordenador ya no está conectado a ningún móvil y los regalos en secreto de su persona no están en él.
+  /// Aviso al quedar el ordenador sin móviles conectados. La app sigue ocultando las sorpresas de su persona.
   ///
   /// In es, this message translates to:
-  /// **'Este ordenador ya no está conectado a ningún móvil de la familia. Los regalos para {name} que estaban en secreto no están en este ordenador.'**
+  /// **'Este ordenador ya no está conectado a ningún móvil de la familia. La app sigue ocultando las sorpresas para {name}.'**
   String ownGiftsAloneNoticeWeb(String name);
 
   /// Línea bajo el nombre en Ajustes › Personas en la web: la persona es la de este ordenador, por eso Archivar y Eliminar están desactivados.
@@ -8344,6 +8524,60 @@ abstract class AppLocalizations {
   /// **'{count, plural, one{Un cambio en un deseo cogido espera a que se actualicen los demás móviles de la familia.} other{{count} cambios en deseos cogidos esperan a que se actualicen los demás móviles de la familia.}}'**
   String webPlansHeld(int count);
 
+  /// Título del aviso de privacidad previo al envío con la clave familiar.
+  ///
+  /// In es, this message translates to:
+  /// **'Cómo se guardan las sorpresas'**
+  String get surprisesV4NoticeTitle;
+
+  /// Explica qué reciben los dispositivos, qué oculta la app y qué puede leer el servidor, sin indicar si hay sorpresas.
+  ///
+  /// In es, this message translates to:
+  /// **'Los dispositivos de tu familia recibirán la lista completa, cifrada con la clave familiar. En tu móvil y en la web, la app ocultará tus sorpresas y los planes de compra de tus deseos. Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría verlos. El servidor no puede leer la lista.'**
+  String get surprisesV4NoticeBody;
+
+  /// Botón que acepta el aviso de privacidad y permite continuar.
+  ///
+  /// In es, this message translates to:
+  /// **'Aceptar y continuar'**
+  String get surprisesV4NoticeAccept;
+
+  /// Enlace del aviso a la explicación completa de privacidad.
+  ///
+  /// In es, this message translates to:
+  /// **'Más información'**
+  String get surprisesV4NoticeLearnMore;
+
+  /// Error del aviso de sorpresas cuando no se pudo registrar la aceptación; la hoja sigue abierta.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha podido guardar. Inténtalo de nuevo.'**
+  String get surprisesV4NoticeFailed;
+
+  /// Fallo del emparejamiento cuando falta aceptar el aviso de sorpresas (RG 4).
+  ///
+  /// In es, this message translates to:
+  /// **'Antes de conectar otro dispositivo hay que leer el aviso sobre cómo se guardan las sorpresas.'**
+  String get pairingV2NoticeNeeded;
+
+  /// Botón que vuelve a abrir el aviso de sorpresas desde el emparejamiento.
+  ///
+  /// In es, this message translates to:
+  /// **'Leer el aviso'**
+  String get pairingV2NoticeRead;
+
+  /// No description provided for @surprisesV4Capacity.
+  ///
+  /// In es, this message translates to:
+  /// **'No hay espacio en la lista familiar. Acorta las notas pendientes o libera espacio.'**
+  String get surprisesV4Capacity;
+
+  /// Estado de los cambios propios de quien regala, sin indicar qué se ha cambiado ni cuántos cambios hay.
+  ///
+  /// In es, this message translates to:
+  /// **'Tus cambios aún no se han confirmado en la lista familiar.'**
+  String get surprisesV4ChangesUnconfirmed;
+
   /// Aviso flotante de la web cuando se ha publicado una versión nueva mientras la pestaña seguía abierta.
   ///
   /// In es, this message translates to:
@@ -8373,6 +8607,120 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Cierra lo que estás editando y vuelve a pulsar Actualizar.'**
   String get webUpdateBlocked;
+
+  /// Título de la pregunta de quién eres, al crear la familia y al identificarse en una familia sin aprobaciones.
+  ///
+  /// In es, this message translates to:
+  /// **'¿Quién eres tú?'**
+  String get identityWhoTitle;
+
+  /// Explicación de la pregunta de quién eres: por qué se pregunta y que luego no se cambia.
+  ///
+  /// In es, this message translates to:
+  /// **'Elige tu nombre o escríbelo. Los regalos para ti quedan ocultos en este móvil. Después no se podrá cambiar.'**
+  String get identityWhoBody;
+
+  /// Opción que da de alta a la persona con el nombre que escribe quien se identifica.
+  ///
+  /// In es, this message translates to:
+  /// **'Escribir mi nombre'**
+  String get identityWhoWrite;
+
+  /// Error al guardar quién eres.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha podido guardar. Inténtalo de nuevo.'**
+  String get identityWhoError;
+
+  /// Explicación de la pregunta del anfitrión sobre para quién es el móvil nuevo, en una familia sin aprobaciones.
+  ///
+  /// In es, this message translates to:
+  /// **'Elige quién va a usar ese móvil. En él no se verán los regalos para esa persona y después no se podrá cambiar.'**
+  String get identityInviteBody;
+
+  /// Opción del anfitrión que da de alta a la persona del móvil nuevo.
+  ///
+  /// In es, this message translates to:
+  /// **'Persona nueva'**
+  String get identityInviteNew;
+
+  /// Nombre de un móvil de la familia en la lista de dispositivos.
+  ///
+  /// In es, this message translates to:
+  /// **'Móvil de {name}'**
+  String devicesPhoneOf(String name);
+
+  /// Estado de un móvil conectado que todavía no tiene persona.
+  ///
+  /// In es, this message translates to:
+  /// **'Aún no ha elegido quién es'**
+  String get identityPeerNoPerson;
+
+  /// Aclaración bajo «Este móvil es de» cuando la persona ya no se puede cambiar.
+  ///
+  /// In es, this message translates to:
+  /// **'Para cambiarla, sal de la familia y vuelve a unirte.'**
+  String get identitySelfFixedHint;
+
+  /// Mensaje de la web mientras comprueba su acceso a la familia.
+  ///
+  /// In es, this message translates to:
+  /// **'Comprobando el acceso de este ordenador…'**
+  String get identityWebChecking;
+
+  /// Línea de la web con la persona de su móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Abierta como {name}'**
+  String identityWebOpenAs(String name);
+
+  /// Título de la web cuando el móvil que la emparejó no tiene persona.
+  ///
+  /// In es, this message translates to:
+  /// **'Falta que el móvil elija quién es'**
+  String get identityWebNoPersonTitle;
+
+  /// Cuerpo de la web cuando el móvil que la emparejó no tiene persona.
+  ///
+  /// In es, this message translates to:
+  /// **'Abre Gift Huddle en el móvil que emparejó este ordenador y elige tu nombre. Esta web se abrirá sola.'**
+  String get identityWebNoPersonBody;
+
+  /// Título de la web cuando se ha quitado su acceso o el de su móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Se quitó este acceso'**
+  String get identityWebRevokedTitle;
+
+  /// Cuerpo de la web cuando se ha quitado su acceso o el de su móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Este ordenador o el móvil que lo emparejó ya no está en la familia. Lo que no se subió sigue guardado y cifrado aquí.'**
+  String get identityWebRevokedBody;
+
+  /// Título de la web cuando hay que emparejarla otra vez desde el móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Vuelve a emparejar este ordenador'**
+  String get identityWebRePairTitle;
+
+  /// Cuerpo de la web cuando hay que emparejarla otra vez desde el móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Hay que emparejarlo otra vez desde el móvil. Lo que no se subió sigue guardado y cifrado aquí.'**
+  String get identityWebRePairBody;
+
+  /// Estado de una web cuyo móvil ya no está en la familia (sin aprobaciones).
+  ///
+  /// In es, this message translates to:
+  /// **'El móvil de este ordenador ya no está en la familia. Quítalo si no lo reconoces.'**
+  String get identityWebInactiveHint;
+
+  /// Aviso al comparar el número al conectar la web, en una familia sin aprobaciones.
+  ///
+  /// In es, this message translates to:
+  /// **'Ese ordenador se abrirá como {name}, igual que este móvil: no verá los regalos para {name}. Confírmalo solo si lo conectaste tú.'**
+  String identityWebConnectNotice(String name);
 }
 
 class _AppLocalizationsDelegate

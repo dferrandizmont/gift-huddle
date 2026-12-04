@@ -83,6 +83,8 @@ void main() {
     await fam.upsertRecipient(
       const Recipient(id: 'nora', name: 'Nora', colorIndex: 1, archived: false),
     );
+    await hostWithPerson(a);
+    await acceptRg4PrivacyNotice(a);
     return a;
   }
 
@@ -140,10 +142,13 @@ void main() {
 
     await host.cancel();
     expect(host.polling, isFalse);
+    final local = await a.container.read(familyControllerProvider.future);
+    expect(local.identity?.selfRecipientId, 'aritz');
     final afterCancel = invitePolls(first);
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(invitePolls(first), afterCancel, reason: 'no poll after cancel');
 
+    await acceptRg4PrivacyNotice(a);
     await host.start(guestPerson: kGuestGiver);
     final again = a.container.read(pairingV2HostProvider).link!;
     final second = again.substring(again.indexOf('#') + 1);

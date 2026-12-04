@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,13 +14,139 @@ import 'package:regalos/features/sharing/presentation/share_dialogs.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/presentation/invite_link_listener.dart';
 import 'package:regalos/features/web_device/application/web_gate_controller.dart';
+import 'package:regalos/features/web_device/data/vault_store.dart';
 import 'package:regalos/features/web_device/data/web_device_keys_store.dart';
 import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 
 import 'test_support.dart';
 import 'web_engine_support.dart';
 
+class _UnreadableStore extends VaultStore {
+  _UnreadableStore(this.error);
+  final Object error;
+  bool closed = false;
+
+  @override
+  Future<VaultState> read() async => throw error;
+
+  @override
+  Future<void> transaction(VaultState Function(VaultState) update) async =>
+      throw StateError('Unexpected write during startup');
+
+  @override
+  void close() => closed = true;
+}
+
 void main() {
+  testWidgets('a vault that opens after disposal is closed immediately', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final opening = Completer<VaultStore>();
+    final store = _UnreadableStore(StateError('Unexpected read'));
+    var platforms = 0;
+    await tester.pumpWidget(
+      WebBootstrap(
+        preferences: prefs,
+        vaultStoreOpener: () => opening.future,
+        sessionPlatformFactory: () {
+          platforms++;
+          return FakeSessionPlatform(FakeLockHub());
+        },
+      ),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    opening.complete(store);
+    await tester.pumpAndSettle();
+    expect(store.closed, isTrue);
+    expect(platforms, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a vault is closed if the session platform cannot be built', (
+    tester,
+  ) async {
+    tester.platformDispatcher.localeTestValue = const Locale('en');
+    addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final store = _UnreadableStore(StateError('Unexpected read'));
+    await tester.pumpWidget(
+      WebBootstrap(
+        preferences: prefs,
+        vaultStoreOpener: () async => store,
+        sessionPlatformFactory: () => throw StateError('Platform unavailable'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(store.closed, isTrue);
+    expect(find.text('Try again'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final failure in ['open', 'read', 'damaged']) {
+    testWidgets('vault startup recovers after a $failure failure', (
+      tester,
+    ) async {
+      final dispatcher = tester.platformDispatcher;
+      dispatcher.localeTestValue = const Locale('en');
+      addTearDown(dispatcher.clearLocaleTestValue);
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = MemoryVaultStore();
+      await store.writePending(
+        VaultSet(
+          header: {'syncId': 'stored-list'},
+          box: {'ciphertext': 'opaque'},
+          entries: {'pending-entry': {'ciphertext': 'opaque'}},
+        ),
+      );
+      final broken = _UnreadableStore(
+        failure == 'damaged'
+            ? const VaultStoreFormatException()
+            : StateError('IndexedDB unavailable'),
+      );
+      var opens = 0;
+      final reopened = Completer<VaultStore>();
+      await tester.pumpWidget(
+        WebBootstrap(
+          preferences: prefs,
+          sessionPlatformFactory: () => FakeSessionPlatform(FakeLockHub()),
+          vaultStoreOpener: () async {
+            if (++opens > 1) return reopened.future;
+            if (failure == 'open') throw StateError('IndexedDB unavailable');
+            return broken;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Try again'), findsOneWidget);
+      if (failure == 'damaged') {
+        expect(find.textContaining('damaged'), findsOneWidget);
+      } else {
+        expect(
+          find.text('This browser’s storage couldn’t be opened.'),
+          findsOneWidget,
+        );
+      }
+      expect(broken.closed, failure != 'open');
+      expect(tester.takeException(), isNull);
+      final retry = find.widgetWithText(FilledButton, 'Try again');
+      await tester.tap(retry);
+      await tester.pump();
+      expect(tester.widget<FilledButton>(retry).onPressed, isNull);
+      reopened.complete(store);
+      await tester.pumpAndSettle();
+      expect(find.text('Try again'), findsNothing);
+      expect(find.byType(TextField), findsOneWidget);
+      expect(opens, 2);
+      final saved = (await store.read()).pending!;
+      expect(saved.header['syncId'], 'stored-list');
+      expect(saved.entries.keys, ['pending-entry']);
+    });
+  }
+
   testWidgets(
     'real bootstrap receives phone changes live and destroys its container on lock',
     (tester) async {
@@ -117,13 +245,26 @@ void main() {
               .deleteGiftWithUndo('gift'),
           isTrue,
         );
+        tester.testTextInput.log.clear();
         await gate.lock();
       });
       await tester.pump();
+      expect(
+        tester.testTextInput.log.any(
+          (call) =>
+              call.method == 'TextInput.finishAutofillContext' &&
+              call.arguments == false,
+        ),
+        isTrue,
+      );
       expect(destroyed, isTrue);
       expect(() => container.read(familyControllerProvider), throwsStateError);
       expect(find.byType(UncontrolledProviderScope), findsNothing);
       expect(gate.view, isA<WebGateUnlock>());
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
       await tester.runAsync(() async {
         expect((await h.store.read()).current!.entries, hasLength(1));
       });

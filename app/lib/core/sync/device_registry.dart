@@ -27,8 +27,9 @@
 //   acepta su propia revocación para decidir en quién confía (así un móvil
 //   robado no deja a los demás sin familia), pero la enseña
 //   (`revokedByOthers`).
-// - **Activos:** de la familia, no revocados, y con su ficha actual avalada
-//   por otro activo.
+// - **Activos:** de la familia, no revocados ni ambiguos. En RG 1/2
+//   necesitan un aval vigente de otro activo a su ficha actual. En RG 4,
+//   el aval al nodo acredita el alta también para sus fichas posteriores.
 // - **Con derecho a las sorpresas de P** (un solo predicado para recibir la
 //   clave, escribir slots y autenticar la política): activo, con una persona
 //   que existe y que no es P, y cuya ficha actual avala otro móvil que
@@ -61,6 +62,9 @@ import 'package:cryptography/dart.dart';
 
 import 'device_keys.dart';
 import 'envelope.dart' show decodeBase64Url, encodeBase64Url;
+import 'identity_rules.dart';
+
+export 'identity_rules.dart';
 
 /// Versión del formato del registro.
 const int kRegistryVersion = 2;
@@ -751,6 +755,41 @@ class DeviceRegistry {
   Future<DeviceRegistry> withVouch(Vouch vouch, {RegistryAnchor? anchor}) =>
       withDeclarations(vouches: [vouch], anchor: anchor);
 
+  /// Quita los avales firmados desde la ficha [recordDigest].
+  DeviceRegistry withoutVouchesBy(String recordDigest) {
+    if (!_vouches.values.any((v) => v.value.byRecord == recordDigest)) {
+      return this;
+    }
+    return DeviceRegistry._(
+      listId,
+      _records,
+      {
+        for (final entry in _vouches.entries)
+          if (entry.value.value.byRecord != recordDigest)
+            entry.key: entry.value,
+      },
+      _revocations,
+      _typeConflicts,
+    );
+  }
+
+  /// Omite los avales de estas credenciales al comprobar nuevas identidades.
+  DeviceRegistry withoutVouchesByDevices(Set<String> deviceIds) {
+    if (!_vouches.values.any((v) => deviceIds.contains(v.value.by))) {
+      return this;
+    }
+    return DeviceRegistry._(
+      listId,
+      _records,
+      {
+        for (final entry in _vouches.entries)
+          if (!deviceIds.contains(entry.value.value.by)) entry.key: entry.value,
+      },
+      _revocations,
+      _typeConflicts,
+    );
+  }
+
   /// El registro con [revocation]. Lanza [RegistryException] si no se puede
   /// verificar contra una ficha de quien revoca o si no cabe.
   Future<DeviceRegistry> withRevocation(
@@ -839,15 +878,21 @@ class DeviceRegistry {
     Map<String, DeviceRecord> records,
     Map<String, _Signed<Vouch>> vouches, {
     Set<String> stop = const <String>{},
+    Set<String> reverseVouches = const <String>{},
     Set<String> conflicts = const <String>{},
   }) {
     if (_mixedKinds(records, start, conflicts)) return <String>{};
     final bySigner = <String, List<String>>{};
-    for (final v in vouches.values) {
+    for (final entry in vouches.entries) {
+      final v = entry.value;
       if (!_mayDeclare(records, v.value.byRecord, conflicts)) continue;
       final target = records[v.value.recordDigest];
       if (target == null) continue;
-      (bySigner[v.signer] ??= <String>[]).add(_recordNode(target));
+      final targetNode = _recordNode(target);
+      (bySigner[v.signer] ??= <String>[]).add(targetNode);
+      if (reverseVouches.contains(entry.key)) {
+        (bySigner[targetNode] ??= <String>[]).add(v.signer);
+      }
     }
     final linked = <String>{start};
     final queue = <String>[start];
@@ -1353,7 +1398,10 @@ class DeviceRegistry {
     required String me,
     required List<int> mySigningKey,
     required Set<String> livePeople,
+    IdentityRules rules = IdentityRules.legacy,
+    Set<String> retiredWebCredentials = const {},
   }) async {
+    final common4 = rules == IdentityRules.common4;
     final mine = _current(me, mySigningKey);
     if (mine == null) {
       if (_mixedKinds(_records, _nodeOf(me, mySigningKey), _typeConflicts)) {
@@ -1383,11 +1431,37 @@ class DeviceRegistry {
     // revocado (segunda revisión, N1). Al revocado se llega (es él), pero lo
     // que cuelga de él no cuenta para pendientes, época ni ambigüedad, ni
     // ocupa sitio en el registro: un ladrón revocado no puede añadir nada.
+    // A surviving mobile can reach the revoker through its direct signed
+    // vouch. Both nodes must already be reachable in the accepted history.
+    final continuityVouches = <String>{};
+    final continuityTargets = <String, Set<String>>{};
+    if (common4) {
+      final revokers = {
+        for (final r in _revocations.values)
+          if (everLinked.contains(r.signer) &&
+              !revokedIds.contains(r.value.by) &&
+              revokedIds.contains(r.value.deviceId))
+            r.value.byRecord,
+      };
+      for (final entry in _vouches.entries) {
+        final v = entry.value;
+        final target = _records[v.value.recordDigest]!;
+        final targetNode = _recordNode(target);
+        if (revokers.contains(v.value.byRecord) &&
+            target.kind == DeviceKind.mobile &&
+            !revokedIds.contains(target.deviceId) &&
+            everLinked.contains(targetNode)) {
+          continuityVouches.add(entry.key);
+          (continuityTargets[v.signer] ??= <String>{}).add(targetNode);
+        }
+      }
+    }
     final linked = _linkedNodes(
       myNode,
       _records,
       _vouches,
       stop: revokedIds,
+      reverseVouches: continuityVouches,
       conflicts: _typeConflicts,
     );
     bool trusted(String node) =>
@@ -1395,9 +1469,14 @@ class DeviceRegistry {
     // Resumen avalado -> fichas de quien lo avaló (cuando avaló), solo de
     // avalistas de la familia que no están revocados.
     final vouched = <String, Set<String>>{};
+    final admitted = <String, Set<String>>{};
     for (final v in _vouches.values) {
       if (!trusted(v.signer)) continue;
       (vouched[v.value.recordDigest] ??= <String>{}).add(v.value.byRecord);
+      if (common4) {
+        final node = _recordNode(_records[v.value.recordDigest]!);
+        (admitted[node] ??= <String>{}).add(v.value.byRecord);
+      }
     }
     // 4. Un id con dos claves distintas no se resuelve; tampoco uno con dos
     // fichas distintas del mismo `seq` más alto (N6): no se sabe cuál vale.
@@ -1429,7 +1508,7 @@ class DeviceRegistry {
         if (trusted(r.signer) && revokedIds.contains(r.value.deviceId))
           r.value.deviceId,
     };
-    // 5. Activos: ficha actual avalada por otro activo; yo soy el ancla.
+    // 5. Fichas actuales de los nodos alcanzados; yo soy el ancla.
     final current = <String, DeviceRecord>{me: mine};
     for (final id in keysById.keys) {
       if (id == me || ambiguous.contains(id) || revokedIds.contains(id)) {
@@ -1441,19 +1520,32 @@ class DeviceRegistry {
     // quien avaló no era de ella ni estaba sin persona cuando avaló
     // (hallazgo 5): si no, un móvil de Nora que luego pasa a ser «de Leo» y
     // lo aprueban arrastraría los avales que dio siendo de Nora.
-    bool vouchedBy(Set<String> out, DeviceRecord record, String? cleanFor) =>
-        (vouched[record.digest] ?? const <String>{}).any((digest) {
-          final then = _records[digest]!;
-          final voucher = then.deviceId;
-          return voucher != record.deviceId &&
-              out.contains(voucher) &&
-              _recordNode(then) == _recordNode(current[voucher]!) &&
-              (cleanFor == null ||
-                  (then.personId != null && then.personId != cleanFor));
-        });
+    bool vouchedBy(
+      Set<String> out,
+      DeviceRecord record, {
+      String? cleanFor,
+      bool byNode = false,
+    }) =>
+        ((byNode ? admitted[_recordNode(record)] : vouched[record.digest]) ??
+                const <String>{})
+            .any((digest) {
+              final then = _records[digest]!;
+              final voucher = then.deviceId;
+              return voucher != record.deviceId &&
+                  out.contains(voucher) &&
+                  _recordNode(then) == _recordNode(current[voucher]!) &&
+                  (cleanFor == null ||
+                      (then.personId != null && then.personId != cleanFor));
+            });
+    bool continuesMembership(Set<String> out, String signer) =>
+        continuityTargets[signer]?.any((node) {
+          final id = _idOfNode(node);
+          return out.contains(id) && _recordNode(current[id]!) == node;
+        }) == true;
     Set<String> closure(
       bool Function(DeviceRecord record) allowed, {
       String? cleanFor,
+      bool byNode = false,
     }) {
       final out = <String>{me};
       var more = true;
@@ -1461,7 +1553,8 @@ class DeviceRegistry {
         more = false;
         for (final record in current.values) {
           if (out.contains(record.deviceId) || !allowed(record)) continue;
-          if (vouchedBy(out, record, cleanFor)) {
+          if ((byNode && continuesMembership(out, _recordNode(record))) ||
+              vouchedBy(out, record, cleanFor: cleanFor, byNode: byNode)) {
             out.add(record.deviceId);
             more = true;
           }
@@ -1470,7 +1563,37 @@ class DeviceRegistry {
       return out;
     }
 
-    final active = closure((_) => true);
+    final active = closure(
+      (record) =>
+          !common4 ||
+          record.kind != DeviceKind.web ||
+          !retiredWebCredentials.contains(record.deviceId),
+      byNode: common4,
+    );
+    final selfVouched = vouchedBy(active, mine, byNode: common4);
+    final continuedSelf =
+        continuesMembership(active, myNode) &&
+        _vouches.values.any(
+          (v) =>
+              everLinked.contains(v.signer) &&
+              _recordNode(_records[v.value.recordDigest]!) == myNode,
+        );
+    // El ancla está en active para poder reconocer su propia revocación.
+    // Su pertenencia requiere el aval al nodo o la excepción del fundador.
+    final selfMember =
+        common4 &&
+        !selfRevoked &&
+        !myIdTaken &&
+        (selfVouched ||
+            continuedSelf ||
+            (mine.kind == DeviceKind.mobile &&
+                _records.values.every(
+                  (r) =>
+                      r.deviceId == me ||
+                      r.kind != DeviceKind.mobile ||
+                      revoked.contains(r.deviceId) ||
+                      ambiguous.contains(r.deviceId),
+                )));
     // 6. Época: 1 + revocados + ambiguos + cambios de ficha, de la familia
     // de ahora (N1).
     var epoch = 1 + revoked.length + ambiguous.length;
@@ -1513,24 +1636,47 @@ class DeviceRegistry {
         livePeople.contains(person);
     // Las revocaciones firmadas, aparte de los ids solo ambiguos (B6, M1).
     final explicitlyRevoked = Set<String>.unmodifiable(revoked);
-    // Webs propias (1.0.6, ADR 0009): activas, de la persona de este móvil y
+    // Webs propias en RG 1/2 (ADR 0009): activas, de la persona de este móvil y
     // cuya ficha actual avaló este móvil siendo ya de esa persona. Solo las
-    // evalúa este móvil, con sus propios avales.
+    // evalúa este móvil, con sus propios avales. En RG 4 acredita el vínculo
+    // el aval al nodo web, y la persona se toma del móvil actual.
+    bool ownsWeb(DeviceRecord web) {
+      if (common4) return vouchedBy({me}, web, byNode: true);
+      return web.personId == mine.personId &&
+          (vouched[web.digest] ?? const <String>{}).any((digest) {
+            final then = _records[digest]!;
+            return then.deviceId == me &&
+                _recordNode(then) == myNode &&
+                then.personId == mine.personId;
+          });
+    }
+
     final ownWebs = <String>{
       if (mine.kind == DeviceKind.mobile && personOk(mine.personId))
         for (final id in active)
-          if (current[id]!.kind == DeviceKind.web &&
-              current[id]!.personId == mine.personId &&
-              (vouched[current[id]!.digest] ?? const <String>{}).any((digest) {
-                final then = _records[digest]!;
-                return then.deviceId == me &&
-                    _recordNode(then) == myNode &&
-                    then.personId == mine.personId;
-              }))
-            id,
+          if (current[id]!.kind == DeviceKind.web && ownsWeb(current[id]!)) id,
     };
+    // Identidad histórica para mostrar o quitar una web cuya cadena ya no
+    // llega a un móvil activo. No participa en los avales ni en la audiencia.
+    final inactiveWebs = <KnownDevice>[];
+    for (final entry in everById.entries) {
+      final id = entry.key;
+      if (active.contains(id) ||
+          ambiguous.contains(id) ||
+          entry.value.length != 1) {
+        continue;
+      }
+      final signingKey = keyOf[entry.value.single]!;
+      final record = _current(id, signingKey);
+      if (record != null &&
+          record.kind == DeviceKind.web &&
+          !_tiedTop(id, signingKey)) {
+        if (!revokedIds.contains(id)) inactiveWebs.add(KnownDevice._(record));
+      }
+    }
     return RegistryView._(
       registry: this,
+      rules: rules,
       listId: listId,
       me: me,
       epoch: epoch,
@@ -1538,12 +1684,13 @@ class DeviceRegistry {
       selfRevoked: selfRevoked,
       explicitlyRevoked: explicitlyRevoked,
       ownWebIds: Set.unmodifiable(ownWebs),
+      inactiveWebs: List.unmodifiable(inactiveWebs),
       revoked: Set.unmodifiable({...explicitlyRevoked, ...ambiguous}),
       everMembers: Set.unmodifiable(everById.keys),
       active: {for (final id in active) id: KnownDevice._(current[id]!)},
       pending: {
         for (final record in current.values)
-          if (!active.contains(record.deviceId))
+          if (!common4 && !active.contains(record.deviceId))
             record.deviceId: KnownDevice._(record),
       },
       detached: {
@@ -1556,23 +1703,8 @@ class DeviceRegistry {
       // activo (N7): ni un revocado ni un pendiente aprueban a nadie. Si se
       // revoca después al único que la avaló, este móvil vuelve a esperar
       // aprobación (la interfaz debe avisar antes de revocarlo).
-      selfApproved:
-          mine.seq == 1 ||
-          (vouched[mine.digest] ?? const <String>{}).any((digest) {
-            final then = _records[digest]!;
-            return then.deviceId != me &&
-                active.contains(then.deviceId) &&
-                _recordNode(then) == _recordNode(current[then.deviceId]!);
-          }),
-      // La clave de firma de cada id enlazado desde este móvil sin
-      // ambigüedad (también los revocados, a los que se llega): con ella se
-      // reconoce al creador de una clave común (ADR 0005, B1, R1).
-      approvedByActive: (vouched[mine.digest] ?? const <String>{}).any((d) {
-        final then = _records[d]!;
-        return then.deviceId != me &&
-            active.contains(then.deviceId) &&
-            _recordNode(then) == _recordNode(current[then.deviceId]!);
-      }),
+      selfApproved: common4 ? selfMember : mine.seq == 1 || selfVouched,
+      approvedByActive: common4 ? selfMember : selfVouched,
       approvedBySamePersonMobile:
           mine.personId != null &&
           (vouched[mine.digest] ?? const <String>{}).any((d) {
@@ -1620,6 +1752,7 @@ class DeviceRegistry {
 class RegistryView {
   RegistryView._({
     required this.registry,
+    required this.rules,
     required this.listId,
     required this.me,
     required this.epoch,
@@ -1627,6 +1760,7 @@ class RegistryView {
     required this.selfRevoked,
     required this.explicitlyRevoked,
     required this._ownWebIds,
+    required this.inactiveWebs,
     required this.revoked,
     required this.everMembers,
     required this._active,
@@ -1643,11 +1777,16 @@ class RegistryView {
 
   final Set<String> _ownWebIds;
 
+  /// Webs identificadas por el registro histórico, fuera de la cadena activa.
+  final List<KnownDevice> inactiveWebs;
+
   /// Las webs de la persona de este móvil (1.0.6, ADR 0009): activas, con la
   /// misma persona que este móvil y cuya ficha actual avaló este móvil siendo
   /// ya de esa persona (la emparejó o la reconfirmó). Este móvil les entrega
   /// las claves de las sorpresas de los demás y recoge lo que escriben en su
-  /// buzón. Vacía si este móvil no tiene la ficha aprobada o lo han revocado.
+  /// buzón. En RG 4, son las webs activas que este móvil avaló en alguna
+  /// ficha y que heredan su persona vigente. Vacía si este móvil no tiene
+  /// la identidad aprobada o lo han revocado.
   /// No cambia [entitled], [relayable] ni nada de las sorpresas: una web
   /// nunca es escritora ni destinataria en esos predicados.
   List<KnownDevice> ownWebs() => [
@@ -1655,8 +1794,46 @@ class RegistryView {
       for (final id in _ownWebIds.toList()..sort()) _active[id]!,
   ];
 
+  /// La vista de un móvil de [personId] que sigue avalando esta web.
+  Future<RegistryView?> resolveOwnPhoneView(
+    String webDeviceId,
+    String personId, {
+    required bool Function(String) phoneAvailable,
+  }) async {
+    bool canSponsor(KnownDevice phone) =>
+        phone.kind == DeviceKind.mobile &&
+        phone.personId == personId &&
+        phoneAvailable(phone.deviceId);
+
+    bool ownsWeb(RegistryView view) =>
+        (view.approvedByActive || view.aloneAmongLiveMobiles) &&
+        view.ownWebs().any((web) => web.deviceId == webDeviceId);
+
+    if (canSponsor(self) && ownsWeb(this)) return this;
+    for (final id in members) {
+      if (id == me) continue;
+      final phone = member(id)!;
+      if (!canSponsor(phone)) continue;
+      try {
+        final view = await registry.viewFor(
+          me: id,
+          mySigningKey: phone.signingKey,
+          livePeople: livePeople,
+          rules: rules,
+        );
+        if (ownsWeb(view)) return view;
+      } on RegistryException {
+        continue;
+      }
+    }
+    return null;
+  }
+
   /// The verified snapshot this view was built from.
   final DeviceRegistry registry;
+
+  /// Reglas de identidad del suelo de formato común de la familia.
+  final IdentityRules rules;
 
   /// Lista.
   final String listId;
@@ -1697,8 +1874,9 @@ class RegistryView {
   final Map<String, KnownDevice> _detached;
   final bool Function(String?) _personOk;
 
-  /// Si la ficha actual de este móvil cuenta para él mismo: es la primera,
-  /// o es una posterior (cambió de persona) que avala un móvil activo (N7).
+  /// En RG 1/2, la ficha es la primera o la avala un móvil activo (N7).
+  /// En RG 4, este dispositivo es un miembro verificado sin revocación ni
+  /// ambigüedad.
   final bool selfApproved;
   final Set<String> Function(String) _cleanFor;
   final Map<String, Uint8List> _linkedSigningKeys;
@@ -1706,6 +1884,7 @@ class RegistryView {
   /// Si la ficha actual de este dispositivo la avala (otro) dispositivo
   /// activo, sea cual sea su `seq`. A diferencia de [selfApproved] no da por
   /// buena una primera ficha sin más: es lo que exigen los deseos (ADR 0010).
+  /// En RG 4 equivale a [selfApproved].
   final bool approvedByActive;
 
   /// Si la ficha actual de este dispositivo la avaló un móvil activo que era
@@ -1943,6 +2122,7 @@ Future<ProtectionRequestBlock?> protectionRequestBlock({
           me: id,
           mySigningKey: candidate.signingKey,
           livePeople: localView.livePeople,
+          rules: localView.rules,
         ),
       );
       if (view.selfEntitled(personId)) return null;
@@ -1973,7 +2153,8 @@ WebDeviceStatus webStatusIn(RegistryView view, String webDeviceId) {
         ? WebDeviceStatus.confirmed
         : WebDeviceStatus.pending;
   }
-  return view.everMembers.contains(webDeviceId)
+  return view.rules == IdentityRules.legacy &&
+          view.everMembers.contains(webDeviceId)
       ? WebDeviceStatus.pending
       : WebDeviceStatus.unknown;
 }
@@ -1990,8 +2171,8 @@ class RegistryChange {
   /// El registro nuevo.
   final DeviceRegistry registry;
 
-  /// Si abre una época: hay que rotar la `familyKey` y las claves de
-  /// sorpresa, y volver a sellar los slots.
+  /// Si la operación requiere rotar la `familyKey` y las claves de sorpresa
+  /// y volver a sellar los slots.
   final bool rotates;
 
   /// Móviles que eran de la familia (o tenían derecho a las sorpresas de
@@ -2090,18 +2271,44 @@ Future<RegistryChange> revokeDevice({
   required DeviceKeys myKeys,
   required String deviceId,
 }) async {
-  final out = await registry.withRevocation(
-    await Revocation.create(
-      keys: myKeys,
-      by: registry.recordByDigest(view.self.recordDigest)!,
-      deviceId: deviceId,
-    ),
-    anchor: view.anchor,
+  final mine = registry.recordByDigest(view.self.recordDigest)!;
+  final revocation = await Revocation.create(
+    keys: myKeys,
+    by: mine,
+    deviceId: deviceId,
   );
+  var out = await registry.withRevocation(revocation, anchor: view.anchor);
+  if (view.rules == IdentityRules.common4) {
+    final detached = await out.viewFor(
+      me: view.me,
+      mySigningKey: myKeys.publicKeys.signing,
+      livePeople: view.livePeople,
+      rules: view.rules,
+    );
+    final survivors = [
+      for (final member in view.members)
+        if (member != deviceId && detached.member(member) == null)
+          if (registry.recordByDigest(view.member(member)!.recordDigest)
+              case final DeviceRecord record
+              when record.kind == DeviceKind.mobile)
+            record,
+    ];
+    if (survivors.isNotEmpty) {
+      out = await registry.withDeclarations(
+        vouches: [
+          for (final survivor in survivors)
+            await Vouch.create(keys: myKeys, voucher: mine, record: survivor),
+        ],
+        revocations: [revocation],
+        anchor: view.anchor,
+      );
+    }
+  }
   final after = await out.viewFor(
     me: view.me,
     mySigningKey: myKeys.publicKeys.signing,
     livePeople: view.livePeople,
+    rules: view.rules,
   );
   return RegistryChange(
     registry: out,
@@ -2110,9 +2317,11 @@ Future<RegistryChange> revokeDevice({
   );
 }
 
-/// Este móvil cambia de persona: publica una ficha nueva (`seq` + 1) que los
-/// avales anteriores ya no cubren. Hasta que otro móvil la apruebe queda
-/// pendiente y sin derecho a nada; abre una época (rotación), y quien lo
+/// Este móvil publica una ficha nueva (`seq` + 1) al cambiar de persona.
+/// En RG 4 conserva el alta y el cambio no requiere rotación explícita.
+///
+/// En RG 1/2 la ficha nueva queda pendiente hasta que otro móvil la apruebe.
+/// Abre una época (rotación), y quien lo
 /// llama debe purgar el llavero, la copia local del ámbito de [personId] y
 /// lo que tenga en memoria.
 ///
@@ -2129,11 +2338,17 @@ Future<RegistryChange> changePerson({
   required String? personId,
 }) async {
   final mine = registry._records[view.self.recordDigest]!;
+  final common4 = view.rules == IdentityRules.common4;
   if (mine.personId == personId) {
     return RegistryChange(registry: registry, rotates: false);
   }
   if (mine.seq >= kMaxDeviceSeq) {
     throw const RegistryException('este móvil ya no puede cambiar de persona');
+  }
+  if (common4 &&
+      (!constantTimeEquals(mine.keys.signing, myKeys.publicKeys.signing) ||
+          !constantTimeEquals(mine.keys.agreement, myKeys.publicKeys.agreement))) {
+    throw const RegistryException('las claves no coinciden con la ficha');
   }
   final out = await registry.withRecord(
     await DeviceRecord.create(
@@ -2146,10 +2361,14 @@ Future<RegistryChange> changePerson({
     ),
     anchor: view.anchor,
   );
+  if (common4) {
+    return RegistryChange(registry: out, rotates: false);
+  }
   final after = await out.viewFor(
     me: view.me,
     mySigningKey: myKeys.publicKeys.signing,
     livePeople: view.livePeople,
+    rules: view.rules,
   );
   final lost = _orphansBetween(view, after);
   return RegistryChange(

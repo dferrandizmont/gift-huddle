@@ -1,12 +1,14 @@
-// El fichero `.regalos` de intercambio tras el corte al formato 2 del común
-// (ADR 0005, lote B6). Dart puro (sin Flutter).
+// El fichero `.gifthuddle` / `.regalos` de intercambio tras el corte al
+// formato 2 del común o en RG 4 en modo por época (ADR 0005, lote B6; ADR
+// 0011). Dart puro (sin Flutter).
 //
 // Formato (todo en bytes):
-//   "RX" | 0x01 | uint32 BE = longitud de la cabecera | cabecera JSON UTF-8 |
-//   común firmado (sobre `RG 0x02`, `family_envelope.dart`)
+//   "RX" | versión (0x01 o 0x02) | uint32 BE = longitud de la cabecera |
+//   cabecera JSON UTF-8 | común firmado proyectado para copia
+//   (sobre `RG 0x02`, `family_envelope.dart`)
 //
 // cabecera = {"kp": [paquetes v4], "l": lista, "rec": [fichas],
-//             "sid": generación, "v": 1}
+//             "sid": generación, "v": 1 o 2}
 //
 // El contenedor en sí no va firmado ni cifrado: cada parte se autentica
 // sola. El común lo firma su escritor y va cifrado con una candidata; cada
@@ -113,12 +115,47 @@ class ExchangeNotAllowedException implements Exception {
 bool isExchangeFile(Uint8List bytes) =>
     bytes.length >= 3 && bytes[0] == _magic0 && bytes[1] == _magic1;
 
-/// Si [bytes] empiezan como el sobre de siempre (`RG 0x01`). No valida.
+/// Si [bytes] empiezan como una copia simple (`RG 0x01` o `RG 0x03`). No
+/// valida.
 bool isLegacyEnvelope(Uint8List bytes) =>
     bytes.length >= 3 &&
     bytes[0] == 0x52 &&
     bytes[1] == 0x47 &&
-    (bytes[2] == 1 || bytes[2] == kFileEnvelopeVersion);
+    (bytes[2] == kSimpleEnvelopeVersion || bytes[2] == kFileEnvelopeVersion);
+
+/// Formato de una copia o fichero de intercambio, decidido solo por sus bytes
+/// (sin mirar la extensión `.gifthuddle` o `.regalos`).
+enum ExchangeFileFormat {
+  /// Copia simple heredada (`RG 0x01`).
+  legacySimple,
+
+  /// Copia simple actual (`RG 0x03`).
+  simpleCopy,
+
+  /// Fichero de intercambio firmado (`RX 0x01` o `RX 0x02`, con `RG 0x02`
+  /// interior).
+  signedExchange;
+
+  /// Si es una copia simple cifrada con la `familyKey` (`RG 0x01` o `RG 0x03`).
+  bool get isSimple => this == legacySimple || this == simpleCopy;
+}
+
+/// Detecta el formato de una copia o fichero de intercambio únicamente por sus
+/// bytes y valida su cabecera antes de tocar el estado local.
+///
+/// Rechaza sobres de sincronización (`RG 0x02` y `RG 0x04`), versiones no
+/// soportadas y basura con [EnvelopeFormatException] o
+/// [EnvelopeTooLargeException].
+ExchangeFileFormat detectExchangeFileFormat(Uint8List bytes) {
+  if (isExchangeFile(bytes)) {
+    ExchangeFile.parse(bytes);
+    return ExchangeFileFormat.signedExchange;
+  }
+  final header = peekHeader(bytes, acceptFileVersion: true);
+  return header.version == kFileEnvelopeVersion
+      ? ExchangeFileFormat.simpleCopy
+      : ExchangeFileFormat.legacySimple;
+}
 
 /// El contenido de un fichero de intercambio, sin autenticar: quien lo
 /// recibe verifica el registro, abre los paquetes y comprueba el común.

@@ -18,6 +18,65 @@ void main() {
     deviceId: 'web-device',
     credential: Uint8List(32),
   );
+
+  test('web announces format 4 and reads migration metadata with the shared client', () async {
+    var calls = 0;
+    final client = SyncV2Client(
+      base: Uri.parse('https://sync.test'),
+      sendRequest: (method, uri, {body, headers = const {}}) async {
+        expect(headers['Authorization'], auth.bearer);
+        final Map<String, Object?> response;
+        switch (calls++) {
+          case 0:
+            expect(
+              (method, uri.path),
+              ('POST', '/v2/lists/$kV2Sync/capability'),
+            );
+            expect(body, {'commonFormat': 4});
+            response = {'version': 7};
+          case 1:
+            expect((method, uri.path), ('GET', '/v2/lists/$kV2Sync/migration'));
+            expect(headers['If-Match'], '"7"');
+            expect(
+              syncResponseByteLimit(method, uri),
+              greaterThan(maxSyncResponseBytes),
+            );
+            response = {
+              'version': 7,
+              'closed': true,
+              'common': null,
+              'slots': [],
+              'cancelledInboxes': [],
+              'inventories': [],
+              'requests': [],
+            };
+          default:
+            expect(method, 'GET');
+            return SyncResponse(
+              403,
+              {},
+              Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
+            );
+        }
+        return SyncResponse(200, {
+          'etag': '"7"',
+        }, Uint8List.fromList(utf8.encode(jsonEncode(response))));
+      },
+    );
+    expect(await client.announceCommonFormat(auth, 4), 7);
+    final result = await client.getMigration(
+      auth,
+      version: 7,
+    ) as V2MigrationOk<V2MigrationManifest>;
+    expect(result.value.closed, isTrue);
+    expect(result.value.requests, isEmpty);
+    await expectLater(
+      client.getMigration(auth, version: 7),
+      throwsA(
+        isA<V2ForbiddenException>().having((e) => e.code, 'code', 'revoked'),
+      ),
+    );
+  });
   test(
     'PUT common has exactly one field and a strong conditional ETag',
     () async {

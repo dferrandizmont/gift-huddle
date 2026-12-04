@@ -117,6 +117,7 @@ final class WishContext {
     DeviceRegistry? Function()? registry,
     Set<String> Function()? people,
     this.webId,
+    this._webCanWrite,
     // ignore: prefer_initializing_formals
   }) : _view = view,
        // ignore: prefer_initializing_formals
@@ -137,15 +138,21 @@ final class WishContext {
 
   /// Contexto de una web: el navegador ve la lista desde la raíz móvil que
   /// fijó al emparejarse ([rootView], vigente en cada llamada) y [webKeys] son
-  /// sus claves locales. Solo vale si [webDeviceId] es una de las webs propias
-  /// de esa raíz (`RegistryView.ownWebs`, ADR 0009): activa, de la misma
-  /// persona y avalada por ese móvil siendo ya de esa persona. Una web que
-  /// avaló el móvil de otra persona queda pendiente.
+  /// sus claves locales. La web tiene que ser propia de esa raíz
+  /// (`RegistryView.ownWebs`). En RG 4 hereda la persona vigente de la raíz.
+  /// [canWrite] comprueba el acceso familiar de la sesión cuando se conserva
+  /// el contexto entre sincronizaciones.
   factory WishContext.web({
     required RegistryView Function() rootView,
     required String webDeviceId,
     required DeviceKeys webKeys,
-  }) => WishContext._(view: rootView, keys: webKeys, webId: webDeviceId);
+    bool Function()? canWrite,
+  }) => WishContext._(
+    view: rootView,
+    keys: webKeys,
+    webId: webDeviceId,
+    webCanWrite: canWrite,
+  );
 
   /// Contexto de un teléfono sin registro v2 ni emparejamiento: usa la misma
   /// fuente que la app para «Este móvil es de». Cada llamada lee [identity],
@@ -169,6 +176,7 @@ final class WishContext {
 
   /// Id de la web, si es un contexto de web.
   final String? webId;
+  final bool Function()? _webCanWrite;
 
   /// Si [personId] tiene ahora un dispositivo **activo** (aprobado, ni
   /// pendiente ni revocado) en el registro: solo entonces se le puede
@@ -237,6 +245,9 @@ final class WishContext {
 
   WishAuthorResult _fromWeb(RegistryView root, String listId) {
     if (root.listId != listId) return _no(WishAuthorError.wrongList);
+    if (_webCanWrite?.call() == false) {
+      return _no(WishAuthorError.devicePending);
+    }
     final id = webId!;
     final web = root.member(id);
     if (web == null) {
@@ -254,17 +265,20 @@ final class WishContext {
         !_same(web.signingKey, keys!.publicKeys.signing)) {
       return _no(WishAuthorError.unknownDevice);
     }
-    // La raíz móvil debe poder escribir ella misma (no revocada, aprobada)...
+    // La raíz móvil debe poder escribir. En RG 4 es el móvil del QR.
     if (root.selfRevoked) return _no(WishAuthorError.deviceRevoked);
     if (root.revokedByOthers) return _no(WishAuthorError.deviceAmbiguous);
-    if (!(root.aloneAmongLiveMobiles || root.approvedByActive)) {
+    final common4 = root.rules == IdentityRules.common4;
+    if (common4
+        ? !root.selfApproved
+        : !(root.aloneAmongLiveMobiles || root.approvedByActive)) {
       return _no(WishAuthorError.devicePending);
     }
-    // ... y la ficha de la web, avalada por ella siendo de la misma persona.
+    final person = common4 ? root.myPerson : web.personId;
+    if (common4 && person == null) return _no(WishAuthorError.noPerson);
     if (!root.ownWebs().any((d) => d.deviceId == id)) {
       return _no(WishAuthorError.devicePending);
     }
-    final person = web.personId;
     if (person == null) return _no(WishAuthorError.noPerson);
     if (!kSyncIdPattern.hasMatch(person) || !root.livePeople.contains(person)) {
       return _no(WishAuthorError.personUnavailable);

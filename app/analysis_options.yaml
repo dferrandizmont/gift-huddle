@@ -1,6 +1,10 @@
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
+  errors:
+    # Flutter 3.50 moves material/cupertino to material_ui/cupertino_ui.
+    # Migration planned for 1.0.12 (Todoist); remove this line then.
+    deprecated_member_use: ignore
   exclude:
     - "**/*.g.dart"
     - "lib/l10n/app_localizations*.dart"

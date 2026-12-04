@@ -33,6 +33,7 @@ import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/fake_sync_server.dart';
 import '../helpers/host_person.dart';
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
 import 'recovery_engine_test.dart' show RecoveryWorker;
@@ -150,9 +151,12 @@ void main() {
     return p;
   }
 
-  Future<void> create(FakePhone p) => p.container
-      .read(familyControllerProvider.notifier)
-      .createFamily(deviceName: 'Aritz');
+  Future<void> create(FakePhone p) async {
+    await p.container
+        .read(familyControllerProvider.notifier)
+        .createFamily(deviceName: 'Aritz');
+    await acceptRg4PrivacyNotice(p);
+  }
 
   Future<void> edit(FakePhone p, int i) => p.container
       .read(familyControllerProvider.notifier)
@@ -329,6 +333,7 @@ void main() {
   );
 
   test('M2 retirement after DELETE supersedes pending renewal with local generation', () async {
+    useLegacyFamilyFormat();
     final p = await phone();
     await create(p);
     final app = p.container.read(recoveryApplicationProvider.notifier);
@@ -458,6 +463,7 @@ void main() {
         p.container.read(syncControllerProvider).phase,
         SyncPhase.waitingForPeer,
       );
+      await acceptRg4PrivacyNotice(p);
       await p.container.read(recoveryApplicationProvider.notifier).createCode();
       expect(w.worker.hasList((await store.readSyncV2())!.syncId), isTrue);
       expect(await store.remoteSyncEnabled(), isTrue);
@@ -511,14 +517,18 @@ void main() {
   test('privacy: create code, pair a phone, remove code, then remove the phone stays local', () async {
     final a = await phone();
     final b = await phone();
-    await create(a);
+    await a.container
+        .read(familyControllerProvider.notifier)
+        .createFamily(deviceName: 'Aritz');
+    // Choose the founding identity before publishing the first RG 4 common.
+    await hostWithPerson(a, id: kGuestGiver);
+    await acceptRg4PrivacyNotice(a);
     final recovery = a.container.read(recoveryApplicationProvider.notifier);
     await recovery.createCode();
     final store = a.container.read(familyStoreProvider);
     final sid = (await store.readSyncV2())!.syncId;
     // 1.0.6: los dos móviles, de quien solo regala: nadie protege a nadie, así
     // que al quitar el otro no quedan slots suyos que conservar.
-    await hostWithPerson(a, id: kGuestGiver);
     final host = a.container.read(pairingV2HostProvider.notifier);
     final guest = b.container.read(pairingV2GuestProvider.notifier);
     await host.start(guestPerson: kGuestGiver);
@@ -576,6 +586,7 @@ void main() {
     'alone',
     'phone',
     'web',
+    'inactiveWeb',
     'departed',
     'pending',
     'pendingUnbacked',
@@ -592,7 +603,9 @@ void main() {
             .suspendForRecovery();
         final store = p.container.read(familyStoreProvider);
         final identity = (await store.readSyncV2())!;
-        if (knownAccess == 'phone' || knownAccess == 'departed') {
+        if (knownAccess == 'phone' ||
+            knownAccess == 'departed' ||
+            knownAccess == 'inactiveWeb') {
           final keys = (await p.container
               .read(deviceKeysStoreProvider)
               .read())!;
@@ -611,6 +624,38 @@ void main() {
           registry = await registry.withVouch(
             await Vouch.create(keys: keys, voucher: owner, record: peer),
           );
+          if (knownAccess == 'inactiveWeb') {
+            final web = await DeviceRecord.create(
+              keys: await DeviceKeys.generate(),
+              listId: identity.listId,
+              deviceId: 'nora-web',
+              personId: null,
+              kind: DeviceKind.web,
+            );
+            registry = await registry.withRecord(web);
+            registry = await registry.withVouch(
+              await Vouch.create(keys: peerKeys, voucher: peer, record: web),
+            );
+            final view = await registry.viewFor(
+              me: identity.deviceId,
+              mySigningKey: keys.publicKeys.signing,
+              livePeople: const {},
+            );
+            registry = (await revokeDevice(
+              registry: registry,
+              view: view,
+              myKeys: keys,
+              deviceId: peer.deviceId,
+            )).registry;
+            final removed = await registry.viewFor(
+              me: identity.deviceId,
+              mySigningKey: keys.publicKeys.signing,
+              livePeople: const {},
+            );
+            expect(removed.members, [identity.deviceId]);
+            expect(removed.pending, isEmpty);
+            expect(removed.inactiveWebs.single.deviceId, web.deviceId);
+          }
           await store.saveRegistry(registry);
         }
         final cached = V2SyncState.fromJson(await store.readSyncV2State());
@@ -654,9 +699,13 @@ void main() {
     );
   }
 
-  for (final responseStatus in [403, 404]) {
+  for (final (responseStatus, workerError, stopsRemoteSync) in [
+    (403, 'revoked', false),
+    (404, 'not_found', true),
+    (404, 'revoked', false),
+  ]) {
     test(
-      'privacy: removal preview $responseStatus leaves recovery prepared',
+      'privacy: removal preview $responseStatus ($workerError) leaves recovery prepared',
       () async {
         final p = await phone();
         await create(p);
@@ -676,9 +725,9 @@ void main() {
         w.interceptSync = (_, _) async => SyncResponse(
           responseStatus,
           const {},
-          Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
+          Uint8List.fromList(utf8.encode(jsonEncode({'error': workerError}))),
         );
-        expect(await app.removalStopsRemoteSync(), responseStatus == 404);
+        expect(await app.removalStopsRemoteSync(), stopsRemoteSync);
         expect(p.container.read(recoveryStatusProvider), same(status));
         expect(status.readiness, RecoveryReadiness.confirmationPending);
       },
@@ -716,6 +765,7 @@ void main() {
   });
 
   test('privacy: removing the only code retires the list and stays local after enabling', () async {
+    useLegacyFamilyFormat();
     final p = await phone();
     await create(p);
     final app = p.container.read(recoveryApplicationProvider.notifier);
@@ -1375,6 +1425,7 @@ void main() {
   );
 
   test('B4 v1 replacement error is typed and generation reader rejects invalid ids', () async {
+    useLegacyFamilyFormat();
     final p = await phone();
     await create(p);
     await expectLater(

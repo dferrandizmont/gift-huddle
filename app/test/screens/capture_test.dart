@@ -30,8 +30,12 @@ import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/lock/presentation/pin_pad.dart';
 import 'package:regalos/features/web_device/application/web_app_provider.dart';
 import 'package:regalos/features/web_device/application/web_device_providers.dart';
+import 'package:regalos/features/onboarding/presentation/onboarding_screen.dart'
+    show OnboardingDraft, commitOnboarding;
 import 'package:regalos/features/web_device/application/web_sync_engine.dart'
-    show WebSyncStatus;
+    show WebFamilyAccess, WebSyncStatus;
+import 'package:regalos/features/web_device/presentation/web_gate.dart';
+import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart';
@@ -112,8 +116,11 @@ Future<void> _shot(
   String name, {
   String dir = 'pantallas',
   double pixelRatio = 2,
+  bool settleFirst = true,
 }) async {
-  await settle(tester);
+  if (settleFirst) {
+    await settle(tester);
+  }
   await tester.runAsync(() async {
     final boundary =
         _boundary.currentContext!.findRenderObject()! as RenderRepaintBoundary;
@@ -178,6 +185,8 @@ void _scenes(
       await tapText(tester, 'Guardar');
       await shot(tester, 'p03-personas-$suffix');
       await tapText(tester, 'Siguiente');
+      await shot(tester, 'p03b-quien-eres-$suffix');
+      await chooseSelfInFirstRun(tester, 'Nora');
       await tapLabel(tester, 'Añadir Abuelos');
       await shot(tester, 'p04-quien-regala-$suffix');
       await tapText(tester, 'Siguiente');
@@ -521,6 +530,128 @@ void _themeScenes(Brightness brightness, String suffix) {
   }, brightness: brightness);
 }
 
+/// «¿Quién eres tú?» y lo que cuelga de ella (plan B de identidad, 1.0.11):
+/// el paso del primer uso, la hoja única de tras el corte, la fila fija de
+/// Ajustes y la web por estado de acceso.
+void _identityScenes(Brightness brightness, String suffix) {
+  Future<void> shot(WidgetTester tester, String name) =>
+      _shot(tester, name, dir: 'identidad');
+
+  screenTest('quién eres, primer uso $suffix', (tester, phone) async {
+    await _mount(tester, phone);
+    await tapText(tester, 'Empezar');
+    await tapText(tester, 'Añadir persona');
+    await tester.enterText(find.widgetWithText(TextField, 'Nombre'), 'Nora');
+    await tapText(tester, 'Guardar');
+    await tapText(tester, 'Añadir persona');
+    await tester.enterText(find.widgetWithText(TextField, 'Nombre'), 'Aritz');
+    await tapText(tester, 'Guardar');
+    await tapText(tester, 'Siguiente');
+    await shot(tester, 'i01-quien-eres-$suffix');
+    await tester.tap(find.text('Nora').first);
+    await shot(tester, 'i02-quien-eres-elegida-$suffix');
+    await tester.tap(find.text('Escribir mi nombre'));
+    await shot(tester, 'i03-quien-eres-escribir-$suffix');
+  }, brightness: brightness);
+
+  screenTest(
+    'hoja única tras el corte $suffix',
+    (tester, phone) async {
+      await tester.runAsync(() async {
+        await commitOnboarding(
+          familyOf(phone),
+          OnboardingDraft(
+            people: [
+              const Recipient(
+                id: 'aritz',
+                name: 'Aritz',
+                colorIndex: 0,
+                archived: false,
+              ),
+              const Recipient(
+                id: 'nora',
+                name: 'Nora',
+                colorIndex: 1,
+                archived: false,
+              ),
+              const Recipient(
+                id: 'leo',
+                name: 'Leo',
+                colorIndex: 2,
+                archived: false,
+              ),
+            ],
+          ),
+          deviceName: 'Móvil',
+          region: 'ES',
+        );
+        await phone.container.read(lockControllerProvider.notifier).skipSetup();
+      });
+      await _mount(tester, phone);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 1600));
+        await settle(tester);
+      }
+      await shot(tester, 'i04-hoja-tras-corte-$suffix');
+      await tester.tap(find.text('Escribir mi nombre'));
+      await shot(tester, 'i05-hoja-tras-corte-escribir-$suffix');
+    },
+    brightness: brightness,
+    asksSelfPerson: true,
+  );
+
+  screenTest('persona fija en Ajustes $suffix', (tester, phone) async {
+    await seedSample(tester, phone);
+    await tester.runAsync(() => familyOf(phone).changeSelfPerson('nora'));
+    await _mount(tester, phone);
+    // El aviso de una vez («Regalos para Nora») se cierra antes de mirar.
+    if (find.text('Entendido').evaluate().isNotEmpty) {
+      await tapText(tester, 'Entendido');
+    }
+    _go(phone, '/settings');
+    await shot(tester, 'i06-ajustes-persona-fija-$suffix');
+  }, brightness: brightness);
+
+  for (final (name, view, access)
+      in const <(String, WebGateView, WebFamilyAccess)>[
+        ('comprobando', WebGateLocked(), WebFamilyAccess.checking),
+        ('sin-persona', WebGateLocked(), WebFamilyAccess.noPerson),
+        ('quitado', WebGateLocked(), WebFamilyAccess.revoked),
+        (
+          'emparejar-otra-vez',
+          WebGateDisconnected(unsentChanges: 2),
+          WebFamilyAccess.rePair,
+        ),
+      ]) {
+    for (final size in const [Size(1280, 800), Size(375, 812)]) {
+      testWidgets('web $name ${size.width.round()} $suffix', (tester) async {
+        await pumpWeb(
+          tester,
+          RepaintBoundary(
+            key: _boundary,
+            child: WebGate(
+              view: view,
+              actions: FakeGateActions(),
+              familyAccess: access,
+              child: const SizedBox(),
+            ),
+          ),
+          size: size,
+          brightness: brightness,
+        );
+        await _shot(
+          tester,
+          'i07-web-$name-${size.width.round()}-$suffix',
+          dir: 'identidad',
+          pixelRatio: 1,
+          settleFirst: false,
+        );
+        await unmount(tester);
+      });
+    }
+  }
+}
+
 void main() {
   if (!_capture) {
     test('capturas', () {}, skip: 'Solo con --dart-define=CAPTURE=true');
@@ -589,4 +720,6 @@ void main() {
   group('oscuro', () => _scenes(Brightness.dark, 'oscuro'));
   group('temas claro', () => _themeScenes(Brightness.light, 'claro'));
   group('temas oscuro', () => _themeScenes(Brightness.dark, 'oscuro'));
+  group('identidad claro', () => _identityScenes(Brightness.light, 'claro'));
+  group('identidad oscuro', () => _identityScenes(Brightness.dark, 'oscuro'));
 }

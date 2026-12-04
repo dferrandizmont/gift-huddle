@@ -16,6 +16,7 @@ import '../../../core/layout/large_text.dart';
 import '../../../core/layout/pane_scope.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/motion/haptics.dart';
+import '../../../core/motion/sheet_motion.dart' show SheetPane;
 import '../../../core/sync/model.dart';
 import '../../../core/sync/protected_doc.dart' show ProtectedPersonException;
 import '../../../core/theme/occasion_theme.dart';
@@ -24,10 +25,13 @@ import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/gift_status_map.dart';
-import '../../../core/widgets/regalos_snack_bar.dart';
+import '../../../core/widgets/regalos_snack_bar.dart'
+    show regalosSnackBar, regalosSnackBarStyle, showRegalosSnackBar;
 import '../../../core/widgets/status_checkbox.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../gifts/presentation/gift_actions.dart'
+    show advanceGiftStatus, canChangeGiftStatus, showGiftStatusPicker;
 import '../../gifts/presentation/gift_editor_screen.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
@@ -41,6 +45,9 @@ import 'reparto_person_sheet.dart';
 
 /// Clave de la hoja de una celda (para las pruebas).
 const Key kRepartoSheetKey = ValueKey<String>('repartoSheet');
+
+/// Clave del margen lateral seguro de la hoja (para las pruebas).
+const Key kRepartoSheetSafeKey = ValueKey<String>('repartoSheetSafe');
 
 /// Abre la hoja de una celda de Reparto: crece desde la celda ([from]) hasta
 /// quedar abajo, con los regalos de esa persona y de quien regala.
@@ -63,6 +70,7 @@ Future<void> showRepartoSheet(
   required String? occasionId,
   required RepartoBumps bumps,
   required VoidCallback onOpenList,
+  String? occasionKey,
 }) {
   final anchor = PaneScope.anchorOf(context);
   return Navigator.of(context, rootNavigator: true).push<void>(
@@ -76,6 +84,7 @@ Future<void> showRepartoSheet(
         giftIds: giftIds,
         empty: empty,
         occasionId: occasionId,
+        occasionKey: occasionKey,
         bumps: bumps,
         onOpenList: onOpenList,
       ),
@@ -155,6 +164,7 @@ class _RepartoSheet extends StatefulWidget {
     required this.giftIds,
     required this.empty,
     required this.occasionId,
+    required this.occasionKey,
     required this.bumps,
     required this.onOpenList,
   }) : label = null,
@@ -172,6 +182,7 @@ class _RepartoSheet extends StatefulWidget {
        giftIds = const <String>[],
        empty = false,
        occasionId = null,
+       occasionKey = null,
        bumps = RepartoBumps(),
        onOpenList = _noop;
 
@@ -179,7 +190,7 @@ class _RepartoSheet extends StatefulWidget {
 
   /// El panel desde el que se abrió la hoja, para centrarla en él en una
   /// ventana ancha; `null` si no había panel (se centra en la ventana).
-  final ValueListenable<Rect>? anchor;
+  final PaneAnchor? anchor;
 
   final Rect from;
   final Color fromColor;
@@ -188,6 +199,10 @@ class _RepartoSheet extends StatefulWidget {
   final List<String> giftIds;
   final bool empty;
   final String? occasionId;
+
+  /// La opción del selector de ocasión de la rejilla (`null`: Todas): con ella
+  /// se lee el reparto vivo de la celda, el mismo que cuentan las celdas.
+  final String? occasionKey;
   final RepartoBumps bumps;
   final VoidCallback onOpenList;
 
@@ -228,9 +243,15 @@ class _RepartoSheetState extends State<_RepartoSheet>
     Rect.zero,
   );
 
+  /// El mensajero de la pantalla de detrás (el de esta hoja va por dentro): el
+  /// aviso de un guardado que falla al cerrar la hoja acaba aquí, que sigue
+  /// vivo cuando ella se va.
+  ScaffoldMessengerState? _outerMessenger;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _outerMessenger = ScaffoldMessenger.maybeOf(context);
     if (_started) {
       return;
     }
@@ -255,7 +276,9 @@ class _RepartoSheetState extends State<_RepartoSheet>
       return;
     }
     _closing = true;
-    _content.currentState?.flush();
+    // La elección a medias se guarda mientras la hoja se va; se espera a que
+    // acabe antes de quitarla, y si falla el aviso va al mensajero de detrás.
+    final applied = _content.currentState?.flush();
     final reduce = RegalosMotion.of(context).reduce;
     final navigator = Navigator.of(context);
     if (reduce) {
@@ -272,6 +295,7 @@ class _RepartoSheetState extends State<_RepartoSheet>
         curve: RegalosCurves.sheetExit,
       );
     }
+    await applied;
     if (mounted && pop) {
       navigator.pop();
     }
@@ -317,26 +341,46 @@ class _RepartoSheetState extends State<_RepartoSheet>
     // 560 y se centra en el panel desde el que se abrió.
     final window = MediaQuery.sizeOf(context);
     final wide = WindowClass.fromSize(window).usesRail;
+    // El móvil en horizontal con isla o muesca: la hoja va de lado a lado y el
+    // fondo llega hasta el borde, pero el contenido se queda fuera del recorte
+    // (si no, el título y el icono de estado quedan bajo la isla y no reciben
+    // toques). En una ventana ancha la hoja ya va centrada y esto es cero.
+    final insets = MediaQuery.paddingOf(context);
+    final viewInsets = MediaQuery.viewPaddingOf(context);
+    final safeSides = wide
+        ? EdgeInsets.zero
+        : EdgeInsets.only(
+            left: math.max(insets.left, viewInsets.left),
+            right: math.max(insets.right, viewInsets.right),
+          );
     final sheet = Material(
       key: kRepartoSheetKey,
       type: MaterialType.transparency,
-      child: widget.contentBuilder != null
-          ? widget.contentBuilder!(_close, _drag, _dragEnd)
-          : _SheetContent(
-              key: _content,
-              recipient: widget.recipient,
-              giver: widget.giver,
-              giftIds: widget.giftIds,
-              empty: widget.empty,
-              occasionId: widget.occasionId,
-              bumps: widget.bumps,
-              onClose: _close,
-              onOpenList: () {
-                widget.onOpenList();
-              },
-              onDrag: _drag,
-              onDragEnd: _dragEnd,
-            ),
+      child: Padding(
+        key: kRepartoSheetSafeKey,
+        padding: safeSides,
+        child: widget.contentBuilder != null
+            ? widget.contentBuilder!(_close, _drag, _dragEnd)
+            : _SheetContent(
+                key: _content,
+                recipient: widget.recipient,
+                giver: widget.giver,
+                giftIds: widget.giftIds,
+                empty: widget.empty,
+                occasionId: widget.occasionId,
+                occasionKey: widget.occasionKey,
+                bumps: widget.bumps,
+                onClose: _close,
+                isClosing: () => _closing,
+                outerMessenger: _outerMessenger,
+                besideRail: widget.anchor != null,
+                onOpenList: () {
+                  widget.onOpenList();
+                },
+                onDrag: _drag,
+                onDragEnd: _dragEnd,
+              ),
+      ),
     );
     return PopScope(
       canPop: false,
@@ -394,23 +438,52 @@ class _RepartoSheetState extends State<_RepartoSheet>
                     : EdgeInsets.zero,
                 child: child,
               ),
-              child: _Reveal(
-                grow: _grow,
-                // Con «Reducir movimiento» se funde toda la hoja; si no, solo
-                // el contenido (la hoja ya crece).
-                wholeSheet: motion.reduce,
-                builder: (content) => _GrowingSheet(
-                  from: widget.from,
-                  fromColor: widget.fromColor,
-                  color: t.sheet,
-                  edge: t.sheetEdge,
-                  shadow: t.shadow,
-                  morph: !motion.reduce,
-                  grow: _grow,
-                  slide: _slide,
-                  child: content,
+              // Los avisos de la hoja («Deshacer» al cambiar un estado) van
+              // en su propio mensajero: el del fondo queda tapado por la hoja
+              // y el velo. Se pinta encima de la hoja, centrado en su panel.
+              child: SheetPane(
+                // Lo que se abre desde la hoja (el selector de estado) se
+                // centra en su mismo panel.
+                anchor: widget.anchor,
+                child: ScaffoldMessenger(
+                  child: Scaffold(
+                    backgroundColor: Colors.transparent,
+                    resizeToAvoidBottomInset: false,
+                    // El `Scaffold` se queda con los toques de su área: el
+                    // toque de fuera de la hoja cierra desde aquí, como el
+                    // velo (que es el que lleva la acción «Cerrar» para el
+                    // lector de pantalla: este no añade otra sin nombre).
+                    body: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ExcludeSemantics(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: _close,
+                          ),
+                        ),
+                        _Reveal(
+                          grow: _grow,
+                          // Con «Reducir movimiento» se funde toda la hoja; si
+                          // no, solo el contenido (la hoja ya crece).
+                          wholeSheet: motion.reduce,
+                          builder: (content) => _GrowingSheet(
+                            from: widget.from,
+                            fromColor: widget.fromColor,
+                            color: t.sheet,
+                            edge: t.sheetEdge,
+                            shadow: t.shadow,
+                            morph: !motion.reduce,
+                            grow: _grow,
+                            slide: _slide,
+                            child: content,
+                          ),
+                          child: sheet,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                child: sheet,
               ),
             ),
           ],
@@ -731,8 +804,12 @@ class _SheetContent extends ConsumerStatefulWidget {
     required this.giftIds,
     required this.empty,
     required this.occasionId,
+    required this.occasionKey,
     required this.bumps,
     required this.onClose,
+    required this.isClosing,
+    required this.outerMessenger,
+    required this.besideRail,
     required this.onOpenList,
     required this.onDrag,
     required this.onDragEnd,
@@ -743,8 +820,16 @@ class _SheetContent extends ConsumerStatefulWidget {
   final List<String> giftIds;
   final bool empty;
   final String? occasionId;
+  final String? occasionKey;
   final RepartoBumps bumps;
   final Future<void> Function({bool pop}) onClose;
+
+  /// Si la hoja ya se está yendo: sus avisos pasan a [outerMessenger].
+  final bool Function() isClosing;
+  final ScaffoldMessengerState? outerMessenger;
+
+  /// Si el mensajero de detrás lleva el raíl a un lado (hoja en un panel).
+  final bool besideRail;
   final VoidCallback onOpenList;
   final ValueChanged<double> onDrag;
   final ValueChanged<double> onDragEnd;
@@ -756,6 +841,9 @@ class _SheetContent extends ConsumerStatefulWidget {
 class _SheetContentState extends ConsumerState<_SheetContent> {
   /// El regalo con la fila de chips desplegada.
   String? _openId;
+
+  /// Los regalos sin asignar que entraron en la lista al vaciarse la celda.
+  final Set<String> _extraIds = <String>{};
 
   /// La elección hecha y aún sin guardar (el chip ya cambió de forma).
   ({String giftId, String? giverId})? _pending;
@@ -769,8 +857,24 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
     super.dispose();
   }
 
+  /// Enseña un aviso: en el mensajero de la hoja, o, si ya se está yendo, en
+  /// el de la pantalla de detrás, que sigue ahí cuando ella se va.
+  void _notify(SnackBar bar) {
+    final outer = widget.outerMessenger;
+    if (widget.isClosing() && outer != null && outer.mounted) {
+      outer
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          regalosSnackBar(context, bar, besideRail: widget.besideRail),
+          snackBarAnimationStyle: regalosSnackBarStyle(context),
+        );
+      return;
+    }
+    showRegalosSnackBar(context, bar);
+  }
+
   void _toggle(String giftId) {
-    flush();
+    unawaited(flush());
     setState(() => _openId = _openId == giftId ? null : giftId);
   }
 
@@ -782,7 +886,7 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
       setState(() => _openId = null);
       return;
     }
-    flush();
+    unawaited(flush());
     final motion = RegalosMotion.of(context);
     setState(() => _pending = (giftId: gift.id, giverId: giverId));
     // El chip cambia de forma (375 ms); luego la fila se pliega (180 ms) y
@@ -805,7 +909,7 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
   /// Asigna una persona de la familia como quién regala, al momento. En un
   /// regalo secreto pasa antes por el paso explícito.
   Future<void> _pickPerson(Gift gift, GiverPersonCandidate candidate) async {
-    flush();
+    unawaited(flush());
     final previous = ref.read(familyViewProvider).repartoGiverId(gift);
     WishResult? planFailure;
     final plan = ref.read(wishPlanOfGiftProvider(gift.id));
@@ -832,8 +936,7 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
         if (now != null) repartoCellKey(gift.recipientId, now),
       ]);
     } else {
-      showRegalosSnackBar(
-        context,
+      _notify(
         SnackBar(
           content: Text(
             planFailure != null
@@ -860,19 +963,39 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
   }
 
   /// Termina ya lo que esté a medias (un segundo toque, cerrar la hoja).
-  void flush() {
+  ///
+  /// Devuelve lo que tarda el guardado, para que quien cierra la hoja espere
+  /// a verlo acabar antes de quitarla.
+  Future<void> flush() {
+    // Un guardado que el temporizador ya inició también se espera: si falla,
+    // su aviso tiene que llegar antes de que la hoja se vaya.
+    final running = _applying;
     if (_pending == null) {
-      return;
+      return running ?? Future<void>.value();
     }
     _foldTimer?.cancel();
     _applyTimer?.cancel();
     if (_openId != null && mounted) {
       setState(() => _openId = null);
     }
-    _apply();
+    final next = _apply();
+    return running == null ? next : Future.wait([running, next]);
   }
 
-  Future<void> _apply() async {
+  /// El guardado en curso, si lo hay.
+  Future<void>? _applying;
+
+  Future<void> _apply() {
+    final run = _applyNow();
+    _applying = run;
+    return run.whenComplete(() {
+      if (identical(_applying, run)) {
+        _applying = null;
+      }
+    });
+  }
+
+  Future<void> _applyNow() async {
     final pending = _pending;
     if (pending == null) {
       return;
@@ -910,8 +1033,7 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
     if (mounted) {
       setState(() {});
       if (!saved) {
-        showRegalosSnackBar(
-          context,
+        _notify(
           SnackBar(
             content: Text(
               planFailure != null
@@ -945,19 +1067,53 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     final view = ref.watch(familyViewProvider);
-    final byId = {for (final g in view.gifts) g.id: g};
-    final gifts = [
-      for (final id in widget.giftIds)
-        if (byId[id] != null) byId[id]!,
-    ];
+    // Lo que cuentan las celdas de la rejilla: el reparto vivo con el filtro
+    // de ocasión con que se abrió la hoja (sin quien no sale ni lo que cada
+    // persona se salta; protegidos y deseos como en la rejilla).
+    final shown = ref.watch(repartoFamilyViewProvider(widget.occasionKey));
     final person = widget.recipient;
     final giver = widget.giver;
     final giverName = giverNameFor(l10n, giver);
-    final unassigned = widget.empty && gifts.isNotEmpty;
+    final row = giver?.id ?? FamilyGrid.unassignedGiverId;
+    List<Gift> cellOf(String rowId) => [
+      for (final g in shown.gifts)
+        if (g.recipientId == person.id && shown.repartoGiverId(g) == rowId) g,
+    ];
+    // Los miembros de la celda ahora, y los regalos de la persona que aún no
+    // tienen quién los regale.
+    final live = cellOf(row);
+    final stillUnassigned = giver == null
+        ? live
+        : cellOf(FamilyGrid.unassignedGiverId);
+    // Las filas son las de la hoja al abrirla más lo que entra después (un
+    // regalo nuevo desde aquí): siguen visibles aunque ya no sean de la celda,
+    // para poder volver a repartirlas.
+    final isEmpty = live.isEmpty && giver != null;
+    // Una celda que se queda vacía invita a tocar «Sin asignar» en un regalo
+    // (la pista): esos regalos entran en la lista, y se quedan en ella aunque
+    // se repartan, como las demás filas.
+    if (isEmpty) {
+      _extraIds.addAll([for (final g in stillUnassigned) g.id]);
+    }
+    final byId = {for (final g in view.gifts) g.id: g};
+    final listed = <String>{...widget.giftIds};
+    final gifts = [
+      for (final id in widget.giftIds)
+        if (byId[id] != null) byId[id]!,
+      for (final g in live)
+        if (listed.add(g.id) && byId[g.id] != null) byId[g.id]!,
+      for (final id in _extraIds)
+        if (listed.add(id) && byId[id] != null) byId[id]!,
+    ];
+    final unassigned = isEmpty && stillUnassigned.isNotEmpty;
+    // La hoja de «Sin asignar» a la que ya no le queda ninguno.
+    final allAssigned =
+        giver == null && live.isEmpty && widget.giftIds.isNotEmpty;
+    final counted = live;
 
     var planned = 0;
     var spent = 0;
-    for (final g in gifts) {
+    for (final g in counted) {
       planned += g.plannedCents ?? 0;
       spent += g.spentCents;
     }
@@ -968,7 +1124,13 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
 
     final Widget title;
     final String sub;
-    if (widget.empty) {
+    if (allAssigned) {
+      title = Text(
+        l10n.repartoSheetAllAssigned(person.name),
+        style: t.styles.screenTitleSmall.copyWith(fontSize: 18, height: 1.3),
+      );
+      sub = l10n.repartoSheetStartHint;
+    } else if (isEmpty) {
       title = Text(
         l10n.repartoSheetNobodyYet(giverName, person.name),
         style: t.styles.screenTitleSmall.copyWith(fontSize: 18, height: 1.3),
@@ -1029,10 +1191,10 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
               ],
             )
           : Row(children: [...giverPart, ...personPart]);
-      sub = l10n.repartoSheetSummary(l10n.giftCount(gifts.length), price);
+      sub = l10n.repartoSheetSummary(l10n.giftCount(counted.length), price);
     }
 
-    final newGiftLabel = widget.empty
+    final newGiftLabel = isEmpty
         ? l10n.repartoSheetNewGiftFrom(giverName)
         : l10n.repartoSheetAddGift;
     final bottom = MediaQuery.paddingOf(context).bottom;
@@ -1214,6 +1376,10 @@ class _GiftEntry extends ConsumerWidget {
   final ValueChanged<GiverPersonCandidate> onPickPerson;
   final VoidCallback onOpenGift;
 
+  /// Lo que ocupa la casilla (44) con su hueco: de ahí parten el título y,
+  /// con letra grande, el chip de debajo, y la fila de quién regala.
+  static const double _statusColumn = StatusCheckbox.target + 2;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
@@ -1230,6 +1396,7 @@ class _GiftEntry extends ConsumerWidget {
     // En el plan de un deseo que cogió otra persona, quién regala se ve y no
     // se cambia.
     final editable = ref.watch(giftGiverEditableProvider(gift.id));
+    final statusEditable = canChangeGiftStatus(ref, gift);
     return DecoratedBox(
       decoration: BoxDecoration(
         border: first ? null : Border(top: BorderSide(color: t.separator)),
@@ -1241,26 +1408,36 @@ class _GiftEntry extends ConsumerWidget {
             constraints: const BoxConstraints(minHeight: 58),
             child: GiftRowLayout(
               large: isLargeText(context),
-              indent: 34,
-              info: Semantics(
-                button: true,
-                label: gift.title,
-                excludeSemantics: true,
-                onTap: onOpenGift,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: onOpenGift,
-                  child: Row(
-                    children: [
-                      StatusHoverTip(
-                        status: gift.status.visualStatus,
-                        child: StatusGlyph(
-                          status: gift.status.visualStatus,
-                          size: 22,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
+              indent: _statusColumn,
+              info: Row(
+                children: [
+                  // La casilla es la de la lista de la persona: 44 por 44, con
+                  // su propio toque (avanza el estado y avisa con «Deshacer»)
+                  // y su pulsación larga (el selector). Está fuera del toque
+                  // de la fila, que sigue abriendo el regalo.
+                  // Sin permiso (el plan de un deseo que cogió otra persona)
+                  // solo muestra el estado, sin acción ni foco.
+                  StatusCheckbox(
+                    status: gift.status.visualStatus,
+                    itemName: gift.title,
+                    glyphSize: 22,
+                    onTap: statusEditable
+                        ? () => advanceGiftStatus(context, ref, gift)
+                        : null,
+                    onLongPress: statusEditable
+                        ? () => showGiftStatusPicker(context, ref, gift)
+                        : null,
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: Semantics(
+                      button: true,
+                      label: gift.title,
+                      excludeSemantics: true,
+                      onTap: onOpenGift,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onOpenGift,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -1283,9 +1460,9 @@ class _GiftEntry extends ConsumerWidget {
                           ],
                         ),
                       ),
-                    ],
+                    ),
                   ),
-                ),
+                ],
               ),
               chip: GiverChip(giver: giver, onTap: editable ? onToggle : null),
             ),
@@ -1308,7 +1485,7 @@ class _GiftEntry extends ConsumerWidget {
             child: open && editable
                 ? Padding(
                     padding: const EdgeInsets.only(
-                      left: 34,
+                      left: _statusColumn,
                       top: 2,
                       bottom: 12,
                     ),

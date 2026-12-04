@@ -1,13 +1,20 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/sync/application/recovery_providers.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
+import 'package:regalos/core/sync/device_keys.dart' show constantTimeEquals;
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
@@ -16,16 +23,23 @@ import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
+import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/recovery.dart';
+import 'package:regalos/core/sync/recovery_file.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
+import 'package:regalos/features/family/data/gift_delete_store.dart';
 import 'package:regalos/features/family/data/recovery_store.dart';
+import 'package:regalos/features/family/data/storage_providers.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/recovery_controller.dart';
 import 'package:regalos/features/sync/application/recovery_engine.dart';
 import 'package:regalos/features/sync/application/recovery_maintenance.dart';
 import 'package:regalos/features/sync/application/stored_sync_v2_local.dart';
+import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/data/recovery_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
@@ -35,6 +49,8 @@ import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_recovery_transport.dart';
 import '../helpers/memory_stores.dart';
+import '../helpers/host_person.dart' show acceptRg4PrivacyNotice;
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/pump_app.dart';
 import 'sync_harness.dart' show eventually, kFastTiming;
@@ -48,8 +64,12 @@ class RecoveryWorker implements RecoveryTransport {
   final recoveries = MemoryRecoveryTransport();
   bool offline = false;
   bool loseUpdate = false;
+  bool loseCreation = false;
+  bool rejectCreationWithStale = false;
+  final firstUploads = <String>[];
   int mutations = 0;
   Future<void> Function()? beforeSyncMutation;
+  void Function(String)? beforeSlotRead;
   final deviceSids = <String, String>{};
   late final SyncV2Client client = SyncV2Client(
     base: Uri.parse('https://sync.test'),
@@ -70,10 +90,27 @@ class RecoveryWorker implements RecoveryTransport {
       await beforeSyncMutation?.call();
       mutations++;
     }
+    if (method == 'GET' && uri.pathSegments.contains('slots')) {
+      beforeSlotRead?.call(
+        uri.pathSegments.reversed.take(2).toList().reversed.join('/'),
+      );
+    }
+    final creating = method == 'PUT' && headers['If-Match'] == '"0"';
+    if (creating) {
+      firstUploads.add(jsonEncode(body));
+      if (rejectCreationWithStale) {
+        return SyncResponse(412, const {}, Uint8List(0));
+      }
+      if (utf8.encode(firstUploads.last).length > kV2MaxCreateBytes) {
+        return SyncResponse(
+          413,
+          {},
+          Uint8List.fromList(utf8.encode('{"error":"too_large"}')),
+        );
+      }
+    }
     final result = await worker.send(method, uri, body: body, headers: headers);
-    if (method == 'PUT' &&
-        headers['If-Match'] == '"0"' &&
-        result.status == 201) {
+    if (creating && result.status == 201) {
       final id = (body as Map)['deviceId'] as String;
       final syncId = uri.path.split('/')[3];
       deviceSids[id] = syncId;
@@ -84,6 +121,13 @@ class RecoveryWorker implements RecoveryTransport {
           credential: decodeBase64Url(headers['Authorization']!.substring(7)),
         ),
       );
+      if (loseCreation) {
+        loseCreation = false;
+        throw const SyncTransportException(
+          SyncFailure.network,
+          'lost response',
+        );
+      }
     }
     return result;
   }
@@ -106,6 +150,65 @@ class RecoveryWorker implements RecoveryTransport {
       throw const SyncTransportException(SyncFailure.network, 'lost response');
     }
     return r;
+  }
+}
+
+class _FullRecoveryWorker extends RecoveryWorker {
+  final sentVersions = <String?>[];
+  final capabilityCredentials = <String>[];
+  int acceptedClaims = 0;
+  void Function()? beforeClaim;
+
+  void cut(String syncId, Uint8List bytes, CommonKeyMode mode) {
+    worker.setCommonForTesting(
+      syncId,
+      bytes,
+      minCommonFormat: 4,
+      commonMode: mode,
+    );
+  }
+
+  @override
+  Future<SyncResponse> syncSend(
+    String method,
+    Uri uri, {
+    Object? body,
+    Map<String, String> headers = const {},
+  }) async {
+    final response = await super.syncSend(
+      method,
+      uri,
+      body: body,
+      headers: headers,
+    );
+    if (method == 'POST' &&
+        uri.pathSegments.last == 'capability' &&
+        response.status == 200 &&
+        body is Map &&
+        body['commonFormat'] == 4) {
+      capabilityCredentials.add(headers['Authorization']!);
+    }
+    return response;
+  }
+
+  @override
+  Future<RecoveryResponse> send(RecoveryRequest request) async {
+    if (!request.path.endsWith('/claim')) return super.send(request);
+    final race = beforeClaim;
+    beforeClaim = null;
+    race?.call();
+    final syncId = deviceSids.values.single;
+    final version = request.headers['X-Recovery-List-Version'];
+    sentVersions.add(version);
+    if (worker.minCommonFormatOf(syncId) == 4 && version == null) {
+      return RecoveryResponse(409, body: {'error': 'common_format_too_old'});
+    }
+    if (version != null && version != '"${worker.versionOf(syncId)}"') {
+      return RecoveryResponse(412, body: {'error': 'precondition_failed'});
+    }
+    final response = await super.send(request);
+    if (response.status == 200) acceptedClaims++;
+    return response;
   }
 }
 
@@ -193,8 +296,17 @@ class StoredPhone {
   }
 }
 
-Future<List<StoredPhone>> family(RecoveryWorker w, {bool solo = false}) async {
-  final phones = List.generate(solo ? 1 : 6, (_) => StoredPhone());
+Future<List<StoredPhone>> family(
+  RecoveryWorker w, {
+  bool solo = false,
+  bool publish = true,
+  bool commonFormatV2 = true,
+  StoredPhone? owner,
+}) async {
+  final phones = List.generate(
+    solo ? 1 : 6,
+    (i) => i == 0 && owner != null ? owner : StoredPhone(),
+  );
   final familyKey = await FamilyKey.generate();
   final deviceKeys = [for (final p in phones) await p.keys.create()];
   final ids = [
@@ -266,12 +378,13 @@ Future<List<StoredPhone>> family(RecoveryWorker w, {bool solo = false}) async {
     );
     await p.family.saveRegistry(registry);
     await p.family.saveSyncV2State(
-      const V2SyncState(commonFormatV2: true).toJson(),
+      V2SyncState(commonFormatV2: commonFormatV2).toJson(),
     );
     await p.family.saveCommonKeys(CommonKeyState().toJson());
-    await p.family.raiseCommonFormatFloor(2);
+    if (commonFormatV2) await p.family.raiseCommonFormatFloor(2);
     await p.generations.adoptCurrent();
   }
+  if (!publish) return phones;
   await SyncV2Engine(
     transport: w.client,
     local: await phones.first.local(),
@@ -287,6 +400,143 @@ Future<List<StoredPhone>> family(RecoveryWorker w, {bool solo = false}) async {
     await p.sync(w);
   }
   return phones;
+}
+
+FamilyDoc _withFullRecoveryRecords(FamilyDoc doc, String node) {
+  final clock = HlcClock(node: node, last: doc.maxStamp);
+  for (final (index, person) in ['aritz', 'nora', 'leo'].indexed) {
+    doc = doc.set(clock, Collections.recipients, person, {
+      'colorIndex': index,
+      'archived': false,
+    });
+  }
+  for (final person in ['aritz', 'nora']) {
+    doc = doc
+        .set(clock, Collections.surprises, 'secret-$person', {
+          'recipientId': person,
+          'title': 'Tren',
+          'status': 'idea',
+          'surprise': true,
+          'year': 2026,
+        })
+        .set(clock, Collections.wishes, 'wish-$person', {
+          'recipientId': person,
+          'authorPersonId': person,
+          'suggested': false,
+          'title': 'Bicicleta',
+          'year': 2026,
+        })
+        .set(clock, Collections.wishPlans, 'plan-$person', {
+          'recipientId': person,
+          'sourceWishId': 'wish-$person',
+          'claimantPersonId': person == 'aritz' ? 'nora' : 'aritz',
+          'title': 'Bicicleta',
+          'status': 'bought',
+        });
+  }
+  return doc.set(clock, Collections.gifts, 'undo-gift', {
+    'recipientId': 'leo',
+    'title': 'Tren',
+    'status': 'idea',
+    'surprise': false,
+    'year': 2026,
+  });
+}
+
+class _MeasuredRecoveryFiles extends MemoryFileStore {
+  int blockWrites = 0;
+  int blockReads = 0;
+  int cacheBytes = 0;
+  bool interrupt = false;
+  bool interruptJournal = false;
+
+  Iterable<String> get blocks =>
+      files.keys.where((name) => name.contains('.recoverySlot.'));
+
+  @override
+  Future<void> writeAtomic(String name, Uint8List bytes) async {
+    if (interruptJournal && name == recoveryJournalFile) {
+      throw StateError('interrupted journal write');
+    }
+    if (name.contains('.recoverySlot.')) {
+      if (interrupt) throw StateError('interrupted block write');
+      blockWrites++;
+    }
+    if (name.contains('.recoverySlot')) cacheBytes += bytes.length;
+    await super.writeAtomic(name, bytes);
+  }
+
+  @override
+  Future<Uint8List?> read(String name) async {
+    if (name.contains('.recoverySlot.')) blockReads++;
+    return super.read(name);
+  }
+}
+
+class _CreationCutSecrets extends MemorySecretStore {
+  bool beforeCreateSent = false;
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (beforeCreateSent &&
+        key == 'family.syncV2State' &&
+        (jsonDecode(value) as Map)['cs'] == true) {
+      throw StateError('interrupted createSent write');
+    }
+    await super.write(key, value);
+  }
+}
+
+class _CreationCutFiles extends MemoryFileStore {
+  bool interruptCleanup = false;
+
+  @override
+  Future<void> delete(String name) async {
+    if (interruptCleanup && name == 'family.recoveryBootstrap') {
+      throw StateError('interrupted bootstrap cleanup');
+    }
+    await super.delete(name);
+  }
+}
+
+/// The encrypted file written by 1.0.7–1.0.9, with no syncId in the JSON.
+Future<void> _writeLegacyBootstrap(StoredPhone phone) async {
+  final local = await phone.local();
+  final doc = await local.common();
+  final common = await seal(
+    doc: doc.toJson(),
+    listId: list,
+    fromNode: local.node,
+    at: doc.maxStamp!.pack(),
+    key: local.familyKey,
+  );
+  final box = await AesGcm.with256bits().encrypt(
+    utf8.encode(
+      jsonEncode({
+        'common': encodeBase64Url(common),
+        'registry': (await local.registry()).toJson(),
+        'keyPackages': [],
+        'minCommonFormat': null,
+        'inviteCopy': false,
+      }),
+    ),
+    secretKey: SecretKey(
+      decodeBase64Url((await phone.secrets.read('family.localKey'))!),
+    ),
+    aad: utf8.encode('recovery-bootstrap-v1'),
+  );
+  await phone.files.writeAtomic(
+    'family.recoveryBootstrap',
+    Uint8List.fromList([
+      0x52,
+      0x47,
+      0x44,
+      1,
+      ...box.nonce,
+      ...box.cipherText,
+      ...box.mac.bytes,
+    ]),
+  );
 }
 
 Future<void> protect(StoredPhone phone, String person) async {
@@ -327,6 +577,398 @@ void main() {
   late RecoveryWorker w;
   setUp(() => w = RecoveryWorker());
 
+  for (final legacyIntent in [false, true]) {
+    test('large first upload survives a lost creation reply '
+        '(legacy intent: $legacyIntent)', () async {
+      final phone = (await family(
+        w,
+        solo: true,
+        publish: false,
+        commonFormatV2: legacyIntent,
+      )).single;
+      final local = await phone.local();
+      final random = Random(29);
+      final title = encodeBase64Url(
+        List.generate(240 * 1024, (_) => random.nextInt(256)),
+      );
+      await phone.gift('leo', 'large', title);
+      if (legacyIntent) {
+        await phone.family.setRecoveryActivationPending(true);
+        await _writeLegacyBootstrap(phone);
+        await local.saveState(
+          (await local.readState()).copyWith(createSent: true),
+        );
+      }
+      w.loseCreation = true;
+      await expectLater(
+        SyncV2Engine(
+          transport: w.client,
+          local: local,
+        ).ensureCreated(inviteCopy: !legacyIntent),
+        throwsA(
+          isA<SyncTransportException>().having(
+            (e) => e.failure,
+            'failure',
+            SyncFailure.network,
+          ),
+        ),
+      );
+      expect(w.firstUploads, hasLength(legacyIntent ? 2 : 1));
+      if (legacyIntent) {
+        expect(
+          utf8.encode(w.firstUploads.first).length,
+          greaterThan(256 * 1024),
+        );
+      }
+      final seed = w.firstUploads.last;
+      expect(utf8.encode(seed).length, lessThan(4096));
+      expect(jsonDecode(seed)['minCommonFormat'], legacyIntent ? 2 : null);
+      expect(jsonDecode(seed)['inviteCopy'], legacyIntent ? null : true);
+
+      final restarted = StoredPhone(secrets: phone.secrets, files: phone.files);
+      await restarted.gift('leo', 'later', 'After interruption');
+      final engine = SyncV2Engine(
+        transport: w.client,
+        local: await restarted.local(),
+      );
+      await engine.ensureCreated();
+      expect(w.firstUploads.last, seed);
+      await engine.sync();
+      await restarted.family.setRecoveryActivationPending(false);
+      final capsule = await RecoveryExporter(
+        restarted.generations,
+        StoredPhone().reader(w),
+      ).capture(sid);
+      final downloaded = await StoredPhone()
+          .reader(w)
+          .download(capsule, const {}, null);
+      final doc = downloaded.installation!.doc;
+      expect(doc.record(Collections.gifts, 'large')?['title'], title);
+      expect(
+        doc.record(Collections.gifts, 'later')?['title'],
+        'After interruption',
+      );
+    });
+  }
+
+  test(
+    'restore only writes the pending blocks after an interrupted write',
+    () async {
+      final files = _MeasuredRecoveryFiles();
+      final secrets = MemorySecretStore();
+      FamilyStore reopen() => GenerationStore(
+        secrets: secrets,
+        files: files,
+      ).recoveryReader(sid).family;
+      final first = reopen();
+      final block = Uint8List(128 * 1024)..[0] = 1;
+      for (var i = 0; i < 88; i++) {
+        await first.saveRecoverySlotBlock('person-$i/aritz-phone', 3, block);
+      }
+      files.interrupt = true;
+      await expectLater(
+        first.saveRecoverySlotBlock('person-88/aritz-phone', 3, block),
+        throwsStateError,
+      );
+      expect(files.blockReads, 0);
+      expect(files.blockWrites, 88);
+
+      files.interrupt = false;
+      final reopened = reopen();
+      var pending = 0;
+      for (var i = 0; i < 90; i++) {
+        final ref = 'person-$i/aritz-phone';
+        final cached = await reopened.readRecoverySlotBlock(ref, 3);
+        if (cached == null) {
+          pending++;
+          await reopened.saveRecoverySlotBlock(ref, 3, block);
+        } else {
+          expect(cached.length, block.length);
+          expect(cached.first, block.first);
+        }
+      }
+      expect(pending, 2);
+      expect(files.blockWrites, 90);
+      expect(files.blockReads, 90);
+      expect(files.cacheBytes, lessThan(16 * 1024 * 1024));
+      expect(
+        await reopened.readRecoverySlotBlock('person-0/aritz-phone', 4),
+        isNull,
+      );
+      expect(
+        await reopened.readRecoverySlotBlock('person-0/aritz-phone', 3),
+        isNull,
+      );
+      await reopened.clearRecoveryWorkspace();
+      expect(await files.listNames(), isEmpty);
+    },
+  );
+
+  test('reader resumes protected slots after a lost connection', () async {
+    final owner = (await family(w, solo: true)).single;
+    for (final person in ['leo', 'nora']) {
+      await protect(owner, person);
+      await owner.gift(person, '$person-gift', 'Secret gift', secret: true);
+    }
+    await owner.sync(w);
+    expect(w.worker.slotVersions(sid), hasLength(2));
+    final reader = StoredPhone();
+    final payload = await RecoveryExporter(
+      owner.generations,
+      reader.reader(w),
+    ).capture(sid);
+    final requests = <String>[];
+    w.beforeSlotRead = (key) {
+      requests.add(key);
+      if (requests.length == 2) {
+        throw const SyncTransportException(SyncFailure.network, 'interrupted');
+      }
+    };
+    await expectLater(
+      reader.reader(w).download(payload, const {}, null),
+      throwsA(isA<SyncTransportException>()),
+    );
+    expect(requests, hasLength(2));
+    final reopened = StoredPhone(secrets: reader.secrets, files: reader.files);
+    final downloaded = await reopened
+        .reader(w)
+        .download(payload, const {}, null);
+    expect(requests.skip(2), [requests[1]]);
+    expect(downloaded.installation!.scopes.keys, containsAll(['leo', 'nora']));
+    expect(
+      await reopened.generations
+          .recoveryReader(sid)
+          .family
+          .hasRecoverySlotProgress(),
+      isTrue,
+    );
+  });
+
+  Future<StoredPhone> ownerWithProtectedBlocks() async {
+    final owner = (await family(w, solo: true)).single;
+    for (final person in ['leo', 'nora']) {
+      await protect(owner, person);
+      await owner.gift(person, '$person-gift', 'Secret gift', secret: true);
+    }
+    await owner.sync(w);
+    expect(w.worker.slotVersions(sid), hasLength(2));
+    return owner;
+  }
+
+  test(
+    'a failed installPrepared write leaves every downloaded block reusable',
+    () async {
+      final owner = await ownerWithProtectedBlocks();
+      final code = RecoveryCode.generate();
+      await (await owner.maintenance(w)).create(code);
+      final files = _MeasuredRecoveryFiles();
+      final dest = StoredPhone(files: files);
+      var downloading = false;
+      final requested = <String>[];
+      w.beforeSlotRead = (ref) {
+        if (!downloading) return;
+        requested.add(ref);
+        if (requested.length == 2) files.interruptJournal = true;
+      };
+      final controller = RecoveryController(
+        store: dest.recovery,
+        generations: dest.generations,
+        transport: w,
+        reader: dest.reader(w),
+        onPhase: (phase) => downloading = phase == RecoveryPhase.downloading,
+      );
+      await expectLater(controller.start(code), throwsStateError);
+      expect(requested, hasLength(2));
+      expect(
+        (await dest.recovery.readRestore())!.phase,
+        RecoveryPhase.downloading,
+      );
+      expect(files.blocks, hasLength(2));
+
+      files.interruptJournal = false;
+      final reopened = StoredPhone(secrets: dest.secrets, files: files);
+      expect((await reopened.restorer(w).resume()).phase, RecoveryPhase.active);
+      expect(requested, hasLength(2));
+      expect(files.blocks, isEmpty);
+      expect(await reopened.family.readScope('leo'), isNotNull);
+      expect(await reopened.family.readScope('nora'), isNotNull);
+    },
+  );
+
+  test('damaged blocks are fetched again and a local write failure clears the workspace', () async {
+    final owner = await ownerWithProtectedBlocks();
+    final payload = await RecoveryExporter(
+      owner.generations,
+      owner.reader(w),
+    ).capture(sid);
+    final files = _MeasuredRecoveryFiles();
+    final dest = StoredPhone(files: files);
+    final requests = <String>[];
+    w.beforeSlotRead = (ref) {
+      requests.add(ref);
+      if (requests.length == 2) {
+        throw const SyncTransportException(SyncFailure.network, 'interrupted');
+      }
+    };
+    await expectLater(
+      dest.reader(w).download(payload, const {}, null),
+      throwsA(isA<SyncTransportException>()),
+    );
+    final damaged = files.blocks.single;
+    final bytes = files.files[damaged]!;
+    bytes[bytes.length - 1] ^= 1;
+
+    final reopened = StoredPhone(secrets: dest.secrets, files: files);
+    w.beforeSlotRead = (ref) {
+      if (requests.length == 2) {
+        expect(files.files.containsKey(damaged), isFalse);
+      }
+      requests.add(ref);
+      if (requests.length == 4) files.interrupt = true;
+    };
+    await expectLater(
+      reopened.reader(w).download(payload, const {}, null),
+      throwsStateError,
+    );
+    expect(requests, [...requests.take(2), ...requests.take(2)]);
+    expect(await files.listNames(), isEmpty);
+    expect(reopened.secrets.values, isEmpty);
+  });
+
+  test('missing surprise package keeps blocks for a later download', () async {
+    final phones = await family(w);
+    final owner = phones[0], leo = phones[1];
+    final stale = await RecoveryExporter(
+      owner.generations,
+      owner.reader(w),
+    ).capture(sid);
+    await protect(leo, 'nora');
+    await leo.gift('nora', 'later-gift', 'Secret gift', secret: true);
+    await leo.sync(w);
+    expect(w.worker.slotVersions(sid), hasLength(1));
+    final files = _MeasuredRecoveryFiles();
+    final dest = StoredPhone(files: files);
+    var requested = 0;
+    w.beforeSlotRead = (_) => requested++;
+    w.worker.tamper = (method, uri, reply) {
+      if (method != 'GET' || uri.path != '/v2/lists/$sid') return reply;
+      final snap = reply.json();
+      return SyncResponse(
+        reply.status,
+        reply.headers,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              ...snap,
+              'keyPackages': [
+                for (final p in snap['keyPackages'] as List)
+                  if (p['v'] == 4) p,
+              ],
+            }),
+          ),
+        ),
+      );
+    };
+    await expectLater(
+      dest.reader(w).download(stale, const {}, null),
+      throwsA(
+        isA<RecoveryIncomplete>().having(
+          (e) => e.code,
+          'code',
+          'missing_scope_package',
+        ),
+      ),
+    );
+    expect(files.blocks, hasLength(1));
+    expect(requested, 1);
+
+    w.worker.tamper = null;
+    final reopened = StoredPhone(secrets: dest.secrets, files: files);
+    final got = await reopened.reader(w).download(stale, const {}, null);
+    expect(
+      got.installation!.scopes['nora']?.record(
+        Collections.gifts,
+        'later-gift',
+      )?['title'],
+      'Secret gift',
+    );
+    expect(requested, 1);
+  });
+
+  test('a signed recovery block that fails to open is fetched again', () async {
+    final owner = (await family(w, solo: true)).single;
+    await protect(owner, 'nora');
+    await owner.gift('nora', 'nora-gift', 'Secret gift', secret: true);
+    await owner.sync(w);
+    final payload = await RecoveryExporter(
+      owner.generations,
+      owner.reader(w),
+    ).capture(sid);
+    final version = w.worker.versionOf(sid)!;
+    final local = await owner.local();
+    final original = await w.client.getSlot(
+      await owner.auth(),
+      version: version,
+      personId: 'nora',
+      deviceId: local.node,
+    ) as V2SlotOk;
+    final unsigned = original.data.sublist(0, original.data.length - 64);
+    // Damage the GCM tag, then re-sign as the authorized writer so the slot
+    // passes the outer checks and fails only when opened with its key.
+    unsigned[unsigned.length - 1] ^= 1;
+    final signature = await local.keys.sign([
+      ...utf8.encode('gift-huddle-slot-v2'),
+      0,
+      ...unsigned,
+    ]);
+    final damaged = Uint8List.fromList([...unsigned, ...signature]);
+    final slot = SealedSlot.parse(damaged);
+    expect(await slot.verifySignature(local.keys.publicKeys.signing), isTrue);
+    expect(
+      payload.surpriseKeys.keyFor('nora', slot.header.epoch, slot.header.kid),
+      isNotNull,
+    );
+
+    final files = _MeasuredRecoveryFiles();
+    final dest = StoredPhone(files: files);
+    final path = '/v2/lists/$sid/slots/nora/${local.node}';
+    final requests = <String>[];
+    w.beforeSlotRead = requests.add;
+    w.worker.tamper = (method, uri, reply) {
+      if (method != 'GET' || uri.path != path) return reply;
+      return SyncResponse(
+        reply.status,
+        reply.headers,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({...reply.json(), 'data': encodeBase64Url(damaged)}),
+          ),
+        ),
+      );
+    };
+    await expectLater(
+      dest.reader(w).download(payload, const {}, null),
+      throwsA(
+        isA<RecoveryIncomplete>().having((e) => e.code, 'code', 'invalid_slot'),
+      ),
+    );
+    expect(files.blockWrites, 1);
+    expect(files.blocks, isEmpty);
+
+    w.worker.tamper = null;
+    expect(w.worker.versionOf(sid), version);
+    final reopened = StoredPhone(secrets: dest.secrets, files: files);
+    final got = await reopened.reader(w).download(payload, const {}, null);
+    expect(requests, List.filled(2, 'nora/${local.node}'));
+    expect(
+      got.installation!.scopes['nora']?.record(
+        Collections.gifts,
+        'nora-gift',
+      )?['title'],
+      'Secret gift',
+    );
+  });
+
   Future<FakePhone> appPhone({
     MemorySecretStore? secrets,
     MemoryFileStore? files,
@@ -348,7 +990,1012 @@ void main() {
     return phone;
   }
 
+  for (final mode in CommonKeyMode.values) {
+    test('old recovery code restores RG 4 ${mode.name}', () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final owner = (await family(
+        w,
+        solo: true,
+        commonFormatV2: mode == CommonKeyMode.epoch,
+      )).single;
+      final code = RecoveryCode.generate();
+      await (await owner.maintenance(w)).create(code);
+      final adapter = await owner.local();
+      final base = await adapter.common();
+      final remote = _withFullRecoveryRecords(base, adapter.node);
+      final commonKeys = (await adapter.readCommonKeys())!;
+      final view = await (await adapter.registry()).viewFor(
+        me: adapter.node,
+        mySigningKey: adapter.keys.publicKeys.signing,
+        livePeople: livePeopleOf(remote),
+      );
+      final bytes = switch (mode) {
+        CommonKeyMode.simple => await SurpriseMigration.sealSimple(
+          adapter,
+          remote,
+          revision: 1,
+        ),
+        CommonKeyMode.epoch => await sealCommonEnvelopeV4Epoch(
+          doc: remote,
+          candidate: commonKeys.keyring.entry(commonKeys.lastKid!)!.candidate,
+          writer: view.self,
+          revision: commonKeys.revision + 1,
+          signer: adapter.keys,
+          purpose: FamilyDocPurpose.sync,
+        ),
+      };
+      final hasLocal = mode == CommonKeyMode.epoch;
+      final target = hasLocal
+          ? await appPhone(
+              secrets: MemorySecretStore()..values.addAll(owner.secrets.values),
+              files: MemoryFileStore()..files.addAll(owner.files.files),
+            )
+          : await appPhone();
+      addTearDown(target.dispose);
+      final store = target.container.read(familyStoreProvider);
+      if (hasLocal) {
+        final clock = HlcClock(node: adapter.node, last: base.maxStamp);
+        final pending = FamilyDoc.empty(base.listId)
+            .set(clock, ScopeCollections.wishPlans, 'pending-plan', {
+              'recipientId': 'nora',
+              'sourceWishId': 'wish-nora',
+              'claimantPersonId': 'aritz',
+              'title': 'Tren',
+              'status': 'idea',
+            });
+        await store.saveScope('nora', pending);
+        await store.saveDoc(
+          base.set(clock, Collections.gifts, 'pending-gift', {
+            'recipientId': 'leo',
+            'title': 'Tren',
+            'status': 'idea',
+            'surprise': false,
+            'year': 2026,
+          }),
+        );
+        final generations = target.container.read(generationStoreProvider);
+        final source = await generations.open(sid);
+        await source.giftDeletes.save((await store.load())!.identity, {
+          'undo-gift': GiftDeleteIntent(
+            expiresAt: DateTime.now().add(const Duration(minutes: 5)),
+            recipientId: 'leo',
+          ),
+        });
+      }
+      fullWorker.cut(sid, bytes, mode);
+      final verifiedVersion = w.worker.versionOf(sid);
+      final application = target.container.read(
+        recoveryApplicationProvider.notifier,
+      );
+      if (hasLocal) {
+        await application.restoreWords(
+          code
+              .toWords(
+                RecoveryWordlist.parse(
+                  File(kRecoveryWordlistAsset).readAsStringSync(),
+                ),
+              )
+              .join(' '),
+        );
+      } else {
+        final file = sealOpenRecoveryFile(code);
+        await application.restoreCode(
+          openOpenRecoveryFile(parseRecoveryFile(file.bytes)),
+        );
+      }
+      expect(fullWorker.sentVersions, ['"$verifiedVersion"']);
+      expect(fullWorker.acceptedClaims, 1);
+      expect(await store.readCommonFormatFloor(), 4);
+      expect(await store.readCommonKeyMode(), mode);
+      expect((await store.load())!.identity.selfRecipientId, 'aritz');
+      final person = (await target.container
+          .read(familyControllerProvider.notifier)
+          .currentPersonView())!;
+      expect(person.giftRecord('secret-aritz'), isNull);
+      expect(person.giftRecord('secret-nora'), isNotNull);
+      expect(person.doc.record(Collections.wishPlans, 'plan-aritz'), isNull);
+      expect(person.doc.record(Collections.wishPlans, 'plan-nora'), isNotNull);
+      if (hasLocal) {
+        expect(person.giftRecord('pending-gift')?['title'], 'Tren');
+        expect(
+          person.doc.record(Collections.wishPlans, 'pending-plan')?['title'],
+          'Tren',
+        );
+        final restored = await target.container
+            .read(generationStoreProvider)
+            .open(sid);
+        expect(
+          await restored.giftDeletes.read((await store.load())!.identity),
+          contains('undo-gift'),
+        );
+        expect(person.giftRecord('undo-gift'), isNull);
+      }
+    });
+  }
+
+  test(
+    'a cut between verification and claim is rechecked before transfer',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final owner = (await family(w, solo: true, commonFormatV2: false)).single;
+      final code = RecoveryCode.generate();
+      await (await owner.maintenance(w)).create(code);
+      final adapter = await owner.local();
+      final bytes = await SurpriseMigration.sealSimple(
+        adapter,
+        _withFullRecoveryRecords(await adapter.common(), adapter.node),
+        revision: 1,
+      );
+      final damaged = Uint8List.fromList(bytes)..[bytes.length - 1] ^= 1;
+      fullWorker.beforeClaim = () =>
+          fullWorker.cut(sid, damaged, CommonKeyMode.simple);
+      final empty = StoredPhone();
+      final oldAuth = await owner.auth();
+      final held = await empty.restorer(w).start(code);
+      expect(held.phase, RecoveryPhase.needsAttention);
+      expect(fullWorker.sentVersions, hasLength(1));
+      expect(fullWorker.acceptedClaims, 0);
+      expect(await w.client.getList(oldAuth), isA<V2GetOk>());
+      expect(await empty.family.load(), isNull);
+
+      fullWorker.cut(sid, bytes, CommonKeyMode.epoch);
+      final modeConflict = await empty.restorer(w).retryIncomplete();
+      expect(modeConflict.phase, RecoveryPhase.needsAttention);
+      expect(fullWorker.sentVersions, hasLength(1));
+      expect(fullWorker.acceptedClaims, 0);
+
+      fullWorker.cut(sid, bytes, CommonKeyMode.simple);
+      final crashing = RecoveryController(
+        store: empty.recovery,
+        generations: empty.generations,
+        transport: w,
+        reader: empty.reader(w),
+        onPhase: (phase) {
+          if (phase == RecoveryPhase.installPrepared) throw StateError('close');
+        },
+      );
+      await expectLater(crashing.retryIncomplete(), throwsStateError);
+      expect(fullWorker.acceptedClaims, 1);
+      expect(
+        (await empty.recovery.readRestore())!.phase,
+        RecoveryPhase.installPrepared,
+      );
+      expect(await empty.family.load(), isNull);
+      final reopened = StoredPhone(secrets: empty.secrets, files: empty.files);
+      expect((await reopened.restorer(w).resume()).phase, RecoveryPhase.active);
+      expect(await reopened.family.readCommonKeyMode(), CommonKeyMode.simple);
+      expect(fullWorker.acceptedClaims, 1);
+    },
+  );
+
+  test(
+    'abandoning a rejected RG 4 claim keeps a matching copy writable',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final owner = (await family(w, solo: true, commonFormatV2: false)).single;
+      final code = RecoveryCode.generate();
+      await (await owner.maintenance(w)).create(code);
+      final local = await owner.local();
+      final bytes = await SurpriseMigration.sealSimple(
+        local,
+        await local.common(),
+        revision: 1,
+      );
+      fullWorker.beforeClaim = () =>
+          fullWorker.cut(sid, bytes, CommonKeyMode.epoch);
+      final controller = owner.restorer(w);
+      final result = await controller.start(code);
+      expect(result.phase, RecoveryPhase.needsAttention);
+      expect(result.claimSent, isFalse);
+      expect(fullWorker.acceptedClaims, 0);
+      await controller.abandon();
+      expect(await owner.family.isTransferred(), isFalse);
+      await owner.family.assertWritable();
+    },
+  );
+
+  test(
+    'a new RG 4 family sets up a code and recovers with its 24 words',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final owner = await appPhone();
+      addTearDown(owner.dispose);
+      final origin = owner.container;
+      await origin.read(familyControllerProvider.future);
+      final family = origin.read(familyControllerProvider.notifier);
+      await family.createFamilyWith(
+        deviceName: 'Aritz',
+        recipients: const [
+          Recipient(id: 'aritz', name: 'Aritz', colorIndex: 0, archived: false),
+          Recipient(id: 'nora', name: 'Nora', colorIndex: 1, archived: false),
+        ],
+        region: 'ES',
+      );
+      await family.setSelfRecipient('aritz');
+      final store = origin.read(familyStoreProvider);
+      expect(await store.readCommonFormatFloor(), 4);
+      final recovery = origin.read(recoveryApplicationProvider.notifier);
+      await expectLater(
+        recovery.createCode(),
+        throwsA(
+          isA<RecoveryApplicationException>().having(
+            (e) => e.code,
+            'code',
+            'privacy_notice_required',
+          ),
+        ),
+      );
+      expect(
+        origin.read(surpriseMigrationStatusProvider),
+        SurpriseMigrationStatus.noticeRequired,
+      );
+      await origin
+          .read(syncControllerProvider.notifier)
+          .acceptSurpriseMigrationNotice();
+      final display = (await recovery.takeCreatedCode())!;
+      expect(display.words, hasLength(24));
+      final identity = (await store.readSyncV2())!;
+      expect(w.worker.minCommonFormatOf(identity.syncId), 4);
+      final firstUpload = jsonDecode(w.firstUploads.single) as Map;
+      expect(firstUpload['minCommonFormat'], 4);
+      expect(firstUpload['slots'], isEmpty);
+      expect(
+        peekCommonEnvelopeV4(
+          decodeBase64Url(firstUpload['common'] as String),
+          expectedMode: CommonKeyMode.simple,
+        ).syncId,
+        identity.syncId,
+      );
+      final oldKeys = (await origin.read(deviceKeysStoreProvider).read())!;
+      int capability() =>
+          w.worker.commonFormatOf(identity.syncId, identity.deviceId);
+      expect(capability(), 4);
+
+      final restored = await appPhone();
+      addTearDown(restored.dispose);
+      await restored.container
+          .read(recoveryApplicationProvider.notifier)
+          .restoreWords(display.words.join(' '));
+      final destination = restored.container.read(familyStoreProvider);
+      expect((await destination.readSyncV2())!.syncId, identity.syncId);
+      expect(await destination.readCommonFormatFloor(), 4);
+      expect(await destination.readCommonKeyMode(), CommonKeyMode.simple);
+      expect((await destination.load())!.identity.selfRecipientId, 'aritz');
+      expect(capability(), 1);
+      expect(fullWorker.capabilityCredentials.length, 0);
+      final newKeys = (await restored.container
+          .read(deviceKeysStoreProvider)
+          .read())!;
+      expect(
+        constantTimeEquals(
+          oldKeys.serviceCredential,
+          newKeys.serviceCredential,
+        ),
+        isFalse,
+      );
+      await restored.container
+          .read(syncControllerProvider.notifier)
+          .acceptSurpriseMigrationNotice();
+      expect(capability(), 4);
+      expect(fullWorker.capabilityCredentials.length, 1);
+      expect(
+        fullWorker.capabilityCredentials.single ==
+            'Bearer ${encodeBase64Url(newKeys.serviceCredential)}',
+        isTrue,
+      );
+      expect(
+        V2SyncState.fromJson(await destination.readSyncV2State())
+            .commonFormatV2,
+        isFalse,
+      );
+    },
+  );
+
+  test('words and GHK preserve earlier identities on empty phones', () async {
+    final oldWorker = _FullRecoveryWorker();
+    final phones = await family(oldWorker, commonFormatV2: false);
+    final nora = phones[2];
+    final local = await nora.local();
+    final full = _withFullRecoveryRecords(await local.common(), local.node);
+    oldWorker.cut(
+      sid,
+      await SurpriseMigration.sealSimple(local, full, revision: 1),
+      CommonKeyMode.simple,
+    );
+    await nora.sync(oldWorker);
+    expect(await nora.family.readCommonFormatFloor(), 4);
+    await nora.generations.startLocalGeneration();
+
+    w = _FullRecoveryWorker();
+    final owner = await appPhone(secrets: nora.secrets, files: nora.files);
+    addTearDown(owner.dispose);
+    final origin = owner.container;
+    final controller = origin.read(familyControllerProvider.notifier);
+    await controller.changeSelfPerson('leo');
+    final store = origin.read(familyStoreProvider);
+    expect((await store.load())!.identity.selfRecipientId, 'leo');
+    expect((await store.load())!.identity.formerSelf, {'nora'});
+    final recovery = origin.read(recoveryApplicationProvider.notifier);
+    await expectLater(
+      recovery.createCode(),
+      throwsA(
+        isA<RecoveryApplicationException>().having(
+          (e) => e.code,
+          'code',
+          'privacy_notice_required',
+        ),
+      ),
+    );
+    await origin
+        .read(syncControllerProvider.notifier)
+        .acceptSurpriseMigrationNotice();
+    final code = (await recovery.takeCreatedCode())!;
+    final words = code.words.join(' ');
+    final file = sealOpenRecoveryFile(RecoveryCode.fromQrText(code.qrText));
+    for (final viaFile in [false, true]) {
+      final phone = await appPhone();
+      addTearDown(phone.dispose);
+      final application = phone.container.read(
+        recoveryApplicationProvider.notifier,
+      );
+      if (viaFile) {
+        await application.restoreCode(
+          openOpenRecoveryFile(parseRecoveryFile(file.bytes)),
+        );
+      } else {
+        await application.restoreWords(words);
+      }
+      final restored = (await phone.container
+          .read(familyStoreProvider)
+          .load())!;
+      expect(restored.identity.selfRecipientId, 'leo');
+      expect(restored.identity.formerSelf, {'nora'});
+      expect(restored.identity.inheritedSharedList, isTrue);
+      expect(
+        restored.doc.record(Collections.surprises, 'secret-nora'),
+        isNotNull,
+      );
+      final person = (await phone.container
+          .read(familyControllerProvider.notifier)
+          .currentPersonView())!;
+      expect(person.giftRecord('secret-nora'), isNull);
+    }
+  });
+
+  for (final epoch in [false, true]) {
+    test(
+      'RG ${epoch ? 2 : 1} recovery keeps slot receipts and overflow separately',
+      () async {
+        final phones = await family(w, commonFormatV2: epoch);
+        final owner = phones[0], leo = phones[1];
+        await protect(leo, 'nora');
+        await leo.family.saveScope(
+          'nora',
+          FamilyDoc.empty(list)
+              .set(HlcClock(node: 'leo-phone'), Collections.gifts, 'adopted', {
+                'recipientId': 'nora',
+                'title': 'Tren',
+                'year': 2026,
+                'status': 'idea',
+                'surprise': true,
+              }),
+        );
+        await leo.sync(w);
+        await owner.sync(w);
+        final identity = (await owner.family.readSyncV2())!;
+        final receipt = await owner.family.readSurpriseMigrationJournal(
+          identity,
+        );
+        expect(receipt.originals, isNotEmpty);
+        final scope = (await owner.family.readScope('nora'))!;
+        expect(scope.record(Collections.gifts, 'adopted'), isNotNull);
+        final code = RecoveryCode.generate();
+        await (await owner.maintenance(w)).create(code);
+
+        final overflow = FamilyDoc.empty(list).set(
+          HlcClock(node: identity.deviceId, last: scope.maxStamp),
+          Collections.gifts,
+          'moved',
+          {
+            'recipientId': 'nora',
+            'title': 'Peonza',
+            'year': 2026,
+            'status': 'idea',
+            'surprise': true,
+          },
+        );
+        await owner.family.saveOverflow(
+          'nora',
+          overflow.recordsIn(Collections.gifts).toList(),
+        );
+        expect(
+          (await owner.restorer(w).start(code)).phase,
+          RecoveryPhase.active,
+        );
+        expect(await owner.family.readCommonFormatFloor(), epoch ? 2 : 1);
+        final restored = await owner.generations.open(sid);
+        final journal = await restored.family.readSurpriseMigrationJournal(
+          identity,
+        );
+        expect(journal.toJson(), receipt.toJson());
+        final separate = (await restored.family
+            .readLegacyMigrationScopes())['nora']!;
+        expect(separate.scope!.canonicalJson(), scope.canonicalJson());
+        expect(separate.overflow!.canonicalJson(), overflow.canonicalJson());
+      },
+    );
+  }
+
+  test(
+    'RG 4 follows the cut and restores a first choice without a new vouch',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      final phones = await family(fullWorker);
+      final owner = await phones.first.local();
+      final guest = phones[3];
+      await guest.sync(fullWorker);
+      final local = await guest.local();
+      final doc = _withFullRecoveryRecords(await owner.common(), owner.node);
+      final ownerKeys = (await owner.readCommonKeys())!;
+      final ownerView = (await phones.first.family.readLocalRegistry(doc))
+          .snapshot!.view;
+      fullWorker.cut(
+        sid,
+        await sealCommonEnvelopeV4Epoch(
+          doc: doc,
+          candidate: ownerKeys.keyring.entry(ownerKeys.lastKid!)!.candidate,
+          writer: ownerView.self,
+          revision: ownerKeys.revision + 1,
+          signer: owner.keys,
+          purpose: FamilyDocPurpose.sync,
+        ),
+        CommonKeyMode.epoch,
+      );
+      expect(await local.commonFormatFloor(), 2);
+
+      final registry = await local.registry();
+      final people = livePeopleOf(doc);
+      final oldView = await registry.viewFor(
+        me: local.node,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: people,
+        rules: IdentityRules.legacy,
+      );
+      final change = await changePerson(
+        registry: registry,
+        view: oldView,
+        myKeys: local.keys,
+        personId: 'leo',
+      );
+      final pending = await change.registry.viewFor(
+        me: local.node,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: people,
+        rules: IdentityRules.legacy,
+      );
+      expect(pending.selfApproved, isFalse);
+      final declaration = await Vouch.create(
+        keys: local.keys,
+        voucher: change.registry.recordByDigest(pending.self.recordDigest)!,
+        record: registry.recordByDigest(ownerView.self.recordDigest)!,
+      );
+      await local.saveRegistry(await change.registry.withVouch(declaration));
+      await guest.family.saveSelfRecipient('leo');
+
+      final out = await SyncV2Engine(
+        transport: fullWorker.client,
+        local: local,
+      ).sync();
+      expect(await local.commonFormatFloor(), kCommonEnvelopeV4Version);
+      expect(out.view.rules, IdentityRules.common4);
+      expect(out.view.myPerson, 'leo');
+      expect(out.view.selfApproved, isTrue);
+      final saved = await local.registry();
+      expect(
+        saved.vouches.any((vouch) => vouch.byRecord == declaration.byRecord),
+        isTrue,
+      );
+
+      final exporter = RecoveryExporter(
+        guest.generations,
+        guest.reader(fullWorker),
+      );
+      final capsule = await exporter.capture(sid);
+      final restored = await StoredPhone().reader(fullWorker).verify(capsule, null);
+      expect(restored.commonFormatFloor, kCommonEnvelopeV4Version);
+      expect(restored.personId, 'leo');
+    },
+  );
+
+  test(
+    'RG 4 capsule capture requires coverage of every overflow gift',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final owner = (await family(w, solo: true, commonFormatV2: false)).single;
+      final local = await owner.local();
+      final remote = _withFullRecoveryRecords(await local.common(), local.node);
+      final confirmed = remote.record(Collections.surprises, 'secret-nora')!;
+      final clock = HlcClock(node: local.node, last: remote.maxStamp);
+      final moved = remote
+          .set(clock, Collections.gifts, confirmed.id, {'recipientId': 'nora'})
+          .delete(clock, Collections.gifts, confirmed.id);
+      fullWorker.cut(
+        sid,
+        await SurpriseMigration.sealSimple(local, moved, revision: 1),
+        CommonKeyMode.simple,
+      );
+      await owner.sync(w);
+      expect(await owner.family.readCommonFormatFloor(), 4);
+      await owner.family.saveOverflow('nora', [confirmed]);
+      final maintenance = await owner.maintenance(w);
+      await maintenance.create(RecoveryCode.generate());
+      expect(await owner.recovery.readMaterial(sid), isNotNull);
+      final exporter = RecoveryExporter(owner.generations, owner.reader(w));
+      expect((await exporter.capture(sid)).commonFormatFloor, 4);
+      final unconfirmed = FamilyDoc.empty(list)
+          .set(clock, Collections.gifts, 'unconfirmed', {
+            'recipientId': 'nora',
+            'title': 'Peonza',
+            'year': 2026,
+            'status': 'idea',
+            'surprise': true,
+          });
+      await owner.family.saveOverflow(
+        'nora',
+        unconfirmed.recordsIn(Collections.gifts).toList(),
+      );
+      await expectLater(
+        exporter.capture(sid),
+        throwsA(
+          isA<RecoveryIncomplete>().having(
+            (e) => e.code,
+            'code',
+            'local_resources_pending',
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'an unconfirmed 412 preserves the exact first upload across reopening',
+    () async {
+      final phone = (await family(
+        w,
+        publish: false,
+        commonFormatV2: false,
+      )).first;
+      final local = await phone.local();
+      await local.saveState(
+        (await local.readState()).copyWith(commonFormatV2: true),
+      );
+      final bareStale = SyncResponse(412, const {}, Uint8List(0));
+      w.worker.tamper = (method, uri, reply) {
+        if (method == 'PUT') return bareStale;
+        throw const SyncTransportException(
+          SyncFailure.network,
+          'GET interrupted',
+        );
+      };
+
+      final engine = SyncV2Engine(transport: w.client, local: local);
+      await expectLater(
+        engine.ensureCreated(inviteCopy: true),
+        throwsA(
+          isA<SyncTransportException>().having(
+            (e) => e.failure,
+            'failure',
+            SyncFailure.network,
+          ),
+        ),
+      );
+      expect((await local.readState()).created, isFalse);
+      expect(await local.commonFormatFloor(), 1);
+      expect(await local.readRecoveryBootstrap(), isNotNull);
+
+      final reopened = StoredPhone(secrets: phone.secrets, files: phone.files);
+      final reopenedLocal = await reopened.local();
+      w.worker.tamper = (method, uri, reply) {
+        if (method == 'PUT') return bareStale;
+        return SyncResponse(
+          reply.status,
+          reply.headers,
+          Uint8List.fromList(
+            utf8.encode(
+              jsonEncode({
+                ...reply.json(),
+                'registry': DeviceRegistry.empty(list).toJson(),
+              }),
+            ),
+          ),
+        );
+      };
+      final restarted = SyncV2Engine(transport: w.client, local: reopenedLocal);
+      await expectLater(
+        restarted.ensureCreated(),
+        throwsA(
+          isA<SyncTransportException>().having(
+            (e) => e.failure,
+            'failure',
+            SyncFailure.protocol,
+          ),
+        ),
+      );
+      expect((await reopenedLocal.readState()).created, isFalse);
+      expect(await reopenedLocal.commonFormatFloor(), 1);
+      expect(await reopenedLocal.readRecoveryBootstrap(), isNotNull);
+
+      w.worker.tamper = null;
+      await restarted.ensureCreated();
+      expect(w.firstUploads, List.filled(3, w.firstUploads.first));
+      expect((await reopenedLocal.readState()).created, isTrue);
+      expect(await reopenedLocal.readRecoveryBootstrap(), isNull);
+      expect(await reopenedLocal.commonFormatFloor(), 2);
+    },
+  );
+
+  test(
+    'legacy activation with a 412 and no list replays the journal on startup',
+    () async {
+      final phone = (await family(
+        w,
+        solo: true,
+        publish: false,
+        commonFormatV2: false,
+      )).single;
+      final local = await phone.local();
+      await phone.family.setRecoveryActivationPending(true);
+      await _writeLegacyBootstrap(phone);
+      final bootstrap = (await local.readRecoveryBootstrap())!;
+      final sent = (await local.readState()).copyWith(createSent: true);
+      await local.saveState(sent);
+      w.rejectCreationWithStale = true;
+      expect(
+        await w.client.createList(await phone.auth(), bootstrap),
+        isA<V2WriteStale>(),
+      );
+      final firstUpload = w.firstUploads.single;
+      // 1.0.7–1.0.9 persisted created on a 412, with no confirmed version.
+      await local.saveState(sent.copyWith(created: true));
+
+      final reopened = await appPhone(
+        secrets: phone.secrets,
+        files: phone.files,
+      );
+      addTearDown(reopened.dispose);
+      final c = reopened.container;
+      await c.read(familyControllerProvider.future);
+      final sync = c.read(syncControllerProvider.notifier);
+      await sync.syncNow();
+      expect(w.firstUploads.length, greaterThan(1));
+      expect(w.firstUploads, everyElement(firstUpload));
+      expect(w.worker.calls['GET list'], greaterThan(0));
+      expect(w.worker.versionOf(sid), isNull);
+      expect((await phone.family.readSyncV2())?.syncId, sid);
+      expect(await phone.generations.activeSyncId(), sid);
+      expect((await local.readState()).version, isNull);
+      expect(await local.readRecoveryBootstrap(), isNotNull);
+      expect(await phone.family.recoveryActivationPending(), isTrue);
+
+      w.rejectCreationWithStale = false;
+      await sync.syncNow();
+      expect(w.firstUploads, everyElement(firstUpload));
+      expect(w.worker.versionOf(sid), isNotNull);
+      expect(await phone.generations.activeSyncId(), sid);
+      expect((await local.readState()).version, w.worker.versionOf(sid));
+      expect(await local.readRecoveryBootstrap(), isNull);
+      expect(await phone.family.recoveryActivationPending(), isFalse);
+      expect(await phone.family.remoteSyncEnabled(), isTrue);
+    },
+  );
+
+  test(
+    'a cut before createSent publishes the new answer to Who are you',
+    () async {
+      final secrets = _CreationCutSecrets();
+      final phone = (await family(
+        w,
+        solo: true,
+        publish: false,
+        commonFormatV2: false,
+        owner: StoredPhone(secrets: secrets),
+      )).single;
+      final local = await phone.local();
+      secrets.beforeCreateSent = true;
+      await expectLater(
+        SyncV2Engine(transport: w.client, local: local).ensureCreated(),
+        throwsStateError,
+      );
+      expect((await local.readState()).createSent, isFalse);
+      expect(await local.readRecoveryBootstrap(), isNotNull);
+      expect(w.firstUploads, isEmpty);
+
+      secrets.beforeCreateSent = false;
+      final app = await appPhone(secrets: secrets, files: phone.files);
+      addTearDown(app.dispose);
+      final familyController = app.container.read(
+        familyControllerProvider.notifier,
+      );
+      expect(
+        await familyController.answerWhoAreYou('leo'),
+        ChangeSelfPersonResult.localOnly,
+      );
+      final reopened = StoredPhone(secrets: secrets, files: phone.files);
+      final reopenedLocal = await reopened.local();
+      await SyncV2Engine(
+        transport: w.client,
+        local: reopenedLocal,
+      ).ensureCreated();
+      final sent = jsonDecode(w.firstUploads.single)['registry'];
+      final registry = await DeviceRegistry.fromJsonVerified(sent);
+      final view = await registry.viewFor(
+        me: reopenedLocal.node,
+        mySigningKey: reopenedLocal.keys.publicKeys.signing,
+        livePeople: livePeopleOf(await reopenedLocal.common()),
+      );
+      expect(view.myPerson, 'leo');
+    },
+  );
+
+  for (final changeFormat in [false, true]) {
+    test(
+      'an unsent intent uses the current ${changeFormat ? 'common format' : 'invitation mode'}',
+      () async {
+        final secrets = _CreationCutSecrets();
+        final phone = (await family(
+          w,
+          solo: true,
+          publish: false,
+          commonFormatV2: false,
+          owner: StoredPhone(secrets: secrets),
+        )).single;
+        final local = await phone.local();
+        secrets.beforeCreateSent = true;
+        await expectLater(
+          SyncV2Engine(transport: w.client, local: local).ensureCreated(),
+          throwsStateError,
+        );
+        final unsent = (await local.readRecoveryBootstrap())!;
+        expect(unsent.minCommonFormat, isNull);
+        expect(unsent.inviteCopy, isFalse);
+        secrets.beforeCreateSent = false;
+        final reopened = StoredPhone(secrets: secrets, files: phone.files);
+        final reopenedLocal = await reopened.local();
+        await reopenedLocal.saveState(
+          (await reopenedLocal.readState()).copyWith(
+            commonFormatV2: changeFormat,
+          ),
+        );
+        await SyncV2Engine(
+          transport: w.client,
+          local: reopenedLocal,
+        ).ensureCreated(inviteCopy: !changeFormat);
+        final sent = jsonDecode(w.firstUploads.single);
+        expect(sent['minCommonFormat'], changeFormat ? 2 : null);
+        expect(sent['inviteCopy'], changeFormat ? null : true);
+        expect(
+          isFamilyEnvelope(decodeBase64Url(sent['common'] as String)),
+          changeFormat,
+        );
+      },
+    );
+  }
+
+  test(
+    'lost format 2 creation reopens the common and reconciles its packages',
+    () async {
+      final phone = (await family(w, publish: false)).first;
+      final local = await phone.local();
+      w.loseCreation = true;
+      await expectLater(
+        SyncV2Engine(transport: w.client, local: local).ensureCreated(),
+        throwsA(isA<SyncTransportException>()),
+      );
+      expect((await local.readCommonKeys())!.lastKid, isNull);
+      expect((await local.readCommonKeys())!.outbox, isNotEmpty);
+      final prepared = jsonDecode(w.firstUploads.single);
+
+      final reopened = StoredPhone(secrets: phone.secrets, files: phone.files);
+      final reopenedLocal = await reopened.local();
+      final engine = SyncV2Engine(transport: w.client, local: reopenedLocal);
+      await engine.ensureCreated();
+      final out = await engine.sync();
+      final keys = (await reopenedLocal.readCommonKeys())!;
+      expect(w.firstUploads, List.filled(2, w.firstUploads.first));
+      expect(out.commonStatus, RemoteCommonStatus.opened);
+      expect(
+        keys.lastKid,
+        peekFamilyEnvelope(decodeBase64Url(prepared['common'] as String)).kid,
+      );
+      expect(keys.outbox, isEmpty);
+      expect(await reopenedLocal.readRecoveryBootstrap(), isNull);
+    },
+  );
+
+  test(
+    'confirmed creation retries bootstrap cleanup after reopening',
+    () async {
+      final files = _CreationCutFiles()..interruptCleanup = true;
+      final phone = (await family(
+        w,
+        solo: true,
+        publish: false,
+        owner: StoredPhone(files: files),
+      )).single;
+      final local = await phone.local();
+      await SyncV2Engine(transport: w.client, local: local).ensureCreated();
+      expect((await local.readState()).created, isTrue);
+      expect(await local.readRecoveryBootstrap(), isNotNull);
+
+      files.interruptCleanup = false;
+      final reopened = StoredPhone(secrets: phone.secrets, files: files);
+      final reopenedLocal = await reopened.local();
+      await SyncV2Engine(
+        transport: w.client,
+        local: reopenedLocal,
+      ).ensureCreated();
+      expect(await reopenedLocal.readRecoveryBootstrap(), isNull);
+      expect(w.firstUploads, hasLength(1));
+    },
+  );
+
+  test('startup expires abandoned workspaces while preserving live and installed ones', () async {
+    final phone = (await family(w, solo: true, publish: false)).single;
+    final local = await phone.local();
+    final staleReader = SyncIdentityV2.newSyncId();
+    final staleStage = SyncIdentityV2.newSyncId();
+    final installed = SyncIdentityV2.newSyncId();
+    final pending = SyncIdentityV2.newSyncId();
+    final legacy = SyncIdentityV2.newSyncId();
+    final now = DateTime.utc(2026, 12, 1);
+
+    Future<void> put(GenerationContext context, {bool timestamp = true}) async {
+      if (timestamp) await context.family.touchRecoveryWorkspace();
+      await context.deviceKeys.restore(local.keys);
+      await context.family.saveRecoverySlotBlock(
+        'nora/aritz-phone',
+        1,
+        Uint8List(1),
+      );
+    }
+
+    await withClock(
+      Clock.fixed(now.subtract(const Duration(days: 31))),
+      () async {
+        await put(phone.generations.recoveryReader(staleReader));
+        await put(phone.generations.recoveryStaging(staleStage));
+        await put(phone.generations.recoveryStaging(installed));
+        await put(phone.generations.recoveryStaging(pending));
+        await put(phone.generations.recoveryReader(sid));
+        await put(phone.generations.recoveryReader(legacy), timestamp: false);
+      },
+    );
+    final dir = (await GenerationDirectory.read(phone.secrets))!;
+    final archive = SyncIdentityV2.newSyncId();
+    await GenerationDirectory(
+      active: dir.active,
+      entries: {...dir.entries, archive: (listId: list, legacy: false)},
+      storagePrefixes: {archive: 'generation.$installed.'},
+    ).save(phone.secrets);
+
+    final reopened = StoredPhone(secrets: phone.secrets, files: phone.files);
+    final restore = RecoveryJournal(
+      operationId: pending,
+      phase: RecoveryPhase.downloading,
+      data: {
+        'payload': {'identity': local.identity.toJson()},
+      },
+    );
+    await withClock(
+      Clock.fixed(now),
+      () => reopened.generations.pruneRecoveryWorkspaces(restore),
+    );
+    for (final prefix in [
+      'recovery.read.$staleReader.',
+      'generation.$staleStage.',
+    ]) {
+      expect(
+        phone.files.files.keys.where((name) => name.startsWith(prefix)),
+        isEmpty,
+      );
+      expect(
+        phone.secrets.values.keys.where((name) => name.startsWith(prefix)),
+        isEmpty,
+      );
+    }
+    for (final prefix in [
+      'generation.$installed.',
+      'generation.$pending.',
+      'recovery.read.$sid.',
+      'recovery.read.$legacy.',
+    ]) {
+      expect(
+        phone.files.files.keys.where((name) => name.startsWith(prefix)),
+        isNotEmpty,
+      );
+      expect(
+        phone.secrets.values.keys.where((name) => name.startsWith(prefix)),
+        isNotEmpty,
+      );
+    }
+    await withClock(Clock.fixed(now.add(const Duration(days: 30))), () {
+      return reopened.generations.pruneRecoveryWorkspaces(restore);
+    });
+    expect(
+      phone.files.files.keys.where(
+        (name) => name.startsWith('recovery.read.$legacy.'),
+      ),
+      isEmpty,
+    );
+  });
+
+  test(
+    'startup prunes a legacy reader interrupted before its first file',
+    () async {
+      final phone = (await family(w, solo: true, publish: false)).single;
+      final local = await phone.local();
+      final abandoned = SyncIdentityV2.newSyncId();
+      final orphanedKey = 'recovery.read.$abandoned.$kDeviceKeysSecret';
+      final liveKey = 'recovery.read.$sid.$kDeviceKeysSecret';
+      final now = DateTime.utc(2026, 12, 1);
+      for (final id in [abandoned, sid]) {
+        // 1.0.7–1.0.9 wrote the credential before creating any workspace file.
+        await phone.generations
+            .recoveryReader(id)
+            .deviceKeys
+            .restoreReadWorkspace(local.keys);
+      }
+      expect(phone.secrets.values, contains(orphanedKey));
+      expect(phone.secrets.values, contains(liveKey));
+      expect(
+        (await phone.files.listNames()).where(
+          (n) => n.startsWith('recovery.read.'),
+        ),
+        isEmpty,
+      );
+
+      final restore = RecoveryJournal(
+        operationId: SyncIdentityV2.newSyncId(),
+        phase: RecoveryPhase.downloading,
+        data: {
+          'payload': {'identity': local.identity.toJson()},
+        },
+      );
+      FlutterSecureStorage.setMockInitialValues(phone.secrets.values);
+      addTearDown(() => FlutterSecureStorage.setMockInitialValues({}));
+      final providers = ProviderContainer();
+      addTearDown(providers.dispose);
+      final secrets = providers.read(secretStoreProvider);
+      final reopened = GenerationStore(secrets: secrets, files: phone.files);
+      await withClock(
+        Clock.fixed(now),
+        () => reopened.pruneRecoveryWorkspaces(restore),
+      );
+      final age = 'recovery.read.$abandoned.$recoveryWorkspaceAgeFile';
+      expect(await phone.files.read(age), isNotNull);
+      expect(await secrets.read(orphanedKey), isNotNull);
+      expect(
+        await phone.files.read('recovery.read.$sid.$recoveryWorkspaceAgeFile'),
+        isNull,
+      );
+      await withClock(
+        Clock.fixed(now.add(const Duration(days: 30))),
+        () => reopened.pruneRecoveryWorkspaces(restore),
+      );
+      expect(await phone.files.read(age), isNull);
+      expect(await secrets.read(orphanedKey) != null, isFalse);
+      expect(await secrets.read(liveKey) != null, isTrue);
+      expect(await secrets.read(kDeviceKeysSecret) != null, isTrue);
+    },
+  );
+
   test('solo v1 activation owns lock once, restores automatically and syncs after restart', () async {
+    useLegacyFamilyFormat();
     final original = await appPhone();
     addTearDown(original.dispose);
     final c = original.container;
@@ -444,6 +2091,7 @@ void main() {
       await phone.container
           .read(familyControllerProvider.notifier)
           .createFamily(deviceName: 'Aritz');
+      await acceptRg4PrivacyNotice(phone);
       w.offline = true;
       await expectLater(
         phone.container.read(recoveryApplicationProvider.notifier).createCode(),
@@ -1094,6 +2742,7 @@ void main() {
       await phone.container
           .read(familyControllerProvider.notifier)
           .createFamily(deviceName: 'Aritz');
+      await acceptRg4PrivacyNotice(phone);
       final display = await phone.container
           .read(recoveryApplicationProvider.notifier)
           .createCode();

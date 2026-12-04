@@ -9,8 +9,10 @@ import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
+import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 
 import 'protected_harness.dart';
+import 'v2_harness.dart';
 
 /// Bloque de sorpresas: fusión de slots, relevo por el móvil excluido,
 /// transiciones sin resurrecciones, proyección autorizada (ADR 0004) y los
@@ -65,6 +67,98 @@ void main() {
 
   Future<SlotSet> merged(SlotSet a, SlotSet b) async =>
       (await a.merge(b.all, view: family.view)).$1;
+
+  test(
+    'D1: dos copias adoptadas conservan los HLC y la lápida gana al releer',
+    () async {
+      final oldWriter = await Phone.create('old-phone', 'aritz', 4);
+      final registry = await registryOf([
+        family.aritz,
+        family.leo,
+        family.nora,
+        oldWriter,
+      ]);
+      final viewA = await family.aritz.viewOf(registry);
+      final viewB = await family.leo.viewOf(registry);
+      final base = scopeWith(clockOf(oldWriter.id, 1000), ['Lento QA']);
+      final original = await seal(oldWriter, base, revision: 1);
+      final (initial, _) = await SlotSet.verified([original], view: viewA);
+      final key = await env.FamilyKey.generate();
+      Future<MemoryV2Phone> local(Phone phone, int seed) async =>
+          (await MemoryV2Phone.create(
+              phone.id,
+              phone.self,
+              seed,
+              familyKey: key,
+              listId: kListId,
+            ))
+            ..reg = registry
+            ..keyring = family.authorizedKeyring;
+      var a = await local(family.aritz, 1);
+      final b = await local(family.leo, 2);
+      Future<FamilyDoc> adopt(
+        MemoryV2Phone phone,
+        RegistryView view,
+        SlotSet slots,
+      ) async {
+        await preserveAcceptedSurprises(local: phone, view: view, slots: slots);
+        return (await phone.readScope('nora'))!;
+      }
+
+      final fromA = (await adopt(a, viewA, initial)).set(
+        clockOf(family.aritz.id, 2000),
+        Collections.gifts,
+        's0',
+        {'title': 'Bufanda'},
+      );
+      final fromB = (await adopt(b, viewB, initial)).set(
+        clockOf(family.leo.id, 2000),
+        Collections.gifts,
+        's0',
+        {'status': 'decided'},
+      );
+      await a.saveScope('nora', fromA);
+      await b.saveScope('nora', fromB);
+      final (updates, _) = await initial.merge([
+        await seal(family.aritz, fromA, revision: 1),
+        await seal(family.leo, fromB, revision: 1),
+      ], view: viewA);
+      final adopted = await adopt(a, viewA, updates);
+      expect(adopted.sameContents(await adopt(b, viewB, updates)), isTrue);
+      final gift = adopted.record(Collections.gifts, 's0')!;
+      expect(gift['title'], 'Bufanda');
+      expect(gift['status'], 'decided');
+      expect(
+        gift.fields['title']!.stamp,
+        fromA.record(Collections.gifts, 's0')!.fields['title']!.stamp,
+      );
+      expect(
+        gift.fields['status']!.stamp,
+        fromB.record(Collections.gifts, 's0')!.fields['status']!.stamp,
+      );
+
+      final deleted = fromB.delete(
+        clockOf(family.leo.id, 1500),
+        Collections.gifts,
+        's0',
+      );
+      final (withDeletion, _) = await updates.merge([
+        await seal(family.leo, deleted, revision: 2),
+      ], view: viewA);
+      final tombstone = await adopt(a, viewA, withDeletion);
+      final record = tombstone.record(Collections.gifts, 's0')!;
+      expect(record.isDeleted, isTrue);
+      expect(record.hasTombstoneContent, isFalse);
+      a = await a.reopen();
+      expect((await a.readScope('nora'))!.sameContents(tombstone), isTrue);
+      final afterLiveCopy = await adopt(a, viewA, updates);
+      expect(afterLiveCopy.sameContents(tombstone), isTrue);
+      final saved = (await a.readScope('nora'))!
+          .record(Collections.gifts, 's0')!;
+      expect(saved.isDeleted, isTrue);
+      expect(saved.hasTombstoneContent, isFalse);
+    },
+  );
 
   group('fusión de slots', () {
     late SealedSlot aritz1;

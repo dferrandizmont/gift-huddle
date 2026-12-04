@@ -47,7 +47,7 @@ class _Locks {
             );
           }
           Future<void>(() async {
-            if (waitGate case final gate?) await gate.future;
+            if (hasSignal && waitGate != null) await waitGate!.future;
             if (done.isCompleted) return;
             final lock = available ? JSObject() : null;
             final held =
@@ -318,13 +318,13 @@ void main() {
       'test-immediate',
       locks: locks.manager,
     );
-    final lease = await platform.acquire(wait: false);
+    final lease = await platform.acquire();
     expect(lease, isNotNull);
     expect(locks.requests.single.ifAvailable, isTrue);
     expect((locks.requests.single as JSObject).has('signal'), isFalse);
     await lease!.release();
     locks.available = false;
-    expect(await platform.acquire(wait: false), isNull);
+    expect(await platform.acquire(), isNull);
     await platform.dispose();
   });
 
@@ -335,25 +335,60 @@ void main() {
       locks: locks.manager,
     );
     var acquired = false;
-    final acquiring = platform.acquire(wait: true).then((lease) {
+    final request = platform.requestTakeover(const Duration(seconds: 20));
+    final acquiring = request.granted.then((lease) {
       acquired = true;
       return lease;
     });
     await Future<void>.delayed(Duration.zero);
     expect(acquired, isFalse);
-    expect((locks.requests.single as JSObject).has('ifAvailable'), isFalse);
-    expect(locks.requests.single.signal, isNotNull);
+    final options = locks.requests.last;
+    expect((options as JSObject).has('ifAvailable'), isFalse);
+    expect(options.signal.aborted, isFalse);
     locks.waitGate!.complete();
     final lease = await acquiring;
     await lease!.release();
     locks.waitGate = Completer<void>();
-    final rejected = expectLater(
-      platform.acquire(wait: true),
-      throwsStateError,
-    );
+    final pending = platform.requestTakeover(const Duration(seconds: 20));
+    await Future<void>.delayed(Duration.zero);
+    final pendingSignal = locks.requests.last.signal;
     await platform.dispose();
-    await rejected;
+    expect(pendingSignal.aborted, isTrue);
+    expect(await pending.granted, isNull);
     locks.waitGate!.complete();
+  });
+
+  test('aborting a takeover cancels the queued browser Web Lock', () async {
+    final locks = _Locks()..waitGate = Completer<void>();
+    final platform = browser.createSessionPlatform(
+      'test-cancel',
+      locks: locks.manager,
+    );
+    addTearDown(platform.dispose);
+    final pending = platform.requestTakeover(const Duration(seconds: 20));
+    await Future<void>.delayed(Duration.zero);
+    final signal = locks.requests.last.signal;
+    expect(signal.aborted, isFalse);
+    pending.abort();
+    expect(signal.aborted, isTrue);
+    expect(await pending.granted, isNull);
+    locks.waitGate!.complete();
+  });
+
+  test('a delayed takeover broadcast checks the browser lock queue', () async {
+    final owner = browser.createSessionPlatform('test-takeover');
+    final requester = browser.createSessionPlatform('test-takeover');
+    addTearDown(owner.dispose);
+    addTearDown(requester.dispose);
+    final lease = (await owner.acquire())!;
+    final notification = owner.takeoverRequests.first;
+    final request = requester.requestTakeover(const Duration(seconds: 20));
+    final isPending = await notification;
+    expect(await isPending(), isTrue);
+    request.abort();
+    expect(await request.granted, isNull);
+    expect(await isPending(), isFalse);
+    await lease.release();
   });
 
   for (final code in [4401, 4404]) {

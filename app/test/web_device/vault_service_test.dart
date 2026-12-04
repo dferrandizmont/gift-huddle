@@ -353,45 +353,99 @@ void main() {
     expect(h.server.guards.values.single.pending, isNull);
     expect(h.service.opened.header.guardVersion, 1);
   });
-  test('queue stores deltas, aside survives, failed ack retains entry and receipt is atomic', () async {
-    final h = VaultHarness();
-    await h.enroll();
-    final queue = PendingQueue(h.service);
-    final ids = await Future.wait(List.generate(10, (_) => queue.add(delta())));
-    expect(await queue.entries(), hasLength(10));
-    expect(
-      jsonEncode((await h.store.read()).toJson()),
-      isNot(contains('Nora')),
-    );
-    h.store.beforeWrite = () => throw StateError('Disk failed');
-    await expectLater(
-      queue.ack(ids.first, confirmation: {'version': 7}),
-      throwsStateError,
-    );
-    expect(await queue.entries(), hasLength(10));
-    h.store.beforeWrite = null;
-    await h.service.saveData({
-      ...h.service.opened.data,
-      'snapshot': {'version': 7},
-    });
-    await queue.ack(ids.first, confirmation: {'version': 7});
-    expect(await queue.entries(), hasLength(9));
-    final state = (await h.store.read()).current!;
-    final marks = await h.service.crypto.open(
-      state.marks!,
-      h.service.opened.key,
-      h.service.opened.header,
-      'blocked',
-    ) as Map;
-    expect((marks['acks'] as Map)[ids.first], {'version': 7});
-    await queue.blockedPeople(remember: {'nora'});
-    await h.service.changePin('654321');
-    h.service.lock();
-    await h.service.unlock('654321');
-    expect(h.service.opened.data['snapshot'], {'version': 7});
-    expect(await queue.entries(), hasLength(9));
-    expect(await queue.blockedPeople(), {'nora'});
-  });
+  test(
+    'queue receipts and removals commit in one transaction after restart',
+    () async {
+      final h = VaultHarness();
+      await h.enroll();
+      var queue = PendingQueue(h.service);
+      final ids = await Future.wait(
+        List.generate(10, (_) => queue.add(delta())),
+      );
+      expect(await queue.entries(), hasLength(10));
+      expect(
+        jsonEncode((await h.store.read()).toJson()),
+        isNot(contains('Nora')),
+      );
+      final batch = {
+        for (final id in ids.take(6)) id: {'version': 7},
+      };
+      await h.service.saveData({
+        ...h.service.opened.data,
+        'snapshot': {'version': 7},
+      });
+      final before = jsonEncode((await h.store.read()).toJson());
+      h.store.beforeWrite = () => throw StateError('Disk failed');
+      await expectLater(queue.ackAll(batch), throwsStateError);
+      expect(jsonEncode((await h.store.read()).toJson()), before);
+      h.service.lock();
+      final reopened = h.newService();
+      h.advance();
+      await reopened.unlock('123456');
+      queue = PendingQueue(reopened);
+      expect(await queue.entries(), hasLength(10));
+      var writes = 0;
+      h.store.beforeWrite = () => writes++;
+      await queue.ackAll(batch);
+      expect(writes, 1);
+      expect((await queue.entries()).map((e) => e.id), ids.skip(6));
+      final state = (await h.store.read()).current!;
+      final marks = await reopened.crypto.open(
+        state.marks!,
+        reopened.opened.key,
+        reopened.opened.header,
+        'blocked',
+      ) as Map;
+      expect(marks['acks'], batch);
+      await queue.blockedPeople(remember: {'nora'});
+      await reopened.changePin('654321');
+      reopened.lock();
+      h.advance();
+      await reopened.unlock('654321');
+      expect(reopened.opened.data['snapshot'], {'version': 7});
+      expect(await queue.entries(), hasLength(4));
+      expect(await queue.blockedPeople(), {'nora'});
+    },
+  );
+
+  test(
+    'old receipt maps are compacted without losing blocked people or deltas',
+    () async {
+      final h = VaultHarness();
+      await h.enroll();
+      final queue = PendingQueue(h.service);
+      final id = await queue.add(delta());
+      final open = h.service.opened;
+      await h.service.serial(() async {
+        final current = await h.service.readCurrent();
+        final marks = await h.service.crypto.seal(
+          {
+            'blocked': ['nora'],
+            'acks': {
+              for (var i = 0; i < 200; i++) 'old-$i': {'version': i},
+            },
+          },
+          open.key,
+          open.header,
+          'blocked',
+        );
+        await h.service.replaceCurrent(current, current.copy(marks: marks));
+      });
+      expect(await queue.blockedPeople(remember: {'nora'}), {'nora'});
+      expect((await queue.entries()).single.id, id);
+      final current = (await h.store.read()).current!;
+      final marks = await h.service.crypto.open(
+        current.marks!,
+        open.key,
+        open.header,
+        'blocked',
+      ) as Map;
+      final acks = marks['acks'] as Map;
+      expect(acks, hasLength(128));
+      expect(acks['old-199'], {'version': 199});
+      expect(acks['old-0'], isNull);
+    },
+  );
   test('404 disconnects, retaining ciphertext and queued changes', () async {
     final h = VaultHarness();
     await h.enroll();
@@ -599,6 +653,12 @@ void main() {
             lockVault: vault.lock,
             unlockVault: (pin) async {
               await vault.unlock(pin);
+            },
+            prepareTakeoverUnlock: (pin) async {
+              final open = await vault.prepareUnlock(pin);
+              return () async {
+                await open();
+              };
             },
             createContainer: () {},
           );

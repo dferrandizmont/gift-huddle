@@ -16,6 +16,7 @@ import 'package:regalos/features/sharing/application/pairing_service.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 
 Gift gift(String id, {String title = 'Bloques', String? note}) => Gift(
@@ -53,6 +54,8 @@ Future<FakePhone> phoneWithFamily(String name) async {
 }
 
 void main() {
+  // Comprueba el intercambio y el QR v1.
+  setUp(useLegacyFamilyFormat);
   late List<FakePhone> phones;
   FakePhone track(FakePhone p) {
     phones.add(p);

@@ -4,6 +4,7 @@ import type { Env } from "./env";
 import { decodeB64Url, encodeB64Url, sha256 } from "./encoding";
 import { err, readJsonObject, toResponse, type ApiResult } from "./http";
 import { clientKey, clientKey48 } from "./ip";
+import type { V2Result } from "./list-v2-object";
 import {
   V2_BODY_READ_DEADLINE_MS,
   V2_MAX_GUARD_BODY_BYTES,
@@ -13,12 +14,13 @@ import {
   V2_MAX_REVOKE_BODY_BYTES,
   V2_MAX_RENEWAL_BODY_BYTES,
   V2_MAX_WEB_SLOT_BODY_BYTES,
+  V2_MAX_MIGRATION_INVENTORY_BYTES,
+  V2_MAX_MIGRATION_REQUEST_BYTES,
+  V2_MAX_MIGRATION_SOURCE_BODY_BYTES,
   V2_WS_PROTOCOL,
 } from "./limits";
-import { matchV2, type V2Route } from "./v2-contract";
-import { renewalCommand } from "./renewal";
+import { key32, matchV2, V2_MAX_CAPABILITY_BODY_BYTES, type V2Route } from "./v2-contract";
 import { operationId, recoveryCas, recoveryReadVerifier, recoveryShape } from "./recovery-contract";
-import { key32 } from "./v2-contract";
 import { RECOVERY_CONTROL_BYTES, RECOVERY_MAX_BODY_BYTES } from "./limits";
 
 const BEARER = /^Bearer ([A-Za-z0-9_-]{43})$/;
@@ -39,7 +41,11 @@ function bodyLimit(r: V2Route, match: string | null): number {
   if (r.resource === "guard") return V2_MAX_GUARD_BODY_BYTES;
   if (r.resource === "common") return V2_MAX_BODY_BYTES;
   if (r.resource === "slot") return V2_MAX_WEB_SLOT_BODY_BYTES;
-  if (r.resource === "revoke" || r.resource === "capability") return V2_MAX_REVOKE_BODY_BYTES;
+  if (r.resource === "capability") return V2_MAX_CAPABILITY_BODY_BYTES;
+  if (r.resource === "migrationInventory") return V2_MAX_MIGRATION_INVENTORY_BYTES;
+  if (r.resource === "migrationRequest") return V2_MAX_MIGRATION_REQUEST_BYTES;
+  if (r.resource === "migrationSource") return V2_MAX_MIGRATION_SOURCE_BODY_BYTES;
+  if (r.resource === "revoke") return V2_MAX_REVOKE_BODY_BYTES;
   if (r.resource === "list") return match === '"0"' ? V2_MAX_CREATE_BODY_BYTES : V2_MAX_BODY_BYTES;
   return V2_MAX_INVITE_BODY_BYTES;
 }
@@ -50,7 +56,7 @@ function bodyLimit(r: V2Route, match: string | null): number {
  * The list object decides everything else (access, revocation, versions) under
  * one lock, so a revocation is ordered against every other operation.
  */
-export async function routeV2(request: Request, env: Env, localRequest = false): Promise<Response> {
+export async function routeV2(request: Request, env: Env & { RG4_ENTRY_DISABLED?: string }, localRequest = false): Promise<Response> {
   if (env.LOCAL_DEV === "true" && !localRequest) return toResponse(err(500, "internal"));
   const r = matchV2(new URL(request.url).pathname);
   const recoveryPath = /^\/v2\/(recoveries(?:\/|$)|lists\/[^/]+\/recoveries(?:\/|$))/.test(new URL(request.url).pathname);
@@ -77,11 +83,18 @@ export async function routeV2(request: Request, env: Env, localRequest = false):
 
   // Cheap syntax checks precede body streaming and discovery, whether or not
   // the locator exists. Semantic CAS/auth decisions remain in the list object.
+  let recoveryListVersion: number | undefined;
   if (recoveryPath) {
     const match = request.headers.get("If-Match");
     if (match !== null && recoveryCas(match) === null) return toResponse(err(400, "invalid_recovery"));
     const operation = request.headers.get("X-Recovery-Operation");
     if (operation !== null && !operationId(operation)) return toResponse(err(400, "invalid_recovery"));
+    const listMatch = request.headers.get("X-Recovery-List-Version");
+    if (r.resource === "recoveryClaim" && listMatch !== null) {
+      const version = recoveryCas(listMatch);
+      if (version === null || version === 0) return toResponse(err(400, "invalid_recovery"));
+      recoveryListVersion = version;
+    }
     if (!listRoute && !key32(request.headers.get("X-Recovery-Cap"))) return toResponse(err(400, "invalid_recovery"));
     if (listRoute && !verifier) return toResponse(err(401, "unauthorized"));
     if (request.method === "PUT" && match === '"0"' && !operationId(operation)) return toResponse(err(400, "invalid_recovery"));
@@ -92,7 +105,7 @@ export async function routeV2(request: Request, env: Env, localRequest = false):
   if (creating &&
       !(await env.CREATE_IP_LIMITER.limit({ key: client })).success) return toResponse(err(429, "rate_limited", { "Retry-After": "60" }));
 
-  const streamed = !creating && (request.method === "PUT" || request.method === "POST") && r.resource !== "withdraw" && (r.resource === "list" || r.resource === "common" || r.resource === "slot" || (listRoute && recoveryPath) || r.resource === "invites" || r.inviteId !== undefined);
+  const streamed = !creating && (request.method === "PUT" || request.method === "POST") && r.resource !== "withdraw" && (r.resource === "list" || r.resource === "common" || r.resource === "slot" || r.resource === "migrationInventory" || r.resource === "migrationSource" || (listRoute && recoveryPath) || r.resource === "invites" || r.inviteId !== undefined);
   let body: Record<string, unknown> = {};
   if (!streamed && (request.method === "PUT" || request.method === "POST") && !(r.resource === "guard" && r.action === "resume" && request.body === null)) {
     const parsed = await readJsonObject(request, bodyLimit(r, match), creating ? V2_BODY_READ_DEADLINE_MS : undefined);
@@ -139,14 +152,6 @@ export async function routeV2(request: Request, env: Env, localRequest = false):
   }
   const ns = euNamespace(env.LISTS_V2, env, localRequest);
   const list = ns.get(ns.idFromName(syncId!));
-  // Probe before acquiring the source lock: cross-object probes while holding
-  // two source locks could deadlock. The result is an internal field only;
-  // source authentication, signed shape and CAS still precede acceptance.
-  let destinationCreated: boolean | undefined;
-  if (env.RENEWAL_ENABLED === "true" && r.resource === "renewal" && renewalCommand(body) && ["reserve", "replace", "recover"].includes(body.action)) {
-    destinationCreated = await ns.get(ns.idFromName(body.targetSyncId)).renewalDestination(body.newDeviceId as string, body.newSigningKey as string);
-  }
-
   if (r.resource === "ws") {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return toResponse(err(426, "upgrade_required"));
     // Built from scratch: Authorization, Cookie, bearer protocols and any other
@@ -162,9 +167,10 @@ export async function routeV2(request: Request, env: Env, localRequest = false):
 
   const c = {
       localRequest,
-      destinationCreated,
       renewalDisabled: env.RENEWAL_ENABLED !== "true",
+      rg4EntryDisabled: env.RG4_ENTRY_DISABLED === "true",
       recoveryReadVerifier: readVerifier,
+      recoveryListVersion,
       recoveryOperation: request.headers.get("X-Recovery-Operation") ?? undefined,
       automaticRetirement: request.headers.get("X-Automatic-Retirement") === "true",
       route: r,
@@ -176,9 +182,22 @@ export async function routeV2(request: Request, env: Env, localRequest = false):
       none: request.headers.get("If-None-Match"),
       body,
     };
-  const result: ApiResult = streamed
-    ? await list.handleBody(c, new AuthenticatedBody(request), bodyLimit(r, c.match))
-    : await list.handle(c);
+  let result: ApiResult;
+  if (streamed) {
+    result = await list.handleBody(c, new AuthenticatedBody(request), bodyLimit(r, c.match));
+  } else {
+    const preflight: V2Result = await list.handle(c);
+    result = preflight;
+    const destination = preflight.renewalDestination;
+    if (destination) {
+      // The source authenticated the command and released its lock. Install
+      // the durable destination fence, then repeat the signed CAS at source.
+      const target = ns.get(ns.idFromName(destination.syncId));
+      if (await target.renewalDestination(destination.deviceId, destination.signingKey, destination, localRequest)) {
+        result = await list.handle({ ...c, destinationCreated: true });
+      }
+    }
+  }
   // Keep liveness, authentication and quotas in the list object unchanged.
   if (pendingOffer && result.status === 404 && result.body?.error === "not_found") {
     return toResponse({ status: 204, headers: result.headers });

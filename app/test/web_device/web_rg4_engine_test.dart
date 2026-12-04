@@ -1,0 +1,2343 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/access_policy.dart' show SurpriseKey;
+import 'package:regalos/core/sync/common_envelope_v4.dart';
+import 'package:regalos/core/sync/device_keys.dart';
+import 'package:regalos/core/sync/device_registry.dart';
+import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/family_candidate.dart';
+import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/family_envelope.dart';
+import 'package:regalos/core/sync/family_key_bundle.dart';
+import 'package:regalos/core/sync/hlc.dart';
+import 'package:regalos/core/sync/key_bundle.dart';
+import 'package:regalos/core/sync/legacy_contribution.dart';
+import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/pairing_v2.dart' show kSyncProtocolV2;
+import 'package:regalos/core/sync/protected_envelope.dart';
+import 'package:regalos/core/sync/renewal_protocol.dart';
+import 'package:regalos/core/sync/wish.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
+import 'package:regalos/core/sync/wish_plan.dart';
+import 'package:regalos/features/sync/application/common_v2.dart';
+import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
+import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/web_device/application/legacy_queue_migration.dart';
+import 'package:regalos/features/web_device/application/pending_queue.dart';
+import 'package:regalos/features/web_device/application/vault_service.dart';
+import 'package:regalos/features/web_device/application/web_gate_controller.dart';
+import 'package:regalos/features/web_device/application/web_common.dart';
+import 'package:regalos/features/web_device/application/web_secrets.dart';
+import 'package:regalos/features/web_device/application/web_sync_engine.dart';
+import 'package:regalos/features/web_device/data/guard_client.dart';
+import 'package:regalos/features/web_device/data/vault_store.dart';
+import 'package:regalos/features/web_device/data/web_family_store.dart';
+import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
+
+import 'fake_guard_server.dart';
+import 'test_support.dart';
+
+const String _kListId = 'fam-rg4';
+const String _kSyncId = 'AAAAAAAAAAAAAAAAAAAAAA';
+const String _kRequestId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+const _otherNoraPhone = V2Device(
+  deviceId: 'nora-other-phone',
+  revoked: false,
+  commonFormat: 4,
+);
+
+class _Rg4FakeTransport implements SyncV2Transport {
+  int version = 1;
+  int minCommonFormat = 1;
+  late Uint8List common;
+  late Map<String, Object?> registry;
+  List<Map<String, Object?>> keyPackages = const [];
+  List<V2SlotRef> slots = const [];
+  List<V2Device> devices = const [];
+
+  final Map<String, Uint8List> slotBytes = {};
+  Future<void> Function()? beforeGetSlot;
+  final List<int> announcedFormats = [];
+  int putCommonCalls = 0;
+  int putWebSlotCalls = 0;
+
+  bool failNextPutCommon = false;
+  bool loseResponseOnNextPutCommon = false;
+
+  bool migrationClosed = false;
+  bool failNextContribution = false;
+  final contributionAttempts = <LegacyContributionEnvelope>[];
+
+  final Map<String, SignedLegacyInventory> inventories = {};
+  final List<V2MigrationRequest> requests = [];
+  final Map<String, LegacyContributionEnvelope> contributions = {};
+
+  V2Snapshot snapshot() => V2Snapshot(
+    version: version,
+    common: Uint8List.fromList(common),
+    registry: registry,
+    keyPackages: List<Map<String, Object?>>.from(keyPackages),
+    slots: List<V2SlotRef>.from(slots),
+    devices: List<V2Device>.from(devices),
+    minCommonFormat: minCommonFormat,
+    slotCapacitySupported: true,
+  );
+
+  @override
+  Future<V2GetResult> getList(
+    V2Auth auth, {
+    int? ifNoneMatch,
+    bool requireWorkerError = true,
+  }) async => V2GetOk(snapshot());
+
+  @override
+  Future<V2WriteResult> putCommon(
+    V2Auth auth, {
+    required int version,
+    required Uint8List common,
+  }) async {
+    putCommonCalls++;
+    if (failNextPutCommon) {
+      failNextPutCommon = false;
+      throw const SyncTransportException(SyncFailure.network, 'network cut');
+    }
+    if (version != this.version) return V2WriteStale(this.version);
+    this.common = Uint8List.fromList(common);
+    this.version++;
+    if (loseResponseOnNextPutCommon) {
+      loseResponseOnNextPutCommon = false;
+      throw const SyncTransportException(SyncFailure.network, 'response lost');
+    }
+    return V2WriteOk(this.version);
+  }
+
+  @override
+  Future<V2WriteResult> putWebSlot(
+    V2Auth auth, {
+    required int version,
+    required String personId,
+    required int commonFormat,
+    required Uint8List? data,
+  }) async {
+    putWebSlotCalls++;
+    if (minCommonFormat >= kCommonEnvelopeV4Version) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'legacy_slot_closed',
+      );
+    }
+    if (version != this.version) return V2WriteStale(this.version);
+    final key = '$personId/${auth.deviceId}';
+    if (data == null) {
+      slotBytes.remove(key);
+      slots = slots.where((r) => r.key != key).toList();
+    } else {
+      slotBytes[key] = Uint8List.fromList(data);
+      this.version++;
+      slots = [
+        ...slots.where((r) => r.key != key),
+        V2SlotRef(
+          personId: personId,
+          deviceId: auth.deviceId,
+          version: this.version,
+        ),
+      ];
+      return V2WriteOk(this.version);
+    }
+    this.version++;
+    return V2WriteOk(this.version);
+  }
+
+  @override
+  Future<V2SlotResult> getSlot(
+    V2Auth auth, {
+    required int version,
+    required String personId,
+    required String deviceId,
+  }) async {
+    await beforeGetSlot?.call();
+    if (version != this.version) return const V2SlotStale();
+    final key = '$personId/$deviceId';
+    final bytes = slotBytes[key];
+    if (bytes == null) return const V2SlotMissing();
+    final ref = slots.firstWhere((r) => r.key == key);
+    return V2SlotOk(version: version, slotVersion: ref.version, data: bytes);
+  }
+
+  @override
+  Future<int> announceCommonFormat(V2Auth auth, int format) async {
+    announcedFormats.add(format);
+    devices = [
+      for (final d in devices)
+        if (d.deviceId == auth.deviceId)
+          V2Device(
+            deviceId: d.deviceId,
+            revoked: d.revoked,
+            approvedBy: d.approvedBy,
+            role: d.role,
+            commonFormat: format,
+            slotCapacity: d.slotCapacity,
+          )
+        else
+          d,
+    ];
+    version++;
+    return version;
+  }
+
+  @override
+  Future<V2MigrationResult<V2MigrationManifest>> getMigration(
+    V2Auth auth, {
+    required int version,
+  }) async {
+    if (version != this.version) return V2MigrationStale(this.version);
+    return V2MigrationOk(
+      version,
+      V2MigrationManifest(
+        closed: migrationClosed,
+        common: null,
+        slots: const [],
+        inventories: [
+          for (final inv in inventories.values)
+            V2MigrationInventoryStatus(inv, stale: false),
+        ],
+        requests: List<V2MigrationRequest>.from(requests),
+        cancelledInboxes: const [],
+      ),
+    );
+  }
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationInventory(
+    V2Auth auth, {
+    required int version,
+    required SignedLegacyInventory inventory,
+  }) async {
+    if (version != this.version) return V2MigrationStale(this.version);
+    inventories[auth.deviceId] = inventory;
+    this.version++;
+    return V2MigrationOk(this.version, const V2MigrationReceipt());
+  }
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationSource(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationRequest request,
+    required LegacyContributionEnvelope envelope,
+  }) async {
+    if (version != this.version) return V2MigrationStale(this.version);
+    contributionAttempts.add(envelope);
+    if (failNextContribution) {
+      failNextContribution = false;
+      throw const SyncTransportException(SyncFailure.network, 'network cut');
+    }
+    contributions[request.source.sourceId] = envelope;
+    for (var i = 0; i < requests.length; i++) {
+      if (requests[i].source.sourceId == request.source.sourceId) {
+        requests[i] = V2MigrationRequest(
+          source: requests[i].source,
+          requestId: requests[i].requestId,
+          requestedBy: requests[i].requestedBy,
+          requestedByRecord: requests[i].requestedByRecord,
+          assignedTo: requests[i].assignedTo,
+          assignedRecord: requests[i].assignedRecord,
+          contributionSha256: envelope.sha256,
+        );
+      }
+    }
+    this.version++;
+    return V2MigrationOk(
+      this.version,
+      V2MigrationReceipt(
+        requestId: request.requestId,
+        contributionSha256: envelope.sha256,
+      ),
+    );
+  }
+
+  @override
+  Stream<SyncEvent> watch(V2Auth auth) => const Stream.empty();
+
+  // Unused SyncV2Transport routes for these engine tests.
+  @override
+  Future<V2RenewalSnapshot> getRenewal(V2Auth auth) =>
+      throw UnimplementedError();
+  @override
+  Future<RenewalLogPage> getRenewalLogPage(
+    V2Auth auth, {
+    required String operationId,
+    required String head,
+    required int after,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2WriteResult> putRenewal(
+    V2Auth auth, {
+    required int version,
+    required Map<String, Object?> command,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2WriteResult> createList(V2Auth auth, V2SnapshotUpload body) =>
+      throw UnimplementedError();
+  @override
+  Future<V2WriteResult> putList(
+    V2Auth auth, {
+    required int version,
+    required V2SnapshotUpload body,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2WriteResult> deleteList(
+    V2Auth auth, {
+    required int version,
+    bool automaticRetirement = false,
+    bool requireWorkerError = true,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationRequest(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationSourceRef source,
+    required String assignedTo,
+    required String assignedRecord,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> deleteMigrationRequest(
+    V2Auth auth, {
+    required int version,
+    required String sourceId,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2MigrationResult<LegacyContributionEnvelope>> getMigrationSource(
+    V2Auth auth, {
+    required int version,
+    required V2MigrationRequest request,
+  }) => throw UnimplementedError();
+  @override
+  Future<int> announceSlotCapacity(V2Auth auth) => throw UnimplementedError();
+  @override
+  Future<int> revoke(V2Auth auth, String deviceId, {int? ifVersion}) =>
+      throw UnimplementedError();
+  @override
+  Future<InviteTicket> createInvite(
+    V2Auth auth,
+    Map<String, Object?> offer, {
+    String? inviteId,
+    String? guestPerson,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2InviteState> getInvite(V2Auth auth, String inviteId) =>
+      throw UnimplementedError();
+  @override
+  Future<void> revealInvite(
+    V2Auth auth,
+    String inviteId,
+    Map<String, Object?> reveal,
+  ) => throw UnimplementedError();
+  @override
+  Future<V2WriteResult> approveInvite(
+    V2Auth auth,
+    String inviteId, {
+    required int version,
+    required Map<String, Object?> package,
+    String role = 'device',
+    V2CheckpointClaim? checkpoint,
+  }) => throw UnimplementedError();
+  @override
+  Future<void> deleteInvite(V2Auth auth, String inviteId) =>
+      throw UnimplementedError();
+  @override
+  Future<V2InviteOffer> getOffer(String inviteId, {bool allowNotYet = false}) =>
+      throw UnimplementedError();
+  @override
+  Future<void> answerInvite(
+    String inviteId, {
+    required Map<String, Object?> answer,
+    required Uint8List verifier,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2InviteWithdrawal> withdrawInvite(
+    String inviteId, {
+    required Uint8List credential,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2InviteOutcome> pollInviteResult(
+    String inviteId, {
+    required Uint8List credential,
+  }) => throw UnimplementedError();
+  @override
+  Future<V2InviteCheckpoint?> getInviteCheckpoint(
+    String inviteId, {
+    required Uint8List credential,
+  }) => throw UnimplementedError();
+  @override
+  Future<void> releaseInviteCheckpoint(
+    String inviteId, {
+    required Uint8List credential,
+  }) => throw UnimplementedError();
+}
+
+class _RewriteQueue extends PendingQueue {
+  _RewriteQueue(super.vault);
+
+  Future<void> Function()? beforeRewrite;
+
+  @override
+  Future<void> rewriteAtomic({
+    required ({
+      Map<String, PendingEntry?> entries,
+      Map<String, Object> acknowledgements,
+      VaultJson? data,
+    })
+    Function(List<PendingEntry> entries, VaultJson data)
+    plan,
+  }) async {
+    final hook = beforeRewrite;
+    beforeRewrite = null;
+    await hook?.call();
+    await super.rewriteAtomic(plan: plan);
+  }
+}
+
+class _Rg4Fixture {
+  late DateTime time;
+  late FamilyKey familyKey;
+  late DeviceKeys noraPhoneKeys;
+  late DeviceKeys aritzPhoneKeys;
+  late DeviceKeys webNoraKeys;
+  late DeviceRecord noraPhoneRec;
+  late DeviceRecord aritzPhoneRec;
+  late DeviceRecord webNoraRec;
+  late DeviceRegistry registry;
+  late RegistryView noraPhoneView;
+  late _Rg4FakeTransport transport;
+  late MemoryVaultStore store;
+  late FakeGuardServer guardServer;
+  late VaultService vault;
+  late _RewriteQueue queue;
+  late WebSyncEngine engine;
+  late WebFamilyStore familyStore;
+  int changedCount = 0;
+
+  Future<void> setUp({
+    bool startInRg4 = false,
+    bool acceptPrivacy = true,
+    CommonKeyMode mode = CommonKeyMode.simple,
+    FamilyDoc? initialDoc,
+    String? pairingPerson = 'nora',
+  }) async {
+    time = DateTime.utc(2026, 12, 2, 12);
+    familyKey = await FamilyKey.generate();
+    noraPhoneKeys = await DeviceKeys.generate();
+    aritzPhoneKeys = await DeviceKeys.generate();
+    webNoraKeys = await DeviceKeys.generate();
+    noraPhoneRec = await DeviceRecord.create(
+      keys: noraPhoneKeys,
+      listId: _kListId,
+      deviceId: 'nora-phone',
+      personId: pairingPerson,
+    );
+    aritzPhoneRec = await DeviceRecord.create(
+      keys: aritzPhoneKeys,
+      listId: _kListId,
+      deviceId: 'aritz-phone',
+      personId: 'aritz',
+    );
+    webNoraRec = await DeviceRecord.create(
+      keys: webNoraKeys,
+      listId: _kListId,
+      deviceId: 'web-nora',
+      personId: 'nora',
+      kind: DeviceKind.web,
+    );
+    registry = await (await (await (await (await DeviceRegistry.empty(
+      _kListId,
+    ).withRecord(noraPhoneRec)).withRecord(aritzPhoneRec)).withRecord(
+      webNoraRec,
+    )).withVouch(
+      await Vouch.create(
+        keys: noraPhoneKeys,
+        voucher: noraPhoneRec,
+        record: aritzPhoneRec,
+      ),
+    )).withVouch(
+      await Vouch.create(
+        keys: noraPhoneKeys,
+        voucher: noraPhoneRec,
+        record: webNoraRec,
+      ),
+    );
+    registry = await registry.withVouch(
+      await Vouch.create(
+        keys: aritzPhoneKeys,
+        voucher: aritzPhoneRec,
+        record: noraPhoneRec,
+      ),
+    );
+    noraPhoneView = await registry.viewFor(
+      me: 'nora-phone',
+      mySigningKey: noraPhoneKeys.publicKeys.signing,
+      livePeople: const {'aritz', 'nora', 'leo'},
+    );
+
+    final clock = HlcClock(node: 'aritz-phone');
+    final doc =
+        initialDoc ??
+        FamilyDoc.empty(_kListId)
+            .set(clock, Collections.meta, 'protocol', {
+              'protocol': kSyncProtocolV2,
+            })
+            .set(clock, Collections.recipients, 'aritz', {
+              'name': 'Aritz',
+              'colorIndex': 0,
+              'archived': false,
+            })
+            .set(clock, Collections.recipients, 'nora', {
+              'name': 'Nora',
+              'colorIndex': 1,
+              'archived': false,
+            })
+            .set(clock, Collections.recipients, 'leo', {
+              'name': 'Leo',
+              'colorIndex': 2,
+              'archived': false,
+            })
+            .set(clock, Collections.policies, 'aritz', {
+              'hideOwnGifts': false,
+              'rev': 1,
+            })
+            .set(clock, Collections.policies, 'leo', {
+              'hideOwnGifts': true,
+              'rev': 1,
+            })
+            .set(clock, Collections.policies, 'nora', {
+              'hideOwnGifts': true,
+              'rev': 1,
+            })
+            .set(clock, Collections.wishes, 'w-leo', {
+              'recipientId': 'leo',
+              'authorPersonId': 'leo',
+              'title': 'Bicicleta',
+              'suggested': false,
+              'year': 2026,
+            });
+
+    transport = _Rg4FakeTransport()
+      ..registry = registry.toJson()
+      ..devices = const [
+        V2Device(deviceId: 'nora-phone', revoked: false, commonFormat: 4),
+        V2Device(deviceId: 'aritz-phone', revoked: false, commonFormat: 4),
+        V2Device(
+          deviceId: 'web-nora',
+          revoked: false,
+          role: 'web',
+          approvedBy: 'nora-phone',
+          commonFormat: 2,
+        ),
+      ];
+
+    CommonKeyState? installedKeys;
+    if (startInRg4) {
+      transport.minCommonFormat = kCommonEnvelopeV4Version;
+      if (mode == CommonKeyMode.simple) {
+        transport.common = await sealCommonEnvelopeV4Simple(
+          doc: doc,
+          syncId: _kSyncId,
+          writer: 'aritz-phone',
+          revision: 1,
+          familyKey: familyKey,
+          purpose: FamilyDocPurpose.sync,
+        );
+      } else {
+        final cand = await _makeEpochCandidate();
+        final pkgWeb = (await FamilyKeyBundle.seal(
+          sender: noraPhoneKeys,
+          view: noraPhoneView,
+          syncId: _kSyncId,
+          toDevice: 'web-nora',
+          candidate: cand,
+        )).toJson();
+        final pkgAritz = (await FamilyKeyBundle.seal(
+          sender: noraPhoneKeys,
+          view: noraPhoneView,
+          syncId: _kSyncId,
+          toDevice: 'aritz-phone',
+          candidate: cand,
+        )).toJson();
+        transport.keyPackages = [pkgWeb, pkgAritz];
+        transport.common = await sealCommonEnvelopeV4Epoch(
+          doc: doc,
+          candidate: cand,
+          writer: noraPhoneView.member('nora-phone')!,
+          revision: 1,
+          signer: noraPhoneKeys,
+          purpose: FamilyDocPurpose.sync,
+        );
+        installedKeys = CommonKeyState(
+          keyring: FamilyKeyring.empty.withReceivedCandidate(
+            cand,
+            from: 'nora-phone',
+            fromRecord: noraPhoneRec.digest,
+            sealable: (c) => c.sealableIn(noraPhoneView, syncId: _kSyncId),
+          ),
+          revision: 1,
+          lastKid: cand.kid,
+        );
+      }
+    } else {
+      transport.minCommonFormat = 1;
+      transport.common = await seal(
+        doc: doc.wishBoundary().toJson(),
+        listId: _kListId,
+        fromNode: 'aritz-phone',
+        at: '2026-12-02T12:00:00Z',
+        key: familyKey,
+      );
+    }
+
+    store = MemoryVaultStore(schemaVersion: kCurrentVaultDbVersion);
+    guardServer = FakeGuardServer(now: () => time);
+    guardServer.credentials['Bearer ${encodeBase64Url(webNoraKeys.serviceCredential)}'] =
+        FakeGuardCredential(_kSyncId, 'web-nora', 'web');
+    vault = VaultService(
+      store: store,
+      guard: GuardClient(
+        base: Uri.parse('https://example.test'),
+        send: (method, uri, {body, headers = const {}}) =>
+            guardServer.send(method, uri, body: body, headers: headers),
+      ),
+      crypto: FastTestCrypto(),
+      persist: () async => true,
+    );
+    queue = _RewriteQueue(vault);
+
+    final baseData = <String, Object?>{
+      'listId': _kListId,
+      'personId': 'nora',
+      'credential': encodeBase64Url(webNoraKeys.serviceCredential),
+      'deviceKeys': webNoraKeys.toJson(),
+      'familyKey': familyKey.toBase64Url(),
+      'roots': [
+        rootJson(
+          RegistryAnchor(
+            deviceId: 'nora-phone',
+            signingKey: noraPhoneKeys.publicKeys.signing,
+          ),
+        ),
+      ],
+      'snapshot': snapshotJson(transport.snapshot()),
+      'registryLocal': registry.toLocalStoreJson(),
+      kWebVaultSchemaField: kWebVaultSchemaV2,
+      if (startInRg4 && acceptPrivacy) kWebRg4PrivacyAcceptedField: true,
+    };
+    final installedData = startInRg4
+        ? await webCommonInstall(
+            baseData,
+            commonFormat: kCommonEnvelopeV4Version,
+            commonKeys: installedKeys,
+            common: doc,
+            keys: webNoraKeys,
+            deviceId: 'web-nora',
+            registry: registry,
+            root: RegistryAnchor(
+              deviceId: 'nora-phone',
+              signingKey: noraPhoneKeys.publicKeys.signing,
+            ),
+            syncId: _kSyncId,
+            commonMode: mode,
+          )
+        : baseData;
+
+    await vault.enroll(
+      pin: '123456',
+      syncId: _kSyncId,
+      deviceId: 'web-nora',
+      data: installedData,
+    );
+    openEngine();
+  }
+
+  void openEngine() {
+    engine = WebSyncEngine(
+      transport: transport,
+      vault: vault,
+      queue: queue,
+      now: () => time,
+      onChanged: () => changedCount++,
+    );
+    familyStore = WebFamilyStore(vault, engine);
+  }
+
+  Future<DeviceRegistry> withAnotherNoraPhone(
+    DeviceRegistry registry, {
+    required bool vouchesForWeb,
+  }) async {
+    final keys = await DeviceKeys.generate();
+    final record = await DeviceRecord.create(
+      keys: keys,
+      listId: _kListId,
+      deviceId: _otherNoraPhone.deviceId,
+      personId: 'nora',
+    );
+    return registry.withDeclarations(
+      records: [record],
+      vouches: [
+        await Vouch.create(
+          keys: aritzPhoneKeys,
+          voucher: aritzPhoneRec,
+          record: record,
+        ),
+        await Vouch.create(keys: keys, voucher: record, record: aritzPhoneRec),
+        if (vouchesForWeb)
+          await Vouch.create(keys: keys, voucher: record, record: webNoraRec),
+      ],
+    );
+  }
+
+  Future<FamilyCandidate> _makeEpochCandidate({int seed = 7}) =>
+      FamilyCandidate.create(
+        listId: _kListId,
+        syncId: _kSyncId,
+        epochNumber: noraPhoneView.epoch,
+        epochContext: epochContextOf(noraPhoneView, syncId: _kSyncId),
+        creator: 'nora-phone',
+        creatorRecord: noraPhoneRec.digest,
+        audience: [
+          for (final id in noraPhoneView.members)
+            AudienceMember(id, noraPhoneView.member(id)!.recordDigest),
+        ],
+        secret: Uint8List.fromList(List<int>.filled(32, seed)),
+        creatorKeys: noraPhoneKeys,
+      );
+
+  Future<FamilyDoc> openRemoteRg4Simple() async {
+    final opened = await openCommonEnvelopeV4Simple(
+      transport.common,
+      expectedListId: _kListId,
+      expectedSyncId: _kSyncId,
+      familyKey: familyKey,
+      purpose: FamilyDocPurpose.sync,
+    );
+    return opened.doc;
+  }
+
+  Future<void> publishRemoteRg4Simple(FamilyDoc doc, {int revision = 2}) async {
+    transport.minCommonFormat = kCommonEnvelopeV4Version;
+    transport.common = await sealCommonEnvelopeV4Simple(
+      doc: doc,
+      syncId: _kSyncId,
+      writer: 'aritz-phone',
+      revision: revision,
+      familyKey: familyKey,
+      purpose: FamilyDocPurpose.sync,
+    );
+    transport.version++;
+  }
+}
+
+void main() {
+  test(
+    'mailbox PUT and removal explicitly use the current common format',
+    () async {
+      final bodies = <Map<String, Object?>>[];
+      final client = SyncV2Client(
+        base: Uri.parse('https://example.test'),
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          expect(method, 'PUT');
+          expect(uri.path, '/v2/lists/$_kSyncId/slots/leo/web-nora');
+          expect(headers['If-Match'], '"7"');
+          bodies.add(Map<String, Object?>.from(body as Map));
+          return SyncResponse(
+            200, const {'etag': '"8"'},
+            Uint8List.fromList('{"version":8}'.codeUnits),
+          );
+        },
+      );
+      final auth = V2Auth(
+        syncId: _kSyncId,
+        deviceId: 'web-nora',
+        credential: Uint8List(32),
+      );
+      await client.putWebSlot(
+        auth,
+        version: 7,
+        personId: 'leo',
+        commonFormat: 1,
+        data: Uint8List.fromList([1, 2, 3]),
+      );
+      await client.putWebSlot(
+        auth,
+        version: 7,
+        personId: 'leo',
+        commonFormat: 2,
+        data: null,
+      );
+      expect(bodies, [
+        {'data': 'AQID', 'commonFormat': 1},
+        {'data': null, 'commonFormat': 2},
+      ]);
+    },
+  );
+
+  test('offline private creation and edit survive conversion and a lost PUT response', () async {
+    final f = _Rg4Fixture();
+    await f.setUp();
+    await f.familyStore.acceptRg4PrivacyNotice();
+    final initial = await f.engine.savedCommon();
+    final clock = HlcClock(node: 'web-nora', last: initial.maxStamp);
+    final created = FamilyDoc.empty(_kListId)
+        .set(clock, Collections.gifts, 'g-late', {
+          'recipientId': 'leo',
+          'title': 'Initial',
+          'status': 'idea',
+          'year': 2026,
+          'archived': false,
+          'surprise': true,
+        });
+    final updated = created.set(clock, Collections.gifts, 'g-late', {
+      'title': 'Edited',
+    });
+    final ids = [
+      await f.queue.add(
+        created,
+        inboxPerson: 'leo',
+        newGifts: const {'g-late'},
+        giftPeople: const {
+          'g-late': ['leo'],
+        },
+      ),
+      await f.queue.add(
+        webDelta(created, updated),
+        inboxPerson: 'leo',
+        giftPeople: const {
+          'g-late': ['leo'],
+        },
+      ),
+    ];
+    await f.publishRemoteRg4Simple(initial, revision: 2);
+    f.transport.loseResponseOnNextPutCommon = true;
+    await expectLater(f.engine.sync(), throwsA(isA<SyncTransportException>()));
+    final pending = await f.queue.entries();
+    expect(pending.map((e) => e.id), orderedEquals(ids));
+    expect(
+      pending.every((e) => e.commonV4 && e.migrationSource != null),
+      isTrue,
+    );
+    expect(
+      (await f.openRemoteRg4Simple()).record(
+        Collections.surprises,
+        'g-late',
+      )?['title'],
+      'Edited',
+    );
+
+    f.time = f.time.add(const Duration(seconds: 10));
+    await f.engine.sync();
+    expect(await f.queue.entries(), isEmpty);
+    final marks = await f.vault.crypto.open(
+      (await f.store.read()).current!.marks!,
+      f.vault.opened.key,
+      f.vault.opened.header,
+      'blocked',
+    ) as Map;
+    final acks = marks['acks'] as Map;
+    for (final entry in pending) {
+      expect(
+        acks[entry.id],
+        allOf(
+          containsPair('sourceId', entry.migrationSource!['sourceId']),
+          containsPair('revision', entry.queueRevision),
+          containsPair('sha256', entry.migrationSource!['sha256']),
+          containsPair('version', f.transport.version),
+        ),
+      );
+    }
+  });
+
+  test('late return with no authenticated mailbox result keeps the sent revision pending', () async {
+    final f = _Rg4Fixture();
+    await f.setUp();
+    final initial = await f.engine.savedCommon();
+    final clock = HlcClock(node: 'web-nora', last: initial.maxStamp);
+    final id = await f.queue.add(
+      FamilyDoc.empty(_kListId).set(clock, Collections.gifts, 'g-sent', {
+        'recipientId': 'leo',
+        'title': 'Sent while offline',
+        'status': 'idea',
+        'year': 2026,
+        'archived': false,
+        'surprise': true,
+      }),
+      inboxPerson: 'leo',
+      newGifts: const {'g-sent'},
+    );
+    await f.vault.saveData({
+      ...f.vault.opened.data,
+      kWebRg4PrivacyAcceptedField: true,
+      kWebInboxField: encodeWebInboxHistory({
+        'leo': [
+          WebInboxRecord(epoch: 1, revision: 3, ids: {id}),
+        ],
+      }),
+    });
+    f.engine.stop();
+    f.vault.lock();
+    await f.publishRemoteRg4Simple(initial, revision: 2);
+    await f.vault.unlock('123456');
+    f.openEngine();
+
+    await f.engine.sync();
+    expect(f.transport.putCommonCalls, 0);
+    expect((await f.queue.entries()).single.id, id);
+    expect((await f.queue.entries()).single.commonV4, isFalse);
+    expect(f.vault.opened.data, contains(kWebInboxField));
+    expect(
+      (await f.openRemoteRg4Simple()).record(Collections.surprises, 'g-sent'),
+      isNull,
+    );
+  });
+
+  test(
+    'Undo committed immediately before the cutover transaction stays undone',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp();
+      await f.familyStore.acceptRg4PrivacyNotice();
+      final initial = await f.engine.savedCommon();
+      final clock = HlcClock(node: 'web-nora', last: initial.maxStamp);
+      final remote = initial.set(clock, Collections.surprises, 's-undo', {
+        'recipientId': 'leo',
+        'title': 'Gift',
+        'year': 2026,
+        'status': 'idea',
+        'archived': false,
+        'surprise': true,
+      });
+      final due = f.time.add(const Duration(seconds: 5));
+      await f.queue.add(
+        FamilyDoc.empty(_kListId).delete(clock, Collections.gifts, 's-undo'),
+        inboxPerson: 'leo',
+        giftPeople: const {
+          's-undo': ['leo'],
+        },
+        undoGiftId: 's-undo',
+        publishAfter: due,
+      );
+      f.queue.beforeRewrite = () async {
+        expect(await f.queue.undoGiftDelete('s-undo', f.time), isTrue);
+      };
+      await f.publishRemoteRg4Simple(remote, revision: 2);
+      await f.engine.sync();
+      f.time = due.add(const Duration(seconds: 1));
+      await f.engine.sync();
+      expect(await f.queue.entries(), isEmpty);
+      expect(f.transport.putCommonCalls, 0);
+      expect(
+        (await f.openRemoteRg4Simple())
+            .record(Collections.surprises, 's-undo')
+            ?.isDeleted,
+        isFalse,
+      );
+    },
+  );
+
+  test('hidden gift IDs and queued edits with stale permissions cannot be published', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: true);
+    final initial = await f.openRemoteRg4Simple();
+    final clock = HlcClock(node: 'nora-phone', last: initial.maxStamp);
+    Map<String, Object?> gift(String person) => {
+      'recipientId': person,
+      'title': 'Gift',
+      'year': 2026,
+      'status': 'idea',
+      'archived': false,
+      'surprise': true,
+    };
+    final remote = initial
+        .set(clock, Collections.surprises, 's-hidden', gift('nora'))
+        .set(clock, Collections.gifts, 'g-stale', {
+          ...gift('leo'), 'surprise': false,
+        });
+    await f.publishRemoteRg4Simple(remote, revision: 2);
+    await f.engine.sync();
+    final visible = f.engine.candidate!;
+    await expectLater(
+      f.engine.save(
+        visible,
+        visible.set(
+          f.engine.newPublicClock(),
+          Collections.gifts,
+          's-hidden',
+          gift('leo'),
+        ),
+      ),
+      throwsA(isA<WebOperationException>()),
+    );
+    expect(await f.queue.entries(), isEmpty);
+
+    await f.engine.save(
+      visible,
+      visible.set(f.engine.newPublicClock(), Collections.gifts, 'g-stale', {
+        'title': 'Offline edit',
+      }),
+    );
+    // The full common now contains another recipient for the same ID.
+    final switched = remote.set(
+      clock,
+      Collections.gifts,
+      'g-stale',
+      {'recipientId': 'nora'},
+    );
+    await f.publishRemoteRg4Simple(switched, revision: 3);
+    await f.engine.sync();
+    expect(f.transport.putCommonCalls, 0);
+    expect((await f.queue.entries()).single.setAside, isTrue);
+    expect(
+      (await f.openRemoteRg4Simple()).record(
+        Collections.gifts,
+        'g-stale',
+      )?['title'],
+      'Gift',
+    );
+  });
+
+  test('direct RG 4 join waits for durable privacy acceptance before a full common PUT', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: true, acceptPrivacy: false);
+    await f.engine.sync();
+    final initial = await f.openRemoteRg4Simple();
+    final clock = HlcClock(node: 'nora-phone', last: initial.maxStamp);
+    final remote = initial.set(clock, Collections.surprises, 's-hidden', {
+      'recipientId': 'nora',
+      'title': 'Hidden',
+      'year': 2026,
+      'status': 'idea',
+      'archived': false,
+      'surprise': true,
+    });
+    await f.publishRemoteRg4Simple(remote, revision: 2);
+    await f.engine.sync();
+    expect(f.familyStore.rg4PrivacyNoticeRequired, isTrue);
+    final before = f.engine.candidate!;
+    await f.engine.save(
+      before,
+      before.set(f.engine.newPublicClock(), Collections.recipients, 'leo', {
+        'colorIndex': 3,
+      }),
+    );
+    await f.engine.sync();
+    expect(await f.queue.entries(), hasLength(1));
+    expect(f.transport.putCommonCalls, 0);
+    await f.familyStore.acceptRg4PrivacyNotice();
+    f.engine.stop();
+    f.vault.lock();
+    await f.vault.unlock('123456');
+    f.openEngine();
+    await f.engine.sync();
+    expect(f.familyStore.rg4PrivacyNoticeRequired, isFalse);
+    expect(await f.queue.entries(), isEmpty);
+    expect(f.transport.putCommonCalls, 1);
+    expect(
+      (await f.openRemoteRg4Simple()).record(
+        Collections.surprises,
+        's-hidden',
+      )?['title'],
+      'Hidden',
+    );
+  });
+
+  test(
+    'before cutover: privacy notice gates capability 4, publishes signed inventory and answers webQueue contribution request',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: false);
+
+      // Before acceptance: notice required (even without surprises), capability 4 NOT announced.
+      expect(f.engine.rg4PrivacyNoticeAccepted, isFalse);
+      expect(f.engine.rg4PrivacyNoticeRequired, isTrue);
+      expect(f.familyStore.rg4PrivacyNoticeRequired, isTrue);
+      await f.engine.sync();
+      expect(f.transport.announcedFormats, isNot(contains(4)));
+      expect(f.transport.inventories, isEmpty);
+
+      // Queue a legacy webQueue entry before cutover.
+      final clock = HlcClock(node: 'web-nora');
+      final delta = FamilyDoc.empty(_kListId).set(
+        clock,
+        Collections.gifts,
+        'g-queued',
+        {'recipientId': 'leo', 'title': 'Monopatin'},
+      );
+      final entryId = await f.queue.add(
+        delta,
+        inboxPerson: 'leo',
+        newGifts: const {'g-queued'},
+        giftPeople: const {
+          'g-queued': ['leo'],
+        },
+      );
+
+      // Accept privacy notice -> announces capability 4 and publishes signed inventory.
+      await f.familyStore.acceptRg4PrivacyNotice();
+      expect(f.engine.rg4PrivacyNoticeAccepted, isTrue);
+      expect(f.engine.rg4PrivacyNoticeRequired, isFalse);
+      await f.engine.sync();
+      expect(f.transport.announcedFormats, contains(4));
+      final signedInv = f.transport.inventories['web-nora'];
+      expect(signedInv, isNotNull);
+      expect(signedInv!.inventory.entries, hasLength(1));
+      final invEntry = signedInv.inventory.entries.single;
+      expect(invEntry.id, entryId);
+      expect(invEntry.kind, 'webQueue');
+      expect(invEntry.personId, 'leo');
+
+    // Finalizer requests this webQueue entry -> web seals and uploads contribution!
+    final sourceRef = V2MigrationSourceRef.fromDescriptor(
+      signedInv.inventory.descriptor(invEntry),
+    );
+    V2MigrationRequest requestFrom(String record) => V2MigrationRequest(
+      source: sourceRef,
+      requestId: _kRequestId,
+      requestedBy: 'aritz-phone',
+      requestedByRecord: record,
+      assignedTo: 'web-nora',
+      assignedRecord: f.webNoraRec.digest,
+    );
+    f.transport.requests.add(requestFrom(f.noraPhoneRec.digest));
+    await f.engine.sync();
+    expect(f.transport.contributionAttempts, isEmpty);
+    f.transport.requests[0] = requestFrom(f.aritzPhoneRec.digest);
+    f.transport.failNextContribution = true;
+    await expectLater(f.engine.sync(), throwsA(isA<SyncTransportException>()));
+    final original = f.transport.contributionAttempts.single.toJson();
+    f.engine.stop();
+    f.vault.lock();
+    await f.vault.unlock('123456');
+    f.openEngine();
+    await f.engine.sync();
+    expect(f.transport.contributionAttempts, hasLength(2));
+    expect(f.transport.contributionAttempts.last.toJson(), original);
+    final contribution = f.transport.contributions[sourceRef.sourceId];
+    expect(contribution, isNotNull);
+    final expectedHeader = LegacyContributionHeader(
+      listId: _kListId,
+      syncId: _kSyncId,
+      requestId: _kRequestId,
+      sourceId: sourceRef.sourceId,
+      sourceRevision: sourceRef.revision,
+      sourceSha256: sourceRef.sha256,
+      from: 'web-nora',
+      fromRecord: f.webNoraRec.digest,
+      mode: CommonKeyMode.simple,
+    );
+    final opened = await contribution!.open(
+      expected: expectedHeader,
+      record: f.webNoraRec,
+      commonSecret: f.familyKey.bytes,
+    );
+    expect(opened.records['delta'], isA<Map>());
+  });
+
+  test(
+    'inventory includes apart, undoable and unclassified encrypted sources',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp();
+      final initial = await f.engine.savedCommon();
+      final clock = HlcClock(node: 'web-nora', last: initial.maxStamp);
+      final delta = FamilyDoc.empty(_kListId)
+          .set(clock, Collections.gifts, 'g-inventory', {'title': 'Pending'});
+      final ids = [
+        await f.queue.add(delta, kind: PendingKind.privateScope),
+        await f.queue.add(delta, inboxPerson: 'leo', setAside: true),
+        await f.queue.add(
+          delta,
+          inboxPerson: 'leo',
+          undoGiftId: 'g-inventory',
+          publishAfter: f.time.add(const Duration(minutes: 1)),
+        ),
+      ];
+      await f.familyStore.acceptRg4PrivacyNotice();
+      await f.engine.sync();
+      final inventory = f.transport.inventories['web-nora']!.inventory;
+      expect(inventory.entries.map((entry) => entry.id), unorderedEquals(ids));
+      expect(
+        inventory.entries
+            .singleWhere((entry) => entry.id == ids.first)
+            .personId,
+        ids.first,
+      );
+      for (final entry in inventory.entries) {
+        f.transport.requests.add(
+          V2MigrationRequest(
+            source: V2MigrationSourceRef.fromDescriptor(
+              inventory.descriptor(entry),
+            ),
+            requestId: _kRequestId,
+            requestedBy: 'aritz-phone',
+            requestedByRecord: f.aritzPhoneRec.digest,
+            assignedTo: 'web-nora',
+            assignedRecord: f.webNoraRec.digest,
+          ),
+        );
+      }
+      await f.engine.sync();
+      expect(f.transport.contributionAttempts, isEmpty);
+      expect(
+        (await f.queue.entries()).map((entry) => entry.id),
+        orderedEquals(ids),
+      );
+      f.engine.stop();
+    },
+  );
+
+  test(
+    'RG 4 simple mode: preserves hidden foreign surprises/plans/tombstones, emits zero signal on hidden changes for Nora, and publishes web edits directly',
+    () async {
+      final f = _Rg4Fixture();
+      final phoneClock = HlcClock(node: 'aritz-phone');
+      var initial = FamilyDoc.empty(_kListId)
+          .set(phoneClock, Collections.meta, 'protocol', {
+            'protocol': kSyncProtocolV2,
+          })
+          .set(phoneClock, Collections.recipients, 'aritz', {
+            'name': 'Aritz',
+            'colorIndex': 0,
+            'archived': false,
+          })
+          .set(phoneClock, Collections.recipients, 'nora', {
+            'name': 'Nora',
+            'colorIndex': 1,
+            'archived': false,
+          })
+          .set(phoneClock, Collections.recipients, 'leo', {
+            'name': 'Leo',
+            'colorIndex': 2,
+            'archived': false,
+          })
+          .set(phoneClock, Collections.policies, 'aritz', {
+            'hideOwnGifts': false,
+            'rev': 1,
+          })
+          .set(phoneClock, Collections.policies, 'leo', {
+            'hideOwnGifts': true,
+            'rev': 1,
+          })
+          .set(phoneClock, Collections.policies, 'nora', {
+            'hideOwnGifts': true,
+            'rev': 1,
+          })
+          // Hidden surprise for Nora (web's own person) + tombstone!
+          .set(phoneClock, Collections.surprises, 's-for-nora', {
+            'recipientId': 'nora',
+            'title': 'Anillo secreto',
+            'status': 'idea',
+            'year': 2026,
+            'archived': false,
+            'surprise': true,
+          })
+          .delete(phoneClock, Collections.surprises, 's-dead-nora')
+          .set(phoneClock, Collections.wishes, 'w-nora', {
+            'recipientId': 'nora',
+            'authorPersonId': 'nora',
+            'title': 'Camara',
+            'suggested': false,
+            'year': 2026,
+          })
+          .set(phoneClock, Collections.wishPlans, 'p-for-nora', {
+            'recipientId': 'nora',
+            'sourceWishId': 'w-nora',
+            'claimantPersonId': 'aritz',
+            'title': 'Camara',
+            'status': 'decided',
+          })
+          .set(phoneClock, Collections.wishes, 'w-leo', {
+            'recipientId': 'leo',
+            'authorPersonId': 'leo',
+            'title': 'Bicicleta',
+            'suggested': false,
+            'year': 2026,
+          });
+
+      await f.setUp(startInRg4: true, initialDoc: initial);
+      await f.engine.sync();
+
+      expect(f.engine.isCommonV4, isTrue);
+      expect(f.familyStore.isCommonV4, isTrue);
+      expect(f.engine.secrets.isOpen, isTrue);
+      expect(f.engine.secrets.state, WebSecretsState.open);
+      expect(f.familyStore.personView, isNotNull);
+      expect(f.familyStore.personView!.hasApprovedIdentity, isTrue);
+      // Nora's own surprise and wish plan are strictly invisible in PersonView & WebFamilyStore!
+      expect(
+        f.familyStore.personView!.doc.record(
+          Collections.surprises,
+          's-for-nora',
+        ),
+        isNull,
+      );
+      expect(
+        f.familyStore.personView!.doc.record(
+          Collections.wishPlans,
+          'p-for-nora',
+        ),
+        isNull,
+      );
+      expect(f.engine.wishPlanRows('nora'), isEmpty);
+      final loaded = (await f.familyStore.load())!;
+      expect(loaded.doc.record(Collections.gifts, 's-for-nora'), isNull);
+
+      // Aritz adds another hidden surprise for Nora -> ZERO visible signal (onChanged not fired!).
+      final countBeforeHidden = f.changedCount;
+      initial = initial.set(phoneClock, Collections.surprises, 's-for-nora-2', {
+        'recipientId': 'nora',
+        'title': 'Bolso secreto',
+        'status': 'bought',
+        'year': 2026,
+        'archived': false,
+        'surprise': true,
+      });
+      await f.publishRemoteRg4Simple(initial, revision: 2);
+      await f.engine.sync();
+      expect(f.changedCount, countBeforeHidden);
+
+      // Aritz adds a visible surprise for Leo -> DOES fire onChanged!
+      initial = initial.set(phoneClock, Collections.surprises, 's-for-leo', {
+        'recipientId': 'leo',
+        'title': 'Lego',
+        'status': 'idea',
+        'year': 2026,
+        'archived': false,
+        'surprise': true,
+      });
+      await f.publishRemoteRg4Simple(initial, revision: 3);
+      await f.engine.sync();
+      expect(f.changedCount, greaterThan(countBeforeHidden));
+      expect(
+        f.engine.candidate!.record(Collections.gifts, 's-for-leo')!['title'],
+        'Lego',
+      );
+
+      // Web creates a new surprise for Leo (goes to Collections.surprises),
+      // a public gift for Aritz (hideOwnGifts: false -> Collections.gifts),
+      // an own wish for Nora, and claims Leo's wish directly into RG 4!
+      final beforeEdit = f.engine.candidate!;
+      final webClock = f.engine.newPublicClock();
+      final afterEdit = beforeEdit
+          .set(webClock, Collections.gifts, 'g-leo-new', {
+            'recipientId': 'leo',
+            'title': 'Patinete',
+            'status': 'idea',
+            'year': 2026,
+            'archived': false,
+            'surprise': true,
+          })
+          .set(webClock, Collections.gifts, 'g-aritz-pub', {
+            'recipientId': 'aritz',
+            'title': 'Libro',
+            'status': 'idea',
+            'year': 2026,
+            'archived': false,
+            'surprise': false,
+          });
+      await f.familyStore.saveDoc(afterEdit);
+      final ownWish = await f.engine.createOwnWish(
+        const VisibleWishPatch(title: 'Tetera', year: 2026),
+        id: 'w-nora-2',
+      );
+      expect(ownWish.ok, isTrue);
+      final claim = await f.engine.claimWish('w-leo', planId: 'p-leo-nora');
+      expect(claim.ok, isTrue);
+      final editedPlan = await f.engine.editPlan(
+        'leo',
+        'p-leo-nora',
+        const PrivatePlanPatch(store: 'Tienda', status: GiftStatus.bought),
+      );
+      expect(editedPlan.ok, isTrue);
+      expect(f.engine.wishPlanRows('leo').single.plans, hasLength(1));
+
+      await f.engine.sync();
+      expect(f.transport.putWebSlotCalls, 0);
+      expect(await f.queue.entries(), isEmpty);
+
+      // Verify remote RG 4 common has ALL web edits in exact collections AND
+      // preserved ALL hidden foreign surprises, plans, and tombstones untouched!
+      final remote = await f.openRemoteRg4Simple();
+      expect(
+        remote.record(Collections.surprises, 'g-leo-new')!['title'],
+        'Patinete',
+      );
+      expect(remote.record(Collections.gifts, 'g-leo-new'), isNull);
+      expect(
+        remote.record(Collections.gifts, 'g-aritz-pub')!['title'],
+        'Libro',
+      );
+      expect(
+        remote.record(Collections.wishes, 'w-nora-2')!['title'],
+        'Tetera',
+      );
+      expect(
+        remote.record(Collections.wishPlans, 'p-leo-nora')!['claimantPersonId'],
+        'nora',
+      );
+      expect(
+        remote.record(Collections.wishPlans, 'p-leo-nora')!['store'],
+        'Tienda',
+      );
+      // Release the plan directly in RG 4 -> tombstoned in Collections.wishPlans!
+      final released = await f.engine.releasePlan('leo', 'p-leo-nora');
+      expect(released.ok, isTrue);
+      await f.engine.sync();
+      expect(
+        (await f.openRemoteRg4Simple())
+            .record(Collections.wishPlans, 'p-leo-nora')!
+            .isDeleted,
+        isTrue,
+      );
+      // Hidden foreign data preserved intact!
+      expect(
+        remote.record(Collections.surprises, 's-for-nora')!['title'],
+        'Anillo secreto',
+      );
+      expect(
+        remote.record(Collections.surprises, 's-for-nora-2')!['title'],
+        'Bolso secreto',
+      );
+      expect(
+        remote.record(Collections.surprises, 's-dead-nora')!.isDeleted,
+        isTrue,
+      );
+      expect(
+        remote.record(Collections.wishPlans, 'p-for-nora')!['claimantPersonId'],
+        'aritz',
+      );
+    },
+  );
+
+  test('RG 4 inherits the pairing mobile and retains its privacy history', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: true);
+    addTearDown(f.engine.stop);
+    var doc = await f.openRemoteRg4Simple();
+    final clock = HlcClock(node: 'aritz-phone', last: doc.maxStamp);
+    for (final (person, title) in [('nora', 'Libro'), ('leo', 'Tren')]) {
+      doc = doc
+          .set(clock, Collections.surprises, 'secret-$person', {
+            'recipientId': person,
+            'title': title,
+            'status': 'idea',
+            'year': 2026,
+            'surprise': true,
+          })
+          .set(clock, Collections.wishes, 'wish-$person', {
+            'recipientId': person,
+            'authorPersonId': person,
+            'title': title,
+            'suggested': false,
+            'year': 2026,
+          })
+          .set(clock, Collections.wishPlans, 'plan-$person', {
+            'recipientId': person,
+            'sourceWishId': 'wish-$person',
+            'claimantPersonId': 'aritz',
+            'title': title,
+            'status': 'decided',
+          });
+    }
+    await f.publishRemoteRg4Simple(doc);
+    await f.engine.sync();
+    final initial = f.familyStore.personView!;
+    expect(initial.hasApprovedIdentity, isTrue);
+    expect(initial.doc.record(Collections.surprises, 'secret-leo'), isNotNull);
+    expect(initial.doc.record(Collections.wishPlans, 'plan-leo'), isNotNull);
+
+    final oldWish = await f.engine.createOwnWish(
+      const VisibleWishPatch(title: 'Libro', year: 2026),
+      id: 'queued-nora',
+    );
+    expect(oldWish.ok, isTrue);
+    var registry = (await changePerson(
+      registry: f.registry,
+      view: f.noraPhoneView,
+      myKeys: f.noraPhoneKeys,
+      personId: 'leo',
+    )).registry;
+    final next = registry.records.singleWhere(
+      (record) => record.deviceId == f.noraPhoneRec.deviceId && record.seq == 2,
+    );
+    for (final approved in [false, true]) {
+      if (approved) {
+        registry = await registry.withVouch(
+          await Vouch.create(
+            keys: f.aritzPhoneKeys,
+            voucher: f.aritzPhoneRec,
+            record: next,
+          ),
+        );
+      }
+      final phoneView = await registry.viewFor(
+        me: f.noraPhoneRec.deviceId,
+        mySigningKey: f.noraPhoneKeys.publicKeys.signing,
+        livePeople: const {'aritz', 'nora', 'leo'},
+      );
+      expect(phoneView.selfApproved, approved);
+      f.transport.registry = registry.toJson();
+      f.transport.version++;
+      final beforeChange = f.changedCount;
+      await f.engine.sync();
+      expect(f.changedCount, approved ? beforeChange : greaterThan(beforeChange));
+      expect(f.engine.familyAccess, WebFamilyAccess.open);
+      expect(f.engine.status, WebSyncStatus.confirmed);
+      expect(f.engine.ownPersonId, 'leo');
+      expect(await f.familyStore.readSelfRecipient(), 'leo');
+      expect(f.familyStore.writableSecretPeople, {'aritz'});
+      final author = (await f.engine.wishContext())!.resolve(_kListId).author!;
+      expect(author.personId, 'leo');
+      expect(author.deviceId, 'web-nora');
+
+      expect(
+        f.engine.screenView!.registry.vouches.any(
+          (vouch) => vouch.recordDigest == next.digest,
+        ),
+        approved,
+      );
+      final view = f.familyStore.personView!;
+      expect(view.ownPeople, containsAll(['nora', 'leo']));
+      for (final person in ['nora', 'leo']) {
+        expect(view.doc.record(Collections.surprises, 'secret-$person'), isNull);
+        expect(view.doc.record(Collections.wishPlans, 'plan-$person'), isNull);
+        expect(f.engine.wishPlanRows(person), isEmpty);
+      }
+    }
+    f.engine.stop();
+    f.vault.lock();
+    await f.vault.unlock('123456');
+    f.openEngine();
+    addTearDown(f.engine.stop);
+    await f.engine.sync();
+    expect(f.engine.familyAccess, WebFamilyAccess.open);
+    expect(f.engine.ownPersonId, 'leo');
+    final queued = (await f.queue.entries()).single;
+    expect(queued.setAside, isTrue);
+    expect(queued.delta.record(Collections.wishes, 'queued-nora'), isNotNull);
+    final inheritedWish = await f.engine.createOwnWish(
+      const VisibleWishPatch(title: 'Tren', year: 2026),
+      id: 'queued-leo',
+    );
+    expect(inheritedWish.ok, isTrue);
+    await f.engine.sync();
+    final common = await f.openRemoteRg4Simple();
+    expect(common.record(Collections.wishes, 'queued-nora'), isNull);
+    expect(common.record(Collections.wishes, 'queued-leo')?['authorPersonId'], 'leo');
+    expect(
+      peekCommonEnvelopeV4(f.transport.common, expectedMode: CommonKeyMode.simple).writer,
+      'web-nora',
+    );
+
+    // A second mobile can also recognize the web in the signed registry.
+    registry = await f.withAnotherNoraPhone(registry, vouchesForWeb: true);
+    f.transport.registry = registry.toJson();
+    f.transport.devices = [...f.transport.devices, _otherNoraPhone];
+    f.transport.version++;
+    await f.engine.sync();
+    expect(f.engine.status, WebSyncStatus.confirmed);
+    expect(f.engine.secrets.state, WebSecretsState.open);
+    expect(f.engine.ownPersonId, 'leo');
+    expect(f.engine.personView!.ownPeople, containsAll(['nora', 'leo']));
+    expect(f.engine.personView!.hasApprovedIdentity, isTrue);
+  });
+
+  test('RG 4 closes when the pairing mobile loses its credential', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: true);
+    addTearDown(f.engine.stop);
+    await f.engine.sync();
+    expect(f.engine.secrets.view?.me, f.noraPhoneRec.deviceId);
+    final heldContext = (await f.engine.wishContext())!;
+
+    f.transport.devices = [
+      for (final device in f.transport.devices)
+        if (device.deviceId == f.noraPhoneRec.deviceId)
+          V2Device(deviceId: device.deviceId, revoked: true)
+        else
+          device,
+    ];
+    f.transport.version++;
+    await f.engine.sync();
+    expect(f.engine.view!.member(f.noraPhoneRec.deviceId), isNotNull);
+    expect(f.engine.familyAccess, WebFamilyAccess.revoked);
+    expect(f.engine.personView, isNull);
+    expect(heldContext.resolve(_kListId).ok, isFalse);
+
+    final registry = await f.withAnotherNoraPhone(
+      f.registry,
+      vouchesForWeb: true,
+    );
+    f.transport.registry = registry.toJson();
+    f.transport.version++;
+    await f.engine.sync();
+    expect(f.engine.familyAccess, WebFamilyAccess.revoked);
+
+    f.transport.devices = [...f.transport.devices, _otherNoraPhone];
+    f.transport.version++;
+    await f.engine.sync();
+    expect(f.engine.familyAccess, WebFamilyAccess.revoked);
+    expect(f.engine.secrets.view, isNull);
+    expect(f.engine.personView, isNull);
+  });
+
+  test('RG 4 recovers the QR mobile with two other possible roots', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: true);
+    addTearDown(f.engine.stop);
+    final registry = await f.withAnotherNoraPhone(
+      f.registry,
+      vouchesForWeb: true,
+    );
+    f.transport
+      ..registry = registry.toJson()
+      ..devices = [...f.transport.devices, _otherNoraPhone];
+    f.transport.version++;
+    final oldBox = Map<String, Object?>.of(f.vault.opened.data)
+      ..remove(kWebPairingMobileField)
+      ..['roots'] = [
+        rootJson(
+          RegistryAnchor(
+            deviceId: f.aritzPhoneRec.deviceId,
+            signingKey: f.aritzPhoneRec.keys.signing,
+          ),
+        ),
+        rootJson(f.noraPhoneView.anchor),
+      ];
+    await f.vault.saveData(oldBox);
+    await f.engine.sync();
+    expect(f.engine.view?.me, 'aritz-phone');
+    expect(f.engine.secrets.view?.me, 'nora-phone');
+    expect(f.engine.ownPersonId, 'nora');
+    final deviceView = await f.familyStore.readDevicePersonView(f.engine.candidate!);
+    expect(deviceView?.myPerson, 'nora');
+    expect(
+      f.vault.opened.data[kWebPairingMobileField],
+      rootJson(f.noraPhoneView.anchor),
+    );
+    f.engine.stop();
+    f.vault.lock();
+    await f.vault.unlock('123456');
+    expect(
+      f.vault.opened.data[kWebPairingMobileField],
+      rootJson(f.noraPhoneView.anchor),
+    );
+  });
+
+  test(
+    'RG 4 asks to pair again when an old box has only a later signed link',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: true);
+      final later = await f.withAnotherNoraPhone(
+        f.registry,
+        vouchesForWeb: true,
+      );
+      final registry = await DeviceRegistry.fromJsonVerified({
+        ...later.toJson(),
+        'vouches': [
+          for (final vouch in later.vouches)
+            if (vouch.deviceId != f.webNoraRec.deviceId ||
+                vouch.by != f.noraPhoneRec.deviceId)
+              vouch.toJson(),
+        ],
+      }, anchor: f.noraPhoneView.anchor);
+      f.transport
+        ..registry = registry.toJson()
+        ..devices = [...f.transport.devices, _otherNoraPhone];
+      f.transport.version++;
+      await f.vault.saveData(
+        Map<String, Object?>.of(f.vault.opened.data)
+          ..remove(kWebPairingMobileField)
+          ..['registryLocal'] = registry.toLocalStoreJson(),
+      );
+      await f.queue.add(
+        FamilyDoc.empty(_kListId).set(
+          HlcClock(node: 'web-nora'),
+          Collections.givers,
+          'aritz',
+          {'name': 'Aritz'},
+        ),
+        commonV4: true,
+      );
+      final queuedIds = (await f.queue.entries())
+          .map((entry) => entry.id)
+          .toList();
+      f.engine.stop();
+      f.vault.lock();
+      final gate = WebGateController(
+        vault: f.vault,
+        platform: FakeSessionPlatform(FakeLockHub()),
+        transport: () => f.transport,
+        createContainer: (_) => fail('A closed web must not mount the family'),
+        disposeContainer: () {},
+      );
+      addTearDown(gate.close);
+      await gate.initialize();
+      await gate.submitPin('123456');
+      expect(gate.view, isNot(isA<WebGateOpen>()));
+      expect(gate.familyAccess, WebFamilyAccess.rePair);
+      expect(f.vault.opened.data[kWebPairingMobileField], isNull);
+      expect((await f.queue.entries()).map((entry) => entry.id), queuedIds);
+      expect(f.transport.putCommonCalls, 0);
+      await gate.reconnect();
+      expect(
+        gate.view,
+        isA<WebGateDisconnected>()
+            .having((v) => v.confirmErase, 'confirmErase', true)
+            .having((v) => v.unsentChanges, 'unsentChanges', queuedIds.length),
+      );
+      expect(
+        (await f.store.read()).current!.entries.keys,
+        containsAll(queuedIds),
+      );
+    },
+  );
+
+  for (final mode in CommonKeyMode.values) {
+    test(
+      'RG 4 ${mode.name} opens once the QR mobile chooses a person',
+      () async {
+        final f = _Rg4Fixture();
+        await f.setUp(startInRg4: true, mode: mode, pairingPerson: null);
+        f.engine.stop();
+        f.vault.lock();
+        WebSyncEngine? mounted;
+        final gate = WebGateController(
+          vault: f.vault,
+          platform: FakeSessionPlatform(FakeLockHub()),
+          transport: () => f.transport,
+          createContainer: (engine) => mounted = engine,
+          disposeContainer: () => mounted = null,
+        );
+        addTearDown(gate.close);
+        await gate.initialize();
+        await gate.submitPin('123456');
+        expect(gate.view, isA<WebGateLocked>());
+        expect(gate.familyAccess, WebFamilyAccess.noPerson);
+        final engine = gate.engine!;
+        expect(mounted, isNull);
+        expect(await engine.wishContext(), isNull);
+        expect(engine.secrets.writablePeople, isEmpty);
+
+        final root = await f.registry.viewFor(
+          me: f.noraPhoneRec.deviceId,
+          mySigningKey: f.noraPhoneRec.keys.signing,
+          livePeople: f.noraPhoneView.livePeople,
+          rules: IdentityRules.common4,
+        );
+        final selected = await changePerson(
+          registry: f.registry,
+          view: root,
+          myKeys: f.noraPhoneKeys,
+          personId: 'leo',
+        );
+        f.transport.registry = selected.registry.toJson();
+        f.transport.version++;
+        await engine.sync();
+        expect(gate.view, isA<WebGateOpen>());
+        expect(gate.familyAccess, WebFamilyAccess.open);
+        expect(gate.familyPersonId, 'leo');
+        expect(mounted, same(engine));
+
+        final removed = mode == CommonKeyMode.simple
+            ? f.noraPhoneRec.deviceId
+            : f.webNoraRec.deviceId;
+        f.transport.devices = [
+          for (final device in f.transport.devices)
+            if (device.deviceId == removed)
+              V2Device(deviceId: removed, revoked: true, role: device.role)
+            else
+              device,
+        ];
+        f.transport.version++;
+        await engine.sync();
+        expect(
+          gate.view,
+          mode == CommonKeyMode.simple
+              ? isA<WebGateLocked>()
+              : isA<WebGateDisconnected>(),
+        );
+        expect(gate.familyAccess, WebFamilyAccess.revoked);
+        expect(mounted, isNull);
+        expect(engine.personView, isNull);
+      },
+    );
+  }
+
+  for (final format in [kSimpleEnvelopeVersion, kFamilyEnvelopeVersion]) {
+    test(
+      'RG $format asks for reconnection when a mobile only recognizes the web',
+      () async {
+        final f = _Rg4Fixture();
+        await f.setUp();
+        addTearDown(f.engine.stop);
+        if (format == kFamilyEnvelopeVersion) {
+          final opened = await open(
+            f.transport.common,
+            key: f.familyKey,
+            expectedListId: _kListId,
+          );
+          final candidate = await f._makeEpochCandidate();
+          f.transport
+            ..keyPackages = [
+              (await FamilyKeyBundle.seal(
+                sender: f.noraPhoneKeys,
+                view: f.noraPhoneView,
+                syncId: _kSyncId,
+                toDevice: f.webNoraRec.deviceId,
+                candidate: candidate,
+              )).toJson(),
+            ]
+            ..common = await sealFamilyEnvelope(
+              doc: FamilyDoc.fromJson(opened.doc),
+              candidate: candidate,
+              writer: f.noraPhoneView.member(f.aritzPhoneRec.deviceId)!,
+              revision: 1,
+              signer: f.aritzPhoneKeys,
+            )
+            ..minCommonFormat = format;
+        }
+        await f.engine.sync();
+        expect(f.engine.secrets.state, WebSecretsState.open);
+
+        var registry = (await changePerson(
+          registry: f.registry,
+          view: f.noraPhoneView,
+          myKeys: f.noraPhoneKeys,
+          personId: 'leo',
+        )).registry;
+        final changed = registry.records.singleWhere(
+          (r) => r.deviceId == f.noraPhoneRec.deviceId && r.seq == 2,
+        );
+        registry = await registry.withVouch(
+          await Vouch.create(
+            keys: f.aritzPhoneKeys,
+            voucher: f.aritzPhoneRec,
+            record: changed,
+          ),
+        );
+        registry = await f.withAnotherNoraPhone(registry, vouchesForWeb: false);
+        f.transport
+          ..registry = registry.toJson()
+          ..devices = [...f.transport.devices, _otherNoraPhone]
+          ..keyPackages = [];
+        for (final slots in [
+          const <V2SlotRef>[],
+          const [
+            V2SlotRef(personId: 'leo', deviceId: 'aritz-phone', version: 1),
+          ],
+        ]) {
+          f.transport.slots = slots;
+          f.transport.version++;
+          await f.engine.sync();
+          expect(f.engine.view!.member(f.webNoraRec.deviceId), isNotNull);
+          expect(f.engine.secrets.state, WebSecretsState.reconnect);
+        }
+      },
+    );
+  }
+
+  test(
+    'RG 1 keeps the previous screen identity while a slot download waits',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp();
+      addTearDown(f.engine.stop);
+      await f.engine.sync();
+      final screen = f.engine.screenView;
+      final history = f.engine.phonePeople;
+      expect(screen, isNotNull);
+      expect(history, {'nora'});
+
+      final view = f.noraPhoneView;
+      final key = SurpriseKey.generate(
+        'leo',
+        view.epoch,
+        audience: view.entitledDevices('leo'),
+      );
+      final bundle = await KeyBundle.sealSurpriseKeyForOwnWeb(
+        sender: f.noraPhoneKeys,
+        view: view,
+        toDevice: f.webNoraRec.deviceId,
+        key: key,
+      );
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      f.transport
+        ..keyPackages = [bundle.toJson()]
+        ..slots = [
+          const V2SlotRef(personId: 'leo', deviceId: 'aritz-phone', version: 1),
+        ]
+        ..beforeGetSlot = () async {
+          entered.complete();
+          await release.future;
+        };
+      f.transport.version++;
+      final read = f.engine.sync();
+      try {
+        await entered.future.timeout(const Duration(seconds: 5));
+        expect(f.engine.screenView, same(screen));
+        expect(f.engine.phonePeople, same(history));
+      } finally {
+        release.complete();
+        await read;
+      }
+      expect(f.engine.screenView, isNot(same(screen)));
+      expect(f.engine.phonePeople, history);
+    },
+  );
+
+  for (final secondVoucher in [false, true]) {
+    test(
+      'RG 4 stays closed after the original mobile is removed (another signed link: $secondVoucher)',
+      () async {
+        final f = _Rg4Fixture();
+        await f.setUp(startInRg4: true);
+        addTearDown(() => f.engine.stop());
+        final initial = await f.openRemoteRg4Simple();
+        final clock = HlcClock(node: 'aritz-phone', last: initial.maxStamp);
+        const gift = {
+          'recipientId': 'leo',
+          'title': 'Tren',
+          'status': 'idea',
+          'surprise': false,
+          'year': 2026,
+        };
+        final doc = initial.set(clock, Collections.gifts, 'ordinary-leo', gift);
+        final registry = secondVoucher
+            ? await f.withAnotherNoraPhone(f.registry, vouchesForWeb: true)
+            : f.registry;
+        f.transport.registry = registry.toJson();
+        await f.publishRemoteRg4Simple(doc);
+        await f.engine.sync();
+        expect(
+          f.engine.personView!.doc.record(Collections.gifts, 'ordinary-leo'),
+          isNotNull,
+        );
+
+        final phone = await registry.viewFor(
+          me: f.noraPhoneRec.deviceId,
+          mySigningKey: f.noraPhoneKeys.publicKeys.signing,
+          livePeople: f.noraPhoneView.livePeople,
+        );
+        final pending = (await changePerson(
+          registry: registry,
+          view: phone,
+          myKeys: f.noraPhoneKeys,
+          personId: 'leo',
+        )).registry;
+        final root = await pending.viewFor(
+          me: f.aritzPhoneRec.deviceId,
+          mySigningKey: f.aritzPhoneKeys.publicKeys.signing,
+          livePeople: f.noraPhoneView.livePeople,
+        );
+        final removed = (await revokeDevice(
+          registry: pending,
+          view: root,
+          myKeys: f.aritzPhoneKeys,
+          deviceId: f.noraPhoneRec.deviceId,
+        )).registry;
+        // Keep an older recognition by Aritz, but simulate the bounded registry
+        // dropping the vouch signed by the removed phone. The second Nora
+        // phone, if present, still vouches in the registry without a credential.
+        final recognized = await removed.withVouch(
+          await Vouch.create(
+            keys: f.aritzPhoneKeys,
+            voucher: f.aritzPhoneRec,
+            record: f.webNoraRec,
+          ),
+          anchor: root.anchor,
+        );
+        final pruned = await DeviceRegistry.fromJsonVerified({
+          ...recognized.toJson(),
+          'vouches': [
+            for (final vouch in recognized.vouches)
+              if (vouch.recordDigest != f.webNoraRec.digest ||
+                  vouch.by != f.noraPhoneRec.deviceId)
+                vouch.toJson(),
+          ],
+        }, anchor: root.anchor);
+        f.engine.stop();
+        await f.vault.saveData({
+          ...f.vault.opened.data,
+          'roots': [rootJson(root.anchor)],
+          'registryLocal': pruned.toLocalStoreJson(),
+        });
+        f.openEngine();
+        f.transport
+          ..registry = pruned.toJson()
+          ..devices = [
+            for (final device in f.transport.devices)
+              if (device.deviceId != f.noraPhoneRec.deviceId) device,
+          ];
+        f.transport.version++;
+        await f.engine.sync();
+        expect(f.engine.view?.me, f.aritzPhoneRec.deviceId);
+        expect(f.engine.familyAccess, WebFamilyAccess.revoked);
+        expect(f.engine.personView, isNull);
+        expect(await f.familyStore.load(), isNull);
+
+        await f.publishRemoteRg4Simple(
+          doc.set(clock, Collections.gifts, 'late-ordinary-leo', gift),
+          revision: 3,
+        );
+        await f.engine.sync();
+        expect(
+          (await f.engine.savedCommon()).record(
+            Collections.gifts,
+            'late-ordinary-leo',
+          ),
+          isNotNull,
+        );
+        expect(f.engine.personView, isNull);
+      },
+    );
+  }
+
+  test(
+    'RG 4 PIN unlock keeps the family covered after removing the QR mobile',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: true);
+      var doc = await f.openRemoteRg4Simple();
+      final clock = HlcClock(node: 'aritz-phone', last: doc.maxStamp);
+      Map<String, Object?> gift(String person) => {
+        'recipientId': person,
+        'title': 'Tren',
+        'status': 'idea',
+        'surprise': false,
+        'year': 2026,
+      };
+      doc = doc
+          .set(clock, Collections.gifts, 'ordinary-nora', gift('nora'))
+          .set(clock, Collections.gifts, 'ordinary-leo', gift('leo'))
+          .set(clock, Collections.surprises, 'secret-for-leo', {
+            ...gift('leo'),
+            'surprise': true,
+          })
+          .set(clock, Collections.wishPlans, 'plan-for-leo', {
+            'recipientId': 'leo',
+            'sourceWishId': 'w-leo',
+            'claimantPersonId': 'aritz',
+            'title': 'Bicicleta',
+            'status': 'decided',
+          });
+      await f.publishRemoteRg4Simple(doc);
+      await f.engine.sync();
+      final before = f.engine.personView!.doc;
+      expect(before.record(Collections.gifts, 'ordinary-leo'), isNotNull);
+      expect(before.record(Collections.surprises, 'secret-for-leo'), isNotNull);
+      expect(before.record(Collections.wishPlans, 'plan-for-leo'), isNotNull);
+      final data = f.vault.opened.data;
+      await f.vault.saveData({
+        ...data,
+        'roots': [rootJson(f.noraPhoneView.anchor)],
+      });
+      f.engine.stop();
+      f.vault.lock();
+
+      final pending = (await changePerson(
+        registry: f.registry,
+        view: f.noraPhoneView,
+        myKeys: f.noraPhoneKeys,
+        personId: 'leo',
+      )).registry;
+      final reviewer = await pending.viewFor(
+        me: f.aritzPhoneRec.deviceId,
+        mySigningKey: f.aritzPhoneKeys.publicKeys.signing,
+        livePeople: f.noraPhoneView.livePeople,
+      );
+      final removal = await revokeDevice(
+        registry: pending,
+        view: reviewer,
+        myKeys: f.aritzPhoneKeys,
+        deviceId: f.noraPhoneRec.deviceId,
+      );
+      f.transport.registry = removal.registry.toJson();
+      f.transport.version++;
+
+      WebSyncEngine? unlocked;
+      final gate = WebGateController(
+        vault: f.vault,
+        platform: FakeSessionPlatform(FakeLockHub()),
+        transport: () => f.transport,
+        createContainer: (engine) => unlocked = engine,
+        disposeContainer: () => unlocked = null,
+      );
+      addTearDown(gate.close);
+      await gate.initialize();
+      expect(gate.view, isA<WebGateUnlock>());
+      await gate.submitPin('123456');
+      expect(gate.view, isA<WebGateLocked>());
+      expect(gate.familyAccess, WebFamilyAccess.revoked);
+      expect(unlocked, isNull);
+      expect(gate.engine!.personView, isNull);
+
+      await f.publishRemoteRg4Simple(
+        doc.set(clock, Collections.gifts, 'late-ordinary-leo', gift('leo')),
+        revision: 3,
+      );
+      await gate.engine!.sync();
+      expect(gate.view, isA<WebGateLocked>());
+      expect(gate.engine!.personView, isNull);
+    },
+  );
+
+  test('RG 4 hidden legacy material does not show a pending edit', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: true);
+    await f.engine.sync();
+    await f.queue.add(
+      FamilyDoc.empty(_kListId).set(
+        HlcClock(node: 'nora-phone'),
+        Collections.gifts,
+        'hidden-for-nora',
+        {'recipientId': 'nora', 'title': 'Bufanda'},
+      ),
+      kind: PendingKind.privateScope,
+      inboxPerson: 'nora',
+    );
+    await f.engine.sync();
+    expect(await f.queue.entries(), hasLength(1));
+    expect(f.engine.ownChangesUnconfirmed, isFalse);
+    expect(f.engine.activity, WebSyncActivity.idle);
+    expect(f.engine.setAsideCount, 0);
+  });
+
+  test(
+    'RG 4 network loss during publish keeps entry until reopened confirmed RG 4 covers it; Undo delete on surprise survives and publishes on expiry',
+    () async {
+      final f = _Rg4Fixture();
+      final phoneClock = HlcClock(node: 'aritz-phone');
+      final initial = FamilyDoc.empty(_kListId)
+          .set(phoneClock, Collections.meta, 'protocol', {
+            'protocol': kSyncProtocolV2,
+          })
+          .set(phoneClock, Collections.recipients, 'aritz', {
+            'name': 'Aritz',
+            'colorIndex': 0,
+            'archived': false,
+          })
+          .set(phoneClock, Collections.recipients, 'nora', {
+            'name': 'Nora',
+            'colorIndex': 1,
+            'archived': false,
+          })
+          .set(phoneClock, Collections.recipients, 'leo', {
+            'name': 'Leo',
+            'colorIndex': 2,
+            'archived': false,
+          })
+          .set(phoneClock, Collections.surprises, 's-leo', {
+            'recipientId': 'leo',
+            'title': 'Tambor',
+            'status': 'idea',
+            'year': 2026,
+            'archived': false,
+            'surprise': true,
+          });
+      await f.setUp(startInRg4: true, initialDoc: initial);
+      await f.engine.sync();
+
+      // Network response lost after PUT commits: entry stays in queue until next confirmed GET.
+      final before = f.engine.candidate!;
+      await f.familyStore.saveDoc(
+        before.set(f.engine.newPublicClock(), Collections.gifts, 's-leo', {
+          'title': 'Tambor grande',
+        }),
+      );
+      f.transport.loseResponseOnNextPutCommon = true;
+      await f.engine.requestSync();
+      // Not yet acknowledged before re-reading confirmed RG 4!
+      expect(await f.queue.entries(), hasLength(1));
+      expect(f.engine.activity, WebSyncActivity.offline);
+      expect(f.engine.ownChangesUnconfirmed, isTrue);
+
+      // Next sync re-reads confirmed RG 4 covering the delta and acknowledges without re-PUTting.
+      final putsBeforeRecovery = f.transport.putCommonCalls;
+      f.time = f.time.add(const Duration(seconds: 10));
+      await f.engine.sync();
+      expect(await f.queue.entries(), isEmpty);
+      expect(f.engine.ownChangesUnconfirmed, isFalse);
+      expect(f.transport.putCommonCalls, putsBeforeRecovery);
+
+      // Undo delete on surprise: hidden immediately, not published before deadline,
+      // published to Collections.surprises after expiry!
+      final beforeDel = f.engine.candidate!;
+      await f.familyStore.saveGiftDeleteIntent(
+        beforeDel,
+        beforeDel.delete(f.engine.newPublicClock(), Collections.gifts, 's-leo'),
+        's-leo',
+        const Duration(seconds: 7),
+      );
+      expect(f.engine.candidate!.record(Collections.gifts, 's-leo'), isNull);
+      await f.engine.sync();
+      expect(
+        (await f.openRemoteRg4Simple())
+            .record(Collections.surprises, 's-leo')!
+            .isDeleted,
+        isFalse,
+      );
+      f.time = f.time.add(const Duration(seconds: 8));
+      await f.engine.sync();
+      expect(
+        (await f.openRemoteRg4Simple())
+            .record(Collections.surprises, 's-leo')!
+            .isDeleted,
+        isTrue,
+      );
+      expect(await f.queue.entries(), isEmpty);
+    },
+  );
+
+  test(
+    'cutover from RG 1 to RG 4 reconciles rejected inbox once and publishes unsent inbox to RG 4 surprises',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: false);
+      await f.engine.sync();
+
+      // Queue two legacy inbox entries: one rejected by x[web], one never answered.
+      final webClock = HlcClock(node: 'web-nora');
+      final rejectedId = await f.queue.add(
+        FamilyDoc.empty(_kListId).set(
+          webClock,
+          Collections.gifts,
+          'g-rej',
+          {'recipientId': 'leo', 'title': 'Rechazado'},
+        ),
+        inboxPerson: 'leo',
+        newGifts: const {'g-rej'},
+        giftPeople: const {
+          'g-rej': ['leo'],
+        },
+      );
+      await f.queue.add(
+        FamilyDoc.empty(_kListId).set(
+          webClock,
+          Collections.gifts,
+          'g-unsent',
+          {
+            'recipientId': 'leo',
+            'title': 'Sin respuesta',
+            'status': 'idea',
+            'year': 2026,
+            'archived': false,
+            'surprise': true,
+          },
+        ),
+        inboxPerson: 'leo',
+        newGifts: const {'g-unsent'},
+        giftPeople: const {
+          'g-unsent': ['leo'],
+        },
+      );
+      await f.vault.saveData({
+        ...f.vault.opened.data,
+        kWebInboxField: encodeWebInboxHistory({
+          'leo': [
+            WebInboxRecord(epoch: 1, revision: 1, ids: {rejectedId}),
+          ],
+        }),
+        kWebInboxOutcomesField: encodeWebInboxOutcomes({
+          'leo': const [
+            WebInboxOutcome(
+              phoneDeviceId: 'nora-phone',
+              seen: SlotVersion(1, 1),
+              rejected: SlotVersion(1, 1),
+              wishPlansCapable: true,
+            ),
+          ],
+        }),
+      });
+
+      await f.familyStore.acceptRg4PrivacyNotice();
+      // Server cuts over to RG 4 simple mode.
+      final currentDoc = await f.engine.savedCommon();
+      await f.publishRemoteRg4Simple(currentDoc, revision: 2);
+      await f.engine.sync();
+
+      expect(f.engine.isCommonV4, isTrue);
+      expect(f.transport.putWebSlotCalls, 0);
+      expect(f.engine.discardedSecretCount, 1);
+      final rejected = (await f.queue.entries()).single;
+      expect(rejected.id, rejectedId);
+      expect(rejected.setAside, isTrue);
+
+      final remote = await f.openRemoteRg4Simple();
+      expect(remote.record(Collections.surprises, 'g-rej'), isNull);
+      expect(remote.record(Collections.gifts, 'g-rej'), isNull);
+      expect(
+        remote.record(Collections.surprises, 'g-unsent')!['title'],
+        'Sin respuesta',
+      );
+      expect(remote.record(Collections.gifts, 'g-unsent'), isNull);
+
+      // Re-syncing never double-counts discardedSecretCount (reconciled once!).
+      await f.engine.sync();
+      expect(f.engine.discardedSecretCount, 1);
+    },
+  );
+
+  test(
+    'RG 4 epoch mode: opens, publishes with distributed candidate, and holds queue when distribution is missing',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: true, mode: CommonKeyMode.epoch);
+      await f.engine.sync();
+
+      expect(f.engine.isCommonV4, isTrue);
+      expect(f.engine.commonMode, CommonKeyMode.epoch);
+      expect(f.engine.commonStatus, RemoteCommonStatus.opened);
+      expect(f.engine.commonHeld, isFalse);
+
+      // Remove aritz-phone's delivery package -> web holds edit encrypted without publishing!
+      final savedPackages = List<Map<String, Object?>>.from(
+        f.transport.keyPackages,
+      );
+      f.transport.keyPackages = [
+        for (final p in savedPackages)
+          if (p['to'] == 'web-nora') p,
+      ];
+      final before = f.engine.candidate!;
+      await f.familyStore.saveDoc(
+        before.set(f.engine.newPublicClock(), Collections.gifts, 's-epoch', {
+          'recipientId': 'leo',
+          'title': 'Microscopio',
+          'status': 'idea',
+          'year': 2026,
+          'archived': false,
+          'surprise': true,
+        }),
+      );
+      final putsBefore = f.transport.putCommonCalls;
+      await f.engine.sync();
+      expect(f.engine.commonHeld, isTrue);
+      expect(f.transport.putCommonCalls, putsBefore);
+      expect(await f.queue.entries(), hasLength(1));
+
+      // Restore distribution -> web publishes RG 4 epoch common cleanly!
+      f.transport.keyPackages = savedPackages;
+      await f.engine.sync();
+      expect(f.engine.commonHeld, isFalse);
+      expect(f.transport.putCommonCalls, putsBefore + 1);
+      expect(await f.queue.entries(), isEmpty);
+      expect(
+        peekCommonEnvelopeV4(
+          f.transport.common,
+          expectedMode: CommonKeyMode.epoch,
+        ).writer,
+        'web-nora',
+      );
+    },
+  );
+}

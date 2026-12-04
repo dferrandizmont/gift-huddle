@@ -51,6 +51,7 @@ import 'package:meta/meta.dart';
 import '../platform/task_runner.dart';
 
 import 'access_policy.dart';
+import 'common_envelope_v4.dart' show CommonKeyMode;
 import 'device_keys.dart';
 import 'envelope.dart'
     show
@@ -58,7 +59,8 @@ import 'envelope.dart'
         FamilyKey,
         decodeBase64Url,
         encodeBase64Url,
-        inflateWithLimit;
+        inflateWithLimit,
+        kCommonEnvelopeV4Version;
 import 'exchange_file_names.dart';
 import 'family_doc.dart';
 import 'family_candidate.dart';

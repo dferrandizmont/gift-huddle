@@ -9,6 +9,9 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:regalos/features/family/application/common_v4_notices.dart';
+import 'package:regalos/features/family/application/protection_providers.dart'
+    show webPendingSecretGiftIdsProvider;
 import 'package:regalos/features/web_device/application/web_app_provider.dart';
 import 'package:regalos/features/web_device/application/web_device_providers.dart';
 import 'package:regalos/features/web_device/application/web_secrets.dart'
@@ -29,6 +32,7 @@ WebDeviceState _state({
   int held = 0,
   int heldPlans = 0,
   List<String> heldNames = const [],
+  bool commonV4 = false,
 }) => WebDeviceState(
   status: WebSyncStatus.confirmed,
   hasRoots: true,
@@ -40,6 +44,7 @@ WebDeviceState _state({
   heldSecretChanges: held,
   heldInboxNames: heldNames,
   heldPlanChanges: heldPlans,
+  commonV4: commonV4,
 );
 
 /// Un estado que la prueba puede cambiar.
@@ -393,5 +398,90 @@ void main() {
       expect(find.text(l10n.webSettingsForgetBody), findsOneWidget);
       expect(find.textContaining(l10n.webForgetPendingSecrets), findsNothing);
     });
+  });
+
+  group('avisos de RG 4 (ADR 0011) frente al formato anterior', () {
+    late ProviderContainer container;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      _prefs = await SharedPreferences.getInstance();
+      container = ProviderContainer(overrides: _overrides());
+    });
+    tearDown(() => container.dispose());
+
+    test('olvidar el ordenador: antes suma pendientes y retenidos; en RG 4, '
+        'solo lo propio sin confirmar (1), sin contar los retenidos', () {
+      container.read(_holder.notifier).set(_state(pending: 2, held: 3));
+      expect(container.read(webForgetPendingChangesProvider), 5);
+      container
+          .read(_holder.notifier)
+          .set(_state(pending: 1, held: 3, commonV4: true));
+      expect(container.read(webForgetPendingChangesProvider), 1);
+      container
+          .read(_holder.notifier)
+          .set(_state(pending: 0, held: 3, commonV4: true));
+      expect(container.read(webForgetPendingChangesProvider), 0);
+    });
+
+    test('la marca «Pendiente» solo existe en el formato anterior', () {
+      final other = ProviderContainer(
+        overrides: [
+          ..._overrides(),
+          webPendingSecretGiftIdsProvider.overrideWithValue(const {'g2'}),
+        ],
+      );
+      addTearDown(other.dispose);
+      expect(other.read(isCommonV4AnyProvider), isFalse);
+      expect(other.read(visiblePendingSecretGiftIdsProvider), {'g2'});
+      other.read(_holder.notifier).set(_state(commonV4: true));
+      expect(other.read(isCommonV4AnyProvider), isTrue);
+      expect(other.read(visiblePendingSecretGiftIdsProvider), isEmpty);
+    });
+
+    for (final v4 in [false, true]) {
+      testWidgets('el diálogo de olvidar, ${v4 ? 'RG 4' : 'formato anterior'}: '
+          'con retenidos y sin cambios propios', (tester) async {
+        final actions = FakeGateActions();
+        late ProviderContainer c;
+        await pumpWeb(
+          tester,
+          Builder(
+            builder: (context) => ProviderScope(
+              overrides: _overrides(),
+              child: Consumer(
+                builder: (context, ref, _) {
+                  c = ProviderScope.containerOf(context);
+                  return Scaffold(
+                    body: ListView(
+                      children: [
+                        WebSettingsSection(
+                          actions: actions,
+                          pendingSecretChanges: ref.watch(
+                            webForgetPendingChangesProvider,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        c.read(_holder.notifier).set(_state(held: 2, commonV4: v4));
+        await tester.pump();
+        final l10n = l10nOf(tester);
+        await tester.tap(find.text(l10n.webSettingsForget));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        // Antes, los retenidos avisaban; en RG 4 el aviso solo sale si hay
+        // cambios propios sin confirmar.
+        expect(
+          find.textContaining(l10n.webForgetPendingSecrets),
+          v4 ? findsNothing : findsOneWidget,
+        );
+      });
+    }
   });
 }

@@ -27,6 +27,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/count_text.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/gift_segments.dart';
+import '../../../core/widgets/regalos_snack_bar.dart' show SnackBarClearance;
 import '../../../core/motion/unfold_section.dart';
 import '../../../core/widgets/header_button.dart';
 import '../../../core/widgets/pane_list_row.dart';
@@ -39,7 +40,6 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
-import '../../family/application/gift_logic.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../gifts/application/person_completion.dart';
@@ -190,7 +190,12 @@ class PeopleWorkspace extends ConsumerWidget {
                   childKey: shown,
                   animate: panes,
                   fadeOnly: true,
-                  child: detailBuilder(shown),
+                  // Los avisos de la lista (el «Deshacer» de un cambio de
+                  // estado) suben sobre el «+» en vez de taparlo.
+                  child: SnackBarClearance(
+                    bottom: SnackBarClearance.overFab,
+                    child: detailBuilder(shown),
+                  ),
                 ),
           aside: aside ? SummaryColumn(items: upcoming) : null,
         ),
@@ -554,9 +559,6 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                             index: order++,
                                             child: _PersonRow(
                                               person: person,
-                                              gifts: ref.watch(
-                                                giftsForProvider(person.id),
-                                              ),
                                               now: now,
                                               panes: panes,
                                               selected:
@@ -662,14 +664,12 @@ DateTime _today() {
 class _PersonRow extends ConsumerWidget {
   const _PersonRow({
     required this.person,
-    required this.gifts,
     required this.now,
     this.panes = false,
     this.selected = false,
   });
 
   final Recipient person;
-  final List<Gift> gifts;
   final DateTime now;
 
   /// Si es una fila del panel de lista de dos paneles (plana, de 64): tocarla
@@ -689,14 +689,14 @@ class _PersonRow extends ConsumerWidget {
     final locked = ref.watch(lockedPeopleProvider).contains(person.id);
     final web = ref.watch(webAppProvider);
     // El bloque fijo de la propia persona se llama «Sorpresas» (ADR 0010).
-    final surprises = ref.watch(ownHiddenPeopleProvider).contains(person.id)
+    final surprises = ref.watch(surprisesBlockPeopleProvider).contains(person.id)
         ? l10n.surprisesTitle
         : null;
-    final pending = gifts.where(needsBuying).length;
+    final (:total, :pending) = ref.watch(personGiftCountsProvider(person.id));
     // Quien solo regala (1.0.6) no recibe regalos: en vez de «0 regalos», lo
     // dice la etiqueta.
     final onlyGives = person.noGifts;
-    final pendingText = locked || onlyGives || gifts.isEmpty
+    final pendingText = locked || onlyGives || total == 0
         ? null
         : (pending > 0 ? l10n.personPendingBuy(pending) : l10n.personAllBought);
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1).
@@ -708,7 +708,7 @@ class _PersonRow extends ConsumerWidget {
         l10n.personNoGiftsLabel
       else if (!locked) ...[
         // Sin regalos pero con deseos: solo «4 deseos» (QA 1.0.7, m11).
-        giftsAndWishesText(l10n, gifts.length, freeWishes),
+        giftsAndWishesText(l10n, total, freeWishes),
       ],
     ].join(' · ');
     final semanticLabel =
@@ -897,8 +897,8 @@ class _PersonRow extends ConsumerWidget {
                                             maxWidth: box.maxWidth * 0.38,
                                           ),
                                           child: GiftSegments(
-                                            total: gifts.length,
-                                            done: gifts.length - pending,
+                                            total: total,
+                                            done: total - pending,
                                             color: t.ink,
                                           ),
                                         ),

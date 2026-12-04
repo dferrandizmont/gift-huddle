@@ -64,19 +64,25 @@ void main() {
     List<Map<String, Object?>>? packages,
     int revision = 100,
     bool signedByWeb = false,
+    bool legacyBody = false,
   }) async {
     final view = await h.phone.view();
-    final bytes = signedByWeb
+    final bytes = signedByWeb || legacyBody
         ? await sealFamilyEnvelopeForTesting(
             doc: h.phone.doc,
             candidate: candidate,
             writer: view.me,
             writerRecord: view.self.recordDigest,
             revision: revision,
-            signer: await DeviceKeys.fromJson(
-              Map<String, Object?>.from(data()['deviceKeys']! as Map),
-            ),
-            nonce: List<int>.filled(12, 5),
+            signer: signedByWeb
+                ? await DeviceKeys.fromJson(
+                    Map<String, Object?>.from(data()['deviceKeys']! as Map),
+                  )
+                : h.phone.keys,
+            nonce: secureRandomBytes(12),
+            bodyForTesting: legacyBody
+                ? await encodeFamilyDocBody(h.phone.doc)
+                : null,
           )
         : await sealFamilyEnvelope(
             doc: h.phone.doc,
@@ -302,29 +308,33 @@ void main() {
       expect(head.kid, rotated.kid);
     });
 
-    test('repara deseos con la cola vacía tras un 412 en el común firmado', () async {
-      await cut();
-      await h.engine.sync();
-      final keys = webCommonKeys(data());
-      final candidate = keys.keyring.entry(keys.lastKid!)!.candidate;
-      final clock = HlcClock(node: h.phone.node, last: h.phone.doc.maxStamp);
-      h.phone.doc = h.phone.doc.set(clock, Collections.wishes, 'legacy', {
-        'recipientId': 'nora',
-        'authorPersonId': 'nora',
-        'suggested': false,
-        'title': 'Patinete',
-        'description': 'Con luces',
-        'url': 'https://example.com/patinete',
-        'year': 2026,
-      }).delete(clock, Collections.recipients, 'nora');
-      await phoneSeals(candidate);
-      expect(await h.queue.entries(), isEmpty);
-      var conflicts = 0;
-      h.worker.beforePut = (_) async {
-        conflicts++;
-        h.phone.doc = edit(h.phone.doc, 'Bufanda', id: 'remote-edit');
-        await phoneSeals(candidate, revision: 101);
-      };
+    test(
+      'repara deseos con la cola vacía tras un 412 en el común firmado',
+      () async {
+        await cut();
+        await h.engine.sync();
+        final keys = webCommonKeys(data());
+        final candidate = keys.keyring.entry(keys.lastKid!)!.candidate;
+        final clock = HlcClock(node: h.phone.node, last: h.phone.doc.maxStamp);
+        h.phone.doc = h.phone.doc
+            .set(clock, Collections.wishes, 'legacy', {
+              'recipientId': 'nora',
+              'authorPersonId': 'nora',
+              'suggested': false,
+              'title': 'Patinete',
+              'description': 'Con luces',
+              'url': 'https://example.com/patinete',
+              'year': 2026,
+            })
+            .delete(clock, Collections.recipients, 'nora');
+        await phoneSeals(candidate, legacyBody: true);
+        expect(await h.queue.entries(), isEmpty);
+        var conflicts = 0;
+        h.worker.beforePut = (_) async {
+          conflicts++;
+          h.phone.doc = edit(h.phone.doc, 'Bufanda', id: 'remote-edit');
+          await phoneSeals(candidate, revision: 101, legacyBody: true);
+        };
 
       await h.engine.sync();
 

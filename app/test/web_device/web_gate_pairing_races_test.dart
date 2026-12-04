@@ -10,8 +10,10 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:fake_async/fake_async.dart';
+import 'package:fake_async/fake_async.dart' show FakeAsync;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/platform/task_runner.dart';
+import 'package:regalos/core/platform/task_runner_inline.dart' as inline;
 import 'package:regalos/features/sync/application/invite_poll_pacer.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
@@ -27,6 +29,10 @@ import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 import 'test_support.dart';
 import 'web_engine_support.dart';
 import '../sync/v2_harness.dart';
+
+// Let the fake clock drive the tasks the browser runs on its own event loop.
+void fakeAsync(void Function(FakeAsync) body) =>
+    withTaskRunner(inline.runTask, () => FakeAsync().run(body));
 
 /// Runs [future] to completion advancing the fake clock 1 ms at a time.
 T _drive<T>(FakeAsync async, Future<T> future) {
@@ -442,6 +448,106 @@ void main() {
     );
   }
 
+  for (final (status, contentType, body) in [
+    (404, 'text/html', '<html>Unavailable</html>'),
+    (410, 'text/html', '<html>Unavailable</html>'),
+    (410, 'application/json', '{"error":"retired"}'),
+  ]) {
+    test('$status $contentType keeps a confirmed web pairing alive', () {
+      fakeAsync((async) {
+        setUpAll(async, separate: true);
+        final host = scan(async);
+        async.elapse(const Duration(seconds: 3));
+        _drive(async, host.poll());
+        async.elapse(const Duration(seconds: 3));
+        _drive(async, gate.confirmCode());
+        _drive(async, host.confirm(confirmedPersonId: 'nora'));
+        final guest = gate.guest!;
+        final webId = h.worker
+            .devicesOf(kV2Sync)
+            .keys
+            .singleWhere((id) => id != h.phone.identity.deviceId);
+        var intercepted = false;
+        h.worker.tamper = (method, uri, response) {
+          if (method == 'GET' && uri.path.endsWith('/result') && !intercepted) {
+            intercepted = true;
+            expect(response.status, 200);
+            return SyncResponse(status, {
+              'content-type': contentType,
+            }, Uint8List.fromList(utf8.encode(body)));
+          }
+          return response;
+        };
+        requests.clear();
+        _drive(async, gate.checkPairing());
+        expect(intercepted, isTrue);
+        expect(gate.guest, same(guest));
+        expect((gate.view as WebGateComparing).confirmed, isTrue);
+        expect(pollingClosed, isFalse);
+        expect(requests, ['GET result']);
+
+        async.elapse(gate.nextPairingPoll!);
+        expect(gate.view, isA<WebGateChoosePin>());
+        expect(requests, ['GET result', 'GET result', 'GET checkpoint']);
+        expect(h.worker.devicesOf(kV2Sync)[webId], isFalse);
+        // Closing before PIN setup withdraws the approval separately.
+        unawaited(gate.close());
+        async.elapse(const Duration(seconds: 5));
+        expect(cleanupClosed, isTrue);
+      });
+    });
+  }
+
+  for (final status in [408, 503]) {
+    test('$status with Retry-After keeps the confirmed code and '
+        'delays polling', () {
+      fakeAsync((async) {
+        setUpAll(async);
+        final host = scan(async);
+        async.elapse(const Duration(seconds: 3));
+        _drive(async, host.poll());
+        async.elapse(const Duration(seconds: 3));
+        _drive(async, gate.confirmCode());
+        _drive(async, host.confirm(confirmedPersonId: 'nora'));
+        final guest = gate.guest!;
+        final comparison = gate.view as WebGateComparing;
+        const delay = Duration(seconds: 75);
+        Duration? retryAt;
+        h.worker.tamper = (method, uri, response) {
+          if (method == 'GET' &&
+              uri.path.endsWith('/result') &&
+              retryAt == null) {
+            expect(response.status, 200);
+            retryAt = async.elapsed + delay;
+            return SyncResponse(status, const {
+              'retry-after': '75',
+            }, Uint8List(0));
+          }
+          return response;
+        };
+
+        requests.clear();
+        _drive(async, gate.checkPairing());
+        expect(gate.guest, same(guest));
+        expect(gate.view, same(comparison));
+        expect(comparison.confirmed, isTrue);
+        expect(gate.nextPairingPoll, delay);
+        _drive(async, gate.confirmCode());
+        const tick = Duration(milliseconds: 1);
+        async.elapse(retryAt! - async.elapsed - tick);
+        expect(requests, ['GET result']);
+
+        async.elapse(tick);
+        expect(requests, ['GET result', 'GET result', 'GET checkpoint']);
+        expect(gate.view, isA<WebGateChoosePin>());
+        requests.clear();
+        unawaited(gate.close());
+        async.elapse(const Duration(seconds: 5));
+        expect(requests, ['POST withdraw', 'GET result', 'POST revoke']);
+      });
+    });
+  }
+
   test(
     'a restart can compare again while the old approval cleanup times out',
     () {
@@ -535,6 +641,28 @@ void main() {
       async.elapse(const Duration(seconds: 3));
       expect(requests, contains('GET result'));
       expect((gate.view as WebGateComparing).confirmed, isTrue);
+      close(async);
+    });
+  });
+
+  test('1b: after «They match», a 429 with a long Retry-After keeps the '
+      '60 s cap instead of waiting out the whole deadline', () {
+    fakeAsync((async) {
+      setUpAll(async);
+      final host = scan(async);
+      async.elapse(const Duration(seconds: 3));
+      _drive(async, host.poll()); // reveal
+      async.elapse(const Duration(seconds: 3));
+      expect(gate.view, isA<WebGateComparing>());
+      h.worker.rateLimitNext = 900;
+      _drive(async, gate.confirmCode());
+      async.elapse(const Duration(milliseconds: 10));
+      expect(gate.nextPairingPoll, isNotNull);
+      expect(
+        gate.nextPairingPoll! <= const Duration(seconds: 60),
+        isTrue,
+        reason: 'a 429 never waits more than 60 s',
+      );
       close(async);
     });
   });

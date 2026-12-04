@@ -1,7 +1,6 @@
 /// Lo que hacen los demás con un deseo visible (ADR 0010, 1.0.7, fase 3):
-/// cogerlo, comprarlo, soltarlo. Vive en `ScopeCollections.wishPlans`, dentro
-/// del bloque secreto `surprise:P` de la persona que lo desea: sus móviles no
-/// lo pueden abrir, así que nada de esto cambia lo que P recibe ni mide.
+/// cogerlo, comprarlo, soltarlo. En RG 4 vive en `Collections.wishPlans`.
+/// En el protocolo heredado vive en el bloque secreto `surprise:P`.
 ///
 /// - El enlace con el deseo (`sourceWishId`) solo existe en el plan. El
 ///   registro del deseo en el común no sabe nada de él.
@@ -12,11 +11,11 @@
 ///   crea otro `planId`. Dos reservas desconectadas se conservan las dos y se
 ///   enseñan como conflicto ([WishPlanState.conflictingClaims]): no hay un
 ///   booleano «cogido» que pierda una de las intenciones.
-/// - Las marcas salen de un reloj propio del ámbito, nunca del público.
+/// - Los planes tienen sus propios campos con HLC. Las operaciones
+///   heredadas usan el reloj del ámbito.
 ///
-/// Dart puro, sin Flutter. Los permisos son los de las sorpresas: solo un
-/// móvil con derecho efectivo a `surprise:P` ([RegistryView.selfEntitled])
-/// escribe o lee planes.
+/// Dart puro, sin Flutter. Las operaciones del ámbito heredado exigen
+/// derecho efectivo a `surprise:P` ([RegistryView.selfEntitled]).
 library;
 
 import 'dart:math';
@@ -220,6 +219,9 @@ final class WishPlanWrite {
 
   /// Si se hizo.
   bool get ok => error == null;
+
+  WishPlanWrite withScope(FamilyDoc doc) =>
+      WishPlanWrite._(doc, error, planId, giftId);
 }
 
 /// Un plan: lo que alguien hace con el deseo de otra persona.
@@ -245,10 +247,10 @@ class WishPlan {
   /// Id aleatorio del plan.
   final String planId;
 
-  /// La persona a la que le gustaría (la dueña del bloque).
+  /// ID estable de la persona destinataria, aunque el deseo se haya retirado.
   final String recipientId;
 
-  /// El deseo de origen. Solo se conoce dentro del bloque.
+  /// El deseo de origen.
   final String sourceWishId;
 
   /// Quién lo cogió, aunque el regalador elegido sea «Nosotros».
@@ -338,6 +340,39 @@ class WishPlan {
       purchaseUrl: _str(record['purchaseUrl']),
       giverNote: _str(record['giverNote']),
     );
+  }
+
+  /// Esquema de un plan vivo del común RG 4. Los registros borrados se
+  /// validan y vacían como lápidas en la frontera del documento.
+  static bool isCommonPlanRecord(SyncRecord record) {
+    final plan = fromRecord(record);
+    return plan != null && _hasCommonIdentity(plan);
+  }
+
+  static bool _hasCommonIdentity(WishPlan plan) =>
+      plan.planId.isNotEmpty &&
+      plan.recipientId.isNotEmpty &&
+      plan.sourceWishId.isNotEmpty &&
+      plan.claimantPersonId.isNotEmpty;
+
+  /// Lee un plan RG 4 con destinatario verificable en el común. Un deseo
+  /// ausente o retirado deja vigente la copia del plan. La proyección que
+  /// llama debe comprobar los permisos sobre el destinatario.
+  static WishPlan? fromCommonRecord(
+    SyncRecord record, {
+    required FamilyDoc common,
+  }) {
+    final plan = fromRecord(record, common: common);
+    if (plan == null || !_hasCommonIdentity(plan)) return null;
+    final person = common.record(Collections.recipients, plan.recipientId);
+    if (person == null || Recipient.fromRecord(person) == null) return null;
+    final wish = common.record(Collections.wishes, plan.sourceWishId);
+    if (wish != null &&
+        !wish.isDeleted &&
+        wish['recipientId'] != plan.recipientId) {
+      return null;
+    }
+    return plan;
   }
 
   /// El plan como regalo, solo para quien puede abrir el bloque. [year] y
@@ -466,9 +501,7 @@ extension WishPlanScope on FamilyDoc {
 
   /// Los planes vivos, por id, con las asignaciones que permite ver [common].
   List<WishPlan> readLivePlans({FamilyDoc? common}) => [
-    for (final record
-        in collections[ScopeCollections.wishPlans]?.values ??
-            const <SyncRecord>[])
+    for (final record in recordsIn(ScopeCollections.wishPlans))
       ?WishPlan.fromRecord(record, common: common),
   ]..sort((a, b) => a.planId.compareTo(b.planId));
 
@@ -495,6 +528,7 @@ extension WishPlanScope on FamilyDoc {
     String? planId,
     String? giverId,
     SlotLimits limits = const SlotLimits(),
+    bool commonFormat = false,
   }) {
     final wishRecord = common.record(Collections.wishes, wishId);
     if (wishRecord == null) {
@@ -507,7 +541,7 @@ extension WishPlanScope on FamilyDoc {
     if (wish == null) {
       return WishPlanWrite._(this, WishPlanError.wishNotFound, null);
     }
-    final denied = _denied(view, wish.recipientId);
+    final denied = _denied(view, wish.recipientId, commonFormat: commonFormat);
     if (denied != null) return WishPlanWrite._(this, denied, null);
     if (planId != null && !kSyncIdPattern.hasMatch(planId)) {
       return WishPlanWrite._(this, WishPlanError.invalidField, null);
@@ -516,7 +550,16 @@ extension WishPlanScope on FamilyDoc {
       return WishPlanWrite._(this, WishPlanError.invalidField, null);
     }
     final claimant = view.myPerson!;
-    final live = plansFor(wish.recipientId, wishId);
+    final live = commonFormat
+        ? [
+            for (final record in recordsIn(Collections.wishPlans))
+              if (record['recipientId'] == wish.recipientId &&
+                  record['sourceWishId'] == wishId)
+                if (WishPlan.fromCommonRecord(record, common: common)
+                    case final WishPlan plan)
+                  plan,
+          ]
+        : plansFor(wish.recipientId, wishId);
     if (planId != null) {
       final existing = record(ScopeCollections.wishPlans, planId);
       if (existing != null) {
@@ -557,7 +600,14 @@ extension WishPlanScope on FamilyDoc {
       'giverId': ?giverId,
       'status': GiftStatus.decided.name,
     });
-    return _checked(next, id, wish.recipientId, limits, countsOne: true);
+    return _checked(
+      next,
+      id,
+      wish.recipientId,
+      limits,
+      countsOne: true,
+      commonFormat: commonFormat,
+    );
   }
 
   /// Este móvil cambia campos privados del plan [planId].
@@ -567,13 +617,14 @@ extension WishPlanScope on FamilyDoc {
     String planId,
     PrivatePlanPatch patch, {
     SlotLimits limits = const SlotLimits(),
+    bool commonFormat = false,
   }) {
     final record = this.record(ScopeCollections.wishPlans, planId);
     final plan = record == null ? null : WishPlan.fromRecord(record);
     if (plan == null) {
       return WishPlanWrite._(this, WishPlanError.planNotFound, planId);
     }
-    final denied = _changeDenied(view, record!);
+    final denied = _changeDenied(view, record!, commonFormat: commonFormat);
     if (denied != null) return WishPlanWrite._(this, denied, planId);
     final changes = _changesOf(patch);
     if (changes == null) {
@@ -586,7 +637,13 @@ extension WishPlanScope on FamilyDoc {
       changes,
     );
     if (identical(next, this)) return WishPlanWrite._(this, null, planId);
-    return _checked(next, planId, plan.recipientId, limits);
+    return _checked(
+      next,
+      planId,
+      plan.recipientId,
+      limits,
+      commonFormat: commonFormat,
+    );
   }
 
   /// Este móvil suelta el plan [planId]: lápida en el bloque. Volver a coger
@@ -594,24 +651,31 @@ extension WishPlanScope on FamilyDoc {
   WishPlanWrite releasePlan(
     HlcClock scopeClock,
     RegistryView view,
-    String planId,
-  ) => _remove(scopeClock, view, planId);
+    String planId, {
+    bool commonFormat = false,
+  }) => _remove(scopeClock, view, planId, commonFormat: commonFormat);
 
   /// Este móvil borra el plan [planId]. Mismo efecto que [releasePlan] (una
   /// lápida): la diferencia es de intención y de texto en la interfaz.
   WishPlanWrite deletePlan(
     HlcClock scopeClock,
     RegistryView view,
-    String planId,
-  ) => _remove(scopeClock, view, planId);
+    String planId, {
+    bool commonFormat = false,
+  }) => _remove(scopeClock, view, planId, commonFormat: commonFormat);
 
-  WishPlanWrite _remove(HlcClock clock, RegistryView view, String planId) {
+  WishPlanWrite _remove(
+    HlcClock clock,
+    RegistryView view,
+    String planId, {
+    required bool commonFormat,
+  }) {
     final record = this.record(ScopeCollections.wishPlans, planId);
     if (record == null) {
       return WishPlanWrite._(this, WishPlanError.planNotFound, planId);
     }
     if (record.isDeleted) return WishPlanWrite._(this, null, planId);
-    final denied = _changeDenied(view, record);
+    final denied = _changeDenied(view, record, commonFormat: commonFormat);
     if (denied != null) return WishPlanWrite._(this, denied, planId);
     return WishPlanWrite._(
       delete(clock, ScopeCollections.wishPlans, planId),
@@ -634,16 +698,16 @@ extension WishPlanScope on FamilyDoc {
     String? occasionId,
     String? giftId,
     SlotLimits limits = const SlotLimits(),
+    bool commonFormat = false,
   }) {
+    final collection = commonFormat ? Collections.surprises : Collections.gifts;
     final record = this.record(ScopeCollections.wishPlans, planId);
     if (record == null) {
       return WishPlanWrite._(this, WishPlanError.planNotFound, planId);
     }
     if (record.isDeleted) {
       // Reintento tras una conversión que ya se escribió.
-      final done = giftId == null
-          ? null
-          : this.record(Collections.gifts, giftId);
+      final done = giftId == null ? null : this.record(collection, giftId);
       return done != null && !done.isDeleted
           ? WishPlanWrite._(this, null, planId, giftId)
           : WishPlanWrite._(this, WishPlanError.planNotFound, planId);
@@ -652,25 +716,30 @@ extension WishPlanScope on FamilyDoc {
     if (plan == null) {
       return WishPlanWrite._(this, WishPlanError.planNotFound, planId);
     }
-    final denied = _changeDenied(view, record);
+    final denied = _changeDenied(view, record, commonFormat: commonFormat);
     if (denied != null) return WishPlanWrite._(this, denied, planId);
     if (giftId != null && !kSyncIdPattern.hasMatch(giftId)) {
       return WishPlanWrite._(this, WishPlanError.invalidField, planId);
     }
     final id = giftId ?? newPlanGiftId();
-    if (this.record(Collections.gifts, id) != null) {
+    if (this.record(collection, id) != null ||
+        (commonFormat && this.record(Collections.gifts, id) != null)) {
       return WishPlanWrite._(this, WishPlanError.planIdInUse, planId);
     }
     // Primero la lápida del plan: el regalo ocupa su sitio en la capacidad.
     final without = delete(scopeClock, ScopeCollections.wishPlans, planId);
+    final fields = plan._giftFields(year: year, occasionId: occasionId);
+    if (commonFormat) {
+      return WishPlanWrite._(
+        without.set(scopeClock, collection, id, fields),
+        null,
+        planId,
+        id,
+      );
+    }
     final FamilyDoc next;
     try {
-      next = addSurpriseGift(
-        without,
-        scopeClock,
-        id,
-        plan._giftFields(year: year, occasionId: occasionId),
-      );
+      next = addSurpriseGift(without, scopeClock, id, fields);
     } on SurpriseCapacityException {
       return WishPlanWrite._(this, WishPlanError.capacityReached, planId);
     } on SurpriseGiftTooLargeException {
@@ -697,11 +766,13 @@ extension WishPlanScope on FamilyDoc {
     String recipientId,
     SlotLimits limits, {
     bool countsOne = false,
+    required bool commonFormat,
   }) {
     final record = next.record(ScopeCollections.wishPlans, planId)!;
     if (surpriseRecordBytes(record) > kMaxSurpriseGiftBytes) {
       return WishPlanWrite._(this, WishPlanError.tooLarge, planId);
     }
+    if (commonFormat) return WishPlanWrite._(next, null, planId);
     // Un plan nuevo gasta una plaza con el mismo criterio que las ediciones
     // de regalos secretos: regalos y planes, también los movidos.
     if (countsOne && liveSurpriseGifts(next) > kMaxSurpriseGifts) {
@@ -719,16 +790,32 @@ extension WishPlanScope on FamilyDoc {
   }
 }
 
-WishPlanError? _denied(RegistryView view, String recipientId) =>
+WishPlanError? _denied(
+  RegistryView view,
+  String recipientId, {
+  required bool commonFormat,
+}) =>
     recipientId.isEmpty ||
         view.myPerson == null ||
         view.myPerson == recipientId ||
-        !view.selfEntitled(recipientId)
+        (commonFormat
+            ? !view.selfApproved ||
+                  view.revokedByOthers ||
+                  !view.livePeople.contains(recipientId)
+            : !view.selfEntitled(recipientId))
     ? WishPlanError.notEntitled
     : null;
 
-WishPlanError? _changeDenied(RegistryView view, SyncRecord record) {
-  final denied = _denied(view, record['recipientId'] as String? ?? '');
+WishPlanError? _changeDenied(
+  RegistryView view,
+  SyncRecord record, {
+  required bool commonFormat,
+}) {
+  final denied = _denied(
+    view,
+    record['recipientId'] as String? ?? '',
+    commonFormat: commonFormat,
+  );
   if (denied != null) return denied;
   return record['claimantPersonId'] == view.myPerson
       ? null

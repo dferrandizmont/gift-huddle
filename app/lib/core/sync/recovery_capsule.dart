@@ -315,6 +315,8 @@ class RecoveryCapsulePayload {
     required this.peerName,
     required this.paired,
     required this.personId,
+    this.formerSelf = const <String>{},
+    this.inheritedSharedList = false,
     required this.deviceKeys,
     required this.familyKey,
     required this.registry,
@@ -322,6 +324,7 @@ class RecoveryCapsulePayload {
     required SurpriseKeyring surpriseKeys,
     required this.commonKeysMarked,
     required this.commonFormatFloor,
+    this.commonMode,
     required this.resume,
     required this.transition,
   }) : surpriseKeys = personId == null
@@ -333,6 +336,10 @@ class RecoveryCapsulePayload {
   final String? peerName;
   final bool paired;
   final String? personId;
+  // Absent from older capsules. The sorted IDs are part of the authenticated
+  // capsule even when the current device registry has a different person.
+  final Set<String> formerSelf;
+  final bool inheritedSharedList;
   final DeviceKeys deviceKeys;
   final FamilyKey familyKey;
   final DeviceRegistry registry;
@@ -340,6 +347,9 @@ class RecoveryCapsulePayload {
   final SurpriseKeyring surpriseKeys;
   final bool commonKeysMarked;
   final int commonFormatFloor;
+  final CommonKeyMode? commonMode;
+  CommonKeyMode? get expectedCommonMode =>
+      commonMode ?? (commonFormatFloor == 2 ? CommonKeyMode.epoch : null);
   final RecoveryResumeState resume;
   final RecoveryTransitionState transition;
 
@@ -356,6 +366,8 @@ class RecoveryCapsulePayload {
     'peerName': peerName,
     'paired': paired,
     'personId': personId,
+    if (formerSelf.isNotEmpty) 'formerSelf': formerSelf.toList()..sort(),
+    if (inheritedSharedList) 'inheritedSharedList': true,
     'deviceKeys': deviceKeys.toJson(),
     'familyKey': familyKey.toBase64Url(),
     'registry': registry.toLocalStoreJson(),
@@ -367,6 +379,7 @@ class RecoveryCapsulePayload {
     'surpriseKeys': surpriseKeys.toJson(),
     'commonKeysMarked': commonKeysMarked,
     'commonFormatFloor': commonFormatFloor,
+    if (commonMode != null) 'commonMode': commonMode!.wireValue,
     'resume': resume.toJson(),
     'transition': transition.toJson(),
   };
@@ -375,6 +388,11 @@ class RecoveryCapsulePayload {
   static Future<RecoveryCapsulePayload> fromJson(Object? raw) async {
     try {
       final j = _object(raw);
+      final floor = _revision(j['commonFormatFloor'], min: 1);
+      if (floor != 1 && floor != 2 && floor != kCommonEnvelopeV4Version) {
+        _badCapsule();
+      }
+      final full = floor == kCommonEnvelopeV4Version;
       _fields(j, {
         'v',
         'kind',
@@ -383,6 +401,8 @@ class RecoveryCapsulePayload {
         'peerName',
         'paired',
         'personId',
+        if (j.containsKey('formerSelf')) 'formerSelf',
+        if (j.containsKey('inheritedSharedList')) 'inheritedSharedList',
         'deviceKeys',
         'familyKey',
         'registry',
@@ -391,9 +411,17 @@ class RecoveryCapsulePayload {
         'surpriseKeys',
         'commonKeysMarked',
         'commonFormatFloor',
+        if (full) 'commonMode',
         'resume',
         'transition',
       });
+      final mode = full
+          ? switch (j['commonMode']) {
+              int value when value == 0 => CommonKeyMode.simple,
+              int value when value == 1 => CommonKeyMode.epoch,
+              _ => _badCapsule(),
+            }
+          : null;
       if (j['v'] is! int || j['v'] != 2 || j['kind'] != 'capsule') {
         _badCapsule();
       }
@@ -420,7 +448,10 @@ class RecoveryCapsulePayload {
       }
       final person = j['personId'];
       if (person != null) _id(person);
+      final formerSelf = j['formerSelf'] ?? const [];
+      if (formerSelf is! List) _badCapsule();
       final view = await registry.viewFor(
+        rules: identityRulesForCommonFormat(floor),
         me: identity.deviceId,
         mySigningKey: keys.publicKeys.signing,
         livePeople: {
@@ -448,9 +479,7 @@ class RecoveryCapsulePayload {
       )) {
         _badCapsule();
       }
-      final floor = _revision(j['commonFormatFloor'], min: 1);
-      if (floor > 2 ||
-          j['deviceName'] is! String ||
+      if (j['deviceName'] is! String ||
           (j['peerName'] != null && j['peerName'] is! String)) {
         _badCapsule();
       }
@@ -496,6 +525,10 @@ class RecoveryCapsulePayload {
         peerName: j['peerName'] as String?,
         paired: _boolean(j['paired']),
         personId: person as String?,
+        formerSelf: Set.unmodifiable(formerSelf.map(_id)),
+        inheritedSharedList: j.containsKey('inheritedSharedList')
+            ? _boolean(j['inheritedSharedList'])
+            : false,
         deviceKeys: keys,
         familyKey: FamilyKey.fromBase64Url(j['familyKey'] as String),
         registry: registry,
@@ -503,6 +536,7 @@ class RecoveryCapsulePayload {
         surpriseKeys: surprises,
         commonKeysMarked: _boolean(j['commonKeysMarked']),
         commonFormatFloor: floor,
+        commonMode: mode,
         resume: resume,
         transition: transition,
       );

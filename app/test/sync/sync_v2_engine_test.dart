@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -8,17 +9,23 @@ import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
+import 'package:regalos/core/sync/key_bundle.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
+import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/features/sync/application/family_devices.dart';
+import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
+import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/application/v2_health.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/fake_worker_v2.dart';
+import 'fixtures/family_1010_migration.dart';
+import 'fixtures/mobile_surprise_migration_harness.dart';
 import 'v2_harness.dart';
 
 SyncResponse _json(SyncResponse r, Map<String, Object?> body, {int? etag}) =>
@@ -71,6 +78,39 @@ void main() {
   });
 
   group('instantánea y fusión', () {
+    test('el común grande en formato 1 conserva documento y bytes', () async {
+      aritz.addGift('large', 'nora', 'Muñeca');
+      aritz.doc = aritz.doc.set(aritz.clock, Collections.gifts, 'large', {
+        'note': 'Cumpleaños de Nora\n' * 8192,
+      });
+      final expected = aritz.doc.toJson();
+      final outcome = await aritz.engine(client).sync();
+      expect(outcome.uploaded, isTrue);
+      final got = await client.getList(aritz.auth) as V2GetOk;
+      final envelope = got.snapshot.common;
+      final opened = await open(
+        envelope,
+        key: aritz.familyKey,
+        expectedListId: kV2List,
+      );
+      expect(opened.doc, expected);
+
+      // Repite el sellado anterior con el nonce de la subida para comparar
+      // cabecera, deflate cifrado y etiqueta byte a byte.
+      final nonceStart = 5 + ((envelope[3] << 8) | envelope[4]);
+      expect(
+        envelope,
+        await sealWithNonceForTesting(
+          doc: expected,
+          listId: kV2List,
+          fromNode: aritz.node,
+          at: aritz.doc.maxStamp!.pack(),
+          key: aritz.familyKey,
+          nonce: envelope.sublist(nonceStart, nonceStart + 12),
+        ),
+      );
+    });
+
     for (final withoutPerson in [true, false]) {
       test(
         'ronda 4: intermediario ${withoutPerson ? "sin persona" : "sin derecho"} '
@@ -523,6 +563,56 @@ void main() {
       },
     );
 
+    for (final (unbacked, status) in [(false, 503), (true, 503), (false, 404)]) {
+      test('pending ${unbacked ? 'unbacked ' : ''}revocation forwards '
+          'Retry-After on HTTP $status without dropping the pending entry', () async {
+        const unbackedId = 'unbacked-phone';
+        final id = unbacked ? unbackedId : nora.identity.deviceId;
+        if (unbacked) {
+          worker.addCredentialForTesting(kV2Sync, id, Uint8List(32));
+        }
+        aritz.state = aritz.state.copyWith(
+          pendingRevocations: unbacked ? {} : {id},
+          pendingUnbackedRevocations: unbacked ? {id} : {},
+        );
+        Set<String> pending() => unbacked
+            ? aritz.state.pendingUnbackedRevocations
+            : aritz.state.pendingRevocations;
+        var revocations = 0;
+        final failing = SyncV2Client(
+          base: client.base,
+          sendRequest: (method, uri, {body, headers = const {}}) async {
+            if (uri.path.endsWith('/revoke')) {
+              revocations++;
+              return SyncResponse(status, const {
+                'retry-after': '7',
+              }, Uint8List(0));
+            }
+            return worker.send(method, uri, body: body, headers: headers);
+          },
+        );
+        await expectLater(
+          aritz.engine(failing).sync(),
+          throwsA(
+            isA<SyncTransportException>()
+                .having((e) => e.failure, 'failure', SyncFailure.server)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 7),
+                ),
+          ),
+        );
+        expect(revocations, 1);
+        expect(pending(), {id});
+        expect(worker.devicesOf(kV2Sync)[id], isFalse);
+
+        await aritz.engine(client).sync();
+        expect(pending(), isEmpty);
+        expect(worker.devicesOf(kV2Sync)[id], isTrue);
+      });
+    }
+
     test('4: un segundo móvil corta credenciales revocadas y las aprobadas '
         'por el revocado sin ficha respaldada', () async {
       final change = await revokeDevice(
@@ -789,6 +879,596 @@ void main() {
       leo.keyring = SurpriseKeyring([noraKey()]);
     });
 
+    group('D1 conserva las sorpresas aceptadas', () {
+      const giftId = 'lento-qa';
+      const planId = 'plan-nora';
+      const policy = PolicyState(hideOwnGifts: true, rev: 1);
+      setUp(clearPendingSlotDownloadsForTesting);
+
+      FamilyDoc secret({
+        String title = 'Lento QA',
+        int time = 2000,
+        bool lateGift = false,
+      }) =>
+          withClock(Clock.fixed(DateTime.fromMillisecondsSinceEpoch(time)), () {
+            final stamps = HlcClock(node: aritz.node);
+            final doc = FamilyDoc.empty(kV2List)
+                .set(stamps, Collections.gifts, giftId, {
+                  'recipientId': 'nora',
+                  'title': title,
+                  'status': 'decided',
+                'surprise': true,
+                  'year': 2026,
+                })
+                .set(stamps, ScopeCollections.wishPlans, planId, {
+                  'recipientId': 'nora',
+                  'sourceWishId': 'wishlist-item',
+                  'claimantPersonId': 'aritz',
+                  'title': 'Libro',
+                  'status': 'decided',
+                });
+            if (!lateGift) return doc;
+            return doc.set(stamps, Collections.gifts, 'late-gift', {
+              'recipientId': 'nora',
+              'title': 'Solo en la revisión rechazada',
+              'status': 'idea',
+            'surprise': true,
+              'year': 2026,
+            });
+          });
+
+      Future<void> putSnapshot({
+        MemoryV2Phone? from,
+        SealedSlot? slot,
+        DeviceRegistry? registry,
+        List<Map<String, Object?>>? packages,
+      }) async {
+        final author = from ?? aritz;
+        final snapshot = (await client.getList(author.auth) as V2GetOk).snapshot;
+        final written = await client.putList(
+          author.auth,
+          version: snapshot.version,
+          body: V2SnapshotUpload(
+            common: snapshot.common,
+            registry:
+                registry?.toJson() ?? snapshot.registry as Map<String, Object?>,
+            keyPackages: packages ?? snapshot.keyPackages,
+            slots: [
+              if (slot != null)
+                V2SlotChange(
+                  personId: 'nora',
+                  deviceId: author.identity.deviceId,
+                  data: slot.bytes,
+                ),
+            ],
+          ),
+        );
+        expect(written, isA<V2WriteOk>());
+      }
+
+      Future<SealedSlot> signed(FamilyDoc doc, int revision) => SealedSlot.seal(
+        writerKeys: aritz.keys,
+        writer: aritz.identity.deviceId,
+        revision: revision,
+        key: noraKey(),
+        policy: policy,
+        doc: doc,
+      );
+
+      Future<void> publishRevision(FamilyDoc doc) async {
+        final previous = aritz.slotSet.slotOf('nora', aritz.identity.deviceId);
+        await putSnapshot(
+          slot: await signed(doc, (previous?.header.revision ?? 0) + 1),
+        );
+      }
+
+      Future<void> reopenLeo() async {
+        clearPendingSlotDownloadsForTesting();
+        leo = await leo.reopen();
+      }
+
+      Future<void> expectVisible(MemoryV2Phone phone) async {
+        final projection = await projectAuthorized(
+          common: phone.doc,
+          slots: phone.slotSet,
+          keyring: phone.keyring,
+          view: await phone.view(),
+          localScopes: phone.scopes,
+          year: 2026,
+        );
+        final gift = projection.view.gifts.singleWhere((g) => g.id == giftId);
+        expect(gift.title, 'Lento QA');
+        expect(gift.status, GiftStatus.decided);
+        expect(phone.doc.record(Collections.gifts, giftId), isNull);
+      }
+
+      Future<DeviceRegistry> revokeAritzFromNora() async => (await revokeDevice(
+        registry: nora.reg,
+        view: await nora.view(),
+        myKeys: nora.keys,
+        deviceId: aritz.identity.deviceId,
+      )).registry;
+
+      for (final remote in [false, true]) {
+        test('guarda sin PUT y sobrevive al reinicio y a la revocación '
+            '${remote ? 'remota' : 'local'}', () async {
+          await aritz.engine(client).sync();
+          await leo.engine(client).sync();
+          final own = leo.slotSet.slotOf('nora', leo.identity.deviceId)!.header;
+          final doc = secret();
+          await publishRevision(doc);
+          final puts = worker.calls['PUT list'];
+
+          final out = await leo.engine(client).sync();
+          expect(out.uploaded, isFalse);
+          expect(worker.calls['PUT list'], puts);
+          expect(
+            leo.slotSet.slotOf('nora', leo.identity.deviceId)!.header.revision,
+            own.revision,
+          );
+          expect(leo.scopes['nora']!.sameContents(doc), isTrue);
+          await expectVisible(leo);
+          final writes = leo.scopeWrites;
+          final reads = leo.scopeReads;
+          await leo.engine(client).sync();
+          await leo.engine(client).sync();
+          expect(leo.scopeWrites, writes);
+          expect(leo.scopeReads, reads);
+          expect(worker.calls['PUT list'], puts);
+
+          await reopenLeo();
+          if (remote) {
+            await nora.engine(client).sync();
+            expect(nora.scopes, isEmpty);
+            await removeDevice(
+              transport: client,
+              local: nora,
+              deviceId: aritz.identity.deviceId,
+            );
+            await leo.engine(client).sync();
+          } else {
+            await removeDevice(
+              transport: client,
+              local: leo,
+              deviceId: aritz.identity.deviceId,
+            );
+          }
+          expect(leo.slotSet.slotOf('nora', aritz.identity.deviceId), isNull);
+          expect(leo.scopes['nora']!.sameContents(doc), isTrue);
+          await expectVisible(leo);
+        });
+      }
+
+      for (final pending in [false, true]) {
+        test(
+          'actualiza desde un slot local antes de '
+          '${pending ? 'reproducir el corte pendiente' : 'quitar el móvil'}',
+          () async {
+            final doc = secret();
+            final slot = await signed(doc, 1);
+            await putSnapshot(slot: slot);
+            await leo.mergeCommon(aritz.doc, fromNode: aritz.node);
+            leo.slotSet = (await SlotSet.verified([
+              slot,
+            ], view: await leo.view())).$1;
+            expect(leo.scopes, isEmpty);
+            await reopenLeo();
+            if (pending) {
+              final change = await revokeDevice(
+                registry: leo.reg,
+                view: await leo.view(),
+                myKeys: leo.keys,
+                deviceId: aritz.identity.deviceId,
+              );
+              leo.state = leo.state.copyWith(
+                pendingRevocations: {aritz.identity.deviceId},
+                revocationOperations: {
+                  aritz.identity.deviceId: change.registry.toJson(),
+                },
+              );
+              await leo.engine(client).sync();
+            } else {
+              await removeDevice(
+                transport: client,
+                local: leo,
+                deviceId: aritz.identity.deviceId,
+              );
+            }
+            expect(leo.slotSet.slotOf('nora', aritz.identity.deviceId), isNull);
+            expect(leo.scopes['nora']!.sameContents(doc), isTrue);
+            await expectVisible(leo);
+          },
+        );
+      }
+
+      for (final restart in [false, true]) {
+        test(
+          'adopta el slot al recibir su clave sin GET ni PUT'
+          '${restart ? ', tras fallar el guardado y reiniciar' : ''}',
+          () async {
+            await aritz.engine(client).sync();
+            await leo.engine(client).sync();
+            final own = leo.slotSet.slotOf('nora', leo.identity.deviceId)!;
+            leo.keyring = SurpriseKeyring.empty;
+            await putSnapshot(
+              slot: await signed(
+                secret(),
+                clock.now().millisecondsSinceEpoch + 1,
+              ),
+              packages: const [],
+            );
+            await leo.engine(client).sync();
+            expect(
+              leo.scopes['nora']?.record(Collections.gifts, giftId),
+              isNull,
+            );
+            expect(
+              leo.slotSet.slotOf('nora', aritz.identity.deviceId),
+              isNotNull,
+            );
+            final bundle = await KeyBundle.sealSurpriseKey(
+              sender: aritz.keys,
+              view: await aritz.view(),
+              toDevice: leo.identity.deviceId,
+              key: noraKey(),
+            );
+            await putSnapshot(packages: [bundle.toJson()]);
+            final gets = worker.calls['GET slot'];
+            final puts = worker.calls['PUT list'];
+            if (restart) {
+              leo.failSaveScope = true;
+              await expectLater(leo.engine(client).sync(), throwsStateError);
+              await reopenLeo();
+            }
+            await leo.engine(client).sync();
+            expect(worker.calls['GET slot'], gets);
+            expect(worker.calls['PUT list'], puts);
+            expect(
+              leo.slotSet
+                  .slotOf('nora', leo.identity.deviceId)
+                  ?.header
+                  .revision,
+              own.header.revision,
+            );
+            expect(leo.scopes['nora']!.sameContents(secret()), isTrue);
+            await expectVisible(leo);
+          },
+        );
+      }
+
+      for (final revoked in [false, true]) {
+        test(
+          'llegan juntos la clave y el reemplazo: '
+          '${revoked ? 'ignora el slot previo del revocado' : 'conserva el regalo del slot previo'}',
+          () async {
+            final other = await MemoryV2Phone.create(
+              'other-phone',
+              'aritz',
+              4,
+              familyKey: aritz.familyKey,
+              doc: aritz.doc,
+            );
+            await vouchAll([aritz, leo, nora, other]);
+            worker.addCredentialForTesting(
+              kV2Sync,
+              other.identity.deviceId,
+              other.keys.serviceCredential,
+            );
+            leo.keyring = SurpriseKeyring.empty;
+            await putSnapshot(
+              slot: await signed(secret(), 1),
+              registry: aritz.reg,
+            );
+            await leo.engine(client).sync();
+            expect(leo.scopes, isEmpty);
+            expect(
+              leo.slotSet
+                  .slotOf('nora', aritz.identity.deviceId)
+                  ?.header
+                  .revision,
+              1,
+            );
+            await reopenLeo();
+
+            final historical = noraKey().withAudience([
+              other.identity.deviceId,
+            ]);
+            final bundle = await KeyBundle.sealSurpriseKey(
+              sender: other.keys,
+              view: await other.view(),
+              toDevice: leo.identity.deviceId,
+              key: historical,
+            );
+            await putSnapshot(
+              slot: await signed(FamilyDoc.empty(kV2List), 2),
+            );
+            await putSnapshot(
+              from: other,
+              registry: revoked ? await revokeAritzFromNora() : null,
+              packages: [bundle.toJson()],
+            );
+            if (revoked) {
+              await client.revoke(nora.auth, aritz.identity.deviceId);
+            }
+            await leo.engine(client).sync();
+
+            expect(leo.keyring.keyFor('nora', 1, historical.kid), isNotNull);
+            final current = leo.slotSet.slotOf('nora', aritz.identity.deviceId);
+            if (revoked) {
+              expect(current, isNull);
+              expect(
+                leo.scopes['nora']?.record(Collections.gifts, giftId),
+                isNull,
+              );
+            } else {
+              expect(current?.header.revision, 2);
+              expect(leo.scopes['nora']!.sameContents(secret()), isTrue);
+              await expectVisible(leo);
+            }
+          },
+        );
+      }
+
+      for (final pending in [false, true]) {
+        test(
+          'corta el acceso si falla la conservación '
+          '${pending ? 'al recuperar una revocación pendiente' : 'al quitar un móvil'}',
+          () async {
+            final id = aritz.identity.deviceId;
+            final slot = await signed(secret(), 1);
+            await putSnapshot(slot: slot);
+            await leo.mergeCommon(aritz.doc, fromNode: aritz.node);
+            leo.slotSet = (await SlotSet.verified([
+              slot,
+            ], view: await leo.view())).$1;
+            leo.failReadScope = true;
+            if (pending) {
+              final change = await revokeDevice(
+                registry: leo.reg,
+                view: await leo.view(),
+                myKeys: leo.keys,
+                deviceId: id,
+              );
+              leo.state = leo.state.copyWith(
+                pendingRevocations: {id},
+                revocationOperations: {id: change.registry.toJson()},
+              );
+              await expectLater(leo.engine(client).sync(), throwsStateError);
+            } else {
+              await expectLater(
+                removeDevice(transport: client, local: leo, deviceId: id),
+                throwsStateError,
+              );
+            }
+            expect(worker.devicesOf(kV2Sync)[id], isTrue);
+            expect(leo.state.pendingRevocations, isEmpty);
+            expect(leo.state.revocationOperations, contains(id));
+            expect(leo.scopes, isEmpty);
+
+            await reopenLeo();
+            await leo.engine(client).sync();
+            expect((await leo.view()).explicitlyRevoked, contains(id));
+            expect(leo.slotSet.slotOf('nora', id), isNull);
+            expect(leo.state.revocationOperations, isEmpty);
+            await expectVisible(leo);
+          },
+        );
+      }
+
+      for (final legacy in [false, true]) {
+        test(
+          'corta ambas colas antes de conservar los slots de 1.0.9 '
+          '(sin respaldo en cola ${legacy ? 'antigua' : 'actual'})',
+          () async {
+            const unbacked = 'unbacked-phone';
+            final removed = nora.identity.deviceId;
+            final slot = await signed(secret(), 1);
+            await putSnapshot(slot: slot);
+            await leo.mergeCommon(aritz.doc, fromNode: aritz.node);
+            leo.slotSet = (await SlotSet.verified([
+              slot,
+            ], view: await leo.view())).$1;
+            worker.addCredentialForTesting(kV2Sync, unbacked, Uint8List(32));
+            final oldVersion =
+                (await client.getList(leo.auth) as V2GetOk).snapshot.version;
+            leo.state = leo.state.copyWith(
+              pendingRevocations: {removed, if (legacy) unbacked},
+              pendingUnbackedRevocations: {if (!legacy) unbacked},
+              health: V2Health(unbackedCredentials: const [unbacked]),
+            );
+            expect(leo.state.toJson(), isNot(contains('ps')));
+          leo.failReadScope = !legacy;
+          leo.failSaveScope = legacy;
+            final cuts = <String, String?>{};
+            final guarded = SyncV2Client(
+              base: client.base,
+              sendRequest: (method, uri, {body, headers = const {}}) async {
+                if (uri.path.endsWith('/revoke')) {
+                  expect(leo.scopeReads, 0);
+                  cuts[(body as Map)['deviceId'] as String] =
+                      headers['If-Match'];
+                }
+                return worker.send(method, uri, body: body, headers: headers);
+              },
+            );
+            await expectLater(leo.engine(guarded).sync(), throwsStateError);
+            expect(cuts, {removed: null, unbacked: '"${oldVersion + 1}"'});
+            expect(worker.devicesOf(kV2Sync)[removed], isTrue);
+            expect(worker.devicesOf(kV2Sync)[unbacked], isTrue);
+            expect(leo.state.pendingRevocations, isEmpty);
+            expect(leo.state.pendingUnbackedRevocations, isEmpty);
+            expect(leo.state.preservedDiskSlots, isNull);
+          },
+        );
+      }
+
+      test(
+        'un fallo al guardar el ámbito deja pendiente la aceptación',
+        () async {
+          await publishRevision(secret());
+          leo.failSaveScope = true;
+          await expectLater(leo.engine(client).sync(), throwsStateError);
+          expect(leo.scopes, isEmpty);
+          expect(leo.slotSet.slotOf('nora', aritz.identity.deviceId), isNull);
+          expect(leo.state.slotVersions, isEmpty);
+          final gets = worker.calls['GET slot']!;
+
+          await reopenLeo();
+          await leo.engine(client).sync();
+          expect(worker.calls['GET slot'], greaterThan(gets));
+          expect(leo.scopes['nora']!.sameContents(secret()), isTrue);
+          await expectVisible(leo);
+        },
+      );
+
+      test('conserva el ámbito aunque no quepa otro slot en la lista', () async {
+        await publishRevision(secret());
+        final abandoned = worker.plantSlotsForTesting(
+          kV2Sync,
+          kV2LegacyMaxSlots - 1,
+        );
+        leo.state = leo.state.copyWith(
+          ignoredSlots: {
+            for (final entry in abandoned.entries)
+              entry.key: IgnoredSlot(entry.value, IgnoredSlotReason.unknownWriter),
+          },
+        );
+        final outcome = await leo.engine(client).sync();
+        expect(outcome.slotsFull, isTrue);
+        expect(worker.slotVersions(kV2Sync), isNot(contains('nora/leo-phone')));
+        expect(leo.scopes['nora']!.sameContents(secret()), isTrue);
+        await expectVisible(leo);
+      });
+
+      test('una revisión posterior con HLC anterior no entra con el corte, '
+          'ni tras un 412 y reinicio', () async {
+        await nora.engine(client).sync();
+        await putSnapshot(slot: await signed(secret(), 1));
+        await leo.engine(client).sync();
+        final revoked = await revokeAritzFromNora();
+        await putSnapshot(
+          slot: await signed(
+            secret(title: 'Revisión rechazada', time: 1000, lateGift: true),
+            2,
+          ),
+          registry: revoked,
+        );
+        await client.revoke(nora.auth, aritz.identity.deviceId);
+        final beforeConflict =
+            (await client.getList(leo.auth) as V2GetOk).snapshot;
+        worker.beforePut = (_) async {
+          worker.setCommonForTesting(kV2Sync, beforeConflict.common);
+        };
+        await expectLater(
+          SyncV2Engine(transport: client, local: leo, maxRestarts: 0).sync(),
+          throwsA(isA<SyncTransportException>()),
+        );
+        expect(worker.versionOf(kV2Sync), beforeConflict.version + 1);
+        await reopenLeo();
+        expect(leo.scopes['nora']!.sameContents(secret()), isTrue);
+        await leo.engine(client).sync();
+        expect(leo.scopes['nora']!.sameContents(secret()), isTrue);
+        await expectVisible(leo);
+
+        final newcomer = await MemoryV2Phone.create(
+          'new-phone',
+          'leo',
+          4,
+          familyKey: leo.familyKey,
+          doc: leo.doc,
+        );
+        final approved = await approveDevice(
+          registry: leo.reg,
+          view: await leo.view(),
+          myKeys: leo.keys,
+          record: newcomer.record,
+        );
+        leo.reg = await approved.registry.withVouch(
+          await Vouch.create(
+            keys: newcomer.keys,
+            voucher: newcomer.record,
+            record: leo.record,
+          ),
+        );
+        newcomer.reg = leo.reg;
+        worker.addCredentialForTesting(
+          kV2Sync,
+          newcomer.identity.deviceId,
+          newcomer.keys.serviceCredential,
+        );
+        await leo.engine(client).sync();
+        await newcomer.engine(client).sync();
+        expect(
+          newcomer.slotSet.slotOf('nora', aritz.identity.deviceId),
+          isNull,
+        );
+        expect(newcomer.scopes['nora']!.sameContents(secret()), isTrue);
+        await expectVisible(newcomer);
+      });
+    });
+
+    test(
+      'slot download allows a local edit and rechecks the manifest',
+      () async {
+        await aritz.engine(client).sync();
+        final before = (await client.getList(aritz.auth) as V2GetOk).snapshot;
+        expect(before.slots, isNotEmpty);
+        final entered = Completer<void>();
+        final resume = Completer<void>();
+        final checks = <String>[];
+        final lock = V2FamilyLock();
+        final delayed = SyncV2Client(
+          base: Uri.parse('https://sync.example'),
+          sendRequest: (method, uri, {body, headers = const {}}) async {
+            final response = await worker.send(
+              method,
+              uri,
+              body: body,
+              headers: headers,
+            );
+            if (method == 'GET' &&
+                uri.path.contains('/slots/') &&
+                !entered.isCompleted) {
+              entered.complete();
+              await resume.future;
+            }
+            if (headers['If-None-Match'] case final String version) {
+              checks.add(version);
+            }
+            return response;
+          },
+        );
+        final running = SyncV2Engine(
+          transport: delayed,
+          local: leo,
+          commonV2Ready: false,
+          withinLock: lock.run,
+        ).sync();
+        try {
+          await entered.future.timeout(const Duration(seconds: 5));
+          await lock
+              .run(() async {
+                leo.addGift('local-edit', 'aritz', 'Libro');
+                leo.doc = leo.doc.delete(
+                  leo.clock,
+                  Collections.recipients,
+                  'nora',
+                );
+              })
+              .timeout(const Duration(seconds: 5));
+          aritz.addGift('remote-edit', 'leo', 'Botas');
+          await aritz.engine(client).sync();
+        } finally {
+          resume.complete();
+        }
+        final result = await running;
+        expect(result.version, greaterThan(before.version));
+        expect(checks, contains('"${before.version}"'));
+        expect(leo.giftTitles, containsAll(['Libro', 'Botas']));
+        expect(leo.slotSet.slotsFor('nora'), isEmpty);
+      },
+    );
+
     test(
       '15: dos huérfanos con vistas distintas no borran mutuamente sus slots',
       () async {
@@ -924,58 +1604,77 @@ void main() {
       expect(changed.publishedPeople, ['nora']);
     });
 
-    test(
-      'hallazgo 10: un PUT lleva como mucho kV2MaxSlotsPerPut slots '
-      'propios; los que no caben salen en la vuelta siguiente, primero',
-      () async {
-        final people = [
-          for (var i = 0; i < 12; i++) 'p${i.toString().padLeft(2, '0')}',
-        ];
-        for (final p in people) {
-          aritz.addPerson(p, p.toUpperCase());
-        }
-        aritz.keyring = SurpriseKeyring([
-          noraKey(),
-          for (final p in people)
-            SurpriseKey(
-              personId: p,
-              epoch: 1,
-              bytes: List<int>.filled(32, 7),
-              audience: const ['aritz-phone', 'leo-phone', 'nora-phone'],
-            ),
-        ]);
-        final sizes = <int>[];
-        final realSend = worker.send;
-        final counting = SyncV2Client(
-          base: Uri.parse('https://sync.test'),
-          sendRequest: (method, uri, {body, headers = const {}}) {
-            if (method == 'PUT' && body is Map) {
-              sizes.add(
-                ((body['slots'] as List?) ?? const [])
+    for (final bodyTimedOut in [false, true]) {
+      test(
+        'batches send remaining slots first (body read timed out: $bodyTimedOut)',
+        () async {
+          final people = [
+            for (var i = 0; i < 12; i++) 'p${i.toString().padLeft(2, '0')}',
+          ];
+          for (final p in people) {
+            aritz.addPerson(p, p.toUpperCase());
+          }
+          aritz.keyring = SurpriseKeyring([
+            noraKey(),
+            for (final p in people)
+              SurpriseKey(
+                personId: p,
+                epoch: 1,
+                bytes: List<int>.filled(32, 7),
+                audience: const ['aritz-phone', 'leo-phone', 'nora-phone'],
+              ),
+          ]);
+          final sizes = <int>[];
+          final realSend = worker.send;
+          final counting = SyncV2Client(
+            base: Uri.parse('https://sync.test'),
+            sendRequest: (method, uri, {body, headers = const {}}) {
+              if (method == 'PUT' && body is Map) {
+                final count = ((body['slots'] as List?) ?? const [])
                     .where((s) => (s as Map)['data'] != null)
-                    .length,
-              );
-            }
-            return realSend(method, uri, body: body, headers: headers);
-          },
-          openSocket: worker.socket,
-        );
-        final first = await aritz.engine(counting).sync();
-        expect(first.publishedPeople, hasLength(kV2MaxSlotsPerPut));
-        expect(first.morePending, isTrue);
-        final second = await aritz.engine(counting).sync();
-        // Los 3 que faltaban (13 personas con clave) van primero y solos.
-        expect(second.publishedPeople, hasLength(13 - kV2MaxSlotsPerPut));
-        expect(second.morePending, isFalse);
-        expect(sizes.every((n) => n <= kV2MaxSlotsPerPut), isTrue);
-        final written = worker
-            .slotVersions(kV2Sync)
-            .keys
-            .where((k) => k.endsWith('/aritz-phone'))
-            .length;
-        expect(written, 13);
-      },
-    );
+                    .length;
+                sizes.add(count);
+                if (bodyTimedOut && sizes.length == 1) {
+                  return Future.value(
+                    SyncResponse(
+                      408,
+                      const {},
+                      Uint8List.fromList(
+                        utf8.encode('{"error":"bad_request"}'),
+                      ),
+                    ),
+                  );
+                }
+              }
+              return realSend(method, uri, body: body, headers: headers);
+            },
+            openSocket: worker.socket,
+          );
+          final engine = aritz.engine(counting);
+          final first = await engine.sync();
+          final limit = bodyTimedOut
+              ? kV2MaxSlotsPerPut ~/ 2
+              : kV2MaxSlotsPerPut;
+          expect(first.publishedPeople, hasLength(limit));
+          expect(first.morePending, isTrue);
+          var outcome = await engine.sync();
+          if (bodyTimedOut) {
+            expect(outcome.publishedPeople, hasLength(limit));
+            expect(outcome.morePending, isTrue);
+            outcome = await engine.sync();
+          }
+          expect(outcome.publishedPeople, hasLength(3));
+          expect(outcome.morePending, isFalse);
+          expect(sizes, bodyTimedOut ? [10, 5, 5, 3] : [10, 3]);
+          final written = worker
+              .slotVersions(kV2Sync)
+              .keys
+              .where((k) => k.endsWith('/aritz-phone'))
+              .length;
+          expect(written, 13);
+        },
+      );
+    }
 
     test('solo se bajan los slots que cambian', () async {
       await aritz.engine(client).sync();
@@ -1654,5 +2353,38 @@ void main() {
         throwsA(isA<SyncTransportException>()),
       );
     });
+  });
+  test('M2: saving in RG 4 and receiving a PUT receipt are separate from confirmation', () async {
+    final family = await Family1010Migration.create();
+    final doc = FamilyDoc.fromJson(
+      (await open(
+        family.commonV1,
+        key: family.aritz.familyKey,
+        expectedListId: Family1010Migration.listId,
+      )).doc,
+    );
+    final phone = MigrationTestPhone(family.aritz, family.registry, doc)
+      ..formatFloor = kCommonEnvelopeV4Version;
+    final worker = MigrationTestWorker();
+    await SurpriseMigration.accept(phone);
+    final engine = phone.engine(worker);
+    await engine.ensureCreated();
+    phone.doc = phone.doc.set(phone.clock, Collections.surprises, 'aritz-new', {
+      'recipientId': 'nora',
+      'title': 'Nora',
+      'status': 'idea',
+      'surprise': true,
+      'year': 2026,
+    });
+    worker.rejectFull = true;
+    final pending = await engine.sync();
+    expect(pending.remoteConfirmed, isFalse);
+    expect(phone.doc.record(Collections.surprises, 'aritz-new'), isNotNull);
+    final reads = worker.fullReads;
+    worker.rejectFull = false;
+    final confirmed = await engine.sync();
+    expect(confirmed.remoteConfirmed, isTrue);
+    expect(confirmed.uploaded, isTrue);
+    expect(worker.fullReads, greaterThan(reads + 1));
   });
 }

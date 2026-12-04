@@ -5,6 +5,9 @@ import 'dart:typed_data';
 import 'package:cryptography/dart.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
+import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/legacy_contribution.dart';
 import 'package:regalos/core/sync/renewal_protocol.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
@@ -96,6 +99,303 @@ void main() {
   setUp(() {
     worker = FakeWorkerV2();
     client = worker.client();
+  });
+
+  group('legacy migration transport', () {
+    test('only manifest reads allow a response of up to 8 MiB', () {
+      final path = '/v2/lists/$_sync/migration';
+      expect(syncResponseByteLimit('GET', Uri.parse(path)), 8 * 1024 * 1024);
+      expect(
+        syncResponseByteLimit('PUT', Uri.parse(path)),
+        maxSyncResponseBytes,
+      );
+      expect(
+        syncResponseByteLimit('GET', Uri.parse('$path/sources/abc')),
+        maxSyncResponseBytes,
+      );
+    });
+
+    SyncResponse reply(int status, Map<String, Object?> body, {int? version}) =>
+        SyncResponse(status, {
+          if (version != null) 'etag': '"$version"',
+        }, Uint8List.fromList(utf8.encode(jsonEncode(body))));
+
+    final record = encodeBase64Url(_cred(3));
+    final signed = SignedLegacyInventory.fromJson({
+      'inventory': {
+        'v': 1,
+        'listId': 'family',
+        'syncId': _sync,
+        'owner': nora.deviceId,
+        'ownerRecord': record,
+        'revision': 7,
+        'entries': [],
+      },
+      'sig': encodeBase64Url(List.filled(64, 4)),
+    });
+    final source = V2MigrationSourceRef.fromDescriptor({
+      'listId': 'family',
+      'syncId': _sync,
+      'kind': 'slot',
+      'revision': 5,
+      'sha256': 'ab' * 32,
+    });
+    final common = V2MigrationSourceRef.fromDescriptor({
+      'listId': 'family',
+      'syncId': _sync,
+      'kind': 'common',
+      'format': 1,
+      'revision': 0,
+      'sha256': 'cd' * 32,
+    });
+    final requestId = encodeBase64Url(List.filled(16, 1));
+    final header = LegacyContributionHeader(
+      listId: 'family',
+      syncId: _sync,
+      requestId: requestId,
+      sourceId: source.sourceId,
+      sourceRevision: source.revision,
+      sourceSha256: source.sha256,
+      from: nora.deviceId,
+      fromRecord: record,
+      mode: CommonKeyMode.simple,
+    );
+    final envelope = LegacyContributionEnvelope.fromJson({
+      'aad': encodeBase64Url(utf8.encode(canonicalJsonOf(header.toJson()))),
+      'nonce': encodeBase64Url(List.filled(12, 1)),
+      'ct': encodeBase64Url(List.filled(17, 2)),
+      'sig': encodeBase64Url(List.filled(64, 3)),
+    });
+
+    test('pins inventory, manifest, assignment, contribution and deletion to the ETag', () async {
+      final path = '/v2/lists/$_sync/migration';
+      final sourcePath = '/sources/${source.sourceId}';
+      final requestPath = '/requests/${source.sourceId}';
+      var calls = 0;
+      final migration = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          expect(headers['Authorization'], nora.bearer);
+          final call = calls++;
+          final version = [7, 8, 8, 9, 9, 9, 10][call];
+          expect(headers['If-Match'], '"$version"');
+          switch (call) {
+            case 0:
+              expect((method, uri.path), ('PUT', '$path/inventory'));
+              expect(body, signed.toJson());
+              return reply(200, {'version': 8}, version: 8);
+            case 1:
+              expect((method, uri.path), ('PUT', '$path$requestPath'));
+              expect(body, {
+                'sourceRevision': 5,
+                'sourceSha256': source.sha256,
+                'assignedTo': nora.deviceId,
+                'assignedRecord': record,
+              });
+              return reply(200, {
+                'version': 9,
+                'requestId': requestId,
+              }, version: 9);
+            case 2:
+              expect(method, 'GET');
+              return reply(412, {'error': 'precondition_failed'}, version: 9);
+            case 3:
+              expect((method, uri.path), ('GET', path));
+              return reply(200, {
+                'version': 9,
+                'closed': false,
+                'common': {
+                  'descriptor': common.descriptor,
+                  'sourceId': common.sourceId,
+                  'available': true,
+                },
+                'slots': [],
+                'cancelledInboxes': [],
+                'inventories': [
+                  {...signed.toJson(), 'stale': false},
+                ],
+                'requests': [
+                  {
+                    'descriptor': source.descriptor,
+                    'sourceId': source.sourceId,
+                    'requestId': requestId,
+                    'requestedBy': aritz.deviceId,
+                    'requestedByRecord': record,
+                    'assignedTo': nora.deviceId,
+                    'assignedRecord': record,
+                    'contributionSha256': envelope.sha256,
+                  },
+                ],
+              }, version: 9);
+            case 4:
+              expect((method, uri.path), ('GET', '$path$sourcePath'));
+              return reply(200, {
+                'version': 9,
+                'requestId': requestId,
+                'envelope': envelope.toJson(),
+              }, version: 9);
+            case 5:
+              expect((method, uri.path), ('PUT', '$path$sourcePath'));
+              expect(body, envelope.toJson());
+              return reply(200, {
+                'version': 9,
+                'requestId': requestId,
+                'contributionSha256': envelope.sha256,
+              }, version: 9);
+            default:
+              expect((method, uri.path), ('DELETE', '$path$requestPath'));
+              return reply(200, {'version': 11}, version: 11);
+          }
+        },
+      );
+      expect(
+        await migration.putMigrationInventory(
+          nora,
+          version: 7,
+          inventory: signed,
+        ),
+        isA<V2MigrationOk<V2MigrationReceipt>>().having(
+          (r) => r.version,
+          'version',
+          8,
+        ),
+      );
+      final assigned = await migration.putMigrationRequest(
+        nora,
+        version: 8,
+        source: source,
+        assignedTo: nora.deviceId,
+        assignedRecord: record,
+      ) as V2MigrationOk<V2MigrationReceipt>;
+      expect(assigned.value.requestId, requestId);
+      expect(
+        await migration.getMigration(nora, version: 8),
+        isA<V2MigrationStale<V2MigrationManifest>>().having(
+          (r) => r.current,
+          'version',
+          9,
+        ),
+      );
+      final manifest = (await migration.getMigration(
+        nora,
+        version: 9,
+      ) as V2MigrationOk<V2MigrationManifest>).value;
+      expect(manifest.inventories.single.signed.toJson(), signed.toJson());
+      final request = manifest.requests.single;
+      final downloaded = await migration.getMigrationSource(
+        nora,
+        version: 9,
+        request: request,
+      ) as V2MigrationOk<LegacyContributionEnvelope>;
+      expect(downloaded.value.toJson(), envelope.toJson());
+      expect(
+        await migration.putMigrationSource(
+          nora,
+          version: 9,
+          request: request,
+          envelope: envelope,
+        ),
+        isA<V2MigrationOk<V2MigrationReceipt>>()
+            .having((r) => r.version, 'same ETag on replay', 9)
+            .having(
+              (r) => r.value.contributionSha256,
+              'receipt hash',
+              envelope.sha256,
+            ),
+      );
+      expect(
+        await migration.deleteMigrationRequest(
+          nora,
+          version: 10,
+          sourceId: source.sourceId,
+        ),
+        isA<V2MigrationOk<V2MigrationReceipt>>().having(
+          (r) => r.version,
+          'version',
+          11,
+        ),
+      );
+    });
+
+    test('distinguishes old format, revocation, capacity and uncertain cut responses', () async {
+      final replies = [
+        reply(409, {'error': 'common_format_too_old'}),
+        reply(403, {'error': 'revoked'}),
+        reply(413, {'error': 'too_large'}),
+        reply(409, {'error': 'migration_coverage_pending'}),
+      ];
+      final migration = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          if (uri.path.endsWith('/capability')) {
+            expect(body, {'commonFormat': 4});
+          }
+          if (uri.path.endsWith(_sync)) {
+            expect(method, 'PUT');
+            expect(body, containsPair('migrationCoverage', '"7"'));
+            expect(headers['If-Match'], '"7"');
+          }
+          if (replies.isNotEmpty) return replies.removeAt(0);
+          throw const SyncTransportException(
+            SyncFailure.network,
+            'connection lost',
+          );
+        },
+      );
+      await expectLater(
+        migration.announceCommonFormat(nora, 4),
+        throwsA(
+          isA<V2CommonFormatException>().having(
+            (e) => e.code,
+            'code',
+            'common_format_too_old',
+          ),
+        ),
+      );
+      await expectLater(
+        migration.getMigration(nora, version: 7),
+        throwsA(
+          isA<V2ForbiddenException>().having((e) => e.code, 'code', 'revoked'),
+        ),
+      );
+      await expectLater(
+        migration.putMigrationInventory(nora, version: 7, inventory: signed),
+        throwsA(
+          isA<V2MigrationException>().having((e) => e.status, 'status', 413),
+        ),
+      );
+      final cut = V2SnapshotUpload(
+        common: Uint8List(0),
+        registry: const {},
+        keyPackages: const [],
+        minCommonFormat: 4,
+        migrationCoverageVersion: 7,
+      );
+      await expectLater(
+        migration.putList(nora, version: 7, body: cut),
+        throwsA(
+          isA<V2MigrationException>().having(
+            (e) => e.code,
+            'code',
+            'migration_coverage_pending',
+          ),
+        ),
+      );
+      await expectLater(
+        migration.putList(nora, version: 7, body: cut),
+        throwsA(
+          isA<V2MigrationResponseLost>().having(
+            (e) => e.version,
+            'base version',
+            7,
+          ),
+        ),
+      );
+      await expectLater(
+        migration.putMigrationInventory(nora, version: 7, inventory: signed),
+        throwsA(isA<V2MigrationResponseLost>()),
+      );
+    });
   });
 
   group('renewal control', () {
@@ -489,6 +789,95 @@ void main() {
   });
 
   group('lista', () {
+    test('upload deadline scales with bytes up to the Worker limit', () {
+      const responseTimeout = Duration(seconds: 20);
+      expect(syncUploadTimeout(64 * 1024, responseTimeout), responseTimeout);
+      expect(
+        syncUploadTimeout(256 * 1024, responseTimeout),
+        const Duration(seconds: 30),
+      );
+      expect(
+        syncUploadTimeout(1024 * 1024, responseTimeout),
+        const Duration(milliseconds: 30923),
+      );
+      final largestList = syncUploadTimeout(5085594, responseTimeout);
+      expect(largestList, greaterThan(const Duration(seconds: 41)));
+      expect(largestList, lessThan(const Duration(seconds: 80)));
+      expect(
+        syncUploadTimeout(6 * 1024 * 1024, responseTimeout),
+        const Duration(seconds: 80),
+      );
+    });
+
+    for (final commonOnly in [true, false]) {
+      test(
+        'checks the remote version after a lost large PUT response ($commonOnly)',
+        () async {
+          await client.createList(aritz, _body());
+          final common = Uint8List(96 * 1024);
+          var puts = 0;
+          var versionChecks = 0;
+          worker.tamper = (method, uri, response) {
+            if (method == 'PUT') {
+              puts++;
+              throw const SyncTransportException(
+                SyncFailure.network,
+                'lost response',
+              );
+            }
+            if (method == 'GET') versionChecks++;
+            return response;
+          };
+          final result = commonOnly
+              ? await client.putCommon(aritz, version: 1, common: common)
+              : await client.putList(
+                  aritz,
+                  version: 1,
+                  body: _body(common: encodeBase64Url(common)),
+                );
+          expect(
+            result,
+            isA<V2WriteStale>().having((r) => r.current, 'version', 2),
+          );
+          expect(puts, 1);
+          expect(versionChecks, 1);
+        },
+      );
+    }
+
+    test(
+      'a lost PUT preserves Retry-After from the verification GET',
+      () async {
+        await client.createList(aritz, _body());
+        var checks = 0;
+        worker.tamper = (method, uri, response) {
+          if (method == 'PUT') {
+            throw const SyncTransportException(
+              SyncFailure.network,
+              'lost response',
+            );
+          }
+          checks++;
+          return SyncResponse(429, const {
+            'retry-after': '47',
+          }, Uint8List.fromList(utf8.encode('{"error":"rate_limited"}')));
+        };
+        await expectLater(
+          client.putCommon(aritz, version: 1, common: Uint8List(96 * 1024)),
+          throwsA(
+            isA<SyncTransportException>()
+                .having((e) => e.failure, 'failure', SyncFailure.rateLimited)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 47),
+                ),
+          ),
+        );
+        expect(checks, 1);
+      },
+    );
+
     test(
       '4: approvedBy es opcional para pre.22 y llega cuando se conoce',
       () async {
@@ -648,6 +1037,32 @@ void main() {
       expect(await client.getList(aritz), isA<V2GetNotFound>());
       // Un syncId borrado no se puede volver a crear.
       expect(worker.hasList(_sync), isFalse);
+    });
+
+    test('a slot 404 without the Worker body is a transient failure', () async {
+      await client.createList(aritz, _body());
+      worker.tamper = (method, uri, r) => uri.path.contains('/slots/')
+          ? SyncResponse(
+              404,
+              const {},
+              Uint8List.fromList(utf8.encode('<html>Not found</html>')),
+            )
+          : r;
+      await expectLater(
+        client.getSlot(
+          aritz,
+          version: 1,
+          personId: 'nora',
+          deviceId: 'aritz-phone',
+        ),
+        throwsA(
+          isA<SyncTransportException>().having(
+            (e) => e.failure,
+            'failure',
+            SyncFailure.server,
+          ),
+        ),
+      );
     });
 
     test('hallazgo 18: crear un syncId borrado es 410 retired para siempre y '

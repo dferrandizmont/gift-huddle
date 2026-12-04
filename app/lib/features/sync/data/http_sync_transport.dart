@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import '../../../core/platform/task_runner.dart';
 import '../domain/sync_keys.dart';
 import 'sync_endpoint.dart';
 import 'sync_routes.dart';
@@ -28,7 +29,7 @@ class HttpSyncTransport extends BaseSyncTransport {
     super.timeout,
     super.routes,
     this.connectTimeout = kSyncConnectTimeout,
-    this.largeBodyTimeout = const Duration(seconds: 30),
+    this.largeBodyTimeout,
   }) : _client = client ?? HttpClient() {
     _client.connectionTimeout = connectTimeout;
     _client.userAgent = 'GiftHuddle';
@@ -39,12 +40,8 @@ class HttpSyncTransport extends BaseSyncTransport {
   /// Tiempo para conectar con cada host (TCP y TLS).
   final Duration connectTimeout;
 
-  /// Espera de la respuesta tras subir un cuerpo de más de [largeBodyBytes]
-  /// (en bytes UTF-8): 30 s, como pide el plan para lo que lleva slots.
-  final Duration largeBodyTimeout;
-
-  /// Bytes de un cuerpo que se considera grande.
-  static const int largeBodyBytes = 64 * 1024;
+  /// Optional override for the response-header deadline on large uploads.
+  final Duration? largeBodyTimeout;
 
   /// Abre la conexión con [target]. Lo que falla aquí (nada se ha enviado
   /// todavía) es [SyncRouteConnectFailure]: se puede probar otro host.
@@ -74,6 +71,14 @@ class HttpSyncTransport extends BaseSyncTransport {
     Map<String, String> headers = const {},
   }) async {
     try {
+      if (SyncRoutes.isInvitation(uri)) {
+        return await routes.runInvitation(
+          method,
+          uri,
+          (target, connected) =>
+              _send(method, target, connected, auth, body, headers),
+        );
+      }
       return await routes.run(
         uri,
         (target, connected) =>
@@ -113,19 +118,31 @@ class HttpSyncTransport extends BaseSyncTransport {
     headers.forEach(request.headers.set);
     var wait = timeout;
     if (body != null) {
-      final bytes = utf8.encode(jsonEncode(body));
+      final bytes = _mayHaveLargeJson(body)
+          ? await runTask(taskWith(body, _encodeJson))
+          : _encodeJson(body);
       request.headers.contentType = ContentType.json;
       request.contentLength = bytes.length;
       request.add(bytes);
-      // Una subida grande (slots) puede tardar más en salir por datos móviles.
-      if (bytes.length > largeBodyBytes) wait = largeBodyTimeout;
+      wait = syncUploadTimeout(
+        bytes.length,
+        timeout,
+        override: largeBodyTimeout,
+      );
     }
-    final response = await request.close().timeout(wait);
+    final response = await request.close().timeout(
+      wait,
+      onTimeout: () {
+        request.abort();
+        throw TimeoutException('tiempo agotado', wait);
+      },
+    );
     final builder = BytesBuilder(copy: false);
+    final responseLimit = syncResponseByteLimit(method, uri);
     var size = 0;
     await for (final chunk in response.timeout(timeout)) {
       size += chunk.length;
-      if (size > maxSyncResponseBytes) {
+      if (size > responseLimit) {
         throw const SyncTransportException(
           SyncFailure.protocol,
           'respuesta demasiado grande',
@@ -140,9 +157,23 @@ class HttpSyncTransport extends BaseSyncTransport {
     return SyncResponse(
       response.statusCode,
       responseHeaders,
-      builder.takeBytes(),
+      size > syncLargeUploadBytes
+          ? await runTask(taskWith(builder, (buffer) => buffer.takeBytes()))
+          : builder.takeBytes(),
     );
   }
+
+  static List<int> _encodeJson(Object body) => JsonUtf8Encoder().convert(body);
+
+  static bool _mayHaveLargeJson(Object body) =>
+      body is Map &&
+      (const [
+            'common',
+            'slots',
+            'envelope',
+            'inventory',
+          ].any(body.containsKey) ||
+          (body.containsKey('aad') && body.containsKey('ct')));
 
   @override
   Stream<SyncEvent> watch(SyncCredentials auth) {
@@ -208,12 +239,13 @@ class HttpSyncTransport extends BaseSyncTransport {
           yield event;
         }
       }
-      if (socket.closeCode == kWsClosedGone) {
+      if (socket.closeCode == kWsClosedGone && socket.closeReason == 'gone') {
         yield const SyncGoneEvent();
       } else if (socket.closeCode == 4410 &&
           socket.closeReason == 'credential_replaced') {
         yield const SyncTransferredEvent();
-      } else if (socket.closeCode == kWsClosedRevoked) {
+      } else if (socket.closeCode == kWsClosedRevoked &&
+          socket.closeReason == 'revoked') {
         yield const SyncRevokedEvent();
       }
     } on WebSocketException catch (e) {

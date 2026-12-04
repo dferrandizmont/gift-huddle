@@ -82,6 +82,7 @@ final class WebGateUnlock extends WebGateView {
     this.attemptsLeft,
     this.retryAfter,
     this.wrongPin = false,
+    this.takeover = false,
   });
 
   /// Intentos que quedan antes de suspender la web, si el Worker lo dijo.
@@ -92,6 +93,9 @@ final class WebGateUnlock extends WebGateView {
 
   /// El último PIN era erróneo.
   final bool wrongPin;
+
+  /// Al desbloquear se cerrará la otra pestaña: la pantalla lo avisa.
+  final bool takeover;
 }
 
 /// Demasiados intentos: la guarda está suspendida.
@@ -128,7 +132,20 @@ final class WebGateDamaged extends WebGateView {
 /// La web ya está abierta en otra pestaña.
 final class WebGateOtherTab extends WebGateView {
   /// Crea el estado.
-  const WebGateOtherTab();
+  const WebGateOtherTab({this.timedOut = false});
+
+  /// La otra pestaña no soltó la web a tiempo en el último intento de usarla
+  /// aquí: puede estar congelada.
+  final bool timedOut;
+}
+
+/// Esperando a que la otra pestaña suelte la web, como mucho [limit].
+final class WebGateTakeoverWait extends WebGateView {
+  /// Crea el estado.
+  const WebGateTakeoverWait({required this.limit});
+
+  /// Lo máximo que se espera antes de rendirse.
+  final Duration limit;
 }
 
 /// Tapa que oculta el contenido (bloqueo o pestaña oculta). Sin acciones.
@@ -172,6 +189,9 @@ abstract interface class WebGateActions {
 
   /// Toma el uso de la web para esta pestaña (la otra se bloquea).
   Future<void> useHere();
+
+  /// Deja de esperar a que la otra pestaña suelte la web.
+  Future<void> cancelTakeover();
 
   /// Vuelve a comprobar si la guarda sigue suspendida.
   Future<void> retry();

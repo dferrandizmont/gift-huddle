@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/platform/task_runner.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -21,10 +22,12 @@ import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/features/family/application/authorized_projection_task.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
+import 'package:regalos/features/family/presentation/reopened_gift_delete_notice.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 import 'package:regalos/features/gifts/presentation/person_list_screen.dart';
+import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
@@ -73,6 +76,7 @@ class _PausedProjectionStore extends FamilyStore {
     required super.secrets,
     required super.files,
     required super.deviceKeys,
+    super.runDocumentTask,
   });
 
   final started = Completer<void>();
@@ -85,7 +89,16 @@ class _PausedProjectionStore extends FamilyStore {
   bool pauseAfterDocWrite = false;
   bool pauseRegistryWrite = false;
   bool pauseSlotWrite = false;
+  bool failProtectionWrite = false;
+  bool failRegistryRead = false;
+  bool failSlotWrite = false;
   int slotWrites = 0;
+
+  @override
+  Future<DeviceRegistry?> readRegistry({RegistryAnchor? anchor}) async {
+    if (failRegistryRead) throw StateError('registro inaccesible');
+    return super.readRegistry(anchor: anchor);
+  }
 
   @override
   Future<void> saveDoc(FamilyDoc doc) async {
@@ -104,12 +117,19 @@ class _PausedProjectionStore extends FamilyStore {
 
   @override
   Future<void> saveSlots(SlotSet slots) async {
+    if (failSlotWrite) throw StateError('disco lleno');
     slotWrites++;
     if (pauseSlotWrite) {
       if (!savingSlots.isCompleted) savingSlots.complete();
       await releaseSlots.future;
     }
     await super.saveSlots(slots);
+  }
+
+  @override
+  Future<void> saveProtectionOperation(Map<String, Object?> operation) {
+    if (failProtectionWrite) throw StateError('disco lleno');
+    return super.saveProtectionOperation(operation);
   }
 
   @override
@@ -182,6 +202,7 @@ void main() {
   Future<(FakePhone, _PausedProjectionStore, DeviceKeysStore)> createPhone({
     FakeWorkerV2? worker,
     DeviceRegistry? remoteRegistry,
+    Future<T> Function<T>(Future<T> Function()) runDocumentTask = runTask,
   }) async {
     final secrets = MemorySecretStore();
     final files = MemoryFileStore();
@@ -190,6 +211,7 @@ void main() {
       secrets: secrets,
       files: files,
       deviceKeys: keys,
+      runDocumentTask: runDocumentTask,
     );
     final phone = FakePhone(
       secrets: secrets,
@@ -419,7 +441,7 @@ void main() {
     );
   }
 
-  testWidgets('deleting and undoing a gift keeps other gifts on every frame', (
+  testWidgets('pending deletion and undo keep both gifts visible', (
     tester,
   ) async {
     final (phone, store, _) = (await tester.runAsync(createPhone))!;
@@ -432,44 +454,25 @@ void main() {
     await pumpGiftTitles(tester, container);
     expect(find.text('Bloques'), findsOneWidget);
     expect(find.text('Tren'), findsOneWidget);
-    store.paused = true;
-    try {
-      await tester.runAsync(() async {
-        expect(await controller.deleteGiftWithUndo('public'), isTrue);
-        unawaited(container.read(authorizedProjectionProvider.future));
-        await store.started.future.timeout(const Duration(seconds: 5));
-      });
-      for (var frame = 0; frame < 3; frame++) {
-        await tester.pump();
-        expect(find.text('Bloques'), findsOneWidget);
-        expect(find.text('Tren'), findsNothing);
-      }
-      await tester.runAsync(() async {
-        expect(await controller.undoDeleteGift('public'), isTrue);
-        unawaited(container.read(authorizedProjectionProvider.future));
-      });
-      for (var frame = 0; frame < 3; frame++) {
-        await tester.pump();
-        expect(find.text('Bloques'), findsOneWidget);
-        expect(find.text('Tren'), findsOneWidget);
-      }
-      expect(container.read(authorizedProjectionProvider).isLoading, isTrue);
-      expect(
-        container
-            .read(familyControllerProvider)
-            .requireValue
-            .authorizationRevision,
-        same(revision),
-      );
-    } finally {
-      store.release.complete();
-    }
-    await tester.runAsync(
-      () => container.read(authorizedProjectionProvider.future),
+    expect(
+      await tester.runAsync(() => controller.deleteGiftWithUndo('public')),
+      isTrue,
     );
     await tester.pump();
     expect(find.text('Bloques'), findsOneWidget);
     expect(find.text('Tren'), findsOneWidget);
+    expect(
+      await tester.runAsync(() => controller.undoDeleteGift('public')),
+      isTrue,
+    );
+    await tester.pump();
+    expect(find.text('Bloques'), findsOneWidget);
+    expect(find.text('Tren'), findsOneWidget);
+    expect(store.started.isCompleted, isFalse);
+    expect(
+      container.read(familyControllerProvider).requireValue.authorizationRevision,
+      same(revision),
+    );
   });
 
   for (final flush in [false, true]) {
@@ -504,17 +507,11 @@ void main() {
             });
             addTearDown(subscription.close);
             expect(await controller.deleteGiftWithUndo('public'), isTrue);
-            unawaited(container.read(authorizedProjectionProvider.future));
-            await store.started.future.timeout(const Duration(seconds: 5));
             return committed;
           }))!;
           await tester.pump();
           expect(find.text('Bloques'), findsOneWidget);
-          expect(find.text('Tren'), findsNothing);
-          expect(
-            container.read(familyControllerProvider).requireValue.hiddenGiftIds,
-            {'public'},
-          );
+          expect(find.text('Tren'), findsOneWidget);
 
           final deletion = (await tester.runAsync(() async {
             if (flush) await controller.flushPendingDeletes();
@@ -602,7 +599,7 @@ void main() {
               () => Future<void>.delayed(const Duration(milliseconds: 10)),
             );
             await tester.pump();
-            checkFrame();
+            checkFrame(deleted: null);
             if (done()) return;
           }
           fail(reason);
@@ -621,15 +618,15 @@ void main() {
             () => Future<void>.delayed(const Duration(milliseconds: 10)),
           );
           await tester.pump();
-          checkFrame(deleted: null);
+          checkFrame(deleted: false);
         }
         expect(marked, isTrue);
-        // Leave the normal row-exit animation time before checking absence.
+        // The row stays present throughout the undo window.
         const rowExit = Duration(milliseconds: 500);
         await tester.pump(rowExit);
-        checkFrame(deleted: null);
+        checkFrame(deleted: false);
         await tester.pump();
-        checkFrame();
+        checkFrame(deleted: false);
         store.paused = true;
         store.pauseSlotWrite = protected;
         try {
@@ -637,7 +634,7 @@ void main() {
             unawaited(controller.flushPendingDeletes());
           } else {
             await tester.pump(FamilyController.undoWindow - rowExit);
-            checkFrame();
+            checkFrame(deleted: false);
           }
           if (protected) {
             await checkFramesUntil(
@@ -646,18 +643,13 @@ void main() {
             );
             for (var frame = 0; frame < 3; frame++) {
               await tester.pump();
-              checkFrame();
+              checkFrame(deleted: false);
             }
             store.pauseSlotWrite = false;
             store.releaseSlots.complete();
           }
           await checkFramesUntil(
-            () => store.started.isCompleted &&
-                container
-                    .read(familyControllerProvider)
-                    .requireValue
-                    .hiddenGiftIds
-                    .isEmpty,
+            () => store.started.isCompleted && paintedTitle(phone, id) == null,
             'The deletion did not commit and start a fresh projection',
           );
           expect(paintedTitle(phone, id), isNull);
@@ -671,9 +663,128 @@ void main() {
           () => !container.read(authorizedProjectionProvider).isLoading,
           'The fresh projection did not finish',
         );
+        await tester.pump(rowExit);
+        await tester.pump();
+        checkFrame();
       });
     }
   }
+
+  test('a protected deletion survives failed storage and reopening', () async {
+    final (phone, store, _) = await createPhone();
+    FamilyController controller() =>
+        phone.container.read(familyControllerProvider.notifier);
+    Future<void> project() async {
+      await phone.container.read(familyControllerProvider.future);
+      await phone.container.read(authorizedProjectionProvider.future);
+    }
+
+    await project();
+    expect(paintedTitle(phone), 'Bloques');
+    expect(await controller().deleteGiftWithUndo('s0'), isTrue);
+    store.failProtectionWrite = true;
+    await expectLater(controller().flushPendingDeletes(), throwsStateError);
+    expect(paintedTitle(phone), 'Bloques');
+
+    phone.restart();
+    await project();
+    expect(paintedTitle(phone), 'Bloques');
+    expect(await controller().undoDeleteGift('s0'), isTrue);
+    store.failProtectionWrite = false;
+    expect(await controller().deleteGiftWithUndo('s0'), isTrue);
+    phone.restart();
+    store.failSlotWrite = true;
+    await expectLater(controller().flushPendingDeletes(), throwsStateError);
+    store.failSlotWrite = false;
+    phone.restart();
+    await project();
+    expect(paintedTitle(phone), isNull);
+    expect(await controller().undoDeleteGift('s0'), isFalse);
+    final storedScope = await store.readScope('nora');
+    expect(storedScope!.record(Collections.gifts, 's0')!.isDeleted, isTrue);
+  });
+
+  for (final id in ['public', 's0']) {
+    test('Undo for $id is durable without the registry or v2 lock', () async {
+      final (phone, store, _) = await createPhone();
+      final container = phone.container;
+      final controller = container.read(familyControllerProvider.notifier);
+      expect(await controller.deleteGiftWithUndo(id), isTrue);
+      store.failRegistryRead = true;
+      await container.read(v2FamilyLockProvider).run(() async {
+        expect(
+          await controller
+              .undoDeleteGift(id)
+              .timeout(const Duration(seconds: 2)),
+          isTrue,
+        );
+      });
+      store.failRegistryRead = false;
+      phone.restart();
+      await phone.container.read(familyControllerProvider.future);
+      final reopened = phone.container.read(familyControllerProvider.notifier);
+      expect(reopened.pendingGiftDeleteDeadline(id), isNull);
+      await reopened.flushPendingDeletes();
+      await phone.container.read(authorizedProjectionProvider.future);
+      expect(paintedTitle(phone, id), isNotNull);
+    });
+  }
+
+  test('a flush attempts other deletions after one fails', () async {
+    final (phone, store, _) = await createPhone();
+    final controller = phone.container.read(familyControllerProvider.notifier);
+    expect(await controller.deleteGiftWithUndo('s0'), isTrue);
+    expect(await controller.deleteGiftWithUndo('public'), isTrue);
+    store.failProtectionWrite = true;
+    await expectLater(controller.flushPendingDeletes(), throwsStateError);
+    expect(controller.pendingGiftDeleteDeadline('s0'), isNotNull);
+    expect(
+      (await store.load())!.doc.record(Collections.gifts, 'public')!.isDeleted,
+      isTrue,
+    );
+  });
+
+  testWidgets('a reopened deletion offers Undo after the list is visible', (
+    tester,
+  ) async {
+    final phone = (await tester.runAsync(() async {
+      final (phone, _, _) = await createPhone();
+      final controller = phone.container.read(familyControllerProvider.notifier);
+      expect(await controller.deleteGiftWithUndo('s0'), isTrue);
+      phone.restart();
+      await phone.container.read(familyControllerProvider.future);
+      await phone.container.read(authorizedProjectionProvider.future);
+      return phone;
+    }))!;
+    final visible = ValueNotifier(false);
+    addTearDown(visible.dispose);
+    await pumpThemed(
+      tester,
+      UncontrolledProviderScope(
+        container: phone.container,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: visible,
+          builder: (_, visible, child) => TickerMode(
+            enabled: visible,
+            child: child!,
+          ),
+          child: const ReopenedGiftDeleteNotice(child: SizedBox()),
+        ),
+      ),
+    );
+    expect(find.text('Deshacer'), findsNothing);
+    visible.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('Se eliminará «Bloques»'), findsOneWidget);
+    final undo = tester.widget<SnackBarAction>(find.byType(SnackBarAction));
+    await tester.runAsync(() async {
+      undo.onPressed();
+      final controller = phone.container.read(familyControllerProvider.notifier);
+      await controller.flushPendingDeletes();
+      await phone.container.read(authorizedProjectionProvider.future);
+    });
+    expect(paintedTitle(phone), 'Bloques');
+  });
 
   test('publishing a common deletion keeps the open scope during resealing', () async {
     final (phone, store, _) = await createPhone(worker: FakeWorkerV2());
@@ -1040,7 +1151,11 @@ void main() {
     final worker = FakeWorkerV2();
     cryptography.slotDecryptions = 0;
     final fixture = await tester.runAsync(() async {
-      final (phone, store, _) = await createPhone(worker: worker);
+      // The AES counter observes only decryptions in this isolate.
+      final (phone, store, _) = await createPhone(
+        worker: worker,
+        runDocumentTask: Future.sync,
+      );
       await phone.container.read(syncControllerProvider.notifier).syncNow();
       expect(
         phone.container.read(syncControllerProvider).phase,

@@ -88,6 +88,26 @@ void main() {
         (l) => l.webGateDisconnectedUnsent(3),
       ),
       ('otherTab', const WebGateOtherTab(), (l) => l.webGateOtherTabTitle),
+      (
+        'otherTab warns',
+        const WebGateOtherTab(),
+        (l) => l.webGateOtherTabLoseNote,
+      ),
+      (
+        'otherTab timed out',
+        const WebGateOtherTab(timedOut: true),
+        (l) => l.webGateOtherTabTimedOut,
+      ),
+      (
+        'unlock takeover',
+        const WebGateUnlock(takeover: true),
+        (l) => l.webGateUnlockTakeoverNote,
+      ),
+      (
+        'takeover wait',
+        const WebGateTakeoverWait(limit: Duration(seconds: 20)),
+        (l) => l.webGateTakeoverCountdown(20),
+      ),
       ('damaged', const WebGateDamaged(), (l) => l.webGateDamagedTitle),
       (
         'damaged phone hint',
@@ -274,6 +294,10 @@ void main() {
       await tester.tap(button);
       await tester.pump(const Duration(milliseconds: 300));
       expect(actions.calls, ['choosePin:123456']);
+      for (final field in tester.widgetList<TextField>(find.byType(TextField))) {
+        expect(field.controller!.text, isEmpty);
+      }
+      expect(tester.testTextInput.hasAnyClients, isFalse);
       await unmount(tester);
     });
 
@@ -290,6 +314,32 @@ void main() {
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
       expect(actions.calls, ['choosePin:tres gatos']);
+      await unmount(tester);
+    });
+
+    testWidgets('si falla la elección, deshacer no recupera ningún PIN', (
+      tester,
+    ) async {
+      final actions = FakeGateActions()..choosePinError = StateError('failed');
+      await pumpWeb(
+        tester,
+        _gate(const WebGateChoosePin(personName: 'Nora'), actions),
+      );
+      for (var i = 0; i < 2; i++) {
+        await tester.enterText(_fieldAt(i), '123456');
+        await tester.pump(const Duration(milliseconds: 600));
+      }
+      final editable = find.byType(EditableText);
+      final oldFields = tester.stateList(editable).toList();
+      await tester.tap(find.text(l10nOf(tester).webGateContinue));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['choosePin:123456']);
+      for (var i = 0; i < 2; i++) {
+        expect(tester.state(editable.at(i)), isNot(same(oldFields[i])));
+        await tester.showKeyboard(_fieldAt(i));
+        await sendPinUndo(tester);
+        expect(tester.widget<TextField>(_fieldAt(i)).controller!.text, isEmpty);
+      }
       await unmount(tester);
     });
 
@@ -341,15 +391,58 @@ void main() {
       await unmount(tester);
     });
 
-    testWidgets('el botón envía', (tester) async {
-      final actions = FakeGateActions();
-      await pumpWeb(tester, _gate(const WebGateUnlock(), actions));
-      await tester.enterText(_fieldAt(0), '246810');
-      await tester.tap(find.text(l10nOf(tester).webGateUnlock));
-      await tester.pump();
-      expect(actions.calls, ['submitPin:246810']);
-      await unmount(tester);
-    });
+    for (final takeover in [false, true]) {
+      testWidgets('enviar borra el PIN y cierra la entrada (toma: $takeover)', (
+        tester,
+      ) async {
+        final actions = FakeGateActions();
+        await pumpWeb(tester, _gate(WebGateUnlock(takeover: takeover), actions));
+        final field = tester.widget<TextField>(_fieldAt(0));
+        await tester.enterText(_fieldAt(0), '246810');
+        expect(tester.testTextInput.hasAnyClients, isTrue);
+        await tester.tap(find.text(l10nOf(tester).webGateUnlock));
+        await tester.pump();
+        expect(actions.calls, ['submitPin:246810']);
+        expect(field.controller!.text, isEmpty);
+        expect(field.focusNode!.hasFocus, isFalse);
+        expect(tester.testTextInput.editingState?['text'], isEmpty);
+        expect(tester.testTextInput.hasAnyClients, isFalse);
+        await unmount(tester);
+      });
+    }
+
+    for (final wrongPin in [false, true]) {
+      testWidgets(
+        'un fallo devuelve el foco y no el PIN (erróneo: $wrongPin)',
+        (tester) async {
+          final view = ValueNotifier<WebGateView>(const WebGateUnlock());
+          addTearDown(view.dispose);
+          final actions = FakeGateActions()
+            ..onSubmitPin = () =>
+                view.value = WebGateUnlock(wrongPin: wrongPin);
+          await pumpWeb(
+            tester,
+            ValueListenableBuilder(
+              valueListenable: view,
+              builder: (_, value, _) => _gate(value, actions),
+            ),
+          );
+          await tester.enterText(_fieldAt(0), '246810');
+          await tester.pump(const Duration(milliseconds: 600));
+          final editable = find.byType(EditableText);
+          final oldField = tester.state(editable);
+          await tester.tap(find.text(l10nOf(tester).webGateUnlock));
+          await tester.pumpAndSettle();
+          expect(actions.calls, ['submitPin:246810']);
+          expect(tester.state(editable), isNot(same(oldField)));
+          final field = tester.widget<TextField>(_fieldAt(0));
+          expect(field.focusNode!.hasFocus, isTrue);
+          await sendPinUndo(tester);
+          expect(field.controller!.text, isEmpty);
+          await unmount(tester);
+        },
+      );
+    }
 
     testWidgets(
       'un PIN erróneo vacía el campo y dice cuántos intentos quedan',
@@ -429,6 +522,80 @@ void main() {
       await tester.tap(find.text(l10nOf(tester).webGateUseHere));
       await tester.pump();
       expect(actions.calls, ['useHere']);
+      await unmount(tester);
+    });
+
+    testWidgets('otra pestaña: avisa antes de pulsar «Usar aquí»', (
+      tester,
+    ) async {
+      final actions = FakeGateActions();
+      await pumpWeb(tester, _gate(const WebGateOtherTab(), actions));
+      final l10n = l10nOf(tester);
+      expect(find.text(l10n.webGateOtherTabLoseNote), findsOneWidget);
+      expect(find.text(l10n.webGateOtherTabBody), findsOneWidget);
+      expect(actions.calls, isEmpty);
+      await unmount(tester);
+    });
+
+    testWidgets('otra pestaña congelada: explica el plazo agotado', (
+      tester,
+    ) async {
+      await pumpWeb(
+        tester,
+        _gate(const WebGateOtherTab(timedOut: true), FakeGateActions()),
+      );
+      final l10n = l10nOf(tester);
+      expect(find.text(l10n.webGateOtherTabTimedOut), findsOneWidget);
+      expect(find.text(l10n.webGateOtherTabBody), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('espera de la otra pestaña: plazo visible y «Cancelar»', (
+      tester,
+    ) async {
+      final actions = FakeGateActions();
+      await pumpWeb(
+        tester,
+        _gate(const WebGateTakeoverWait(limit: Duration(seconds: 20)), actions),
+      );
+      final l10n = l10nOf(tester);
+      expect(find.text(l10n.webGateTakeoverCountdown(20)), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(l10n.webGateTakeoverCountdown(19)), findsOneWidget);
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text(l10n.webGateTakeoverCountdown(15)), findsOneWidget);
+      await tester.tap(find.text(l10n.webGateTakeoverCancel));
+      await tester.pump();
+      expect(actions.calls, ['cancelTakeover']);
+      await unmount(tester);
+    });
+
+    testWidgets('espera de la otra pestaña: el lector solo anuncia 10 s y 5 s', (
+      tester,
+    ) async {
+      final handle = tester.ensureSemantics();
+      await pumpWeb(
+        tester,
+        _gate(
+          const WebGateTakeoverWait(limit: Duration(seconds: 20)),
+          FakeGateActions(),
+        ),
+      );
+      final l10n = l10nOf(tester);
+      bool live(int seconds) => tester
+          .getSemantics(find.text(l10n.webGateTakeoverCountdown(seconds)))
+          .flagsCollection
+          .isLiveRegion;
+      expect(live(20), isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect(live(19), isFalse);
+      await tester.pump(const Duration(seconds: 9));
+      expect(live(10), isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      expect(live(9), isFalse);
+      await tester.pump(const Duration(seconds: 4));
+      expect(live(5), isTrue);
+      handle.dispose();
       await unmount(tester);
     });
 

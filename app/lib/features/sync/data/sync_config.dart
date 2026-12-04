@@ -35,6 +35,7 @@ class SyncTiming {
       Duration(seconds: 15),
       Duration(seconds: 30),
     ],
+    this.migrationPoll = const Duration(seconds: 20),
     this.invitePoll = const Duration(seconds: 1),
     this.inviteHostPoll = const Duration(seconds: 1),
     this.inviteTimeout = const Duration(minutes: 10),
@@ -55,6 +56,9 @@ class SyncTiming {
   /// que [backoff]: es la vía por la que llegan los cambios del otro móvil y
   /// reconectar no cuesta nada. Se reinician en cuanto una conexión se abre.
   final List<Duration> watchBackoff;
+
+  /// Follow a pending migration if a version event is missed.
+  final Duration migrationPoll;
 
   /// Cada cuánto pregunta por el código y la aprobación quien entra con una
   /// invitación v2, con la pantalla abierta: entre esto y el doble, al azar.

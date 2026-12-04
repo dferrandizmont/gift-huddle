@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_keys.dart';
+import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/key_bundle.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
@@ -157,6 +158,32 @@ void main() {
     // La clave de las sorpresas de Nora le llega a Leo (tiene derecho).
     expect(leo.keyring.latestFor('nora'), isNotNull);
     expect((await aritz.view()).paired, isTrue);
+  });
+
+  test('un anfitrión pendiente no guarda la ficha ni los avales', () async {
+    await aritz.engine(client).ensureCreated();
+    aritz.reg = (await changePerson(
+      registry: aritz.reg,
+      view: await aritz.view(),
+      myKeys: aritz.keys,
+      personId: 'nora',
+    )).registry;
+    final (host, guest, _, _) = await toCodes();
+    guest.confirmCode();
+    expect((await aritz.view()).selfApproved, isFalse);
+    final previous = aritz.reg.toLocalStoreJson();
+
+    await expectLater(
+      host.confirm(
+        confirmedPersonId: 'leo',
+        onPending: (_) async => fail('El invitado no se debe registrar'),
+      ),
+      throwsA(isA<PairingHostPendingException>()),
+    );
+
+    expect(aritz.reg.toLocalStoreJson(), previous);
+    expect(await guest.finish(), isNull);
+    expect(worker.devicesOf(kV2Sync).keys, isNot(contains('leo-phone')));
   });
 
   test('M1 de la revisión de seguridad: el invitado instala el común del '

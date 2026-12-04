@@ -1,26 +1,38 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/sync/device_registry.dart';
+import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
+import 'package:regalos/core/theme/theme.dart' show AccentId, buildTheme;
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/storage_providers.dart';
+import 'package:regalos/features/family/presentation/pending_gifts_sheet.dart';
 import 'package:regalos/features/family/presentation/protection_actions.dart';
 import 'package:regalos/features/family/presentation/protection_sheet.dart';
 import 'package:regalos/features/family/presentation/secret_blocks.dart';
+import 'package:regalos/features/sync/application/sync_controller.dart'
+    show localRegistryReadProvider, syncProjectionRevokedProvider;
+import 'package:regalos/l10n/app_localizations.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/other_phone.dart';
 import '../helpers/screens.dart';
 import '../helpers/tablet.dart';
+import '../sync/v2_harness.dart';
 
 // Fase 3, lote 6: la interfaz de los regalos en secreto. La lógica ya está
 // probada en `test/sync/person_protection_app_test.dart`; aquí se comprueba
@@ -91,6 +103,77 @@ Gift _gift(String id, String recipient, String title) => Gift(
   surprise: false,
   year: 2026,
 );
+
+class _PausedPendingStore extends FamilyStore {
+  _PausedPendingStore(Ref ref)
+    : super(
+        secrets: ref.watch(secretStoreProvider),
+        files: ref.watch(fileStoreProvider),
+        deviceKeys: ref.watch(deviceKeysStoreProvider),
+        runDocumentTask: Future.sync,
+      );
+
+  Future<void>? registryGate;
+  Future<void>? projectionGate;
+
+  @override
+  Future<LocalRegistryRead> readLocalRegistry(FamilyDoc doc) async {
+    await registryGate;
+    return super.readLocalRegistry(doc);
+  }
+
+  @override
+  Future<T> runFamilyTask<T>(Future<T> Function() task) async {
+    await projectionGate;
+    return task();
+  }
+}
+
+/// Instala un regalo que quedó fuera del bloque y devuelve la revocación firmada.
+Future<DeviceRegistry> _seedPendingBeforeRemoval(FakePhone phone) async {
+  final key = await FamilyKey.generate();
+  final aritz = await MemoryV2Phone.create(
+    'aritz-phone',
+    'aritz',
+    1,
+    familyKey: key,
+    migrated: true,
+  );
+  final leo = await MemoryV2Phone.create('leo-phone', 'leo', 2, familyKey: key);
+  aritz.addPerson('aritz', 'Aritz');
+  aritz.addPerson('nora', 'Nora');
+  aritz.addPerson('leo', 'Leo');
+  leo.doc = aritz.doc;
+  await vouchAll([aritz, leo]);
+  final controller = familyOf(phone);
+  await controller.installV2(
+    listId: kV2List,
+    node: aritz.node,
+    key: key,
+    doc: aritz.doc,
+    paired: true,
+  );
+  await phone.container.read(deviceKeysStoreProvider).restore(aritz.keys);
+  await controller.setSelfRecipient('aritz');
+  final store = phone.container.read(familyStoreProvider);
+  await store.saveRegistry(aritz.reg);
+  await store.saveSyncV2(aritz.identity);
+  await controller.activateProtection('nora');
+  final gift = _gift('overflow', 'nora', 'Cocinita de madera');
+  final overflow = FamilyDoc.empty(kV2List)
+      .set(aritz.clock, Collections.gifts, gift.id, gift.toFields());
+  await store.saveOverflow('nora', [
+    overflow.record(Collections.gifts, gift.id)!,
+  ]);
+  phone.restart();
+  final removal = await revokeDevice(
+    registry: aritz.reg,
+    view: await leo.view(),
+    myKeys: leo.keys,
+    deviceId: aritz.identity.deviceId,
+  );
+  return removal.registry;
+}
 
 /// Acciones de protección de prueba: apuntan las llamadas y mueven el estado.
 class _Actions implements ProtectionActions {
@@ -215,7 +298,7 @@ List<Override> _overrides({
     for (final id in locked) SecretBlock(id),
   ]),
   pendingProtectedGiftsProvider.overrideWith(
-    (ref) async => ref.watch(_pending),
+    (ref) async => PendingProtectedGiftsRead(ref.watch(_pending)),
   ),
 ];
 
@@ -235,6 +318,8 @@ Future<void> _openNoraSheet(WidgetTester tester) async {
 }
 
 void main() {
+  // Estas pantallas cubren los avisos y solicitudes de protección del protocolo por slots.
+  setUp(useLegacyFamilyFormat);
   const tall = Size(390, 1500);
 
   group('hoja de protección', () {
@@ -1180,6 +1265,142 @@ void main() {
         ProtectedPersonReason.blockFull,
       ),
     ];
+
+    for (final pauseProjection in [true, false]) {
+      screenTest(
+        pauseProjection
+            ? 'la hoja abierta oculta los pendientes desde que se revisa el acceso'
+            : 'al quitar el móvil, la hoja abierta explica qué cambios siguen en él',
+        (tester, phone) async {
+          final revokedRegistry = (await tester.runAsync(
+            () => _seedPendingBeforeRemoval(phone),
+          ))!;
+          final container = phone.container;
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: MaterialApp(
+                locale: const Locale('es'),
+                localizationsDelegates: AppLocalizations.localizationsDelegates,
+                supportedLocales: AppLocalizations.supportedLocales,
+                theme: buildTheme(AccentId.lavender.palette, Brightness.light),
+                home: const Scaffold(body: PendingGiftsNotice()),
+              ),
+            ),
+          );
+          await settle(tester);
+          final pending = await driveAsync(
+            tester,
+            () => container.read(pendingProtectedGiftsProvider.future),
+          );
+          expect(pending.gifts.single.gift.id, 'overflow');
+          expect(pending.gifts.single.reason, ProtectedPersonReason.blockFull);
+          final notice = find.text(
+            '1 regalo pendiente de guardar',
+            skipOffstage: false,
+          );
+          final sheet = find.byType(PendingGiftsSheet);
+          final giftTitle = find.text('Cocinita de madera');
+          final removed = find.text('Este móvil ya no está en la familia');
+          final done = find.text('Todo guardado');
+          expect(notice, findsOneWidget);
+          await tapText(tester, 'Ver');
+          expect(sheet, findsOneWidget);
+          expect(giftTitle, findsOneWidget);
+          final person = find.descendant(
+            of: sheet,
+            matching: find.text('Nora'),
+          );
+          expect(person, findsOneWidget);
+          expect(done, findsNothing);
+
+          final store =
+              container.read(familyStoreProvider) as _PausedPendingStore;
+          await driveAsync(tester, () => store.saveRegistry(revokedRegistry));
+          final registryGate = Completer<void>();
+          final projectionGate = Completer<void>();
+          if (pauseProjection) {
+            store.registryGate = registryGate.future;
+            store.projectionGate = projectionGate.future;
+          }
+          final subscription = container.listen(
+            pendingProtectedGiftsProvider,
+            (_, _) {},
+          );
+          try {
+            container.invalidate(localRegistryReadProvider);
+            if (pauseProjection) {
+              await tester.pump();
+              expect(
+                container.read(syncProjectionRevokedProvider).isLoading,
+                isTrue,
+              );
+              expect(
+                container.read(pendingProtectedGiftsProvider).value,
+                pending,
+              );
+              expect(notice, findsNothing);
+              expect(giftTitle, findsNothing);
+              expect(done, findsNothing);
+              registryGate.complete();
+              expect(
+                await driveAsync(
+                  tester,
+                  () => container.read(syncProjectionRevokedProvider.future),
+                ),
+                isTrue,
+              );
+              expect(
+                container.read(authorizedProjectionProvider).isLoading,
+                isTrue,
+              );
+              expect(removed, findsOneWidget);
+              expect(giftTitle, findsNothing);
+              expect(done, findsNothing);
+              projectionGate.complete();
+            }
+            expect(
+              (await driveAsync(
+                tester,
+                () => container.read(pendingProtectedGiftsProvider.future),
+              )).gifts,
+              isEmpty,
+            );
+            await settle(tester);
+            expect(sheet, findsOneWidget);
+            expect(removed, findsOneWidget);
+            expect(
+              find.text(
+                'Los cambios que no llegaron a subirse siguen solo en este móvil.',
+              ),
+              findsOneWidget,
+            );
+            expect(notice, findsNothing);
+            expect(giftTitle, findsNothing);
+            expect(person, findsNothing);
+            expect(find.text('Reintentar'), findsNothing);
+            expect(done, findsNothing);
+            expect(
+              find.text('Ya no queda ningún regalo pendiente.'),
+              findsNothing,
+            );
+            expect(
+              (await driveAsync(
+                tester,
+                () => store.readOverflow('nora'),
+              )).single.id,
+              'overflow',
+            );
+          } finally {
+            if (!registryGate.isCompleted) registryGate.complete();
+            if (!projectionGate.isCompleted) projectionGate.complete();
+            subscription.close();
+          }
+        },
+        size: tall,
+        overrides: [familyStoreProvider.overrideWith(_PausedPendingStore.new)],
+      );
+    }
 
     screenTest(
       'el aviso cuenta los pendientes y la hoja deja reintentar hasta vaciarlos',

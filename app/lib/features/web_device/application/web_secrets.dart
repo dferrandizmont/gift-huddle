@@ -19,6 +19,7 @@ import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/key_bundle.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
+import '../../sync/application/common_v2_cutover.dart' show activeCredential;
 import '../../sync/data/sync_transport_v2.dart';
 
 /// Qué puede hacer la web con los regalos en secreto ahora.
@@ -66,7 +67,13 @@ class WebSecrets {
   /// El estado para la interfaz.
   WebSecretsState state = WebSecretsState.off;
 
+  bool _commonV4 = false;
+  Set<String> _commonV4People = const {};
+
   final Map<String, (int, SealedSlot)> _cache = {};
+
+  /// Si la sesión ya opera en RG 4 (sin claves ni buzones heredados).
+  bool get isCommonV4 => _commonV4;
 
   /// Borra todo lo de la sesión.
   void clear() {
@@ -77,14 +84,42 @@ class WebSecrets {
     opened = const {};
     ownInbox = const {};
     state = WebSecretsState.off;
+    _commonV4 = false;
+    _commonV4People = const {};
     _cache.clear();
   }
 
-  /// Si hay algún regalo en secreto abierto (bloqueo a los 5 minutos).
-  bool get isOpen => opened.isNotEmpty;
+  /// Configura el estado de sesión tras el corte a RG 4 (ADR 0011): sin claves
+  /// de sorpresas, sin slots y sin buzón protegido. La disponibilidad solo
+  /// depende de la identidad avalada de la web, nunca de si hay sorpresas.
+  void configureForCommonV4({
+    required RegistryView? phoneView,
+    required String? personId,
+    required WebSecretsState nextState,
+    Set<String> people = const {},
+  }) {
+    keyring = SurpriseKeyring.empty;
+    slots = SlotSet.empty;
+    opened = const {};
+    ownInbox = const {};
+    _cache.clear();
+    _commonV4 = true;
+    view = phoneView;
+    person = personId;
+    state = nextState;
+    _commonV4People = nextState == WebSecretsState.open
+        ? Set.unmodifiable(people)
+        : const {};
+  }
+
+  /// Si hay acceso abierto a sorpresas (bloqueo a los 5 minutos). En RG 4
+  /// depende solo del estado avalado, nunca del contenido ni del número de
+  /// sorpresas.
+  bool get isOpen => _commonV4 ? state == WebSecretsState.open : opened.isNotEmpty;
 
   /// Las personas cuyos regalos en secreto ve la web.
-  Set<String> get openedPeople => opened.keys.toSet();
+  Set<String> get openedPeople =>
+      _commonV4 ? _commonV4People : opened.keys.toSet();
 
   /// Si [writer] es un móvil activo de la persona de la web.
   bool ownPhone(String writer) {
@@ -99,6 +134,7 @@ class WebSecrets {
   /// de un móvil de su persona en la época de ahora, si la tiene; si no, la
   /// que elegiría su móvil ([SurpriseKeyring.sealingKeyFor]).
   SurpriseKey? sealingKeyFor(String personId) {
+    if (_commonV4) return null;
     final v = view;
     if (v == null) return null;
     for (final slot in slots.slotsFor(personId)) {
@@ -114,15 +150,31 @@ class WebSecrets {
     );
   }
 
-  /// Las personas cuyos regalos en secreto puede cambiar la web: abiertas,
-  /// con «ocultar» autenticado y con clave para sellar.
-  Set<String> get writablePeople => {
-    for (final e in opened.entries)
-      if (e.key != person &&
-          e.value.authenticatedPolicy?.hideOwnGifts == true &&
-          sealingKeyFor(e.key) != null)
-        e.key,
-  };
+  /// Las personas cuyos regalos en secreto puede cambiar la web: en RG 4 todas
+  /// las personas vivas ajenas cuando la identidad web está avalada; en
+  /// formato heredado, las abiertas con «ocultar» autenticado y clave.
+  Set<String> get writablePeople => _commonV4
+      ? _commonV4People
+      : {
+          for (final e in opened.entries)
+            if (e.key != person &&
+                e.value.authenticatedPolicy?.hideOwnGifts == true &&
+                sealingKeyFor(e.key) != null)
+              e.key,
+        };
+
+  /// Exige tanto el aval del registro como la credencial activa del móvil.
+  static Future<RegistryView?> resolveOwnPhoneView({
+    required V2Snapshot snap,
+    required RegistryView root,
+    required String webDeviceId,
+    required String personId,
+  }) => root.resolveOwnPhoneView(
+    webDeviceId,
+    personId,
+    phoneAvailable: (id) =>
+        activeCredential(snap.devices, id)?.role == 'device',
+  );
 
   /// Rehace lo de esta instantánea [snap]: elige la raíz de la persona de la
   /// web (desde [root], la raíz que verificó el registro), abre los paquetes
@@ -131,7 +183,6 @@ class WebSecrets {
   /// la sesión ya no vale.
   Future<void> refresh({
     required V2Snapshot snap,
-    required DeviceRegistry registry,
     required RegistryView root,
     required String webDeviceId,
     required DeviceKeys keys,
@@ -139,6 +190,8 @@ class WebSecrets {
     required V2Auth auth,
     required void Function() check,
   }) async {
+    _commonV4 = false;
+    _commonV4People = const {};
     final web = root.member(webDeviceId);
     final mine = web != null && web.kind == DeviceKind.web
         ? web.personId
@@ -151,33 +204,13 @@ class WebSecrets {
       _drop(WebSecretsState.noPerson);
       return;
     }
-    RegistryView? chosen;
-    if (root.self.kind == DeviceKind.mobile &&
-        root.myPerson == mine &&
-        !root.revokedByOthers) {
-      chosen = root;
-    } else {
-      for (final id in root.members) {
-        final device = root.member(id)!;
-        if (device.kind != DeviceKind.mobile || device.personId != mine) {
-          continue;
-        }
-        try {
-          final v = await registry.viewFor(
-            me: id,
-            mySigningKey: device.signingKey,
-            livePeople: root.livePeople,
-          );
-          check();
-          if (!v.revokedByOthers && v.member(webDeviceId) != null) {
-            chosen = v;
-            break;
-          }
-        } on RegistryException {
-          continue;
-        }
-      }
-    }
+    final chosen = await resolveOwnPhoneView(
+      snap: snap,
+      root: root,
+      webDeviceId: webDeviceId,
+      personId: mine,
+    );
+    check();
     if (chosen == null) {
       _drop(WebSecretsState.reconnect);
       return;

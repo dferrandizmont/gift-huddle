@@ -93,11 +93,27 @@ String? syncIssueText(AppLocalizations l10n, SyncStatus status) {
       return l10n.syncIssueFirstUpload;
     case SyncIssue.server:
       return l10n.syncIssueServer;
+    case SyncIssue.protocol:
+      return l10n.syncIssueProtocol;
+    case SyncIssue.updateRequired:
+      return l10n.syncIssueUpdateRequired;
     case SyncIssue.rateLimited:
-      return l10n.syncIssueRateLimited;
+      final retryAt = status.retryAt;
+      final remaining = retryAt?.difference(clock.now());
+      return remaining != null && remaining > Duration.zero
+          ? pairingRateLimitText(l10n, remaining)
+          : l10n.syncIssueRateLimited;
     case SyncIssue.unreadable:
       return l10n.syncIssueUnreadable;
     case SyncIssue.unknown:
       return l10n.syncIssueUnknown;
   }
+}
+
+/// Indica cuánto esperar antes de volver a crear una invitación.
+String pairingRateLimitText(AppLocalizations l10n, Duration? retryAfter) {
+  final millis = retryAfter?.inMilliseconds ?? 0;
+  return millis <= 0
+      ? l10n.pairingRateLimitWait
+      : l10n.pairingRateLimitMinutes((millis + 59999) ~/ 60000);
 }

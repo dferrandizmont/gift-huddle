@@ -59,6 +59,34 @@ void main() {
     );
   });
 
+  test(
+    'RG 4 retains web membership across records and rejects mixed kinds',
+    () async {
+      final newer = await record(w, kind: DeviceKind.web, seq: 2);
+      final registry = await base.withRecord(newer);
+      Future<RegistryView> view(DeviceRegistry registry) => registry.viewFor(
+        me: a.id,
+        mySigningKey: a.keys.publicKeys.signing,
+        livePeople: kPeople,
+        rules: IdentityRules.common4,
+      );
+      final active = await view(registry);
+      expect(active.pending, isEmpty);
+      expect(active.member(w.id)?.recordDigest, newer.digest);
+      expect(webStatusIn(active, w.id), WebDeviceStatus.confirmed);
+
+      final webVouch = await vouch(w, newer, ri);
+      await expectLater(
+        registry.withDeclarations(records: [ri], vouches: [webVouch]),
+        throwsA(isA<RegistryException>()),
+      );
+      final mixed = await registry.withRecord(await record(w, seq: 3));
+      final rejected = await view(mixed);
+      expect(rejected.member(w.id), isNull);
+      expect(webStatusIn(rejected, w.id), WebDeviceStatus.revoked);
+    },
+  );
+
   test('fixed pre-k mobile message, signature and digest; signed web vector and QR', () async {
     final vector = jsonDecode(
       File('../docs/adr/0003-vector-ficha.json').readAsStringSync(),

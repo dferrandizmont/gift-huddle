@@ -13,17 +13,29 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/device/device_name.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
+import 'package:regalos/core/sync/protected_doc.dart';
+import 'package:regalos/core/sync/protected_envelope.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/application/protection_providers.dart';
+import 'package:regalos/features/family/application/person_view_provider.dart';
+import 'package:regalos/features/family/application/self_recipient_provider.dart';
+import 'package:regalos/features/family/data/generation_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart' show generationDirectoryKey;
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/storage.dart';
@@ -36,6 +48,8 @@ import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/family_device_rows.dart';
 import 'package:regalos/features/sync/application/family_devices.dart'
     show FamilyDeviceRow;
+import 'package:regalos/features/sync/application/identity_rules_provider.dart'
+    show identityRulesProvider;
 import 'package:regalos/features/sync/application/migration_v2.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
@@ -49,7 +63,12 @@ import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/sync/domain/sync_keys.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
+import 'package:regalos/features/sync/invites/invite_link.dart';
+import 'package:regalos/features/sync/presentation/sync_texts.dart';
+import 'package:regalos/features/web_device/application/web_pairing_guest.dart';
+import 'package:regalos/l10n/app_localizations_en.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/host_person.dart';
 import '../helpers/fake_worker_v2.dart';
@@ -59,6 +78,8 @@ import '../helpers/pump_app.dart';
 import 'sync_harness.dart';
 
 void main() {
+  // Los escenarios heredados cubren el salto desde 1.0.10. Los casos con RG 4 fijan su formato al preparar la familia.
+  setUp(useLegacyFamilyFormat);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late FakeSyncServer v1;
@@ -1136,6 +1157,211 @@ void main() {
     });
   }
 
+  for (final heldMethod in ['GET', 'PUT']) {
+    test(
+      'a held $heldMethod cannot erase revocation saved by the socket',
+      () async {
+        final captured = Completer<void>();
+        final release = Completer<void>();
+        String? listPath;
+        var slotsRead = 0;
+        var conditionalReads = 0;
+        final guest = SyncV2Client(
+          base: worker.client().base,
+          openSocket: worker.socket,
+          sendRequest: (method, uri, {body, headers = const {}}) async {
+            final response = await worker.send(
+              method,
+              uri,
+              body: body,
+              headers: headers,
+            );
+            if (listPath != null && method == 'GET') {
+              if (uri.path.startsWith('$listPath/slots/')) slotsRead++;
+              if (headers.containsKey('If-None-Match')) conditionalReads++;
+            }
+            if (uri.path == listPath &&
+                method == heldMethod &&
+                !captured.isCompleted) {
+              expect(response.status, 200);
+              captured.complete();
+              await release.future;
+            }
+            return response;
+          },
+        );
+        final host = SyncV2Client(
+          base: worker.client().base,
+          sendRequest: worker.send,
+        );
+        final (a, b) = await pairedV2(
+          hostTransport: host,
+          guestTransport: guest,
+        );
+        final store = b.container.read(familyStoreProvider);
+        final identity = (await store.readSyncV2())!;
+        final hostIdentity = (await a.container
+            .read(familyStoreProvider)
+            .readSyncV2())!;
+        final hostKeys = (await a.container
+            .read(deviceKeysStoreProvider)
+            .read())!;
+        await eventually(
+          () => worker.watchers(identity.syncId) == 1,
+          reason: 'guest watch connected',
+        );
+        if (heldMethod == 'PUT') {
+          await b.container
+              .read(familyControllerProvider.notifier)
+              .upsertGift(
+                const Gift(
+                  id: 'gift',
+                  recipientId: 'nora',
+                  title: 'Libro',
+                  status: GiftStatus.idea,
+                  rawStatus: 'idea',
+                  surprise: false,
+                  year: 2026,
+                ),
+              );
+        }
+        listPath = '/v2/lists/${identity.syncId}';
+        final phases = <SyncPhase>[];
+        final subscription = b.container.listen(
+          syncControllerProvider,
+          (_, next) => phases.add(next.phase),
+        );
+        addTearDown(subscription.close);
+        final running = b.container
+            .read(syncControllerProvider.notifier)
+            .syncNow();
+        try {
+          await captured.future.timeout(const Duration(seconds: 5));
+          await host.revoke(
+            V2Auth(
+              syncId: hostIdentity.syncId,
+              deviceId: hostIdentity.deviceId,
+              credential: hostKeys.serviceCredential,
+            ),
+            identity.deviceId,
+          );
+          await eventually(
+            () =>
+                b.container.read(syncControllerProvider).phase ==
+                SyncPhase.removed,
+            reason: 'the socket saves removal before the old response arrives',
+          );
+          expect(
+            V2SyncState.fromJson(await store.readSyncV2State())
+                .health
+                ?.revokedByOthers,
+            isTrue,
+          );
+          phases.clear();
+        } finally {
+          release.complete();
+          await running;
+        }
+        expect(slotsRead, 0);
+        expect(conditionalReads, 0);
+        expect(phases, isNot(contains(SyncPhase.synced)));
+        expect(
+          V2SyncState.fromJson(await store.readSyncV2State())
+              .health
+              ?.revokedByOthers,
+          isTrue,
+        );
+        b.restart();
+        await b.container.read(familyControllerProvider.future);
+        await b.container.read(syncControllerProvider.notifier).syncNow();
+        expect(
+          b.container.read(syncControllerProvider).phase,
+          SyncPhase.removed,
+        );
+        expect(
+          await b.container.read(syncProjectionRevokedProvider.future),
+          isTrue,
+        );
+      },
+    );
+  }
+
+  test(
+    'saving a common gift completes with a snapshot PUT still in flight',
+    () async {
+      final captured = Completer<void>();
+      final release = Completer<void>();
+      String? listPath;
+      final host = SyncV2Client(
+        base: worker.client().base,
+        sendRequest: worker.send,
+      );
+      final guest = SyncV2Client(
+        base: host.base,
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          final response = await worker.send(
+            method,
+            uri,
+            body: body,
+            headers: headers,
+          );
+          if (uri.path == listPath &&
+              method == 'PUT' &&
+              !captured.isCompleted) {
+            expect(response.status, 200);
+            captured.complete();
+            await release.future;
+          }
+          return response;
+        },
+      );
+      final (a, b) = await pairedV2(hostTransport: host, guestTransport: guest);
+      final store = b.container.read(familyStoreProvider);
+      final identity = (await store.readSyncV2())!;
+      const original = Gift(
+        id: 'gift',
+        recipientId: 'nora',
+        title: 'Libro',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: false,
+        year: 2026,
+      );
+      const edited = Gift(
+        id: 'gift',
+        recipientId: 'nora',
+        title: 'Botas',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: false,
+        year: 2026,
+      );
+      final family = b.container.read(familyControllerProvider.notifier);
+      await family.upsertGift(original);
+      listPath = '/v2/lists/${identity.syncId}';
+      final running = b.container
+          .read(syncControllerProvider.notifier)
+          .syncNow();
+      try {
+        await captured.future.timeout(const Duration(seconds: 5));
+        expect(
+          await family
+              .upsertGift(edited, original: original)
+              .timeout(const Duration(seconds: 5)),
+          isTrue,
+        );
+        expect(titles(b), contains('Botas'));
+      } finally {
+        release.complete();
+        await running;
+      }
+      expect(b.container.read(syncControllerProvider).phase, SyncPhase.synced);
+      await a.container.read(syncControllerProvider.notifier).syncNow();
+      expect(titles(a), contains('Botas'));
+      expect(titles(a), isNot(contains('Libro')));
+    },
+  );
+
   test('old default phone names are not published as chosen names', () async {
     final p = await phone();
     final family = p.container.read(familyControllerProvider.notifier);
@@ -1885,13 +2111,17 @@ void main() {
     FakePhone guestPhone, {
     String? personId,
     bool replace = false,
+    bool scanQr = false,
   }) async {
     await hostWithPerson(a);
     final host = a.container.read(pairingV2HostProvider.notifier);
     await host.start(guestPerson: personId ?? kGuestGiver);
     final link = a.container.read(pairingV2HostProvider).link!;
     final guest = guestPhone.container.read(pairingV2GuestProvider.notifier);
-    await guest.begin(link.substring(link.indexOf('#') + 1));
+    final inviteId = scanQr
+        ? parseInvite(link, expectedHost: kTestHost)
+        : inviteIdFromUri(link, kTestHost)!;
+    await guest.begin(inviteId);
     if (replace) await guest.confirmReplace();
     await eventually(
       () =>
@@ -1901,9 +2131,9 @@ void main() {
               PairingV2GuestPhase.compare,
       reason: 'los dos enseñan el código',
     );
-    guest.confirmCode();
     await host.confirm();
     if (personId != null) await host.confirmPerson();
+    guest.confirmCode();
     await eventually(
       () =>
           guestPhone.container.read(pairingV2GuestProvider).phase ==
@@ -1917,17 +2147,50 @@ void main() {
       .read(familyDeviceRowsProvider.future)
       .timeout(const Duration(seconds: 10));
 
+  Future<(WebPairingGuest, String)> pairWeb(
+    FakePhone phone,
+    String person,
+  ) async {
+    final local = (await phone.container.read(
+      FutureProvider(AppSyncV2Local.load).future,
+    ))!;
+    final client = worker.client();
+    final web = await WebPairingGuest.create(transport: client);
+    final host = await PairingV2Host.start(
+      transport: client,
+      local: local,
+      lock: phone.container.read(v2FamilyLockProvider),
+      web: web.qr,
+      guestPerson: person,
+    );
+    await web.poll();
+    final answer = (await host.poll())!;
+    await web.poll();
+    expect(web.code, answer.code);
+    web.confirmCode();
+    await host.confirm(confirmedPersonId: person);
+    await web.poll();
+    final joined = web.joined!;
+    await client.releaseInviteCheckpoint(
+      web.qr.inviteId,
+      credential: web.keys.serviceCredential,
+    );
+    return (web, joined.identity.deviceId);
+  }
+
   Future<FakePhone> familyOwner({
     FileStore? disk,
     MemorySecretStore? secrets,
     SyncV2Transport? transport,
     V2FamilyLock? lock,
+    SyncTiming timing = kFastTiming,
   }) async {
     final a = await phone(
       disk: disk,
       secrets: secrets,
       transport: transport,
       lock: lock,
+      timing: timing,
     );
     final fam = a.container.read(familyControllerProvider.notifier);
     await a.container.read(familyControllerProvider.future);
@@ -1966,6 +2229,662 @@ void main() {
     await host.confirmPerson();
   }
 
+  for (final scanQr in [true, false]) {
+    test(
+      'una familia nueva RG 4 se empareja por ${scanQr ? 'QR' : 'enlace'}',
+      () async {
+        final previous = newFamiliesStartInCommonV4;
+        newFamiliesStartInCommonV4 = true;
+        addTearDown(() => newFamiliesStartInCommonV4 = previous);
+        final aritz = await familyOwner();
+        final leo = await phone();
+        final host = aritz.container.read(pairingV2HostProvider.notifier);
+        await host.start(guestPerson: 'leo');
+        expect(
+          aritz.container.read(pairingV2HostProvider).needsPrivacyNotice,
+          isTrue,
+        );
+        expect(worker.createdLists, 0);
+        await aritz.container
+            .read(syncControllerProvider.notifier)
+            .acceptSurpriseMigrationNotice();
+        // Con el aviso aceptado, el reintento de la hoja sigue con la misma
+        // persona, sin volver a elegirla.
+        await host.retryAfterNotice();
+        expect(
+          aritz.container.read(pairingV2HostProvider).phase,
+          PairingV2HostPhase.waiting,
+        );
+        expect(aritz.container.read(pairingV2HostProvider).guestPersonId, 'leo');
+        await connectV2(aritz, leo, personId: 'leo', scanQr: scanQr);
+
+        final aritzStore = aritz.container.read(familyStoreProvider);
+        final leoStore = leo.container.read(familyStoreProvider);
+        final sid = (await aritzStore.readSyncV2())!.syncId;
+        expect((await leoStore.readSyncV2())?.syncId, sid);
+        expect(
+          await leoStore.readCommonFormatFloor(),
+          kCommonEnvelopeV4Version,
+        );
+        expect(await leoStore.readCommonKeyMode(), CommonKeyMode.simple);
+        expect(await leoStore.readCommonKeys(), isNull);
+        expect(worker.minCommonFormatOf(sid), kCommonEnvelopeV4Version);
+        expect(worker.devicesOf(sid), hasLength(2));
+        expect(worker.createdLists, 1);
+      },
+    );
+  }
+
+  for (final createList in [true, false]) {
+    test(
+      'QA 56: Retry-After when creating ${createList ? 'the list' : 'an invitation'}',
+      () async {
+        final transport = SyncV2Client(
+          base: Uri.parse('https://sync.test'),
+          sendRequest: (method, uri, {body, headers = const {}}) {
+            if (createList
+                ? method == 'PUT' && headers['If-Match'] == '"0"'
+                : method == 'POST' && uri.path.endsWith('/invites')) {
+              worker.rateLimitNext = 601;
+            }
+            return worker.send(method, uri, body: body, headers: headers);
+          },
+          openSocket: worker.socket,
+        );
+        newFamiliesStartInCommonV4 = true;
+        final aritz = await familyOwner(transport: transport);
+        await acceptRg4PrivacyNotice(aritz);
+        await aritz.container
+            .read(pairingV2HostProvider.notifier)
+            .start(guestPerson: 'nora');
+        final state = aritz.container.read(pairingV2HostProvider);
+        expect(state.phase, PairingV2HostPhase.failed);
+        expect(state.rateLimited, isTrue);
+        expect(state.retryAfter, const Duration(seconds: 601));
+        expect(
+          pairingRateLimitText(AppLocalizationsEn(), state.retryAfter),
+          'Too many attempts. Wait 11 minutes.',
+        );
+      },
+    );
+  }
+
+  for (final removeWeb in [false, true]) {
+    test(
+      'QA 56: pair again after removing Nora (remove web: $removeWeb)',
+      () async {
+        newFamiliesStartInCommonV4 = true;
+        final aritz = await familyOwner();
+        final nora = await phone();
+        final leo = await phone();
+        await acceptRg4PrivacyNotice(aritz);
+        await connectV2(aritz, nora, personId: 'nora');
+        await connectV2(aritz, leo, personId: 'leo');
+        await acceptRg4PrivacyNotice(leo);
+        final aritzSync = aritz.container.read(syncControllerProvider.notifier);
+        final noraSync = nora.container.read(syncControllerProvider.notifier);
+        final leoSync = leo.container.read(syncControllerProvider.notifier);
+        await acceptRg4PrivacyNotice(nora);
+        final a = (await aritz.container.read(
+          FutureProvider(AppSyncV2Local.load).future,
+        ))!;
+        final n = (await nora.container.read(
+          FutureProvider(AppSyncV2Local.load).future,
+        ))!;
+        final client = worker.client();
+        final web = await WebPairingGuest.create(transport: client);
+        final pairing = await PairingV2Host.start(
+          transport: client,
+          local: n,
+          lock: nora.container.read(v2FamilyLockProvider),
+          web: web.qr,
+          guestPerson: 'nora',
+        );
+        await web.poll();
+        final answer = (await pairing.poll())!;
+        await web.poll();
+        expect(web.code, answer.code);
+        web.confirmCode();
+        await pairing.confirm(confirmedPersonId: 'nora');
+        await web.poll();
+        final joined = web.joined!;
+        final webId = joined.identity.deviceId;
+        final webAuth = V2Auth(
+          syncId: joined.identity.syncId,
+          deviceId: webId,
+          credential: web.keys.serviceCredential,
+        );
+        V2Auth auth(AppSyncV2Local local) => V2Auth(
+          syncId: local.identity.syncId,
+          deviceId: local.identity.deviceId,
+          credential: local.keys.serviceCredential,
+        );
+        await client.releaseInviteCheckpoint(
+          web.qr.inviteId,
+          credential: web.keys.serviceCredential,
+        );
+        await noraSync.syncNow();
+        await aritzSync.syncNow();
+        await leoSync.syncNow();
+        final snapshot = (await client.getList(auth(a)) as V2GetOk).snapshot;
+        final doc = (await openCommonEnvelopeV4Simple(
+          snapshot.common,
+          expectedListId: a.identity.listId,
+          expectedSyncId: a.identity.syncId,
+          familyKey: a.familyKey,
+          purpose: FamilyDocPurpose.sync,
+        )).doc;
+        final webDoc = doc.set(
+          HlcClock(node: webId, last: doc.maxStamp),
+          Collections.recipients,
+          'nora',
+          {'colorIndex': 4},
+        );
+        expect(
+          await client.putCommon(
+            webAuth,
+            version: snapshot.version,
+            common: await sealCommonEnvelopeV4Simple(
+              doc: webDoc,
+              syncId: a.identity.syncId,
+              writer: webId,
+              revision: snapshot.version + 1,
+              familyKey: a.familyKey,
+              purpose: FamilyDocPurpose.sync,
+            ),
+          ),
+          isA<V2WriteOk>(),
+        );
+
+        await aritzSync.removeDevice(n.identity.deviceId);
+        final afterRemoval =
+            (await client.getList(auth(a)) as V2GetOk).snapshot;
+        expect(
+          afterRemoval.devices.singleWhere((d) => d.deviceId == webId).revoked,
+          isTrue,
+        );
+        if (removeWeb) await aritzSync.removeDevice(webId);
+        final freshWeb = await WebPairingGuest.create(transport: client);
+        for (final qr in [null, freshWeb.qr]) {
+          final host = await PairingV2Host.start(
+            transport: client,
+            local: a,
+            lock: aritz.container.read(v2FamilyLockProvider),
+            web: qr,
+            guestPerson: qr == null ? 'nora' : 'aritz',
+            inviteCopy: false,
+          );
+          expect(host.inviteId, isNotEmpty);
+          await host.cancel();
+        }
+        await leo.container
+            .read(familyControllerProvider.notifier)
+            .upsertRecipient(
+              const Recipient(
+                id: 'leo-added',
+                name: 'Leo',
+                colorIndex: 2,
+                archived: false,
+              ),
+            );
+        await leoSync.syncNow();
+        await aritzSync.syncNow();
+        final synced = await a.common();
+        expect(
+          synced.record(Collections.recipients, 'leo-added')?['name'],
+          'Leo',
+        );
+        expect(synced.record(Collections.recipients, 'nora')?['colorIndex'], 4);
+      },
+    );
+  }
+
+  test(
+    'QA 57: after removing the last peer and its web, reopen and connect a web',
+    () async {
+      newFamiliesStartInCommonV4 = true;
+      final aritz = await familyOwner();
+      final nora = await phone();
+      await acceptRg4PrivacyNotice(aritz);
+      await connectV2(aritz, nora, personId: 'nora');
+      await acceptRg4PrivacyNotice(nora);
+      final (web, webId) = await pairWeb(nora, 'nora');
+      final old = (await aritz.container
+          .read(familyStoreProvider)
+          .readSyncV2())!;
+      final peer = (await nora.container
+          .read(familyStoreProvider)
+          .readSyncV2())!;
+      await nora.container
+          .read(syncControllerProvider.notifier)
+          .waitForCurrentSync();
+      final sync = aritz.container.read(syncControllerProvider.notifier);
+      await sync.removeDevice(peer.deviceId);
+      await sync.waitForCurrentSync();
+      expect(worker.hasList(old.syncId), isFalse);
+      await expectLater(
+        worker.client().getList(
+          V2Auth(
+            syncId: old.syncId,
+            deviceId: webId,
+            credential: web.keys.serviceCredential,
+          ),
+        ),
+        completion(isA<V2GetNotFound>()),
+      );
+
+      aritz.restart();
+      final reopened = aritz.container;
+      final store = reopened.read(familyStoreProvider);
+      expect((await store.readSyncV2())!.syncId, isNot(old.syncId));
+      expect((await store.load())!.identity.selfRecipientId, 'aritz');
+      expect(await reopened.read(selfPersonSelectionProvider.future), (
+        canChoose: false,
+        fixed: true,
+      ));
+      final controller = reopened.read(syncControllerProvider.notifier);
+      expect(await controller.needsSurpriseMigrationNotice(), isFalse);
+      final freshWeb = await WebPairingGuest.create(transport: worker.client());
+      final host = reopened.read(pairingV2HostProvider.notifier);
+      await host.startWeb(freshWeb.qr.url(), guestPerson: 'aritz');
+      final state = reopened.read(pairingV2HostProvider);
+      expect(
+        state.phase,
+        PairingV2HostPhase.waiting,
+        reason: state.failureCode,
+      );
+      expect(state.needsPrivacyNotice, isFalse);
+      await freshWeb.poll();
+      await eventually(
+        () =>
+            reopened.read(pairingV2HostProvider).phase ==
+            PairingV2HostPhase.compare,
+        reason: 'the new web reaches code comparison',
+      );
+      await freshWeb.poll();
+      expect(freshWeb.code, reopened.read(pairingV2HostProvider).code);
+      freshWeb.confirmCode();
+      await host.confirm();
+      await host.confirmPerson();
+      expect(
+        reopened.read(pairingV2HostProvider).phase,
+        PairingV2HostPhase.done,
+      );
+      await freshWeb.poll();
+      expect(freshWeb.joined?.personId, 'aritz');
+    },
+  );
+
+  test(
+    'QA 57: a web that forgets its credential disappears from rows',
+    () async {
+      newFamiliesStartInCommonV4 = true;
+      final aritz = await familyOwner();
+      final nora = await phone();
+      await acceptRg4PrivacyNotice(aritz);
+      await connectV2(aritz, nora, personId: 'nora');
+      final (web, webId) = await pairWeb(aritz, 'aritz');
+      final sync = aritz.container.read(syncControllerProvider.notifier);
+      await sync.syncNow();
+      expect(
+        (await rowsOf(aritz))!.map((row) => row.deviceId),
+        contains(webId),
+      );
+      final identity = web.joined!.identity;
+      await worker.client().revoke(
+        V2Auth(
+          syncId: identity.syncId,
+          deviceId: webId,
+          credential: web.keys.serviceCredential,
+        ),
+        webId,
+      );
+      await sync.syncNow();
+      expect(
+        (await rowsOf(aritz))!.map((row) => row.deviceId),
+        isNot(contains(webId)),
+      );
+      aritz.restart();
+      expect(
+        (await rowsOf(aritz))!.map((row) => row.deviceId),
+        isNot(contains(webId)),
+      );
+    },
+  );
+
+  test('QA 57: web approval keeps the 429 Retry-After', () async {
+    newFamiliesStartInCommonV4 = true;
+    final transport = SyncV2Client(
+      base: Uri.parse('https://sync.test'),
+      sendRequest: (method, uri, {body, headers = const {}}) {
+        if (method == 'POST' && uri.path.endsWith('/approve')) {
+          worker.rateLimitNext = 61;
+        }
+        return worker.send(method, uri, body: body, headers: headers);
+      },
+    );
+    final aritz = await familyOwner(transport: transport);
+    await acceptRg4PrivacyNotice(aritz);
+    final web = await WebPairingGuest.create(transport: worker.client());
+    final host = aritz.container.read(pairingV2HostProvider.notifier);
+    await host.startWeb(web.qr.url(), guestPerson: 'aritz');
+    await web.poll();
+    await eventually(
+      () =>
+          aritz.container.read(pairingV2HostProvider).phase ==
+          PairingV2HostPhase.compare,
+      reason: 'the web reaches code comparison',
+    );
+    await web.poll();
+    web.confirmCode();
+    await host.confirm();
+    await host.confirmPerson();
+    final state = aritz.container.read(pairingV2HostProvider);
+    expect(state.phase, PairingV2HostPhase.failed);
+    expect(state.approveFailed, isTrue);
+    expect(state.rateLimited, isTrue);
+    expect(state.retryAfter, const Duration(seconds: 61));
+  });
+
+  test(
+    'RG 4: salir y volver por QR conserva los regalos y el historial',
+    () async {
+      newFamiliesStartInCommonV4 = true;
+      final aritz = await familyOwner();
+      final secrets = _ActivationSecrets();
+      final formerNora = await phone(secrets: secrets);
+      final other = await phone();
+      await acceptRg4PrivacyNotice(aritz);
+      await connectV2(aritz, formerNora, personId: 'nora');
+      await connectV2(aritz, other, personId: 'leo');
+
+      final host = aritz.container.read(familyControllerProvider.notifier);
+      await host.upsertRecipient(
+        const Recipient(id: 'aritz-other', name: 'Aritz', colorIndex: 2, archived: false),
+      );
+      for (final (id, person) in [
+        ('nora-gift', 'nora'),
+        ('leo-gift', 'leo'),
+        ('other-gift', 'aritz-other'),
+      ]) {
+        expect(
+          await host.upsertGift(
+            Gift(
+              id: id,
+              recipientId: person,
+              title: 'Libro',
+              status: GiftStatus.idea,
+              rawStatus: 'idea',
+              surprise: person != 'aritz-other',
+              year: 2026,
+            ),
+          ),
+          isTrue,
+        );
+      }
+      await aritz.container.read(syncControllerProvider.notifier).syncNow();
+      final guestSync = formerNora.container.read(
+        syncControllerProvider.notifier,
+      );
+      await guestSync.syncNow();
+      final store = formerNora.container.read(familyStoreProvider);
+      Set<String> giftsIn(FamilyDoc doc) => {
+        for (final collection in [Collections.gifts, Collections.surprises])
+          for (final record in doc.recordsIn(collection))
+            if (!record.isDeleted) record.id,
+      };
+      const gifts = ['nora-gift', 'leo-gift', 'other-gift'];
+      expect(giftsIn((await store.load())!.doc), containsAll(gifts));
+      final departed = (await store.readSyncV2())!;
+
+      await guestSync.stopSyncing();
+      final generations = formerNora.container.read(generationStoreProvider);
+      final localId = (await generations.activeSyncId())!;
+      expect(localId, isNot(departed.syncId));
+      expect((await store.load())!.identity.formerSelf, contains('nora'));
+
+      secrets.rejectNextActivation = true;
+      await connectV2(
+        aritz,
+        formerNora,
+        personId: 'leo',
+        replace: true,
+        scanQr: true,
+      );
+      expect(secrets.rejectNextActivation, isFalse);
+      expect(await generations.activeSyncId(), departed.syncId);
+      final rejoined = (await store.load())!;
+      expect(rejoined.identity.node, isNot(departed.deviceId));
+      expect(rejoined.identity.selfRecipientId, 'leo');
+      expect(rejoined.identity.formerSelf, contains('nora'));
+      final visible = await formerNora.container.read(
+        personViewProvider.future,
+      );
+      expect(visible.snapshot!.view.ownPeople, {'nora', 'leo'});
+      expect(visible.snapshot!.view.giftRecord('nora-gift'), isNull);
+      expect(visible.snapshot!.view.giftRecord('leo-gift'), isNull);
+      expect(visible.snapshot!.view.giftRecord('other-gift'), isNotNull);
+      expect(giftsIn(rejoined.doc), containsAll(gifts));
+      final source = await generations.open(localId);
+      expect(giftsIn((await source.family.load())!.doc), containsAll(gifts));
+    },
+  );
+
+  test(
+    'RG 4: una vuelta en silencio sin novedades renueva la hora de '
+    '«Sincronizado hace N min»',
+    () async {
+      final previous = newFamiliesStartInCommonV4;
+      newFamiliesStartInCommonV4 = true;
+      addTearDown(() => newFamiliesStartInCommonV4 = previous);
+      final aritz = await familyOwner();
+      final leo = await phone();
+      expect(
+        await leo.container.read(identityRulesProvider.future),
+        IdentityRules.legacy,
+      );
+      await aritz.container
+          .read(pairingV2HostProvider.notifier)
+          .start(guestPerson: 'leo');
+      await aritz.container
+          .read(syncControllerProvider.notifier)
+          .acceptSurpriseMigrationNotice();
+      await connectV2(aritz, leo, personId: 'leo');
+      expect(
+        await leo.container.read(identityRulesProvider.future),
+        IdentityRules.common4,
+      );
+      final sync = aritz.container.read(syncControllerProvider.notifier);
+      await sync.syncNow();
+      await sync.syncNow();
+      final before = aritz.container.read(syncControllerProvider);
+      expect(before.phase, SyncPhase.synced);
+      // Sin ningún cambio, pasados 16 minutos: «Sincronizar ahora» confirma
+      // con el servidor y la hora avanza (antes se quedaba en «hace 16 min»).
+      final later = Clock(
+        () => DateTime.now().add(const Duration(minutes: 16)),
+      );
+      await withClock(later, sync.syncNow);
+      final after = aritz.container.read(syncControllerProvider);
+      expect(after.phase, SyncPhase.synced);
+      expect(
+        after.lastSyncAt!.difference(before.lastSyncAt!),
+        greaterThanOrEqualTo(const Duration(minutes: 15)),
+      );
+    },
+  );
+
+  test(
+    'F1: Nora incorpora a Leo tras el corte y los regaladores convergen',
+    () async {
+      final aritz = await familyOwner();
+      final nora = await phone();
+      final leo = await phone();
+      await connectV2(aritz, nora, personId: 'nora');
+      final a = aritz.container;
+      final n = nora.container;
+      final l = leo.container;
+      final aSync = a.read(syncControllerProvider.notifier);
+      final nSync = n.read(syncControllerProvider.notifier);
+      final aFamily = a.read(familyControllerProvider.notifier);
+      final aStore = a.read(familyStoreProvider);
+      final identity = (await aStore.readSyncV2())!;
+      final sid = identity.syncId;
+      const book = Gift(
+        id: 'legacy-surprise',
+        recipientId: 'nora',
+        title: 'Libro',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: true,
+        year: 2026,
+      );
+      await nSync.syncNow();
+      await aSync.syncNow();
+      expect(await aFamily.upsertGift(book), isTrue);
+      await aSync.syncNow();
+      await nSync.syncNow();
+
+      // Reproduce el punto de partida de 1.0.10: Nora avala, Aritz es
+      // el único que abre su slot y Leo aún carece de credencial.
+      final slot = (await aStore.readSlots()).slotOf(
+        'nora',
+        identity.deviceId,
+      )!;
+      final aRing = await a
+          .read(deviceKeysStoreProvider)
+          .readKeyring(identity.listId);
+      final nRing = await n
+          .read(deviceKeysStoreProvider)
+          .readKeyring(identity.listId);
+      expect(
+        aRing.keyFor('nora', slot.header.epoch, slot.header.kid),
+        isNotNull,
+      );
+      expect(nRing.keyFor('nora', slot.header.epoch, slot.header.kid), isNull);
+      expect(worker.devicesOf(sid), hasLength(2));
+      final host = n.read(pairingV2HostProvider.notifier);
+      await host.start(guestPerson: 'leo');
+      final beforeCut = inviteIdFromUri(
+        n.read(pairingV2HostProvider).link!,
+        kTestHost,
+      )!;
+      final guest = l.read(pairingV2GuestProvider.notifier);
+      await guest.begin(beforeCut);
+      await eventually(
+        () =>
+            n.read(pairingV2HostProvider).phase == PairingV2HostPhase.compare &&
+            l.read(pairingV2GuestProvider).phase == PairingV2GuestPhase.compare,
+        reason: 'ambos confirman el código de la invitación anterior al corte',
+      );
+
+      // Publica el resultado de un corte ya cubierto con la rama que abrió
+      // Aritz. El checkpoint y la admisión posteriores usan el flujo real.
+      final common = a.read(familyControllerProvider).requireValue.doc;
+      final secret = (await aStore.readScope('nora'))!
+          .record(Collections.gifts, book.id)!;
+      final full = FamilyDoc(
+        listId: common.listId,
+        collections: {
+          ...common.collections,
+          Collections.surprises: {book.id: secret},
+        },
+      );
+      worker.setCommonForTesting(
+        sid,
+        await sealCommonEnvelopeV4Simple(
+          doc: full,
+          syncId: sid,
+          writer: identity.deviceId,
+          revision: worker.versionOf(sid)! + 1,
+          familyKey: aFamily.familyKey!,
+          purpose: FamilyDocPurpose.sync,
+        ),
+        minCommonFormat: kCommonEnvelopeV4Version,
+      );
+      guest.confirmCode();
+      await host.confirm();
+      await guest.pollNow();
+      expect(n.read(pairingV2HostProvider).versionMismatch, isTrue);
+      expect(
+        l.read(pairingV2GuestProvider).phase,
+        isNot(PairingV2GuestPhase.done),
+      );
+      expect(await l.read(familyStoreProvider).readSyncV2(), isNull);
+      expect(worker.devicesOf(sid), hasLength(2));
+
+      await nSync.acceptSurpriseMigrationNotice();
+      await aSync.acceptSurpriseMigrationNotice();
+      await connectV2(nora, leo, personId: 'leo');
+      final lSync = l.read(syncControllerProvider.notifier);
+      await lSync.resumeAfterPairing();
+      await lSync.acceptSurpriseMigrationNotice();
+      final lFamily = l.read(familyControllerProvider.notifier);
+      expect(
+        await lFamily.upsertGift(
+          const Gift(
+            id: 'new-surprise',
+            recipientId: 'nora',
+            title: 'Cometa',
+            status: GiftStatus.idea,
+            rawStatus: 'idea',
+            surprise: true,
+            year: 2026,
+          ),
+        ),
+        isTrue,
+      );
+      final leoDoc = l.read(familyControllerProvider).requireValue.doc;
+      expect(
+        leoDoc.record(Collections.surprises, 'new-surprise')?['title'],
+        'Cometa',
+      );
+      await lSync.syncNow();
+      final committed = (await worker.client().getList(
+        V2Auth(
+          syncId: sid,
+          deviceId: identity.deviceId,
+          credential:
+              (await a.read(deviceKeysStoreProvider).read())!.serviceCredential,
+        ),
+      ) as V2GetOk).snapshot;
+      final opened = await openCommonEnvelopeV4Simple(
+        committed.common,
+        expectedListId: identity.listId,
+        expectedSyncId: sid,
+        familyKey: aFamily.familyKey!,
+        purpose: FamilyDocPurpose.sync,
+      );
+      expect(
+        opened.doc.record(Collections.surprises, book.id)?['title'],
+        'Libro',
+      );
+      expect(
+        opened.doc.record(Collections.surprises, 'new-surprise')?['title'],
+        'Cometa',
+        reason:
+            'estado del escritor: ${l.read(syncControllerProvider).phase.name}',
+      );
+      await aSync.syncNow();
+      await nSync.syncNow();
+      for (final giver in [a, l]) {
+        final projection = (await giver
+            .read(familyControllerProvider.notifier)
+            .currentPersonView())!;
+        expect(projection.giftRecord(book.id)?['title'], 'Libro');
+        expect(projection.giftRecord('new-surprise')?['title'], 'Cometa');
+      }
+      final noraView = (await n
+          .read(familyControllerProvider.notifier)
+          .currentPersonView())!;
+      expect(noraView.giftRecord(book.id), isNull);
+      expect(noraView.giftRecord('new-surprise'), isNull);
+      expect((await l.read(familyStoreProvider).readSyncV2())?.syncId, sid);
+      expect(worker.devicesOf(sid), hasLength(3));
+      expect(worker.createdLists, 1);
+    },
+  );
+
   test('B7: tras el corte, el invitado nace con la marca y la clave común '
       'guardadas, y sincroniza', () async {
     final a = await familyOwner();
@@ -2001,49 +2920,57 @@ void main() {
     );
   });
 
-  test('P1 (M3): si el invitado falla del todo tras la aprobación, cambia su '
-      'credencial, avisa del dispositivo que queda y puede volver a '
-      'emparejar', () async {
-    final a = await familyOwner();
-    final b = await phone();
-    await b.container.read(familyControllerProvider.future);
-    final before = (await b.container.read(deviceKeysStoreProvider).read())
-        ?.serviceCredential;
-    worker.tamper = (method, uri, response) {
-      if (uri.path.endsWith('/checkpoint') && response.status == 200) {
-        final json = response.json();
-        return SyncResponse(
-          200,
-          response.headers,
-          Uint8List.fromList(
-            utf8.encode(
-              jsonEncode({
-                ...json,
-                'common': encodeBase64Url(List<int>.filled(48, 1)),
-              }),
+  test(
+    'un checkpoint dañado se reintenta con la misma invitación y credencial',
+    () async {
+      final a = await familyOwner();
+      final b = await phone();
+      await b.container.read(familyControllerProvider.future);
+      String? inviteId;
+      worker.tamper = (method, uri, response) {
+        if (method == 'GET' &&
+            uri.path.endsWith('/checkpoint') &&
+            response.status == 200) {
+          inviteId = uri.pathSegments[2];
+          final json = response.json();
+          return SyncResponse(
+            200,
+            response.headers,
+            Uint8List.fromList(
+              utf8.encode(
+                jsonEncode({
+                  ...json,
+                  'common': encodeBase64Url(List<int>.filled(48, 1)),
+                }),
+              ),
             ),
-          ),
-        );
-      }
-      return response;
-    };
-    await approveV2(a, b);
-    await eventually(
-      () =>
-          b.container.read(pairingV2GuestProvider).phase ==
-          PairingV2GuestPhase.failed,
-      reason: 'el checkpoint no casa',
-    );
-    worker.tamper = null;
-    expect(b.container.read(pairingV2GuestProvider).leftoverDevice, isTrue);
-    final rotated = (await b.container.read(deviceKeysStoreProvider).read())!
-        .serviceCredential;
-    if (before != null) expect(rotated, isNot(before));
-    a.container.read(pairingV2HostProvider.notifier).dismiss();
-    // Sin el cambio, volver a responder daría `credential_exists`.
-    await connectV2(a, b, personId: 'leo');
-    expect(await b.container.read(familyStoreProvider).readSyncV2(), isNotNull);
-  });
+          );
+        }
+        return response;
+      };
+      await approveV2(a, b);
+      final guest = b.container.read(pairingV2GuestProvider.notifier);
+      final keys = b.container.read(deviceKeysStoreProvider);
+      final credential = (await keys.read())!.serviceCredential;
+      await guest.pollNow();
+      expect(inviteId, isNotNull);
+      expect(await b.container.read(familyStoreProvider).readSyncV2(), isNull);
+      expect(
+        b.container.read(pairingV2GuestProvider).phase,
+        PairingV2GuestPhase.waitingApproval,
+      );
+      expect((await keys.read())!.serviceCredential, orderedEquals(credential));
+      guest.reset();
+      await guest.begin(inviteId!);
+      worker.tamper = null;
+      await guest.pollNow();
+      expect(
+        await b.container.read(familyStoreProvider).readSyncV2(),
+        isNotNull,
+      );
+      expect((await keys.read())!.serviceCredential, orderedEquals(credential));
+    },
+  );
 
   test('M3: cancelar después de que el anfitrión apruebe y volver a '
       'emparejar no da credential_exists', () async {
@@ -2150,7 +3077,7 @@ void main() {
     );
   });
 
-  for (final version in [3, 4, 6]) {
+  for (final version in [3, 4, 7]) {
     test('ronda 4: aprobación v$version deja incompatibilidad propia en el '
         'estado del invitado sin instalar la familia', () async {
       final a = await familyOwner();
@@ -2387,6 +3314,334 @@ void main() {
     );
   }
 
+  test('B1: a phone paired after a revocation is not blocked by the old-epoch '
+      'slot of a phone that has not synced since', () async {
+    final host = await familyOwner();
+    var staleOffline = false;
+    final stale = await phone(
+      transport: SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (method, uri, {body, headers = const {}}) async =>
+            staleOffline
+            ? SyncResponse(503, const {}, Uint8List(0))
+            : await worker.send(method, uri, body: body, headers: headers),
+        openSocket: worker.socket,
+      ),
+    );
+    final removed = await phone();
+    final nora = await phone();
+    final guest = await phone();
+    for (final p in [stale, removed, nora, guest]) {
+      await p.container.read(familyControllerProvider.future);
+    }
+    await connectV2(host, stale, personId: 'leo');
+    await connectV2(host, removed, personId: 'leo');
+    await connectV2(host, nora, personId: 'nora');
+    final hostSync = host.container.read(syncControllerProvider.notifier);
+    final staleSync = stale.container.read(syncControllerProvider.notifier);
+    final removedSync = removed.container.read(syncControllerProvider.notifier);
+    await nora.container.read(syncControllerProvider.notifier).syncNow();
+    await hostSync.syncNow();
+    await staleSync.syncNow();
+    await removedSync.syncNow();
+    await hostSync.syncNow();
+    await staleSync.syncNow();
+    Gift surprise(String id, String title) => Gift(
+      id: id,
+      recipientId: 'nora',
+      title: title,
+      status: GiftStatus.idea,
+      rawStatus: 'idea',
+      surprise: true,
+      year: 2026,
+    );
+    expect(
+      await stale.container
+          .read(familyControllerProvider.notifier)
+          .upsertGift(surprise('stale-gift', 'Libro')),
+      isTrue,
+    );
+    expect(
+      await removed.container
+          .read(familyControllerProvider.notifier)
+          .upsertGift(surprise('removed-gift', 'Lento QA')),
+      isTrue,
+    );
+    await staleSync.syncNow();
+    await removedSync.syncNow();
+    await hostSync.syncNow();
+    // «stale» no vuelve a sincronizar: su slot se queda en la época de
+    // antes de la revocación, cuya clave el móvil nuevo no recibe.
+    staleOffline = true;
+    final staleStore = stale.container.read(familyStoreProvider);
+    final staleIdentity = (await staleStore.readSyncV2())!;
+    final staleId = staleIdentity.deviceId;
+    final removedId =
+        (await removed.container.read(familyStoreProvider).readSyncV2())!
+            .deviceId;
+    await hostSync.removeDevice(removedId);
+    await hostSync.syncNow();
+    await connectV2(host, guest, personId: 'leo');
+    final guestSync = guest.container.read(syncControllerProvider.notifier);
+    await guestSync.syncNow();
+    await hostSync.syncNow();
+    await guestSync.syncNow();
+
+    final guestStore = guest.container.read(familyStoreProvider);
+    final staleSlot = (await guestStore.readSlots()).slotOf('nora', staleId)!;
+    final guestDoc = guest.container
+        .read(familyControllerProvider)
+        .requireValue
+        .doc;
+    final verified = (await guestStore.readVerifiedRegistry(guestDoc))!;
+    expect(verified.view.explicitlyRevoked, contains(removedId));
+    expect(verified.view.entitled(staleId, 'nora'), isNotNull);
+    expect(staleSlot.header.epoch, lessThan(verified.view.epoch));
+    final ring = await guest.container
+        .read(deviceKeysStoreProvider)
+        .readKeyring(staleIdentity.listId);
+    expect(
+      ring.keyFor('nora', staleSlot.header.epoch, staleSlot.header.kid),
+      isNull,
+    );
+
+    final projection = (await guest.container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    final opened = projection.openedScopes['nora']!;
+    expect(opened.unreadableWriters, isEmpty);
+    expect(opened.coveredWriters, [staleId]);
+    expect(opened.parts.keys, isNot(contains(staleId)));
+    expect(opened.parts.keys, isNot(contains(removedId)));
+    // Lo del slot viejo llega por el slot del anfitrión, que sí lo abrió.
+    expect(opened.doc.record(Collections.gifts, 'stale-gift'), isNotNull);
+    final access = await guest.container.read(
+      giftRecipientAccessProvider.future,
+    );
+    expect(
+      access.singleWhere((a) => a.recipient.id == 'nora').canSelect,
+      isTrue,
+    );
+    final controller = guest.container.read(familyControllerProvider.notifier);
+    expect(await controller.upsertGift(surprise('new-gift', 'Cometa')), isTrue);
+    expect(
+      await controller.setGiftStatus(
+        'stale-gift',
+        GiftStatus.bought,
+        recipientId: 'nora',
+      ),
+      isTrue,
+    );
+    final updated = (await guest.container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    final doc = updated.openedScopes['nora']!.doc;
+    expect(doc.record(Collections.gifts, 'new-gift'), isNotNull);
+    expect(doc.record(Collections.gifts, 'stale-gift')?['status'], 'bought');
+
+    // Un slot de ese mismo escritor que nadie ha fusionado todavía (más
+    // nuevo que el `seen` del anfitrión) vuelve a bloquear.
+    final staleKeys = (await stale.container
+        .read(deviceKeysStoreProvider)
+        .read())!;
+    final staleRing = await stale.container
+        .read(deviceKeysStoreProvider)
+        .readKeyring(staleIdentity.listId);
+    final oldKey = staleRing.keyFor(
+      'nora',
+      staleSlot.header.epoch,
+      staleSlot.header.kid,
+    )!;
+    final newer = await SealedSlot.seal(
+      writerKeys: staleKeys,
+      writer: staleId,
+      revision: staleSlot.header.revision + 1,
+      key: oldKey,
+      policy: staleSlot.header.policy,
+      doc: FamilyDoc.empty(staleIdentity.listId),
+    );
+    final (withNewer, _) = await (await guestStore.readSlots()).acceptVerified(
+      newer,
+      view: verified.view,
+    );
+    await guestStore.saveSlots(withNewer);
+    guest.container.invalidate(localRegistryReadProvider);
+    final blocked = (await guest.container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    expect(blocked.openedScopes['nora']!.unreadableWriters, [staleId]);
+    expect(blocked.openedScopes['nora']!.coveredWriters, isEmpty);
+    final blockedAccess = await guest.container.read(
+      giftRecipientAccessProvider.future,
+    );
+    final noraAccess = blockedAccess.singleWhere(
+      (a) => a.recipient.id == 'nora',
+    );
+    expect(noraAccess.canSelect, isFalse);
+    expect(noraAccess.reason, ProtectedPersonReason.unreadableSlot);
+    await expectLater(
+      controller.upsertGift(surprise('blocked-gift', 'Puzle')),
+      throwsA(isA<ProtectedPersonException>()),
+    );
+  });
+
+  test('B1: a phone paired after revocation can edit secret gifts', () async {
+    final host = await familyOwner();
+    final writer = await phone();
+    final nora = await phone();
+    final guest = await phone();
+    for (final phone in [writer, nora, guest]) {
+      await phone.container.read(familyControllerProvider.future);
+    }
+    await connectV2(host, writer, personId: 'leo');
+    await connectV2(host, nora, personId: 'nora');
+    final hostSync = host.container.read(syncControllerProvider.notifier);
+    final writerSync = writer.container.read(syncControllerProvider.notifier);
+    await nora.container.read(syncControllerProvider.notifier).syncNow();
+    await hostSync.syncNow();
+    await writerSync.syncNow();
+
+    const surprise = Gift(
+      id: 'secret-gift',
+      recipientId: 'nora',
+      title: 'Libro',
+      status: GiftStatus.idea,
+      rawStatus: 'idea',
+      surprise: true,
+      year: 2026,
+    );
+    final writerController = writer.container.read(
+      familyControllerProvider.notifier,
+    );
+    expect(await writerController.upsertGift(surprise), isTrue);
+    await writerSync.syncNow();
+    await hostSync.syncNow();
+    final writerStore = writer.container.read(familyStoreProvider);
+    final identity = (await writerStore.readSyncV2())!;
+    final writerSlot = (await writerStore.readSlots()).slotOf(
+      'nora',
+      identity.deviceId,
+    )!;
+    final revokedSlot = 'nora/${identity.deviceId}';
+    expect(worker.slotVersions(identity.syncId), contains(revokedSlot));
+
+    await hostSync.removeDevice(identity.deviceId);
+    await connectV2(host, guest, personId: 'leo');
+    final guestSync = guest.container.read(syncControllerProvider.notifier);
+    await guestSync.syncNow();
+    expect(worker.slotVersions(identity.syncId), contains(revokedSlot));
+
+    final guestStore = guest.container.read(familyStoreProvider);
+    final guestDoc = guest.container
+        .read(familyControllerProvider)
+        .requireValue
+        .doc;
+    final verified = (await guestStore.readVerifiedRegistry(guestDoc))!;
+    expect(verified.view.explicitlyRevoked, contains(identity.deviceId));
+    final ring = await guest.container
+        .read(deviceKeysStoreProvider)
+        .readKeyring(identity.listId);
+    expect(
+      ring.keyFor('nora', writerSlot.header.epoch, writerSlot.header.kid),
+      isNull,
+    );
+    final projection = (await guest.container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    final opened = projection.openedScopes['nora']!;
+    expect(opened.parts, isNot(contains(identity.deviceId)));
+    expect(opened.unreadableWriters, isEmpty);
+    final access = await guest.container.read(
+      giftRecipientAccessProvider.future,
+    );
+    expect(
+      access.singleWhere((a) => a.recipient.id == 'nora').canSelect,
+      isTrue,
+    );
+
+    final controller = guest.container.read(familyControllerProvider.notifier);
+    const newGift = Gift(
+      id: 'new-secret-gift',
+      recipientId: 'nora',
+      title: 'Cometa',
+      status: GiftStatus.idea,
+      rawStatus: 'idea',
+      surprise: true,
+      year: 2026,
+    );
+    expect(await controller.upsertGift(newGift), isTrue);
+    expect(
+      await controller.setGiftStatus(newGift.id, GiftStatus.bought),
+      isTrue,
+    );
+    final updated = (await guest.container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    expect(
+      updated.openedScopes['nora']!.doc.record(
+        Collections.gifts,
+        newGift.id,
+      )?['status'],
+      'bought',
+    );
+
+    // A verified, active writer can still have a slot whose key never arrived.
+    final hostId =
+        (await host.container.read(familyStoreProvider).readSyncV2())!.deviceId;
+    final hostKeys = (await host.container
+        .read(deviceKeysStoreProvider)
+        .read())!;
+    final knownSlot = (await guestStore.readSlots()).slotOf('nora', hostId)!;
+    final alternateKey = SurpriseKey(
+      personId: 'nora',
+      epoch: verified.view.epoch,
+      bytes: List<int>.filled(32, 7),
+      audience: verified.view.entitledDevices('nora'),
+    );
+    final unreadable = await SealedSlot.seal(
+      writerKeys: hostKeys,
+      writer: hostId,
+      revision: knownSlot.header.revision + 1,
+      key: alternateKey,
+      policy: knownSlot.header.policy,
+      doc: opened.doc,
+    );
+    final (slots, _) = await (await guestStore.readSlots()).acceptVerified(
+      unreadable,
+      view: verified.view,
+    );
+    await guestStore.saveSlots(slots);
+    guest.container.invalidate(localRegistryReadProvider);
+    final blocked = (await guest.container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    expect(blocked.openedScopes['nora']!.unreadableWriters, [hostId]);
+    final blockedAccess = await guest.container.read(
+      giftRecipientAccessProvider.future,
+    );
+    final noraAccess = blockedAccess.singleWhere(
+      (a) => a.recipient.id == 'nora',
+    );
+    expect(noraAccess.canSelect, isFalse);
+    expect(noraAccess.reason, ProtectedPersonReason.unreadableSlot);
+    final rejected = throwsA(
+      isA<ProtectedPersonException>().having(
+        (error) => error.reason,
+        'reason',
+        ProtectedPersonReason.unreadableSlot,
+      ),
+    );
+    await expectLater(controller.upsertGift(surprise), rejected);
+    await expectLater(
+      controller.setGiftStatus(
+        newGift.id,
+        GiftStatus.arrived,
+        recipientId: 'nora',
+      ),
+      rejected,
+    );
+  });
+
   test(
     'ronda 2: A empareja B, B empareja C; revocar B permite reconfirmar C',
     () async {
@@ -2435,7 +3690,6 @@ void main() {
       );
       await store.saveRegistry(approved.registry);
       await controller.setEnabled(true);
-      await controller.syncNow();
       await c.container.read(syncControllerProvider.notifier).setEnabled(true);
       await c.container.read(syncControllerProvider.notifier).setEnabled(false);
       // C también confirma de vuelta a A; la confianza no se hereda de B.
@@ -2465,8 +3719,8 @@ void main() {
       );
       await cStore.saveRegistry(confirmedBack.registry);
       await c.container.read(syncControllerProvider.notifier).setEnabled(true);
-      await c.container.read(syncControllerProvider.notifier).syncNow();
       expect(c.container.read(syncControllerProvider).phase, SyncPhase.synced);
+      await controller.syncNow();
       expect((await rowsOf(a))!.map((r) => r.deviceId), contains(cId));
     },
   );
@@ -2857,6 +4111,273 @@ void main() {
         Uint8List.fromList(utf8.encode(jsonEncode(body))),
       );
 
+  test('un 404 o 410 HTML en sync conserva la familia y un 404 del Worker '
+      'estrena generación', () async {
+    final a = await familyOwner();
+    final b = await phone();
+    await b.container.read(familyControllerProvider.future);
+    await connectV2(a, b, personId: 'nora');
+    final store = a.container.read(familyStoreProvider);
+    final sync = a.container.read(syncControllerProvider.notifier);
+    await sync.syncNow();
+    final before = (await store.readSyncV2())!;
+    final path = '/v2/lists/${before.syncId}';
+    const retryDelay = Duration(seconds: 5);
+    var timeOffset = Duration.zero;
+    final retryClock = Clock(() => DateTime.now().add(timeOffset));
+    var status = 404;
+    var workerError = false;
+    worker.tamper = (method, uri, r) => method == 'GET' && uri.path == path
+        ? SyncResponse(
+            status,
+            const {'retry-after': '5'},
+            Uint8List.fromList(
+              utf8.encode(
+                workerError
+                    ? '{"error":"not_found"}'
+                    : '<html>Not found</html>',
+              ),
+            ),
+          )
+        : r;
+    for (final ambiguousStatus in [404, 410]) {
+      status = ambiguousStatus;
+      await withClock(retryClock, sync.syncNow);
+      expect(a.container.read(syncControllerProvider).issue, SyncIssue.server);
+      expect((await store.readSyncV2())!.syncId, before.syncId);
+      expect((await store.readSyncV2())!.deviceId, before.deviceId);
+      expect(
+        a.container
+            .read(familyControllerProvider)
+            .requireValue
+            .identity!
+            .paired,
+        isTrue,
+      );
+      timeOffset += retryDelay;
+    }
+
+    status = 404;
+    workerError = true;
+    await withClock(retryClock, sync.syncNow);
+    expect((await store.readSyncV2())!.syncId, isNot(before.syncId));
+    expect(
+      a.container.read(syncControllerProvider).phase,
+      SyncPhase.waitingForPeer,
+    );
+  });
+
+  test('sync no reintenta un protocolo incompatible y solo pide actualizar '
+      'si la familia requiere un formato posterior', () async {
+    final a = await familyOwner();
+    final b = await phone();
+    await b.container.read(familyControllerProvider.future);
+    await connectV2(a, b, personId: 'nora');
+    // The fake Worker counts reads for the shared list from both phones.
+    await b.container.read(syncControllerProvider.notifier).setEnabled(false);
+    final sync = a.container.read(syncControllerProvider.notifier);
+    await sync.syncNow();
+    final before = (await a.container.read(familyStoreProvider).readSyncV2())!;
+    var calls = 0;
+    Object minimum = 'unexpected';
+    worker.tamper = (method, uri, r) {
+      if (method != 'GET' || uri.path != '/v2/lists/${before.syncId}') {
+        return r;
+      }
+      calls++;
+      return jsonResponse(r, {...r.json(), 'minCommonFormat': minimum});
+    };
+
+    await sync.syncNow();
+    expect(a.container.read(syncControllerProvider).issue, SyncIssue.protocol);
+    final beforeBackoff = calls;
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+    expect(calls, beforeBackoff);
+
+    minimum = 3;
+    await sync.syncNow();
+    expect(
+      a.container.read(syncControllerProvider).issue,
+      SyncIssue.updateRequired,
+    );
+  });
+
+  // Los cambios locales y los avisos del Worker pueden iniciar otra vuelta
+  // por su cuenta. Estas pruebas observan el temporizador de reintento.
+  final retryTiming = SyncTiming(
+    debounce: const Duration(days: 1),
+    backoff: kFastTiming.backoff,
+    inviteHostPoll: kFastTiming.inviteHostPoll,
+  );
+
+  SyncV2Client hostClientWithResponseOverride(
+    SyncResponse Function(String method, Uri uri, SyncResponse response)
+    overrideResponse, {
+    Stream<SyncEvent> Function(Uri, List<String>)? openSocket,
+  }) => SyncV2Client(
+    base: Uri.parse('https://sync.test'),
+    sendRequest: (method, uri, {body, headers = const {}}) async {
+      final response = await worker.send(
+        method,
+        uri,
+        body: body,
+        headers: headers,
+      );
+      return overrideResponse(method, uri, response);
+    },
+    openSocket:
+        openSocket ??
+        (uri, protocols) =>
+            worker.socket(uri, protocols).where((e) => e is! SyncVersionEvent),
+  );
+
+  test('sync asks for an update on a persistent renewal conflict and retries '
+      'a temporary one', () async {
+    String? listPath;
+    String? conflict = 'renewal_upgrade_required';
+    var reads = 0;
+    final a = await familyOwner(
+      timing: retryTiming,
+      transport: hostClientWithResponseOverride((method, uri, response) {
+        if (method != 'GET' || uri.path != listPath) return response;
+        reads++;
+        final code = conflict;
+        if (code == null) return response;
+        return jsonResponse(SyncResponse(409, const {}, Uint8List(0)), {
+          'error': code,
+        });
+      }),
+    );
+    final b = await phone();
+    await b.container.read(familyControllerProvider.future);
+    await connectV2(a, b, personId: 'nora');
+    await b.container.read(syncControllerProvider.notifier).setEnabled(false);
+    final sync = a.container.read(syncControllerProvider.notifier);
+    await sync.syncNow();
+    final before = (await a.container.read(familyStoreProvider).readSyncV2())!;
+    listPath = '/v2/lists/${before.syncId}';
+
+    await sync.syncNow();
+    expect(
+      a.container.read(syncControllerProvider).issue,
+      SyncIssue.updateRequired,
+    );
+    final beforeBackoff = reads;
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+    expect(reads, beforeBackoff);
+
+    conflict = 'renewal_frozen';
+    await sync.syncNow();
+    expect(a.container.read(syncControllerProvider).phase, SyncPhase.error);
+    final failedRead = reads;
+    conflict = null;
+    await eventually(
+      () => a.container.read(syncControllerProvider).phase == SyncPhase.synced,
+    );
+    expect(reads, greaterThan(failedRead));
+  });
+
+  for (final status in [408, 429, 503]) {
+    test(
+      'HTTP $status Retry-After survives socket versions and local edits',
+      () async {
+        String? listPath;
+        int? versionBeforeRetry;
+        const delay = Duration(seconds: 3);
+        final elapsed = Stopwatch();
+        final retried = Completer<Duration>();
+        final socketVersion = Completer<void>();
+        final a = await familyOwner(
+          transport: hostClientWithResponseOverride(
+            (method, uri, response) {
+              if (method != 'GET' || uri.path != listPath) return response;
+              if (!elapsed.isRunning) {
+                elapsed.start();
+                return SyncResponse(status, {
+                  'retry-after': '${delay.inSeconds}',
+                }, Uint8List(0));
+              }
+              if (!retried.isCompleted) retried.complete(elapsed.elapsed);
+              return response;
+            },
+            openSocket: (uri, protocols) {
+              return worker.socket(uri, protocols).map((event) {
+                final version = versionBeforeRetry;
+                if (elapsed.isRunning &&
+                    version != null &&
+                    event is SyncVersionEvent &&
+                    event.version > version &&
+                    !socketVersion.isCompleted) {
+                  socketVersion.complete();
+                }
+                return event;
+              });
+            },
+          ),
+        );
+        final b = await phone();
+        await b.container.read(familyControllerProvider.future);
+        await connectV2(a, b, personId: 'nora');
+        final sync = a.container.read(syncControllerProvider.notifier);
+        await sync.syncNow();
+        final before = (await a.container
+            .read(familyStoreProvider)
+            .readSyncV2())!;
+        listPath = '/v2/lists/${before.syncId}';
+        versionBeforeRetry = worker.versionOf(before.syncId);
+        expect(versionBeforeRetry, isNotNull);
+
+        await sync.syncNow();
+        expect(
+          a.container.read(syncControllerProvider).issue,
+          status == 429 ? SyncIssue.rateLimited : SyncIssue.server,
+        );
+        const remote = Gift(
+          id: 'remote-gift',
+          recipientId: 'leo',
+          title: 'Libro',
+          status: GiftStatus.idea,
+          rawStatus: 'idea',
+          surprise: false,
+          year: 2026,
+        );
+        await b.container
+            .read(familyControllerProvider.notifier)
+            .upsertGift(remote);
+        await b.container.read(syncControllerProvider.notifier).syncNow();
+        await socketVersion.future.timeout(delay);
+        const local = Gift(
+          id: 'local-gift',
+          recipientId: 'leo',
+          title: 'Botas',
+          status: GiftStatus.idea,
+          rawStatus: 'idea',
+          surprise: false,
+          year: 2026,
+        );
+        await a.container
+            .read(familyControllerProvider.notifier)
+            .upsertGift(local);
+        expect(titles(a), contains(local.title));
+        await Future<void>.delayed(kFastTiming.debounce * 2);
+        expect(elapsed.elapsed, lessThan(delay));
+        expect(retried.isCompleted, isFalse);
+        expect(
+          await retried.future.timeout(const Duration(seconds: 5)),
+          greaterThanOrEqualTo(delay),
+        );
+        await eventually(
+          () =>
+              a.container.read(syncControllerProvider).phase ==
+              SyncPhase.synced,
+        );
+        expect(titles(a), contains(remote.title));
+        await b.container.read(syncControllerProvider.notifier).syncNow();
+        expect(titles(b), contains(local.title));
+      },
+    );
+  }
+
   test('hallazgo 14: el servidor manda; con otra credencial viva o una '
       'versión que cambia (412), la lista se queda', () async {
     var staleDeletes = false;
@@ -2935,42 +4456,65 @@ void main() {
     expect(worker.hasList(syncId), isFalse);
   });
 
-  test('hueco (hallazgo 14): si aprobar falla, la lista se queda porque el '
-      'registro ya tiene la ficha del invitado', () async {
-    final a = await familyOwner();
-    final b = await phone();
-    await b.container.read(familyControllerProvider.future);
-    final store = a.container.read(familyStoreProvider);
-    await hostWithPerson(a);
-    final host = a.container.read(pairingV2HostProvider.notifier);
-    await host.start(guestPerson: kGuestGiver);
-    final syncId = (await store.readSyncV2())!.syncId;
-    final link = a.container.read(pairingV2HostProvider).link!;
-    final guest = b.container.read(pairingV2GuestProvider.notifier);
-    await guest.begin(link.substring(link.indexOf('#') + 1));
-    await eventually(
-      () =>
-          a.container.read(pairingV2HostProvider).phase ==
-              PairingV2HostPhase.compare &&
-          b.container.read(pairingV2GuestProvider).phase ==
-              PairingV2GuestPhase.compare,
-      reason: 'los dos enseñan el código',
-    );
-    worker.tamper = (method, uri, r) =>
-        method == 'POST' && uri.path.endsWith('/approve')
-        ? SyncResponse(500, const {}, Uint8List(0))
-        : r;
-    await host.confirm();
-    worker.tamper = null;
-    expect(
-      a.container.read(pairingV2HostProvider).phase,
-      PairingV2HostPhase.failed,
-    );
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    expect(worker.hasList(syncId), isTrue);
-    expect((await store.readSyncV2())!.syncId, syncId);
-    guest.cancel();
-  });
+  test(
+    'una respuesta de aprobación perdida conserva el aval y el checkpoint',
+    () async {
+      final a = await familyOwner();
+      final b = await phone();
+      await b.container.read(familyControllerProvider.future);
+      final store = a.container.read(familyStoreProvider);
+      await hostWithPerson(a);
+      final host = a.container.read(pairingV2HostProvider.notifier);
+      await host.start(guestPerson: kGuestGiver);
+      final syncId = (await store.readSyncV2())!.syncId;
+      final link = a.container.read(pairingV2HostProvider).link!;
+      final guest = b.container.read(pairingV2GuestProvider.notifier);
+      await guest.begin(link.substring(link.indexOf('#') + 1));
+      await eventually(
+        () =>
+            a.container.read(pairingV2HostProvider).phase ==
+                PairingV2HostPhase.compare &&
+            b.container.read(pairingV2GuestProvider).phase ==
+                PairingV2GuestPhase.compare,
+        reason: 'los dos enseñan el código',
+      );
+      var lost = false;
+      var checked = false;
+      worker.tamper = (method, uri, response) {
+        if (method == 'POST' &&
+            uri.path.endsWith('/approve') &&
+            response.status == 200) {
+          lost = true;
+          return SyncResponse(503, const {}, Uint8List(0));
+        }
+        if (method == 'GET' &&
+            uri.pathSegments.length == 5 &&
+            uri.pathSegments[3] == 'invites' &&
+            response.status == 200 &&
+            response.json()['approved'] == true) {
+          checked = true;
+        }
+        return response;
+      };
+      await host.confirm();
+      worker.tamper = null;
+      expect(lost, isTrue);
+      expect(checked, isTrue);
+      expect(
+        a.container.read(pairingV2HostProvider).phase,
+        PairingV2HostPhase.done,
+      );
+      guest.confirmCode();
+      await guest.pollNow();
+      final joined = (await b.container
+          .read(familyStoreProvider)
+          .readSyncV2())!;
+      expect(joined.syncId, syncId);
+      expect(worker.devicesOf(syncId)[joined.deviceId], isFalse);
+      expect(worker.hasList(syncId), isTrue);
+      expect((await store.readSyncV2())!.syncId, syncId);
+    },
+  );
 
   test('ataque (hallazgo 6): un móvil v2 no es «misma lista» ni con una '
       'prueba hecha con su propia clave de la familia', () async {
@@ -3294,7 +4838,21 @@ class _CrashOnceSecrets extends MemorySecretStore {
   Future<void> write(String key, String value) async {
     if (!_crashed && key == this.key) {
       _crashed = true;
+
       throw StateError('cierre justo antes de escribir $key');
+    }
+    await super.write(key, value);
+  }
+}
+
+class _ActivationSecrets extends MemorySecretStore {
+  bool rejectNextActivation = false;
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == generationDirectoryKey && rejectNextActivation) {
+      rejectNextActivation = false;
+      throw StateError('cierre antes de activar la generación');
     }
     await super.write(key, value);
   }

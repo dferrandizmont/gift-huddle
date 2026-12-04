@@ -28,7 +28,7 @@ class WebSyncTransport extends BaseSyncTransport {
     super.timeout,
     super.routes,
     this.connectTimeout = kWebConnectTimeout,
-    this.largeBodyTimeout = const Duration(seconds: 30),
+    this.largeBodyTimeout,
     this.openSocket = _openSocket,
   });
   final web.WebSocket Function(String uri, List<String> protocols) openSocket;
@@ -36,12 +36,8 @@ class WebSyncTransport extends BaseSyncTransport {
   /// Wait for the response headers of a read before trying the next host.
   final Duration connectTimeout;
 
-  /// Wait for the response headers of a request with a body over
-  /// [quickBodyBytes]: the upload itself may take that long on a slow link.
-  final Duration largeBodyTimeout;
-
-  /// UTF-8 bytes of a body that counts as large.
-  static const int quickBodyBytes = 64 * 1024;
+  /// Optional override for the response-header deadline on large uploads.
+  final Duration? largeBodyTimeout;
 
   static web.WebSocket _openSocket(String uri, List<String> protocols) =>
       web.WebSocket(uri, protocols.map((s) => s.toJS).toList().toJS);
@@ -64,8 +60,23 @@ class WebSyncTransport extends BaseSyncTransport {
       );
     }
     final text = body == null ? null : jsonEncode(body);
-    final large = text != null && utf8.encode(text).length > quickBodyBytes;
     final read = method == 'GET' || method == 'HEAD';
+    if (SyncRoutes.isInvitation(uri)) {
+      return routes.runInvitation(
+        method,
+        uri,
+        (target, connected) => _send(
+          method,
+          target,
+          connected,
+          auth,
+          text,
+          headers,
+          read ? connectTimeout : timeout,
+        ),
+        retryConnection: read,
+      );
+    }
     if (read) {
       return routes.run(
         uri,
@@ -91,7 +102,11 @@ class WebSyncTransport extends BaseSyncTransport {
         auth,
         text,
         headers,
-        large ? largeBodyTimeout : timeout,
+        syncUploadTimeout(
+          text == null ? 0 : utf8.encode(text).length,
+          timeout,
+          override: largeBodyTimeout,
+        ),
       ),
     );
   }
@@ -105,6 +120,12 @@ class WebSyncTransport extends BaseSyncTransport {
     Map<String, String> headers,
     Duration headersWithin,
   ) async {
+    if (_closed) {
+      throw const SyncTransportException(
+        SyncFailure.network,
+        'petición cancelada',
+      );
+    }
     final abort = web.AbortController();
     _requests.add(abort);
     Timer? timer;
@@ -150,6 +171,7 @@ class WebSyncTransport extends BaseSyncTransport {
       }
       connected();
       final builder = BytesBuilder(copy: false);
+      final responseLimit = syncResponseByteLimit(method, uri);
       var size = 0;
       final stream = response.body;
       if (stream != null) {
@@ -161,7 +183,7 @@ class WebSyncTransport extends BaseSyncTransport {
             if (chunk.done) break;
             final bytes = (chunk.value as JSUint8Array).toDart;
             size += bytes.length;
-            if (size > maxSyncResponseBytes) {
+            if (size > responseLimit) {
               abort.abort();
               throw const SyncTransportException(
                 SyncFailure.protocol,
@@ -181,7 +203,7 @@ class WebSyncTransport extends BaseSyncTransport {
         );
       }
       return SyncResponse(response.status, {
-        for (final name in ['retry-after', 'etag'])
+        for (final name in ['retry-after', 'etag', 'content-type'])
           if (response.headers.get(name) case final String value) name: value,
       }, builder.takeBytes());
     } on SyncTransportException {
@@ -305,11 +327,11 @@ class WebSyncTransport extends BaseSyncTransport {
         listeners['close'] = ((web.Event event) {
           if (stopped) return;
           final code = (event as web.CloseEvent).code;
-          if (code == kWsClosedGone) {
+          if (code == kWsClosedGone && event.reason == 'gone') {
             events.add(const SyncGoneEvent());
           } else if (code == 4410 && event.reason == 'credential_replaced') {
             events.add(const SyncTransferredEvent());
-          } else if (code == kWsClosedRevoked) {
+          } else if (code == kWsClosedRevoked && event.reason == 'revoked') {
             events.add(const SyncRevokedEvent());
           }
           stop();

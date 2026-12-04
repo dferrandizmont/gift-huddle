@@ -9,6 +9,7 @@
 // para que el navegador lo abra con DecompressionStream('deflate-raw').
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -16,7 +17,10 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:cryptography/cryptography.dart';
 
+import '../platform/task_runner.dart';
 import 'exchange_file_names.dart';
+import 'family_doc.dart';
+import 'wish_boundary.dart';
 
 /// Marcador provisional del dominio de los enlaces; se cambiará al tener dominio.
 const kShareHost = 'regalos.example';
@@ -30,7 +34,16 @@ const kMaxPlainBytes = 8 * 1024 * 1024;
 const _keyLength = 32;
 const _nonceLength = 12;
 const _macLength = 16;
-const _version = 1;
+
+/// Versión del sobre común con la clave familiar de 1.0.10.
+const kSimpleEnvelopeVersion = 1;
+
+/// Versión del sobre común íntegro (ADR 0011).
+const kCommonEnvelopeV4Version = 4;
+
+/// Whether a brand-new family starts directly in RG 4. Legacy test fixtures
+/// can opt out to cover the upgrade from 1.0.10.
+bool newFamiliesStartInCommonV4 = true;
 
 /// Versión exterior del sobre que escribe 1.0.7 al exportar un fichero
 /// `.gifthuddle` sin el formato 2 del común (el 2 es el sobre común firmado,
@@ -65,6 +78,11 @@ class EnvelopeFormatException extends EnvelopeException {
   const EnvelopeFormatException(super.message);
 }
 
+/// This client cannot read the family's common format.
+class V2CommonUpdateRequired extends EnvelopeFormatException {
+  const V2CommonUpdateRequired(super.message);
+}
+
 /// El sobre es de otra lista.
 class EnvelopeWrongListException extends EnvelopeException {
   const EnvelopeWrongListException(super.message);
@@ -92,8 +110,13 @@ class PairingFormatException implements Exception {
 // ------------------------------------------------------------- base64url
 
 /// Base64url sin relleno.
-String encodeBase64Url(List<int> bytes) =>
-    base64Url.encode(bytes).replaceAll('=', '');
+String encodeBase64Url(List<int> bytes) {
+  final encoded = base64Url.encode(bytes);
+  final padding = (3 - bytes.length % 3) % 3;
+  return padding == 0
+      ? encoded
+      : encoded.substring(0, encoded.length - padding);
+}
 
 final _b64Chars = RegExp(r'^[A-Za-z0-9_-]*$');
 
@@ -103,7 +126,7 @@ Uint8List decodeBase64Url(String text) {
     throw const FormatException('base64url no válido');
   }
   final padded = text.padRight((text.length + 3) ~/ 4 * 4, '=');
-  return Uint8List.fromList(base64Url.decode(padded));
+  return base64Url.decode(padded);
 }
 
 // ------------------------------------------------------------------ clave
@@ -249,7 +272,7 @@ class EnvelopeHeader {
     required this.fromNode,
     required this.at,
     this.kind = 'family',
-    this.version = _version,
+    this.version = kSimpleEnvelopeVersion,
   });
 
   final String listId;
@@ -287,14 +310,17 @@ Uint8List _headerBytes(EnvelopeHeader h) => Uint8List.fromList(
 
 final _aes = AesGcm.with256bits();
 
-/// Crea un sobre cifrado.
+/// Crea un sobre cifrado. RG 3 exige un [FamilyDoc] serializado y los
+/// [pendingGiftTransfers] identificados con la política efectiva.
+/// En RG 3, la marca de la cabecera se toma de la copia proyectada.
 Future<Uint8List> seal({
   required Map<String, Object?> doc,
   required String listId,
   required String fromNode,
   required String at,
   required FamilyKey key,
-  int version = _version,
+  int version = kSimpleEnvelopeVersion,
+  Set<String>? pendingGiftTransfers,
 }) => sealWithNonceForTesting(
   doc: doc,
   listId: listId,
@@ -303,6 +329,25 @@ Future<Uint8List> seal({
   key: key,
   nonce: _randomBytes(_nonceLength),
   version: version,
+  pendingGiftTransfers: pendingGiftTransfers,
+);
+
+/// Sella un común en formato 1. Los documentos grandes se preparan en un
+/// isolate cuando la plataforma lo permite.
+Future<Uint8List> sealFamilyDoc({
+  required FamilyDoc doc,
+  required String listId,
+  required String fromNode,
+  required String at,
+  required FamilyKey key,
+}) => _seal(
+  encodeBody: () => encodeFamilyDocBody(doc.wishBoundary()),
+  listId: listId,
+  fromNode: fromNode,
+  at: at,
+  key: key,
+  nonce: _randomBytes(_nonceLength),
+  version: kSimpleEnvelopeVersion,
 );
 
 /// Igual que [seal] pero con nonce dado. SOLO para pruebas y vectores fijos:
@@ -314,9 +359,47 @@ Future<Uint8List> sealWithNonceForTesting({
   required String at,
   required FamilyKey key,
   required List<int> nonce,
-  int version = _version,
+  int version = kSimpleEnvelopeVersion,
+  Set<String>? pendingGiftTransfers,
 }) async {
-  if (version != _version && version != kFileEnvelopeVersion) {
+  final isFile = version == kFileEnvelopeVersion;
+  FamilyDoc? projected;
+  if (isFile || (doc.containsKey('listId') && doc.containsKey('c'))) {
+    final FamilyDoc family;
+    try {
+      family = FamilyDoc.fromJson(doc);
+    } on FormatException {
+      throw const EnvelopeFormatException('documento no válido');
+    }
+    projected = family.commonBoundary(
+      format: version,
+      purpose: isFile ? FamilyDocPurpose.publicCopy : FamilyDocPurpose.sync,
+      pendingGiftTransfers: pendingGiftTransfers,
+    );
+  }
+  final body = projected;
+  return _seal(
+    encodeBody: () =>
+        body == null ? _encodeBody(doc) : encodeFamilyDocBody(body),
+    listId: listId,
+    fromNode: fromNode,
+    at: isFile ? body?.maxStamp?.pack() ?? '' : at,
+    key: key,
+    nonce: nonce,
+    version: version,
+  );
+}
+
+Future<Uint8List> _seal({
+  required FutureOr<List<int>> Function() encodeBody,
+  required String listId,
+  required String fromNode,
+  required String at,
+  required FamilyKey key,
+  required List<int> nonce,
+  required int version,
+}) async {
+  if (version != kSimpleEnvelopeVersion && version != kFileEnvelopeVersion) {
     throw ArgumentError.value(version, 'version');
   }
   if (!_idPattern.hasMatch(listId)) {
@@ -325,11 +408,8 @@ Future<Uint8List> sealWithNonceForTesting({
   if (nonce.length != _nonceLength) {
     throw ArgumentError.value(nonce.length, 'nonce', 'debe tener 12 bytes');
   }
-  final plain = utf8.encode(jsonEncode(doc));
-  if (plain.length > kMaxPlainBytes) {
-    throw const EnvelopeTooLargeException('documento demasiado grande');
-  }
-  final body = Deflate(plain).getBytes();
+  final encoded = encodeBody();
+  final body = encoded is List<int> ? encoded : await encoded;
   final header = _headerBytes(
     EnvelopeHeader(
       listId: listId,
@@ -364,6 +444,60 @@ Future<Uint8List> sealWithNonceForTesting({
   return bytes;
 }
 
+/// Prepara el cuerpo de los sobres comunes de formatos 1, 2 y 4.
+/// [bodyForTesting] sustituye el deflate después de comprobar el límite JSON.
+FutureOr<List<int>> encodeFamilyDocBody(
+  FamilyDoc doc, {
+  List<int>? bodyForTesting,
+}) => bodyForTesting != null || _fitsInline(doc)
+    ? _encodeBody(doc.toJson(), bodyForTesting: bodyForTesting)
+    : runTask(_encodeBodyTask(doc));
+
+bool _fitsInline(FamilyDoc doc) {
+  // Cota conservadora sin serializar: texto escapado y espacio para la
+  // estructura y los relojes. Se deja de recorrer al agotar el presupuesto.
+  var remaining = 32 * 1024;
+  bool countText(String text) => (remaining -= 6 * text.length + 32) >= 0;
+  bool countValue(Object? value) {
+    if ((remaining -= 32) < 0) return false;
+    return switch (value) {
+      String() => countText(value),
+      List() => value.every(countValue),
+      Map() => value.entries.every(
+        (entry) => countValue(entry.key) && countValue(entry.value),
+      ),
+      _ => true,
+    };
+  }
+
+  if (!countText(doc.listId)) return false;
+  for (final collection in doc.collections.entries) {
+    if (!countText(collection.key)) return false;
+    for (final record in collection.value.entries) {
+      if (!countText(record.key)) return false;
+      for (final field in record.value.fields.entries) {
+        if (!countText(field.key) ||
+            !countText(field.value.stamp.node) ||
+            !countValue(field.value.value)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+List<int> Function() _encodeBodyTask(FamilyDoc doc) =>
+    () => _encodeBody(doc.toJson());
+
+List<int> _encodeBody(Map<String, Object?> doc, {List<int>? bodyForTesting}) {
+  final plain = utf8.encode(jsonEncode(doc));
+  if (plain.length > kMaxPlainBytes) {
+    throw const EnvelopeTooLargeException('documento demasiado grande');
+  }
+  return bodyForTesting ?? Deflate(plain).getBytes();
+}
+
 class _Parsed {
   _Parsed(this.header, this.aadEnd);
   final EnvelopeHeader header;
@@ -380,7 +514,7 @@ _Parsed _parse(Uint8List bytes, {bool acceptFileVersion = false}) {
     throw const EnvelopeFormatException('no es un sobre de Regalos');
   }
   final version = bytes[2];
-  if (version != _version &&
+  if (version != kSimpleEnvelopeVersion &&
       !(acceptFileVersion && version == kFileEnvelopeVersion)) {
     throw EnvelopeFormatException('versión $version no soportada');
   }
@@ -509,6 +643,28 @@ class _CappedOutput extends OutputMemoryStream {
 /// [EnvelopeTooLargeException] o [EnvelopeFormatException]. La usan también
 /// los slots de sorpresas (`protected_envelope.dart`).
 Uint8List inflateWithLimit(Uint8List compressed) => _inflateLimited(compressed);
+
+/// Lee el documento y comprueba su lista después de autenticar el sobre.
+FamilyDoc decodeFamilyDocBody(
+  List<int> compressed, {
+  required String expectedListId,
+}) {
+  final plain = inflateWithLimit(Uint8List.fromList(compressed));
+  final FamilyDoc doc;
+  try {
+    final json = jsonDecode(utf8.decode(plain));
+    if (json is! Map<String, Object?>) {
+      throw const EnvelopeFormatException('documento no válido');
+    }
+    doc = FamilyDoc.fromJson(json);
+  } on FormatException {
+    throw const EnvelopeFormatException('documento no válido');
+  }
+  if (doc.listId != expectedListId) {
+    throw const EnvelopeWrongListException('el documento es de otra lista');
+  }
+  return doc;
+}
 
 Uint8List _inflateLimited(Uint8List compressed) {
   final out = _CappedOutput();

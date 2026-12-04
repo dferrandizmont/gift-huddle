@@ -8,21 +8,32 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/family_envelope.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/migration_v2.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
+import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/web_device/application/vault_service.dart';
+import 'package:regalos/features/web_device/application/pending_queue.dart';
+import 'package:regalos/features/web_device/application/web_common.dart';
 import 'package:regalos/features/web_device/application/web_pairing_guest.dart';
+import 'package:regalos/features/web_device/application/web_sync_engine.dart';
+import 'package:regalos/features/web_device/data/guard_client.dart';
+import 'package:regalos/features/web_device/data/vault_store.dart';
 
 import '../helpers/fake_worker_v2.dart';
+import '../web_device/test_support.dart' show FastTestCrypto;
+import 'fixtures/mobile_surprise_migration_harness.dart';
 import 'v2_harness.dart';
 
 Future<DeviceKeys> _keys(int seed) => DeviceKeys.fromSeedsForTesting(
@@ -133,8 +144,368 @@ void main() {
   bool isList(String method, Uri uri) =>
       method == 'GET' && uri.path == '/v2/lists/$kV2Sync';
 
+  Future<void> startInFullCommon(CommonKeyMode mode) async {
+    final local = MigrationTestPhone.fromPhone(aritz);
+    aritz = local;
+    await SurpriseMigration.accept(local);
+    if (mode == CommonKeyMode.epoch) {
+      local.enableCommonV2();
+      await local.engine(client).ensureCreated();
+      final keys = (await local.readCommonKeys())!;
+      final candidate = keys.keyring.entry(keys.lastKid!)!.candidate;
+      worker.setCommonForTesting(
+        kV2Sync,
+        await sealCommonEnvelopeV4Epoch(
+          doc: local.doc,
+          candidate: candidate,
+          writer: (await local.view()).self,
+          revision: keys.revision + 1,
+          signer: local.keys,
+          purpose: FamilyDocPurpose.sync,
+        ),
+        minCommonFormat: kCommonEnvelopeV4Version,
+      );
+    }
+    local
+      ..formatFloor = kCommonEnvelopeV4Version
+      ..keyMode = mode;
+    local.doc = local.doc.set(
+      local.clock,
+      Collections.surprises,
+      'nora-surprise',
+      const Gift(
+        id: 'nora-surprise',
+        recipientId: 'nora',
+        title: 'Cometa',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: true,
+        year: 2026,
+      ).toFields(),
+    );
+  }
+
+  for (final mode in CommonKeyMode.values) {
+    test('RG 4 ${mode.name}: autentica modo, generación, persona y hashes', () async {
+      await startInFullCommon(mode);
+      final (host, guest) = await toCodes();
+      await host.confirm(confirmedPersonId: 'leo');
+      final result = await client.pollInviteResult(
+        host.inviteId,
+        credential: (await _keys(2)).serviceCredential,
+      ) as V2InviteApproved;
+      final original = result.package;
+      expect(original['v'], kPairingCommonPackageVersion);
+      expect(original['minCommonFormat'], kCommonEnvelopeV4Version);
+      expect(original['commonMode'], mode.wireValue);
+      for (final patch in [
+        {'commonMode': 1 - mode.wireValue},
+        {'personId': 'nora'},
+        {kHostPicksPersonField: 'nora'},
+        {'role': 'web'},
+        {'syncId': SyncIdentityV2.newSyncId()},
+        {'minCommonFormat': kSimpleEnvelopeVersion},
+        {'commonCheckpointHash': encodeBase64Url(Uint8List(32))},
+        {'registryCheckpointHash': encodeBase64Url(Uint8List(32))},
+      ]) {
+        final altered = {...original, ...patch}..remove('sig');
+        altered['sig'] = encodeBase64Url(
+          await aritz.keys.sign(
+            utf8.encode(
+              'gift-huddle-pairing-approval-v6\u0000${canonicalJsonText(altered)}',
+            ),
+          ),
+        );
+        worker.tamper = (method, uri, r) =>
+            uri.path.endsWith('/result') && r.status == 200
+            ? _json(200, {...r.json(), 'package': altered})
+            : r;
+        await expectLater(
+          guest.finish(),
+          throwsA(isA<PairingException>()),
+          reason: patch.keys.single,
+        );
+      }
+      worker.tamper = null;
+      final joined = (await guest.finish())!;
+      expect(joined.commonMode, mode);
+      expect(joined.identity.syncId, kV2Sync);
+      expect(joined.personId, 'leo');
+      expect(
+        joined.common.record(Collections.surprises, 'nora-surprise')?['title'],
+        'Cometa',
+      );
+      expect(joined.commonKeys != null, mode == CommonKeyMode.epoch);
+      expect(joined.snapshot.slots, isEmpty);
+    });
+  }
+
+  test('RG 4 solo acepta la persona elegida por el anfitrión', () async {
+    await startInFullCommon(CommonKeyMode.simple);
+    await expectLater(
+      PairingV2Host.start(transport: client, local: aritz, lock: lock),
+      throwsA(isA<PairingException>()),
+    );
+    final host = await PairingV2Host.start(
+      transport: client,
+      local: aritz,
+      lock: lock,
+      guestPerson: 'leo',
+    );
+    final guest = await PairingV2Guest.open(
+      transport: client,
+      inviteId: host.inviteId,
+      keys: await _keys(2),
+      deviceIdFor: (_, _) => 'leo-phone',
+    );
+    expect(guest.hostPicksPerson, isTrue);
+    final mismatch = throwsA(isA<PairingV2VersionMismatchException>());
+    await expectLater(guest.answer(withoutPerson: true), mismatch);
+    await expectLater(guest.answer(personId: 'nora'), mismatch);
+    await expectLater(
+      guest.answer(personId: 'leo', withoutPerson: true),
+      mismatch,
+    );
+    expect(await host.poll(), isNull);
+    await guest.answer(personId: 'leo');
+    final answered = (await host.poll())!;
+    expect(await guest.code(), answered.code);
+    guest.confirmCode();
+    await host.confirm(confirmedPersonId: 'leo');
+    expect((await guest.finish())?.personId, 'leo');
+  });
+
+  test('RG 4: un invitado 1.0.10 falla antes de recibir credencial', () async {
+    await startInFullCommon(CommonKeyMode.simple);
+    final host = await PairingV2Host.start(
+      transport: client,
+      local: aritz,
+      lock: lock,
+      guestPerson: 'leo',
+      hostPicksPerson: true,
+    );
+    final got = await client.getOffer(host.inviteId);
+    final offer = await PairingOffer.fromJson(got.offer);
+    final legacy = await joinPairing(
+      offer: offer,
+      keys: await _keys(2),
+      deviceId: 'leo-phone',
+      personId: 'leo',
+      inviteId: host.inviteId,
+      verifier: await (await _keys(2)).serviceCredentialVerifier(),
+    );
+    await client.answerInvite(
+      host.inviteId,
+      answer: legacy.answer.toJson(),
+      verifier: await (await _keys(2)).serviceCredentialVerifier(),
+    );
+    await expectLater(
+      host.poll(),
+      throwsA(isA<PairingGuestOutdatedException>()),
+    );
+    expect(worker.devicesOf(kV2Sync).keys, ['aritz-phone']);
+    final (retry, guest) = await toCodes();
+    await retry.confirm(confirmedPersonId: 'leo');
+    expect((await guest.finish())?.commonFormat, kCommonEnvelopeV4Version);
+  });
+
+  test(
+    'RG 4: el QR web instala el modo autenticado y reabre su caja',
+    () async {
+      await startInFullCommon(CommonKeyMode.simple);
+      final web = await WebPairingGuest.create(transport: client);
+      final host = await PairingV2Host.start(
+        transport: client,
+        local: aritz,
+        lock: lock,
+        web: WebPairingQr.parse(web.qr.url()),
+        guestPerson: 'aritz',
+      );
+      await web.poll();
+      expect(await host.poll(), isNotNull);
+      await web.poll();
+      web.confirmCode();
+      await host.confirm(confirmedPersonId: 'aritz');
+
+      worker.tamper = (method, uri, r) => isCheckpoint(uri) && r.status == 200
+          ? _json(200, {...r.json(), 'registry': '{}'})
+          : r;
+      await expectLater(web.poll(), _pairing(_notApproved));
+      expect(web.joined, isNull);
+      worker.tamper = null;
+      await web.poll();
+      final webVault = VaultService(
+        store: MemoryVaultStore(),
+        guard: GuardClient(
+          base: Uri.parse('https://sync.test'),
+          send: worker.send,
+        ),
+        crypto: FastTestCrypto(),
+        persist: () async => false,
+      );
+      await web.enroll(webVault, '123456');
+      final data = webVault.opened.data;
+      expect(data['personId'], 'aritz');
+      expect(webCommonFloor(data), kCommonEnvelopeV4Version);
+      expect(webCommonMode(data), CommonKeyMode.simple);
+      final doc = await openSavedCommon(data, listId: kV2List, syncId: kV2Sync);
+      expect(
+        doc.record(Collections.surprises, 'nora-surprise')?['title'],
+        'Cometa',
+      );
+      expect(
+        await client.getInviteCheckpoint(
+          host.inviteId,
+          credential: web.keys.serviceCredential,
+        ),
+        isNull,
+      );
+    },
+  );
+
+  test('RG 4: la web rechaza un checkpoint de otra persona', () async {
+    await startInFullCommon(CommonKeyMode.simple);
+    final web = await WebPairingGuest.create(transport: client);
+    final host = await PairingV2Host.start(
+      transport: client,
+      local: aritz,
+      lock: lock,
+      web: web.qr,
+      guestPerson: 'leo',
+    );
+    await web.poll();
+    expect(await host.poll(), isNotNull);
+    await web.poll();
+    web.confirmCode();
+    // The test Worker accepts this approval, even with different people.
+    await host.confirm(confirmedPersonId: 'leo');
+    await expectLater(
+      web.poll(),
+      _pairing('la web no pertenece a la persona anfitriona'),
+    );
+    expect(web.joined, isNull);
+  });
+
+  test(
+    'RG 4: la web reabre y acusa el checkpoint tras fallar los envíos',
+    () async {
+      await startInFullCommon(CommonKeyMode.simple);
+      var failedAcks = 0;
+      var offline = true;
+      client = SyncV2Client(
+        base: client.base,
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          if (offline && method == 'DELETE' && isCheckpoint(uri)) {
+            failedAcks++;
+            return _json(503, {'error': 'unavailable'});
+          }
+          return worker.send(method, uri, body: body, headers: headers);
+        },
+      );
+      final web = await WebPairingGuest.create(transport: client);
+      final host = await PairingV2Host.start(
+        transport: client,
+        local: aritz,
+        lock: lock,
+        web: web.qr,
+        guestPerson: 'aritz',
+      );
+      await web.poll();
+      await host.poll();
+      await web.poll();
+      web.confirmCode();
+      await host.confirm(confirmedPersonId: 'aritz');
+      await web.poll();
+      final store = MemoryVaultStore();
+      VaultService makeVault() => VaultService(
+        store: store,
+        guard: GuardClient(base: client.base, send: worker.send),
+        crypto: FastTestCrypto(),
+        persist: () async => false,
+      );
+      final first = makeVault();
+      await web.enroll(first, '123456');
+      expect(failedAcks, 3);
+      first.lock();
+      final reopened = makeVault();
+      addTearDown(reopened.lock);
+      await reopened.unlock('123456');
+      expect(reopened.opened.data[webPendingCheckpointField], host.inviteId);
+      expect(
+        await client.getInviteCheckpoint(
+          host.inviteId,
+          credential: web.keys.serviceCredential,
+        ),
+        isNotNull,
+      );
+      offline = false;
+      final engine = WebSyncEngine(
+        transport: client,
+        vault: reopened,
+        queue: PendingQueue(reopened),
+      );
+      addTearDown(engine.stop);
+      await engine.sync();
+      expect(reopened.opened.data, isNot(contains(webPendingCheckpointField)));
+      expect(
+        await client.getInviteCheckpoint(
+          host.inviteId,
+          credential: web.keys.serviceCredential,
+        ),
+        isNull,
+      );
+    },
+  );
+
   for (final cut in [false, true]) {
     final format = cut ? 'formato 2' : 'formato 1';
+
+    test('$format: dos capacidades firmadas exigen una aprobación v6', () async {
+      if (cut) aritz.enableCommonV2();
+      final (host, guest) = await toCodes();
+      final invite = await client.getInvite(aritz.auth, host.inviteId);
+      final offer = await PairingOffer.fromJson(invite.offer);
+      final answer = PairingAnswer.fromJson(invite.answer);
+      expect(offer.commonSignature, isNotNull);
+      expect(answer.commonSignature, isNotNull);
+      await host.confirm(confirmedPersonId: 'leo');
+      final result = await client.pollInviteResult(
+        host.inviteId,
+        credential: (await _keys(2)).serviceCredential,
+      ) as V2InviteApproved;
+      final legacy =
+          <String, Object?>{
+              ...result.package,
+              'v': kPairingPackageVersion,
+              'transcriptHash': pairingTranscriptHash(
+                inviteId: host.inviteId,
+                offer: offer,
+                answer: answer,
+                hostNonce: PairingReveal.fromJson(result.reveal).nonce,
+              ),
+            }
+            ..remove('commonMode')
+            ..remove('personId')
+            ..remove('role')
+            ..remove('sig');
+      legacy['sig'] = encodeBase64Url(
+        await aritz.keys.sign(
+          utf8.encode(
+            'gift-huddle-pairing-approval-v5\u0000${canonicalJsonText(legacy)}',
+          ),
+        ),
+      );
+      worker.tamper = (method, uri, response) =>
+          uri.path.endsWith('/result') && response.status == 200
+          ? _json(200, {...response.json(), 'package': legacy})
+          : response;
+      await expectLater(
+        guest.finish(),
+        throwsA(isA<PairingV2VersionMismatchException>()),
+      );
+      worker.tamper = null;
+      expect(await guest.finish(), isNotNull);
+    });
 
     test('$format: el invitado instala exactamente la base aprobada y la '
         'aprobación la ata a la invitación', () async {

@@ -32,6 +32,7 @@ import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/sync/domain/sync_keys.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/host_person.dart';
@@ -121,6 +122,8 @@ class _ReviewTrackingFiles extends MemoryFileStore {
 /// «Borrar todo»: primero la copia del servidor (lo mismo que «Dejar de
 /// sincronizar») y después todo lo de este móvil, que vuelve al primer uso.
 void main() {
+  // Conserva las copias v1 y el protocolo de retirada de las familias heredadas.
+  setUp(useLegacyFamilyFormat);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late FakeSyncServer server;
@@ -718,7 +721,6 @@ void main() {
 
   for (final (method, status, code) in [
     ('GET', 403, 'revoked'),
-    ('GET', 403, 'credential_replaced'),
     ('GET', 401, 'unauthorized'),
     ('GET', 410, 'retired'),
     ('DELETE', 410, 'retired'),
@@ -759,6 +761,48 @@ void main() {
       expect((await store.readSyncV2())!.syncId, isNot(id));
     });
   }
+
+  test('credential_replaced marca la generación como traspasada y conserva '
+      'la copia v1 y la generación local', () async {
+    final worker = FakeWorkerV2();
+    final p = await newPhone(
+      transport: server.connect(),
+      v2Transport: worker.client(),
+    );
+    await fill(p, paired: true);
+    final oldSyncId = await SyncKeys.syncId(familyOf(p).familyKey!);
+    final local = await p.container.read(prepareV2)();
+    final id = local.identity.syncId;
+    final store = p.container.read(familyStoreProvider);
+    final controller = p.container.read(syncControllerProvider.notifier);
+    controller.setV2Pairing(true);
+    await controller.syncNow();
+    expect(await store.readLegacyV1(), isNotNull);
+
+    var matched = false;
+    worker.tamper = (verb, uri, response) {
+      if (verb != 'GET' || uri.path != '/v2/lists/$id') return response;
+      matched = true;
+      return SyncResponse(
+        403,
+        const {},
+        Uint8List.fromList(utf8.encode('{"error":"credential_replaced"}')),
+      );
+    };
+
+    await controller.stopSyncing();
+
+    expect(matched, isTrue);
+    expect(statusOf(p).phase, SyncPhase.disabled);
+    expect(await store.isTransferred(), isTrue);
+    // ADR 0007 requires retaining the old installation's copy and generation
+    // after learning about a claim: it must neither erase v1 nor start a new
+    // local generation, even when «Borrar todo» will continue locally.
+    expect(server.calls['delete'] ?? 0, 0);
+    expect(server.hasList(oldSyncId), isTrue);
+    expect(await store.readLegacyV1(), isNotNull);
+    expect((await store.readSyncV2())!.syncId, id);
+  });
 
   test('un 410 v1 con HTML conserva la retirada pendiente tras perder '
       'el acceso v2, hasta recibir gone del Worker', () async {

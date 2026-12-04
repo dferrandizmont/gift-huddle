@@ -1,10 +1,17 @@
 // Lote B3 del ADR 0005: el motor móvil con la clave común por época
 // (interruptor `commonFormatV2`), contra el Worker falso.
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:cryptography/cryptography.dart';
+import 'package:cryptography/dart.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/platform/mobile_ed25519.dart';
+import 'package:regalos/core/platform/task_runner.dart';
+import 'package:regalos/core/platform/task_runner_inline.dart' as inline;
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -14,16 +21,26 @@ import 'package:regalos/core/sync/family_envelope.dart';
 import 'package:regalos/core/sync/family_key_bundle.dart';
 import 'package:regalos/core/sync/key_bundle.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/common_v2_cutover.dart';
+import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/fake_worker_v2.dart';
+import 'fixtures/family_1010_migration.dart';
+import 'fixtures/mobile_surprise_migration_harness.dart';
 import 'v2_harness.dart';
 
+class _MobileProvider extends DartCryptography {
+  @override
+  Ed25519 ed25519() => const MobileEd25519(TargetPlatform.android);
+}
+
 void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
   late FakeWorkerV2 worker;
   late SyncV2Client client;
   late FamilyKey key;
@@ -156,6 +173,78 @@ void main() {
       ..addPerson('nora', 'Nora')
       ..addGift('g-aritz', 'leo', 'Libro');
   });
+
+  test(
+    'native verifier outages preserve the registry and the remote common',
+    () async {
+      await start([aritz, leo]);
+      final before = await snapshot();
+      final previousRegistry = leo.reg;
+      final commonSignature = before.common.sublist(before.common.length - 64);
+      final messenger = binding.defaultBinaryMessenger;
+      const channel = MethodChannel('com.dferrandizmont.regalos/ed25519');
+      final previous = Cryptography.instance;
+      addTearDown(() {
+        Cryptography.instance = previous;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+      final dart = DartEd25519();
+      var loseRegistry = true;
+      var loseCommon = true;
+      var failedCommon = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'verify');
+        final args = call.arguments as Map;
+        final signature = args['signature'] as Uint8List;
+        if (loseRegistry) throw MissingPluginException();
+        if (loseCommon && listEquals(signature, commonSignature)) {
+          failedCommon = true;
+          throw PlatformException(code: 'ed25519_failed');
+        }
+        return dart.verify(
+          args['message'] as Uint8List,
+          signature: Signature(
+            signature,
+            publicKey: SimplePublicKey(
+              args['publicKey'] as Uint8List,
+              type: KeyPairType.ed25519,
+            ),
+          ),
+        );
+      });
+      Cryptography.instance = _MobileProvider();
+      final engine = leo.engine(client);
+      await withTaskRunner(inline.runTask, () async {
+        await expectLater(
+          DeviceRegistry.fromLocalStoreJson(
+            previousRegistry.toLocalStoreJson(),
+          ),
+          throwsA(isA<SignatureVerifierUnavailable>()),
+        );
+        await expectLater(
+          engine.sync(),
+          throwsA(isA<SignatureVerifierUnavailable>()),
+        );
+        expect(leo.reg.sameAs(previousRegistry), isTrue);
+        expect((await snapshot()).registry, before.registry);
+        loseRegistry = false;
+
+        await expectLater(
+          engine.sync(),
+          throwsA(isA<SignatureVerifierUnavailable>()),
+        );
+        expect(failedCommon, isTrue);
+        expect(await leo.readRetainedCommons(), isEmpty);
+        expect((await snapshot()).version, before.version);
+        expect((await snapshot()).common, before.common);
+
+        loseCommon = false;
+        Cryptography.instance = previous;
+        expect((await engine.sync()).commonStatus, RemoteCommonStatus.opened);
+        expect(leo.giftTitles, {'Libro'});
+      });
+    },
+  );
 
   test('B3: con el interruptor apagado el común sigue en el formato 1, sin '
       'paquetes v4 ni llavero común', () async {
@@ -1499,4 +1588,113 @@ void main() {
     expect(leo.familyKey.bytes, key.bytes);
     expect(leo.commonKeys.keyring.length, 1);
   });
+  test(
+    'B1: RG 4 preserves an unseen last write through departure and revocation',
+    () async {
+      final family = await Family1010Migration.create();
+      final doc = FamilyDoc.fromJson(
+        (await open(
+          family.commonV1,
+          key: family.leo.familyKey,
+          expectedListId: Family1010Migration.listId,
+        )).doc,
+      );
+      final reader = MigrationTestPhone(family.leo, family.registry, doc);
+      final before = await sealCommonEnvelopeV4Epoch(
+        doc: doc,
+        candidate: family.commonCandidate,
+        writer: family.aritz.view.self,
+        revision: 1,
+        signer: family.aritz.phone.keys,
+        purpose: FamilyDocPurpose.sync,
+      );
+      final worker = MigrationTestWorker()
+        ..version = 2
+        ..floor = 4
+        ..mode = 1
+        ..common = before
+        ..registry = family.registry.toJson()
+        ..packages = family.commonPackages
+            .map((package) => package.toJson())
+            .toList()
+        ..capabilities.addAll({
+          for (final device in [
+            family.aritz,
+            family.leo,
+            family.nora,
+            family.web,
+          ])
+            device.phone.id: 4,
+        });
+      await reader.engine(worker).sync();
+      final writer = family.aritz.phone.id;
+      final lastWrite = doc.set(
+        reader.clock,
+        Collections.gifts,
+        'last-ordinary',
+        {'recipientId': 'leo', 'title': 'Tren'},
+      );
+      final lastBytes = await sealCommonEnvelopeV4Epoch(
+        doc: lastWrite,
+        candidate: family.commonCandidate,
+        writer: family.aritz.view.self,
+        revision: 2,
+        signer: family.aritz.phone.keys,
+        purpose: FamilyDocPurpose.sync,
+      );
+      worker.common = lastBytes;
+      worker.version++;
+      await worker.revoke(reader.auth, writer);
+      // Another reader first sees these bytes after the signed revocation.
+      final offline =
+          MigrationTestPhone(family.leo, family.registry, reader.doc)
+            ..formatFloor = 4
+            ..keyMode = CommonKeyMode.epoch
+            ..commonKeysJson = reader.commonKeysJson;
+      await SurpriseMigration.accept(reader);
+      final departed = await reader.engine(worker).sync();
+      expect(departed.departedDevices, contains(writer));
+      expect(
+        reader.doc.record(Collections.gifts, 'last-ordinary')?['title'],
+        'Tren',
+      );
+      expect(worker.fullWrites, 0);
+
+      reader.reg = await reader.reg.withRevocation(
+        await Revocation.create(
+          keys: reader.keys,
+          by: reader.record,
+          deviceId: writer,
+        ),
+      );
+      worker.registry = reader.reg.toJson();
+      worker.version++;
+      offline.doc = offline.doc.set(
+        offline.clock,
+        Collections.surprises,
+        'leo-new',
+        {
+          'recipientId': 'nora',
+          'title': 'Nora',
+          'status': 'idea',
+          'surprise': true,
+          'year': 2026,
+        },
+      );
+      await SurpriseMigration.accept(offline);
+      final result = await offline.engine(worker).sync();
+      expect(result.remoteConfirmed, isTrue);
+      final published = peekCommonEnvelopeV4(
+        worker.common!,
+        expectedMode: CommonKeyMode.epoch,
+      );
+      expect(published.writer, reader.identity.deviceId);
+      expect(published.epoch!.kid, isNot(family.commonCandidate.kid));
+      expect(offline.doc.record(Collections.surprises, 'leo-new'), isNotNull);
+      expect(
+        offline.doc.record(Collections.gifts, 'last-ordinary')?['title'],
+        'Tren',
+      );
+    },
+  );
 }

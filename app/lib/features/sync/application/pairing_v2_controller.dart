@@ -14,9 +14,10 @@ import '../../../core/device/device_name.dart';
 import '../../../core/sync/access_policy.dart' show livePeopleOf;
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
-import '../../../core/sync/envelope.dart' show FamilyKey;
+import '../../../core/sync/envelope.dart'
+    show FamilyKey, encodeBase64Url, kCommonEnvelopeV4Version;
 import '../../../core/sync/hlc.dart';
-import '../../../core/sync/model.dart' show Recipient;
+import '../../../core/sync/model.dart' show Recipient, reconcileGiverCopies;
 import '../../../core/sync/protected_doc.dart'
     show commonHidesGiftsFor, nothingToProtectFor;
 import '../../../core/sync/pairing_v2.dart';
@@ -24,6 +25,7 @@ import '../../family/application/family_controller.dart';
 import '../../family/application/gift_logic.dart' show newId;
 import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
+import '../../family/data/generation_store.dart';
 import '../data/sync_config.dart';
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
@@ -36,11 +38,16 @@ import 'common_v2_cutover.dart' show kCommonFormatLatest;
 import 'family_devices.dart' show leaveFamily, othersHaveAccess;
 import 'family_snapshot.dart';
 import 'generation_v2.dart';
+import 'identity_rules_provider.dart' show identityRulesProvider;
 import 'invite_poll_pacer.dart';
 import 'migration_v2.dart';
 import 'pairing_v2_flow.dart';
+import 'surprise_migration.dart' show SurpriseMigrationNoticeRequired;
 import 'recovery_providers.dart'
-    show RecoveryApplicationException, requireNoPendingRestore;
+    show
+        RecoveryApplicationException,
+        recoveryMaintenanceWithinLock,
+        requireNoPendingRestore;
 import 'replace_join_hold.dart';
 import 'sync_controller.dart';
 import 'sync_v2_engine.dart';
@@ -71,7 +78,10 @@ final syncReconnectNeededProvider = FutureProvider<bool>((ref) async {
   if (identity == null) return false;
   final store = ref.read(familyStoreProvider);
   final v2 = await store.readSyncV2();
-  if (v2 == null) return identity.paired;
+  if (v2 == null) {
+    return identity.paired &&
+        await store.readCommonFormatFloor() < kCommonEnvelopeV4Version;
+  }
   return await store.readLegacyV1() != null;
 });
 
@@ -89,7 +99,10 @@ Future<AppSyncV2Local> ensureV2Family(Ref ref) async {
   // La última vuelta v1 pide la misma cola al comprobar si ya hay v2.
   // Se espera antes de tomarla; dentro se vuelve a cargar todo el estado.
   final fam = await familySnapshot(ref);
-  if (syncProtocolOf(fam.doc) == 1 && fam.identity?.paired == true) {
+  if (syncProtocolOf(fam.doc) == 1 &&
+      fam.identity?.paired == true &&
+      await ref.read(familyStoreProvider).readCommonFormatFloor() <
+          kCommonEnvelopeV4Version) {
     await ref.read(syncControllerProvider.notifier).syncNow();
   }
   return ref
@@ -114,6 +127,8 @@ Future<AppSyncV2Local> ensureV2FamilyWithinLock(Ref ref) async {
   final protocol = syncProtocolOf(fam.doc);
   final keys = await keysStore.read() ?? await keysStore.create();
   if (protocol == 1) {
+    final commonV4 =
+        await store.readCommonFormatFloor() == kCommonEnvelopeV4Version;
     final migration = await migrateToV2(
       v1Doc: fam.doc,
       clock: HlcClock(node: identity.node, last: fam.doc.maxStamp),
@@ -127,11 +142,14 @@ Future<AppSyncV2Local> ensureV2FamilyWithinLock(Ref ref) async {
       PendingV2(
         key: migration.familyKey,
         syncId: migration.identity.syncId,
-        fromV1: true,
+        fromV1: !commonV4,
       ).toJson(),
     );
     await store.saveRegistry(migration.registry);
-    if (identity.paired) {
+    if (commonV4) {
+      await store.saveLegacyV1(null);
+      await store.saveV1ProofKey(null);
+    } else if (identity.paired) {
       await store.saveLegacyV1(
         LegacyV1(
           listId: identity.listId,
@@ -160,7 +178,15 @@ Future<AppSyncV2Local> ensureV2FamilyWithinLock(Ref ref) async {
       key: migration.familyKey,
       doc: migration.common,
     );
-    await store.saveSyncV2(migration.identity);
+    await store.saveSyncV2(
+      commonV4
+          ? SyncIdentityV2(
+              listId: migration.identity.listId,
+              deviceId: migration.identity.deviceId,
+              syncId: migration.identity.syncId,
+            )
+          : migration.identity,
+    );
     await store.savePendingV2(null);
   } else {
     // El documento dice v2 y no hay identidad ni pendiente: clave nueva
@@ -230,6 +256,8 @@ class PairingV2HostState {
     this.guestPersonName,
     this.notReady = false,
     this.failureCode,
+    this.rateLimited = false,
+    this.retryAfter,
     this.needsNewWebQr = false,
     this.people = const [],
     this.selfPersonId,
@@ -238,6 +266,9 @@ class PairingV2HostState {
     this.protectFailed = false,
     this.guestOutdated = false,
     this.approveFailed = false,
+    this.hostPending = false,
+    this.versionMismatch = false,
+    this.needsPrivacyNotice = false,
   });
 
   /// Si antes de invitar hay que preguntar «¿Quién eres?»
@@ -268,14 +299,21 @@ class PairingV2HostState {
   /// para [guestPersonName]: el móvil nuevo no se ha conectado.
   final bool protectFailed;
 
-  /// Falló porque el móvil que quería entrar tiene la 1.0.5 y no entiende que
-  /// este móvil elija su persona: tiene que actualizarse
-  /// ([PairingGuestOutdatedException]).
+  /// La versión del invitado no entiende el protocolo exigido por la familia.
   final bool guestOutdated;
 
   /// Falló al aprobar (sea por la protección o por otra causa): el otro móvil
   /// queda quitado y puede que tenga que volver a conectarse (B8, ADR 0009).
   final bool approveFailed;
+
+  /// Este móvil espera que otro apruebe su ficha antes de invitar.
+  final bool hostPending;
+
+  /// El formato de la sesión es incompatible. Hay que abrir otra invitación.
+  final bool versionMismatch;
+
+  /// El anfitrión debe aceptar el aviso antes de entregar el común RG 4.
+  final bool needsPrivacyNotice;
 
   /// Enlace de la invitación (`https://<origen>/i#<id>`): lo lleva el QR y
   /// es lo que se comparte. No lleva ninguna clave.
@@ -301,6 +339,10 @@ class PairingV2HostState {
 
   /// Diagnóstico sin datos de la familia, ids ni claves.
   final String? failureCode;
+
+  /// La creación de la lista o invitación ha agotado su cupo.
+  final bool rateLimited;
+  final Duration? retryAfter;
 
   /// invite_exists: ask the browser for a fresh QR, never retry this id.
   final bool needsNewWebQr;
@@ -453,8 +495,10 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
     final local = await AppSyncV2Local.load(ref);
     if (local == null) throw StateError('no hay familia v2');
     final family = await familySnapshot(ref);
+    final rules = identityRulesForCommonFormat(await local.commonFormatFloor());
     final view = await local.registry().then(
       (r) => r.viewFor(
+        rules: rules,
         me: local.identity.deviceId,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: family.fullView.recipients.map((r) => r.id).toSet(),
@@ -516,6 +560,24 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       }
     }
     return null;
+  }
+
+  /// Tras aceptar el aviso de las sorpresas (RG 4, ADR 0011), cuando el
+  /// emparejamiento había parado por [PairingV2HostState.needsPrivacyNotice]:
+  /// lo reintenta con la misma persona o el mismo QR de la web. Si había
+  /// fallado al aprobar, la invitación ya está cerrada y se vuelve a la
+  /// elección de persona.
+  Future<void> retryAfterNotice() async {
+    final current = state;
+    if (current.phase != PairingV2HostPhase.failed ||
+        !current.needsPrivacyNotice) {
+      return;
+    }
+    if (current.approveFailed && _webQr == null) {
+      await choose();
+    } else {
+      await _start(migrationConfirmed: false);
+    }
   }
 
   /// «Continuar» en el aviso de pasar a la sincronización nueva.
@@ -595,6 +657,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       final local = await ensureV2Family(ref);
       final store = ref.read(familyStoreProvider);
       final view = await (await local.registry()).viewFor(
+        rules: identityRulesForCommonFormat(await local.commonFormatFloor()),
         me: local.identity.deviceId,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: const {},
@@ -622,6 +685,13 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
         local: local,
         lock: ref.read(v2FamilyLockProvider),
         onPhase: (next) => phase = next,
+        beforeCreate: () async {
+          // A person change can finish while an ordinary sync PUT is still
+          // in flight. Finish its recovery invalidation before inviting.
+          if (await store.recoveryPersonInvalidationPending()) {
+            await (await recoveryMaintenanceWithinLock(ref))?.maintain();
+          }
+        },
         web: _webQr,
         guestPerson: picked ? person : _webPerson,
         inviteCopy: inviteCopy,
@@ -664,6 +734,8 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       state = PairingV2HostState(
         PairingV2HostPhase.failed,
         notReady: e.failure == SyncFailure.network,
+        rateLimited: e.failure == SyncFailure.rateLimited,
+        retryAfter: e.retryAfter,
         failureCode: _failureCode(phase, e),
       );
     } on Object catch (e) {
@@ -672,7 +744,11 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       state = PairingV2HostState(
         PairingV2HostPhase.failed,
         failureCode: _failureCode(phase, e),
+        versionMismatch: e is PairingV2VersionMismatchException,
+        needsPrivacyNotice: e is SurpriseMigrationNoticeRequired,
       );
+    } finally {
+      if (ref.mounted) ref.invalidate(identityRulesProvider);
     }
   }
 
@@ -729,6 +805,20 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
             failureCode: _failureCode('poll', e),
           );
         }
+      } on PairingV2VersionMismatchException catch (e) {
+        if (run != _run ||
+            !ref.mounted ||
+            (state.phase != PairingV2HostPhase.compare &&
+                state.phase != PairingV2HostPhase.confirmPerson)) {
+          return;
+        }
+        await host.cancel();
+        if (run != _run || !ref.mounted) return;
+        _end(
+          PairingV2HostPhase.failed,
+          failureCode: _failureCode('poll', e),
+          versionMismatch: true,
+        );
       } on Object catch (e) {
         if (run != _run ||
             !ref.mounted ||
@@ -795,10 +885,13 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       if (run != _run || !ref.mounted) return;
       // La respuesta no valía (o era de una persona que no existe) y la
       // invitación ya está borrada.
+      if (e is PairingV2VersionMismatchException) await host.cancel();
+      if (run != _run || !ref.mounted) return;
       _end(
         PairingV2HostPhase.failed,
         failureCode: _failureCode('poll', e),
         guestOutdated: e is PairingGuestOutdatedException,
+        versionMismatch: e is PairingV2VersionMismatchException,
       );
     } on Object catch (e) {
       if (run == _run && ref.mounted) {
@@ -896,15 +989,27 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
     } on Object catch (e) {
       if (run != _run || !ref.mounted) return;
       await host.cancel();
+      final rateLimited =
+          _webQr != null &&
+          e is SyncTransportException &&
+          e.failure == SyncFailure.rateLimited;
       _end(
         PairingV2HostPhase.failed,
         failureCode: _failureCode('approve', e),
+        dropCopy: !host.approvalUncertain,
         protectFailed:
             e is PairingProtectionException ||
             e is PairingCheckpointUnprotectedException,
         approveFailed: true,
+        hostPending: e is PairingHostPendingException,
+        versionMismatch: e is PairingV2VersionMismatchException,
+        needsPrivacyNotice: e is SurpriseMigrationNoticeRequired,
+        rateLimited: rateLimited,
+        retryAfter: rateLimited ? e.retryAfter : null,
         personName: current.guestPersonName,
       );
+    } finally {
+      if (ref.mounted) ref.invalidate(identityRulesProvider);
     }
   }
 
@@ -926,7 +1031,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
     if (run == _run) state = PairingV2HostState(endAs);
     // Sin nadie nuevo, la lista que subió para invitar no se queda en el
     // servidor (hallazgo 14).
-    if (host != null) await sync.dropV2InviteCopy();
+    if (host != null && !host.approvalUncertain) await sync.dropV2InviteCopy();
   }
 
   /// Vuelve a reposo (al cerrar la pantalla).
@@ -950,6 +1055,11 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
     bool protectFailed = false,
     bool guestOutdated = false,
     bool approveFailed = false,
+    bool hostPending = false,
+    bool versionMismatch = false,
+    bool needsPrivacyNotice = false,
+    bool rateLimited = false,
+    Duration? retryAfter,
     String? personName,
   }) {
     _stop();
@@ -961,6 +1071,11 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       protectFailed: protectFailed,
       guestOutdated: guestOutdated,
       approveFailed: approveFailed,
+      hostPending: hostPending,
+      versionMismatch: versionMismatch,
+      needsPrivacyNotice: needsPrivacyNotice,
+      rateLimited: rateLimited,
+      retryAfter: retryAfter,
       guestPersonName: protectFailed ? personName : null,
     );
     if (dropCopy && phase != PairingV2HostPhase.done) {
@@ -1055,11 +1170,6 @@ class PairingV2GuestState {
   /// no está en la lista»).
   final String? assignedPersonId;
 
-  /// Falló después de que el otro móvil diera acceso (B7, M3): este móvil ha
-  /// abandonado esa credencial y puede volver a intentarlo, pero en la
-  /// familia queda un dispositivo que no se usará y que el otro móvil tiene
-  /// que quitar (Ajustes › Móviles de la familia). La interfaz lo dirá.
-
   /// El código de seis cifras.
   final String? code;
 
@@ -1082,7 +1192,7 @@ class PairingV2GuestState {
   /// Diagnóstico sin datos de la familia, ids ni claves.
   final String? failureCode;
 
-  /// Ver el constructor.
+  /// La aprobación registró un dispositivo que aún no se ha instalado.
   final bool leftoverDevice;
 }
 
@@ -1104,6 +1214,8 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   /// viven solo en memoria hasta [_install]: si se cancela, nada ha cambiado.
   DeviceKeys? _keys;
   String? _replaced;
+  String? _joinOperationId;
+  bool _retriedGenerationSwitch = false;
   String _confirmedDeviceName = '';
 
   /// La persona que eligió quien invita ([PairingV2Guest.assignedPerson]).
@@ -1151,7 +1263,11 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   Future<void> begin(String inviteId, {String deviceName = ''}) async {
     // Una instalación en marcha no se pisa: ni su invitación, ni su nombre, ni
     // su intento (su «hecho» y su acuse se quedan con la que entra).
-    if (_installing) return;
+    if (_installing ||
+        (inviteId == _inviteId &&
+            state.phase == PairingV2GuestPhase.waitingApproval)) {
+      return;
+    }
     ref.read(familyStoreProvider).requireMobileOperation('pairMobile');
     _confirmedDeviceName = deviceName;
     return _open(inviteId, replacing: false);
@@ -1162,6 +1278,8 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     final run = ++_run;
     _timer?.cancel();
     _replacing = replacing;
+    _joinOperationId = null;
+    _retriedGenerationSwitch = false;
     _guest = null;
     final transport = ref.read(syncV2TransportProvider);
     if (transport == null) {
@@ -1198,7 +1316,9 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       if (run != _run || !ref.mounted) return;
       // 1.0.6: quien invita elige la persona. Un anfitrión sin la marca es
       // de una versión que deja entrar sin persona: no se entra («actualiza»).
-      if (!offered.offer.hostPicksPerson) {
+      if (!offered.offer.hostPicksPerson ||
+          (offered.offer.minCommonFormat == kCommonEnvelopeV4Version &&
+              offered.got.guestPerson == null)) {
         throw const PairingV2VersionMismatchException();
       }
       phase = 'keys';
@@ -1330,28 +1450,6 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     );
   }
 
-  /// B7, M3: la aprobación llegó pero no se va a instalar (fallo definitivo
-  /// antes de empezar a instalar). La credencial ya está registrada en la
-  /// lista: se cambia la guardada por otra (es aleatoria e independiente de
-  /// la ficha) para que volver a emparejar no dé `credential_exists`.
-  /// Devuelve si queda un dispositivo fantasma en la familia.
-  Future<bool> _abandonCredential(PairingV2Guest guest, String phase) async {
-    if (phase != 'approval' || !guest.approved) return false;
-    final keys = _keys;
-    if (keys != null) {
-      try {
-        await ref
-            .read(v2FamilyLockProvider)
-            .run(
-              () => rotateServiceCredential(ref, used: keys.serviceCredential),
-            );
-      } on Object catch (e) {
-        _failureCode('abandon', e);
-      }
-    }
-    return true;
-  }
-
   void _set(int run, PairingV2GuestState next) {
     if (run == _run && ref.mounted) state = next;
   }
@@ -1471,7 +1569,10 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
             }
             // Installation is complete: acknowledge removal of the whole invitation.
             unawaited(guest.releaseCheckpoint());
-            if (ref.mounted) ref.invalidate(localRegistryReadProvider);
+            if (ref.mounted) {
+              ref.invalidate(localRegistryReadProvider);
+              ref.invalidate(identityRulesProvider);
+            }
             unawaited(
               ref.read(syncControllerProvider.notifier).resumeAfterPairing(),
             );
@@ -1487,14 +1588,10 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     } on InviteGoneException catch (e) {
       // Lo de un intento viejo no toca el actual (ni sus claves).
       if (run != _run || !ref.mounted) return;
-      final leftover = await _abandonCredential(guest, phase);
-      _guestFailure(run, phase, e, gone: true, leftover: leftover);
-    } on PairingException catch (e) {
+      _guestFailure(run, phase, e, gone: true, leftover: guest.approved);
+    } on PairingV2VersionMismatchException catch (e) {
       if (run != _run || !ref.mounted) return;
-      // La revelación no casa con la oferta (alguien en medio), o la
-      // aprobación o el checkpoint no valen.
-      final leftover = await _abandonCredential(guest, phase);
-      _guestFailure(run, phase, e, leftover: leftover);
+      _guestFailure(run, phase, e, leftover: guest.approved);
     } on SyncTransportException catch (e) {
       if (run != _run || !ref.mounted) return;
       _set(
@@ -1513,9 +1610,30 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       }
     } on Object catch (e) {
       if (run != _run || !ref.mounted) return;
-      final leftover = await _abandonCredential(guest, phase);
-      _guestFailure(run, phase, e, leftover: leftover);
+      if (phase == 'install' && _joinOperationId != null &&
+          !_retriedGenerationSwitch) {
+        _retriedGenerationSwitch = true;
+        _retryApprovedCheckpoint(run, e);
+      } else if (phase == 'approval' && guest.approved) {
+        _retryApprovedCheckpoint(run, e);
+      } else {
+        _guestFailure(run, phase, e, leftover: guest.approved);
+      }
     }
+  }
+
+  void _retryApprovedCheckpoint(int run, Object error) {
+    _set(
+      run,
+      PairingV2GuestState(
+        PairingV2GuestPhase.waitingApproval,
+        code: state.code,
+        failureCode: _failureCode('approval', error),
+        hostAssigned: state.hostAssigned,
+        assignedPersonId: state.assignedPersonId,
+      ),
+    );
+    _schedule(run);
   }
 
   /// «Coinciden»: espera a que el otro móvil dé acceso.
@@ -1544,7 +1662,11 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   /// cierra a medias) no corta nada: este móvil ya está entrando, y «hecho»
   /// se publica para que lo recoja quien quede ([PairingV2GuestPhase.done]).
   void reset() {
-    if (_installing) return;
+    if (_installing ||
+        (_guest?.approved == true &&
+            state.phase == PairingV2GuestPhase.waitingApproval)) {
+      return;
+    }
     _run++;
     _timer?.cancel();
     _guest = null;
@@ -1584,6 +1706,9 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   Future<void> _install(PairingV2Joined joined) async {
     await requireNoPendingRestore(ref);
     if (!_replacing) return _installInto(joined);
+    if (joined.commonFormat == kCommonEnvelopeV4Version) {
+      return _installCommon4Replacement(joined);
+    }
     // Entre borrar la lista de este móvil e instalar la nueva la app no tiene
     // familia: el router no lo toma por un primer uso (M1).
     final hold = ref.read(replaceJoinHoldProvider)..acquire();
@@ -1592,6 +1717,93 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     } finally {
       hold.release();
     }
+  }
+
+  Future<void> _installCommon4Replacement(PairingV2Joined joined) async {
+    final generations = ref.read(generationStoreProvider);
+    final family = ref.read(familyControllerProvider.notifier);
+    final currentStore = ref.read(familyStoreProvider);
+    final operationId = _joinOperationId ??= encodeBase64Url(
+      secureRandomBytes(16),
+    );
+    final syncId = joined.identity.syncId;
+    final alreadyActive = await generations.isRecoveryActive(
+      operationId,
+      syncId,
+    );
+    if (!alreadyActive) await _leaveOldFamily();
+    await family.switchStoredGenerationWithinLock(() async {
+      if (alreadyActive) return;
+      final source = await generations.recoverySource(replaceExisting: true);
+      final previous = (await currentStore.load())?.identity;
+      final history = <String>{};
+      if (previous != null && previous.listId == joined.identity.listId) {
+        history.addAll(previous.formerSelf);
+        if (previous.selfRecipientId case final person?) history.add(person);
+        try {
+          final registry = await currentStore.readRegistry();
+          for (final record in registry?.records ?? const <DeviceRecord>[]) {
+            if (record.deviceId == previous.node && record.personId != null) {
+              history.add(record.personId!);
+            }
+          }
+        } on FamilyStoreException {
+          // Keep the durable local history when the old registry is damaged.
+        }
+      }
+      var name = _confirmedDeviceName.trim().isNotEmpty
+          ? _confirmedDeviceName.trim()
+          : previous?.deviceName ?? '';
+      if (isLegacyDeviceName(name)) name = '';
+
+      final staged = generations.recoveryStaging(operationId);
+      final store = staged.family;
+      await staged.deviceKeys.restore(_keys!);
+      await store.saveRegistry(joined.registry);
+      if (joined.commonKeys case final keys?) {
+        await store.saveCommonKeys(keys.toJson());
+        await store.markCommonKeys();
+      }
+      final doc = reconcileGiverCopies(
+        joined.common,
+        HlcClock(node: joined.identity.deviceId, last: joined.common.maxStamp),
+      );
+      await store.saveFamily(
+        StoredFamily(
+          identity: FamilyIdentity(
+            listId: joined.identity.listId,
+            node: joined.identity.deviceId,
+            deviceName: name,
+            paired: true,
+            selfRecipientId: joined.personId,
+            formerSelf: history,
+          ),
+          key: joined.familyKey,
+          doc: doc,
+        ),
+      );
+      await store.saveSyncV2State(
+        V2SyncState(
+          created: true,
+          version: joined.minVersion,
+          minSlotRevisions: joined.minSlotRevisions,
+          commonFormatV2: joined.commonKeys != null,
+        ).toJson(),
+      );
+      await store.saveCommonKeyMode(joined.commonMode!);
+      await store.raiseCommonFormatFloor(joined.commonFormat);
+      await store.savePendingInviteAcknowledgement({
+        'syncId': syncId,
+        'inviteId': _inviteId!,
+      });
+      await store.enableRemoteSync();
+      await store.saveSyncV2(joined.identity);
+      await generations.activateRecovery(
+        operationId: operationId,
+        syncId: syncId,
+        source: source,
+      );
+    });
   }
 
   Future<void> _installInto(PairingV2Joined joined) async {
@@ -1620,20 +1832,22 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     // La clave y el syncId de la familia que entra, antes que nada; con el
     // formato mínimo firmado, para que un cierre a medias termine con la
     // marca (`finishPendingV2`, B7).
-    final format2 = joined.commonFormat >= kCommonFormatLatest;
+    final epoch = joined.commonKeys != null;
     await store.savePendingV2(
       PendingV2(
         key: joined.familyKey,
         syncId: joined.identity.syncId,
         fromV1: joined.identity.migratedFromV1,
         commonFormat: joined.commonFormat,
+        commonMode: joined.commonMode,
         pairing: true,
+        inviteId: _inviteId,
       ).toJson(),
     );
     await store.saveRegistry(joined.registry);
     // B7: las claves de la base aprobada, antes de instalar el documento.
     // Sin el corte no se hereda un llavero de otro intento (B2).
-    if (format2) {
+    if (epoch) {
       await store.saveCommonKeys(joined.commonKeys!.toJson());
       await store.markCommonKeys();
     } else {
@@ -1654,7 +1868,7 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
         created: true,
         version: joined.minVersion,
         minSlotRevisions: joined.minSlotRevisions,
-        commonFormatV2: format2,
+        commonFormatV2: epoch,
       ).toJson(),
     );
     var deviceName = _confirmedDeviceName.isNotEmpty
@@ -1671,13 +1885,18 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       // «Este móvil es de» la persona que eligió quien invita, la de la
       // ficha firmada (también si es nadie).
       setSelfRecipient: true,
-      selfRecipientId: _assigned,
+      selfRecipientId: joined.personId,
     );
     _replaced = null;
     // Tras el corte, nace con la marca irreversible antes de la identidad:
     // ninguna vuelta abre nunca un formato 1 (no se fía del mínimo del
     // servidor, que no va firmado).
-    if (format2) await store.raiseCommonFormatFloor(joined.commonFormat);
+    if (joined.commonMode case final mode?) {
+      await store.saveCommonKeyMode(mode);
+    }
+    if (joined.commonFormat >= kCommonFormatLatest) {
+      await store.raiseCommonFormatFloor(joined.commonFormat);
+    }
     // Persist before completing the installation journal. A foreground sync
     // retries this acknowledgement if the immediate request/response is lost.
     await store.savePendingInviteAcknowledgement({

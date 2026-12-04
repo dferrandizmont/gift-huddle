@@ -18,6 +18,25 @@ import '../application/pairing_v2_controller.dart' show PairingV2Person;
 /// Qué ha tocado quien elige en un [PersonPicker].
 enum _Pick { none, person, notOnList, nobody }
 
+/// Deja a una pantalla con su propio botón (el pie del primer uso) mandar en el
+/// de un [PersonPicker]: saber si ya se puede continuar y continuar.
+class PersonPickerController extends ChangeNotifier {
+  bool _canContinue = false;
+  Future<void> Function()? _submit;
+
+  /// Si ya hay una respuesta que se puede enviar.
+  bool get canContinue => _canContinue;
+
+  /// Envía la respuesta, como el botón «Continuar».
+  Future<void> submit() async => _submit?.call();
+
+  void _report(bool value) {
+    if (value == _canContinue) return;
+    _canContinue = value;
+    notifyListeners();
+  }
+}
+
 /// El nombre sin mayúsculas, sin acentos y sin espacios de más, para saber si
 /// dos nombres son el mismo («  LEÓN » y «leon»).
 String personNameKey(String name) {
@@ -75,7 +94,7 @@ class PersonPicker extends StatefulWidget {
     required this.body,
     required this.people,
     required this.notOnListLabel,
-    required this.nobodyLabel,
+    this.nobodyLabel,
     required this.nameLabel,
     required this.onPerson,
     required this.onNew,
@@ -85,6 +104,11 @@ class PersonPicker extends StatefulWidget {
     this.selectedPersonId,
     this.thisPhonePersonId,
     this.sameNameAsk,
+    this.controller,
+    this.showContinue = true,
+    this.showHeader = true,
+    this.initialNewName,
+    this.errorLabel,
   });
 
   /// El título del paso.
@@ -99,8 +123,9 @@ class PersonPicker extends StatefulWidget {
   /// «No está en la lista» o «No estoy en la lista».
   final String notOnListLabel;
 
-  /// «Nadie: solo regala» o «Nadie».
-  final String nobodyLabel;
+  /// «Nadie: solo regala» o «Nadie». Sin él (RG 4) no hay opción de «nadie»:
+  /// todo móvil es de alguien.
+  final String? nobodyLabel;
 
   /// La etiqueta del campo del nombre.
   final String nameLabel;
@@ -135,6 +160,25 @@ class PersonPicker extends StatefulWidget {
   /// `null`: no se pregunta.
   final SameNameAsk? sameNameAsk;
 
+  /// Quien manda en el botón desde fuera; con él y sin [showContinue], la
+  /// pantalla pone su propio botón.
+  final PersonPickerController? controller;
+
+  /// Si la pregunta lleva su botón «Continuar».
+  final bool showContinue;
+
+  /// Si la pregunta lleva su título y su explicación. Una pantalla que ya
+  /// pone el suyo (el primer uso) los quita.
+  final bool showHeader;
+
+  /// Un nombre escrito antes, al volver a este paso: sale ya escrito en «No
+  /// estoy en la lista».
+  final String? initialNewName;
+
+  /// Lo que se dice si guardar la respuesta falla. Sin él, el fallo sigue
+  /// de largo (quien llama ya lo recoge).
+  final String? errorLabel;
+
   @override
   State<PersonPicker> createState() => _PersonPickerState();
 }
@@ -147,6 +191,7 @@ class _PersonPickerState extends State<PersonPicker>
   _Pick? _namePick;
   String? _personId;
   bool _working = false;
+  bool _failed = false;
 
   /// El último aviso que se vio: se conserva mientras el bloque se pliega.
   String _lastNotice = '';
@@ -160,10 +205,16 @@ class _PersonPickerState extends State<PersonPicker>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.controller?._submit = _continue;
     final selected = widget.selectedPersonId;
     if (selected != null && widget.people.any((p) => p.id == selected)) {
       _pick = _Pick.person;
       _personId = selected;
+    } else if (widget.initialNewName case final String typed
+        when typed.trim().isNotEmpty) {
+      _pick = _Pick.notOnList;
+      _namePick = _Pick.notOnList;
+      _name.text = typed;
     }
   }
 
@@ -187,7 +238,19 @@ class _PersonPickerState extends State<PersonPicker>
   void didChangeMetrics() => _revealContinue();
 
   @override
+  void didUpdateWidget(PersonPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?._submit = null;
+      widget.controller?._submit = _continue;
+    }
+  }
+
+  @override
   void dispose() {
+    if (widget.controller?._submit == _continue) {
+      widget.controller?._submit = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     _name.dispose();
     _focus.dispose();
@@ -229,6 +292,7 @@ class _PersonPickerState extends State<PersonPicker>
     setState(() {
       _pick = pick;
       _personId = personId;
+      _failed = false;
     });
     if (pick == _Pick.notOnList || pick == _Pick.nobody) {
       // Ambas opciones dan de alta a una persona, con distinto papel.
@@ -282,7 +346,10 @@ class _PersonPickerState extends State<PersonPicker>
       }
     }
     if (!mounted) return;
-    setState(() => _working = true);
+    setState(() {
+      _working = true;
+      _failed = false;
+    });
     try {
       switch (_pick) {
         case _Pick.person:
@@ -294,6 +361,9 @@ class _PersonPickerState extends State<PersonPicker>
         case _Pick.none:
           break;
       }
+    } on Object {
+      if (widget.errorLabel == null) rethrow;
+      if (mounted) setState(() => _failed = true);
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -312,6 +382,14 @@ class _PersonPickerState extends State<PersonPicker>
     final t = RegalosTokens.of(context);
     final notice = _notice;
     if (notice != null) _lastNotice = notice;
+    // Quien manda desde fuera se entera de si se puede continuar, ya pintado.
+    final controller = widget.controller;
+    if (controller != null) {
+      final can = _canContinue;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) controller._report(can);
+      });
+    }
     final rows = <_RowSpec>[
       for (var i = 0; i < widget.people.length; i++)
         _RowSpec(
@@ -335,26 +413,29 @@ class _PersonPickerState extends State<PersonPicker>
         selected: _pick == _Pick.notOnList,
         onTap: () => _choose(_Pick.notOnList),
       ),
-      _RowSpec(
-        key: const ValueKey<String>('nobody'),
-        leading: const _OptionIcon(AppIcons.people),
-        title: widget.nobodyLabel,
-        hint: l10n.whoAreYouNobodyHint,
-        selected: _pick == _Pick.nobody,
-        onTap: () => _choose(_Pick.nobody),
-      ),
+      if (widget.nobodyLabel case final String nobody)
+        _RowSpec(
+          key: const ValueKey<String>('nobody'),
+          leading: const _OptionIcon(AppIcons.people),
+          title: nobody,
+          hint: l10n.whoAreYouNobodyHint,
+          selected: _pick == _Pick.nobody,
+          onTap: () => _choose(_Pick.nobody),
+        ),
     ];
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Semantics(
-          header: true,
-          child: Text(widget.title, style: t.styles.screenTitleSmall),
-        ),
-        const SizedBox(height: 8),
-        Text(widget.body, style: t.styles.body),
-        const SizedBox(height: 12),
+        if (widget.showHeader) ...[
+          Semantics(
+            header: true,
+            child: Text(widget.title, style: t.styles.screenTitleSmall),
+          ),
+          const SizedBox(height: 8),
+          Text(widget.body, style: t.styles.body),
+          const SizedBox(height: 12),
+        ],
         // El filete de arriba falta en la primera fila y en la elegida y la
         // que va a continuación: el fondo teñido ya hace de límite.
         for (var i = 0; i < rows.length; i++)
@@ -412,15 +493,27 @@ class _PersonPickerState extends State<PersonPicker>
             ),
           ),
         ),
-        const SizedBox(height: 16),
-        KeyedSubtree(
-          key: _continueKey,
-          child: FilledButton(
-            key: const ValueKey<String>('personPickerContinue'),
-            onPressed: _canContinue ? () => unawaited(_continue()) : null,
-            child: Text(l10n.pairingV2ChooseContinue),
+        if (_failed && widget.errorLabel != null) ...[
+          const SizedBox(height: 12),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              widget.errorLabel!,
+              style: t.styles.meta.copyWith(color: t.danger),
+            ),
           ),
-        ),
+        ],
+        if (widget.showContinue) ...[
+          const SizedBox(height: 16),
+          KeyedSubtree(
+            key: _continueKey,
+            child: FilledButton(
+              key: const ValueKey<String>('personPickerContinue'),
+              onPressed: _canContinue ? () => unawaited(_continue()) : null,
+              child: Text(l10n.pairingV2ChooseContinue),
+            ),
+          ),
+        ],
       ],
     );
   }

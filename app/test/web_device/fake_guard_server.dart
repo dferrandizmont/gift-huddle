@@ -53,12 +53,24 @@ class FakeGuardServer {
 
   SyncResponse _response(
     int status, [
-    Map<String, Object?> body = const {},
+    Map<String, Object?>? body,
     Map<String, String> headers = const {},
   ]) => SyncResponse(
     status,
     headers,
-    Uint8List.fromList(utf8.encode(jsonEncode(body))),
+    Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(
+          body ??
+              switch (status) {
+                401 => {'error': 'unauthorized'},
+                404 => {'error': 'not_found'},
+                410 => {'error': 'retired'},
+                _ => const {},
+              },
+        ),
+      ),
+    ),
   );
   bool _constantTime(String a, String b) {
     final aa = decodeBase64Url(a), bb = decodeBase64Url(b);

@@ -47,13 +47,17 @@ String? shareTextFromUri(Uri uri) {
   return uri.fragment.isEmpty ? null : uri.fragment;
 }
 
-/// Recibe sobres que llegan de fuera (fichero abierto desde otra app o
-/// enlace) y los importa. El último resultado queda en el estado hasta que
-/// la interfaz lo consume con [consume].
+/// Recibe sobres que llegan de fuera (fichero `.gifthuddle` o `.regalos`
+/// abierto desde otra app, o enlace) y los importa decidiendo el formato por
+/// los bytes, nunca por la extensión. El último resultado queda en el estado
+/// hasta que la interfaz lo consume con [consume].
 ///
 /// Antes del importador, un distribuidor por la magia «GHK» manda los ficheros
 /// de recuperación (ADR 0008) a `recoveryFileProvider`, sin derivar ni ir a
-/// la red; no generan [IncomingShareEvent].
+/// la red; no generan [IncomingShareEvent]. El resto pasa por
+/// `ShareService.importEnvelopeBytes`, que acepta `RG 1`, `RG 3` y `RX 1/2`
+/// según el modo de la familia y rechaza `RG 4` y formatos inválidos sin
+/// modificar la lista local.
 class IncomingShareController extends Notifier<IncomingShareEvent?> {
   StreamSubscription<String>? _links;
 
@@ -107,8 +111,11 @@ class IncomingShareController extends Notifier<IncomingShareEvent?> {
 
   Future<void> _run(Future<ImportSummary> Function() import) async {
     try {
-      state = IncomingImported(await import());
+      final summary = await import();
+      if (!ref.mounted) return;
+      state = IncomingImported(summary);
     } on Object catch (error) {
+      if (!ref.mounted) return;
       state = IncomingFailed(error);
     }
   }

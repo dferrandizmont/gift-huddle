@@ -56,6 +56,8 @@ Future<T?> showRegalosSheet<T>(
   BoxConstraints? constraints,
   bool flat = false,
   double maxWidth = RegalosLayout.sheetWidth,
+  bool isDismissible = true,
+  bool enableDrag = true,
 }) {
   final motion = RegalosMotion.of(context);
   final tokens = RegalosTokens.of(context);
@@ -102,6 +104,8 @@ Future<T?> showRegalosSheet<T>(
       isScrollControlled: isScrollControlled,
       useSafeArea: useSafeArea,
       constraints: constraints,
+      isDismissible: isDismissible,
+      enableDrag: enableDrag,
       modalBarrierColor: tokens.scrim,
       sheetAnimationStyle: motion.sheetStyle,
     ),
@@ -124,6 +128,8 @@ class _RegalosSheetRoute<T> extends ModalBottomSheetRoute<T> {
     super.constraints,
     super.modalBarrierColor,
     super.useSafeArea,
+    super.isDismissible,
+    super.enableDrag,
     super.sheetAnimationStyle,
   });
 

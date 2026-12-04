@@ -14,8 +14,48 @@ import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/legacy_family_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('the local RG 4 demo opens as Leo with Nora’s sample wishes', () async {
+    SharedPreferences.setMockInitialValues({});
+    final demo = await createStoreDemo(await SharedPreferences.getInstance());
+    addTearDown(demo.dispose);
+
+    final view = (await demo.read(
+      familyControllerProvider.notifier,
+    ).currentPersonView())!;
+    expect(view.personId, 'leo');
+    expect(view.doc.recordsIn(Collections.wishes), isNotEmpty);
+    final gifts = view.toFamilyView().allGifts;
+    expect(gifts.where((gift) => gift.recipientId == 'aritz'), isNotEmpty);
+    expect(gifts.where((gift) => gift.recipientId == 'leo'), isEmpty);
+  });
+
+  test('the protected RG 4 demo keeps its surprises in the common', () async {
+    SharedPreferences.setMockInitialValues({});
+    final demo = await createStoreDemo(
+      await SharedPreferences.getInstance(),
+      protect: 1,
+    );
+    addTearDown(demo.dispose);
+
+    final family = await demo.read(familyControllerProvider.future);
+    final store = demo.read(familyStoreProvider);
+    expect(await store.readCommonFormatFloor(), 4);
+    expect((await store.readSlots()).people, isEmpty);
+    expect(
+      family.doc.recordsIn(Collections.surprises).where((row) => row['recipientId'] == 'leo'),
+      isNotEmpty,
+    );
+    final view = (await demo.read(
+      familyControllerProvider.notifier,
+    ).currentPersonView())!;
+    expect(view.personId, 'leo');
+    expect(view.toFamilyView().allGifts.where((gift) => gift.recipientId == 'leo'), isEmpty);
+  });
 
   for (final (people, scale, protect, self) in [
     (13, 8, 6, 'perf-person-0'),
@@ -24,6 +64,7 @@ void main() {
     test(
       'DEMO_PROTECT=$protect opens encrypted scopes and hides own gifts',
       () async {
+        useLegacyFamilyFormat();
         SharedPreferences.setMockInitialValues({});
         final demo = await createStoreDemo(
           await SharedPreferences.getInstance(),

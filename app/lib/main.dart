@@ -22,13 +22,13 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   enableMobileCryptography();
   registerAppLicenses();
+  if (kIsWeb) {
+    runWebApp();
+    return;
+  }
   final prefs = await SharedPreferences.getInstance();
   // El host de reserva que funcionó se recuerda 30 minutos entre arranques.
   SyncRoutes.useStore(PrefsSyncRouteStore(prefs));
-  if (kIsWeb) {
-    runApp(WebBootstrap(preferences: prefs));
-    return;
-  }
   final container = ProviderContainer(
     retry: familyRetry,
     overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
@@ -51,3 +51,5 @@ Future<void> main() async {
     UncontrolledProviderScope(container: container, child: const RegalosApp()),
   );
 }
+
+void runWebApp() => runApp(const WebBootstrap());

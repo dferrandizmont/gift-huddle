@@ -168,7 +168,9 @@ void main() {
       expect(find.text('Crear código de recuperación'), findsOneWidget);
       // Dice qué recupera y qué no, sin tecnicismos.
       expect(
-        find.textContaining('recuperar en otro móvil la parte de la lista'),
+        find.textContaining(
+          'recuperar la lista sincronizada en otro móvil con los mismos permisos',
+        ),
         findsOneWidget,
       );
       expect(find.textContaining('Solo se puede recuperar lo que se haya sincronizado'), findsOneWidget);

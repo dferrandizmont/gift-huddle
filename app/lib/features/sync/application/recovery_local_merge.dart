@@ -1,13 +1,16 @@
 import 'dart:math';
 
 import '../../../core/sync/access_policy.dart';
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_registry.dart';
+import '../../../core/sync/envelope.dart' show kCommonEnvelopeV4Version;
 import '../../../core/sync/family_candidate.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/recovery.dart';
 import '../../family/data/generation_store.dart';
 import 'common_v2.dart';
+import 'recovery_controller.dart' show RecoveryIncomplete;
 import 'sync_v2_engine.dart' show V2SyncState;
 
 List<Map<String, Object?>> _union(Iterable<Map<String, Object?>> values) =>
@@ -97,7 +100,8 @@ Future<RecoveryCapsulePayload> mergeRecoveryLocal(
   if (local == null) return p;
   final family = await local.family.load();
   final identity = await local.family.readSyncV2();
-  if (identity?.deviceId != p.identity.deviceId ||
+  if (identity?.syncId != p.identity.syncId ||
+      identity?.deviceId != p.identity.deviceId ||
       identity?.listId != p.identity.listId ||
       family?.identity.selfRecipientId != p.personId) {
     throw const FormatException('local recovery identity conflict');
@@ -166,10 +170,20 @@ Future<RecoveryCapsulePayload> mergeRecoveryLocal(
     ops[e.key] = e.value;
   }
   final proof = await local.family.readV1ProofKey();
-  final formatFloor = max(
-    p.commonFormatFloor,
-    await local.family.readCommonFormatFloor(),
-  );
+  final localFloor = await local.family.readCommonFormatFloor();
+  final formatFloor = max(p.commonFormatFloor, localFloor);
+  final localMode = localFloor == kCommonEnvelopeV4Version
+      ? await local.family.readCommonKeyMode(persistFallback: false)
+      : null;
+  final expectedLocalMode = localFloor == 2 ? CommonKeyMode.epoch : localMode;
+  final expectedCapsuleMode = p.expectedCommonMode;
+  if ((localFloor == kCommonEnvelopeV4Version && localMode == null) ||
+      (expectedLocalMode != null &&
+          expectedCapsuleMode != null &&
+          expectedLocalMode != expectedCapsuleMode)) {
+    throw const RecoveryIncomplete('common_mode_conflict');
+  }
+  final mode = localMode ?? p.commonMode;
   final resume = RecoveryResumeState(
     versionFloor: max(p.resume.versionFloor, state.version ?? 0),
     hlc: hlc,
@@ -191,7 +205,7 @@ Future<RecoveryCapsulePayload> mergeRecoveryLocal(
     ]),
     commonKeyOutbox: _union([...p.resume.commonKeyOutbox, ...?common?.outbox]),
     commonFormatV2:
-        p.resume.commonFormatV2 || state.commonFormatV2 || formatFloor >= 2,
+        p.resume.commonFormatV2 || state.commonFormatV2 || localFloor == 2,
     commonMigration: p.resume.commonMigration || state.commonMigration,
     commonMigrationPut: p.resume.commonMigrationPut || state.commonMigrationPut,
   );
@@ -200,10 +214,17 @@ Future<RecoveryCapsulePayload> mergeRecoveryLocal(
         ? p.commonKeys.keyring
         : unionRecoveryCommonKeys(p.commonKeys.keyring, common.keyring),
     revision: max(p.commonKeys.revision, common?.revision ?? 0),
-    lastKid: common?.lastKid ?? p.commonKeys.lastKid,
+    lastKid: (state.version ?? 0) > p.resume.versionFloor
+        ? common?.lastKid ?? p.commonKeys.lastKid
+        : p.commonKeys.lastKid ?? common?.lastKid,
   );
+  final historicalPeople = {...p.formerSelf, ...?family?.identity.formerSelf};
   final json = {
     ...p.toJson(),
+    if (historicalPeople.isNotEmpty)
+      'formerSelf': historicalPeople.toList()..sort(),
+    if (family?.identity.inheritedSharedList == true)
+      'inheritedSharedList': true,
     'registry':
         (registry == null
                 ? p.registry
@@ -214,6 +235,7 @@ Future<RecoveryCapsulePayload> mergeRecoveryLocal(
     'commonKeysMarked':
         p.commonKeysMarked || await local.family.commonKeysMarked(),
     'commonFormatFloor': formatFloor,
+    if (mode != null) 'commonMode': mode.wireValue,
     'resume': resume.toJson(),
     'transition': {
       ...p.transition.toJson(),

@@ -2,9 +2,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/device/device_name.dart'
     show isLegacyDeviceName, suggestedDeviceNameProvider;
-import '../../../core/sync/access_policy.dart' show livePeopleOf;
 import '../../../core/sync/model.dart';
 import 'family_controller.dart';
+import 'self_recipient_provider.dart';
 
 /// «¿Quién eres?» (1.0.6): antes de invitar a otro dispositivo (móvil o
 /// web), este móvil tiene que ser de una persona. Tres respuestas: una
@@ -23,6 +23,8 @@ class SelfPersonGate {
     this.selfId,
     this.people = const [],
     this.suggestedName = '',
+    this.canChoose = false,
+    this.selfPersonFixed = false,
   });
 
   /// De quién es este móvil, si es de una persona que existe.
@@ -37,6 +39,12 @@ class SelfPersonGate {
   /// m6): el modelo no es el nombre de nadie.
   final String suggestedName;
 
+  /// Si se puede hacer la primera elección.
+  final bool canChoose;
+
+  /// Si la elección RG 4 ya está fijada.
+  final bool selfPersonFixed;
+
   /// Si ya se puede invitar sin preguntar.
   bool get answered => selfId != null;
 }
@@ -46,18 +54,21 @@ final selfPersonGateProvider = FutureProvider<SelfPersonGate>((ref) async {
   final family = await ref.watch(familyControllerProvider.future);
   final identity = family.identity;
   if (identity == null) return const SelfPersonGate();
-  final self = identity.selfRecipientId;
-  final hasSelf = self != null && livePeopleOf(family.doc).contains(self);
+  final self = ref.watch(selfRecipientIdProvider);
+  final selection = ref.watch(selfPersonSelectionProvider.future);
   final name = identity.deviceName.trim();
   // El campo de la bienvenida viene relleno con el modelo del móvil: si se
   // dejó así, no es un nombre que proponer.
   // (Sin esperar al modelo: si aún no se ha leído, no se compara.)
   final model = ref.watch(suggestedDeviceNameProvider).value?.trim() ?? '';
   final isModel = model.isNotEmpty && model.toLowerCase() == name.toLowerCase();
+  final options = await selection;
   return SelfPersonGate(
-    selfId: hasSelf ? self : null,
+    selfId: self,
     people: family.view.recipients,
     suggestedName: isLegacyDeviceName(name) || isModel ? '' : name,
+    canChoose: options.canChoose,
+    selfPersonFixed: options.fixed,
   );
 });
 
@@ -79,6 +90,10 @@ class SelfPersonGateActions {
   /// suyo. Devuelve el id de la persona nueva.
   Future<String> notOnList(String name) async =>
       (await _family.answerWhoAreYouNew(name)).$1;
+
+  /// Crea y elige una persona protegida al instalar o identificarse en RG 4.
+  Future<String> createSelfPerson(String name) =>
+      _family.createSelfPerson(name);
 
   /// «Nadie»: da de alta a [name] como alguien que solo regala y este móvil
   /// pasa a ser suyo. Devuelve el id de la persona nueva.

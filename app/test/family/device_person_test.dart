@@ -3,6 +3,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/domain/family_errors.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/other_phone.dart';
 
@@ -44,6 +45,7 @@ void main() {
   Future<String> json() async => (await state()).doc.canonicalJson();
 
   setUp(() async {
+    useLegacyFamilyFormat();
     phone = FakePhone();
     controller = phone.container.read(familyControllerProvider.notifier);
     await controller.createFamily(deviceName: 'Pixel');

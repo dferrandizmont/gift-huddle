@@ -54,6 +54,7 @@ import '../../../core/widgets/tabler_icons.dart';
 import '../../../core/widgets/wish_row.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/common_v4_notices.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
@@ -405,14 +406,14 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final locked = ref.watch(lockedPeopleProvider).contains(widget.recipientId);
     final web = ref.watch(webAppProvider);
     final ownHidden = ref
-        .watch(ownHiddenPeopleProvider)
+        .watch(surprisesBlockPeopleProvider)
         .contains(widget.recipientId);
     // La persona de este dispositivo apunta deseos, no regalos para sí: lo
     // decide quién mira, no si sus regalos están ocultos (un móvil sin
     // emparejar aún no oculta nada y ya es el de su persona).
     final ownPerson = ref.watch(wishReaderProvider) == widget.recipientId;
     // Se repinta al recoger o cambiar los pendientes de la web.
-    ref.watch(webPendingSecretGiftIdsProvider);
+    ref.watch(visiblePendingSecretGiftIdsProvider);
     // Quien solo regala (1.0.6) no recibe regalos: aquí no se añade ninguno.
     final canAdd = person?.noGifts != true;
     final canSuggest = ref.watch(canSuggestWishProvider(widget.recipientId));
@@ -652,9 +653,10 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
 
     if (table) {
       // El orden de las flechas del teclado: el de la tabla.
+      final visibleGiftIds = {for (final gift in shown) gift.id};
       ref.read(boardGiftCursorProvider).register([
         for (final s in sections)
-          if (!s.id.startsWith('section-') && shown.any((g) => g.id == s.id))
+          if (!s.id.startsWith('section-') && visibleGiftIds.contains(s.id))
             s.id,
       ]);
     }
@@ -1315,7 +1317,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final by = gift.requestedBy;
     // La web (1.0.6): cambios en un regalo en secreto que el móvil de su
     // persona aún no ha recogido. En el móvil, siempre vacío.
-    final pending = ref.read(webPendingSecretGiftIdsProvider).contains(gift.id);
+    final pending = ref.read(visiblePendingSecretGiftIdsProvider).contains(gift.id);
     final requester = switch (by) {
       RequestedByRecipient(:final recipientId) => people[recipientId]?.name,
       RequestedByName(:final name) => name,

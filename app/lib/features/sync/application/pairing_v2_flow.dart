@@ -12,6 +12,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -27,7 +28,7 @@ import '../../../core/sync/wish_boundary.dart';
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
 import 'common_v2.dart' show CommonKeyState, commonWriterResolver, kCommonRef;
-import 'common_v2_cutover.dart' show kCommonFormatLatest;
+import 'surprise_migration.dart';
 import 'sync_v2_engine.dart';
 import 'v2_family_lock.dart';
 
@@ -36,6 +37,9 @@ import 'v2_family_lock.dart';
 /// compromiso del común) ya no se acepta. La 5 (1.0.7) firma además el
 /// protocolo de deseos ([kWishProtocolField]); la 4 (1.0.6) ya no se acepta.
 const int kPairingPackageVersion = 5;
+const int kPairingCommonPackageVersion = 6;
+
+const _commonApprovalKeys = {'commonMode', 'personId', 'role'};
 
 /// Si la web puede emparejarse con una familia que ya cortó al formato 2 del
 /// común. Encendido con B5: `WebPairingGuest.enroll` guarda en la caja
@@ -47,7 +51,7 @@ const bool kWebPairingCommonV2 = true;
 /// Como mucho, cuántos paquetes v4 de la clave común lleva la aprobación.
 const int kPairingMaxFamilyPackages = 4;
 
-/// Las claves exactas de la aprobación v5.
+/// Los campos de la aprobación heredada y su extensión negociada.
 const Set<String> _approvalKeys = {
   'v',
   'listId',
@@ -137,10 +141,27 @@ class PairingV2VersionMismatchException extends PairingException {
     : super('versión de aprobación incompatible');
 }
 
-/// Lo que firma el anfitrión: "gift-huddle-pairing-approval-v5" ‖ 0 ‖ el
-/// JSON canónico de toda la aprobación salvo la firma.
+/// Translates the Worker's format rejection for both mobile and web guests.
+Future<T> withPairingFormatError<T>(Future<T> request) async {
+  try {
+    return await request;
+  } on V2InviteConflictException catch (error) {
+    if (error.code == 'common_format_too_old') {
+      throw const PairingV2VersionMismatchException();
+    }
+    rethrow;
+  } on SyncTransportException catch (error) {
+    if (error.failure == SyncFailure.protocol &&
+        error.message == 'common_format_too_old') {
+      throw const PairingV2VersionMismatchException();
+    }
+    rethrow;
+  }
+}
+
+/// El anfitrión firma el JSON canónico de la aprobación salvo la firma.
 List<int> _approvalBytes(Map<String, Object?> package) => [
-  ...utf8.encode('gift-huddle-pairing-approval-v5'),
+  ...utf8.encode('gift-huddle-pairing-approval-v${package['v']}'),
   0,
   ...utf8.encode(
     canonicalJsonText({
@@ -176,6 +197,7 @@ Future<void> revokeUnapprovedGuest(
 ) async {
   final registry = await local.registry();
   final view = await registry.viewFor(
+    rules: identityRulesForCommonFormat(await local.commonFormatFloor()),
     me: local.identity.deviceId,
     mySigningKey: local.keys.publicKeys.signing,
     livePeople: livePeopleOf(await local.common()),
@@ -234,57 +256,84 @@ class PairingV2Host {
   /// ([v1ListProof]) que deja entrar como «misma lista» a un móvil de v1 de
   /// esa lista (hallazgo 6). Sin ella, ninguno lo es.
   ///
-  /// Con [hostPicksPerson] (móviles, 1.0.6) este móvil ya ha elegido para
-  /// quién es el móvil nuevo ([guestPerson], o null para «alguien que no
-  /// está en la lista»): la oferta lleva la marca y el servidor guarda la
-  /// persona para dársela al invitado ([PairingHost.start]).
+  /// En RG 4, o con [hostPicksPerson], el anfitrión elige [guestPerson]
+  /// para el móvil nuevo. La oferta lleva la marca y el servidor guarda
+  /// la persona para dársela al invitado ([PairingHost.start]).
   static Future<PairingV2Host> start({
     required SyncV2Transport transport,
     required SyncV2Local local,
     required V2FamilyLock lock,
     void Function(String phase)? onPhase,
+    Future<void> Function()? beforeCreate,
     WebPairingQr? web,
     String? guestPerson,
     FamilyKey? v1Key,
     bool inviteCopy = true,
     bool hostPicksPerson = false,
-  }) => lock.run(() async {
-    // B1: la web tras el corte se rechaza antes de crear nada.
-    if (web != null) await _refuseWebAfterCut(local);
-    final engine = SyncV2Engine(transport: transport, local: local);
-    onPhase?.call('create');
-    await engine.ensureCreated(inviteCopy: inviteCopy);
+  }) async {
+    final engine = SyncV2Engine(
+      transport: transport,
+      local: local,
+      withinRoundLock: lock.run,
+    );
+    await lock.run(() async {
+      if (web != null) await _refuseWebAfterCut(local);
+      if (web == null &&
+          guestPerson == null &&
+          await local.commonFormatFloor() == kCommonEnvelopeV4Version) {
+        throw const PairingException('el móvil nuevo no tiene persona');
+      }
+      onPhase?.call('create');
+      await beforeCreate?.call();
+      await engine.ensureCreated(inviteCopy: inviteCopy);
+    });
     onPhase?.call('sync');
     await engine.sync();
-    onPhase?.call('registry');
-    final registry = await local.registry();
-    onPhase?.call('view');
-    final view = await _viewOf(local, registry);
-    onPhase?.call('session');
-    final session = PairingHost.start(
-      registry,
-      view,
-      expectWeb: web != null,
-      inviteId: web?.inviteId,
-      guestPerson: guestPerson,
-      expectedFingerprint: web?.fingerprint,
-      hostPicksPerson: hostPicksPerson && web == null,
-    );
-    onPhase?.call('invite');
-    await session.signOffer(local.keys);
-    final offer = session.offer.toJson();
-    if (v1Key != null && web == null) {
-      offer[kV1ProofField] = encodeBase64Url(v1ListProof(v1Key, session.offer));
-    }
-    final ticket = await transport.createInvite(
-      _authOf(local),
-      offer,
-      inviteId: web?.inviteId,
-      guestPerson: guestPerson,
-    );
-    session.bindInvite(ticket.inviteId);
-    return PairingV2Host._(transport, local, lock, session, ticket.inviteId);
-  });
+    return lock.run(() async {
+      if (local case final RecoverySyncLocal recovery) {
+        await recovery.assertSyncWritable();
+      }
+      if (web != null) await _refuseWebAfterCut(local);
+      final floor = await local.commonFormatFloor();
+      await _requireCheckpointNotice(local, floor);
+      onPhase?.call('registry');
+      final registry = await local.registry();
+      onPhase?.call('view');
+      final view = await _viewOf(local, registry, floor);
+      onPhase?.call('session');
+      final session = PairingHost.start(
+        registry,
+        view,
+        expectWeb: web != null,
+        inviteId: web?.inviteId,
+        guestPerson: guestPerson,
+        expectedFingerprint: web?.fingerprint,
+        hostPicksPerson:
+            web == null &&
+            (hostPicksPerson || view.rules == IdentityRules.common4),
+        minCommonFormat: floor,
+        syncId: local.identity.syncId,
+      );
+      onPhase?.call('invite');
+      await session.signOffer(local.keys);
+      final offer = session.offer.toJson();
+      if (v1Key != null && web == null) {
+        offer[kV1ProofField] = encodeBase64Url(
+          v1ListProof(v1Key, session.offer),
+        );
+      }
+      final ticket = await withPairingFormatError(
+        transport.createInvite(
+          _authOf(local),
+          offer,
+          inviteId: web?.inviteId,
+          guestPerson: guestPerson,
+        ),
+      );
+      session.bindInvite(ticket.inviteId);
+      return PairingV2Host._(transport, local, lock, session, ticket.inviteId);
+    });
+  }
 
   final SyncV2Transport _transport;
   final SyncV2Local _local;
@@ -302,8 +351,11 @@ class PairingV2Host {
 
   /// Liveness while the host is comparing an already answered invitation.
   Future<void> ensureAlive() async {
-    await _transport.getInvite(_authOf(_local), inviteId);
+    await _inviteState();
   }
+
+  Future<V2InviteState> _inviteState() =>
+      withPairingFormatError(_transport.getInvite(_authOf(_local), inviteId));
 
   PairingV2Answered? _answered;
 
@@ -315,7 +367,7 @@ class PairingV2Host {
   Future<PairingV2Answered?> poll() async {
     final done = _answered;
     if (done != null) return done;
-    final state = await _transport.getInvite(_authOf(_local), inviteId);
+    final state = await _inviteState();
     if (state.answer == null) return null;
     final PairingReveal reveal;
     final PairingAnswer answer;
@@ -333,7 +385,9 @@ class PairingV2Host {
       await cancel();
       rethrow;
     }
-    await _transport.revealInvite(_authOf(_local), inviteId, reveal.toJson());
+    await withPairingFormatError(
+      _transport.revealInvite(_authOf(_local), inviteId, reveal.toJson()),
+    );
     return _answered = PairingV2Answered(
       code: _session.code,
       guestDeviceId: answer.guest.deviceId,
@@ -362,9 +416,8 @@ class PairingV2Host {
   /// [verifyCheckpoint] recibe en cada intento el común exacto que se va a
   /// aprobar (abierto con las claves de este móvil) y, si devuelve false, no
   /// se aprueba. [onPending] se llama antes de guardar la ficha del invitado
-  /// y [onSettled] cuando la aprobación ha entrado o el invitado ya está
-  /// revocado: entre medias, un cierre deja la marca para que la aplicación
-  /// lo revoque ([revokeUnapprovedGuest]).
+  /// y [onSettled] borra la marca de revocación local antes de que el
+  /// Worker pueda registrar la credencial, o después de revocar el aval.
   ///
   /// Si algo falla antes de que el servidor acepte la aprobación, el
   /// invitado queda revocado en el registro de este móvil (falla en
@@ -376,154 +429,276 @@ class PairingV2Host {
     Future<bool> Function(FamilyDoc common)? verifyCheckpoint,
     Future<void> Function(String guestDeviceId)? onPending,
     Future<void> Function()? onSettled,
-  }) => _lock.run(() async {
+  }) async {
     if (_answered == null) {
       throw const PairingException('todavía no hay respuesta');
     }
-    // B1 y M2: antes de publicar la ficha y los avales del invitado.
-    if (_session.expectWeb) await _refuseWebAfterCut(_local);
-    final state = await _transport.getInvite(_authOf(_local), inviteId);
-    if (!state.canApprove) {
-      throw const PairingException(
-        'hoy ya no caben más dispositivos nuevos en la familia',
-      );
-    }
-    final registry = await _local.registry();
-    final view = await _viewOf(_local, registry);
-    final change = await acceptPairing(
-      registry: registry,
-      view: view,
-      myKeys: _local.keys,
-      session: _session,
-      guestWithoutPerson: guestWithoutPerson,
-      confirmedPersonId: confirmedPersonId,
-    );
     final guest = _session.answer!.guest.deviceId;
-    _confirming.add(guest);
-    if (onPending != null) await onPending(guest);
-    await _local.saveRegistry(change.registry);
+    var pending = true;
+    await _lock.run(() async {
+      if (_local case final RecoverySyncLocal recovery) {
+        await recovery.assertSyncWritable();
+      }
+      // B1 y M2: antes de publicar la ficha y los avales del invitado.
+      if (_session.expectWeb) await _refuseWebAfterCut(_local);
+      final state = await _inviteState();
+      final floor = await _local.commonFormatFloor();
+      _requireOfferFormat(floor);
+      await _requireCheckpointNotice(_local, floor);
+      if (!state.canApprove) {
+        throw const PairingException(
+          'hoy ya no caben más dispositivos nuevos en la familia',
+        );
+      }
+      final registry = await _local.registry();
+      final view = await _viewOf(_local, registry, floor);
+      final change = await acceptPairing(
+        registry: registry,
+        view: view,
+        myKeys: _local.keys,
+        session: _session,
+        guestWithoutPerson: guestWithoutPerson,
+        confirmedPersonId: confirmedPersonId,
+      );
+      if (!_confirming.add(guest)) {
+        throw const PairingException('la confirmación ya está en marcha');
+      }
+      try {
+        if (onPending != null) await onPending(guest);
+        await _local.saveRegistry(change.registry);
+        if (beforePublish != null) await beforePublish();
+      } on Object {
+        _confirming.remove(guest);
+        await revokeUnapprovedGuest(_local, guest);
+        if (onSettled != null) await onSettled();
+        rethrow;
+      }
+    });
     try {
-      if (beforePublish != null) await beforePublish();
-      final engine = SyncV2Engine(transport: _transport, local: _local);
+      final engine = SyncV2Engine(
+        transport: _transport,
+        local: _local,
+        withinRoundLock: _lock.run,
+      );
       var rewritten = false;
       for (var attempt = 0; ; attempt++) {
         final out = await engine.sync();
-        final published = out.published;
-        if (published == null) {
-          throw const PairingException('no se sabe qué hay en el servidor');
-        }
-        final (package, claim, common) = await _package(out, guest, published);
-        if (verifyCheckpoint != null && !await verifyCheckpoint(common)) {
-          throw const PairingCheckpointUnprotectedException();
-        }
-        final V2WriteResult approved;
-        try {
-          approved = await _transport.approveInvite(
-            _authOf(_local),
-            inviteId,
-            version: out.version,
-            package: package,
-            role: _session.expectWeb ? 'web' : 'device',
-            checkpoint: claim,
+        final done = await _lock.run(() async {
+          if (_local case final RecoverySyncLocal recovery) {
+            await recovery.assertSyncWritable();
+          }
+          if (_session.expectWeb) await _refuseWebAfterCut(_local);
+          _requireOfferFormat(await _local.commonFormatFloor());
+          final published = out.published;
+          if (published == null) {
+            throw const PairingException('no se sabe qué hay en el servidor');
+          }
+          final (package, claim, common) = await _package(
+            out,
+            guest,
+            published,
           );
-        } on V2InviteConflictException catch (e) {
-          // B3: lo guardado no se serializa como aquí (base64url no
-          // canónico, un registro raro). Una vez: se reescribe con lo mismo
-          // y se vuelve a aprobar sobre la versión nueva.
-          if (e.code != 'checkpoint_mismatch' || rewritten) rethrow;
-          rewritten = true;
-          // El registro verificado y fusionado de este móvil, en su JSON
-          // limpio; nunca lo que diga el servidor tal cual.
-          await _transport.putList(
-            _authOf(_local),
-            version: out.version,
-            body: V2SnapshotUpload(
-              common: published.common,
-              registry: (await _local.registry()).toJson(),
-              keyPackages: published.keyPackages,
-            ),
-          );
-          continue;
-        }
-        switch (approved) {
-          case V2WriteOk():
-            final state = await _local.readState();
-            await _local.saveState(state.copyWith(version: approved.version));
-            if (onSettled != null) await onSettled();
-            return;
-          case V2WriteStale():
-            if (attempt >= 3) {
-              throw const SyncTransportException(
-                SyncFailure.server,
-                'la lista cambia demasiado deprisa',
-              );
+          if (verifyCheckpoint != null && !await verifyCheckpoint(common)) {
+            throw const PairingCheckpointUnprotectedException();
+          }
+          final V2WriteResult approved;
+          try {
+            if (pending) {
+              if (onSettled != null) await onSettled();
+              pending = false;
             }
-          case V2WriteNotFound():
-            throw const V2ListGoneException();
-        }
+            _approvalUncertain = true;
+            approved = await withPairingFormatError(
+              _transport.approveInvite(
+                _authOf(_local),
+                inviteId,
+                version: out.version,
+                package: package,
+                role: _session.expectWeb ? 'web' : 'device',
+                checkpoint: claim,
+              ),
+            );
+          } on PairingV2VersionMismatchException {
+            _approvalUncertain = false;
+            rethrow;
+          } on V2InviteConflictException catch (e) {
+            if (e.code != 'invalid_state') _approvalUncertain = false;
+            // B3: lo guardado no se serializa como aquí (base64url no
+            // canónico, un registro raro). Una vez: se reescribe con lo mismo
+            // y se vuelve a aprobar sobre la versión nueva.
+            if (e.code != 'checkpoint_mismatch' || rewritten) rethrow;
+            rewritten = true;
+            // El registro verificado y fusionado de este móvil, en su JSON
+            // limpio; nunca lo que diga el servidor tal cual.
+            await _transport.putList(
+              _authOf(_local),
+              version: out.version,
+              body: V2SnapshotUpload(
+                common: published.common,
+                registry: (await _local.registry()).toJson(),
+                keyPackages: published.keyPackages,
+              ),
+            );
+            return false;
+          }
+          switch (approved) {
+            case V2WriteOk():
+              final state = await _local.readState();
+              await _local.saveState(state.copyWith(version: approved.version));
+              _approvalUncertain = false;
+              return true;
+            case V2WriteStale():
+              _approvalUncertain = false;
+              if (attempt >= 3) {
+                throw const SyncTransportException(
+                  SyncFailure.server,
+                  'la lista cambia demasiado deprisa',
+                );
+              }
+              return false;
+            case V2WriteNotFound():
+              throw const V2ListGoneException();
+          }
+        });
+        if (done) return;
       }
     } on Object {
-      // Falla en cerrado: el invitado no se queda avalado aquí. Si la
-      // aprobación llegó a entrar sin que llegara la respuesta, tendrá que
-      // volver a emparejar.
-      await revokeUnapprovedGuest(_local, guest);
-      if (onSettled != null) await onSettled();
+      final resolved = await _lock.run(() async {
+        if (_approvalUncertain) {
+          final approved = await _resolveApproval(guest);
+          _approvalUncertain = approved == null;
+          if (approved == true) return true;
+        }
+        if (!_approvalUncertain) {
+          await revokeUnapprovedGuest(_local, guest);
+          if (pending && onSettled != null) await onSettled();
+        }
+        return false;
+      });
+      if (resolved) return;
       rethrow;
     } finally {
       _confirming.remove(guest);
     }
-  });
+  }
+
+  bool _approvalUncertain = false;
+
+  /// A lost reply can leave the invitation approved or already acknowledged.
+  bool get approvalUncertain => _approvalUncertain;
+
+  Future<bool?> _resolveApproval(String guest) async {
+    final auth = _authOf(_local);
+    try {
+      var closed = false;
+      try {
+        if ((await _transport.getInvite(auth, inviteId)).approved) return true;
+        // Fence the outstanding POST before rolling back its local vouch.
+        await _transport.deleteInvite(auth, inviteId);
+        closed = true;
+      } on InviteGoneException {
+        // The guest may already have installed and released the checkpoint.
+        closed = true;
+      } on SyncTransportException catch (e) {
+        if (e.message == 'already_approved') return true;
+      }
+      final list = await _transport.getList(auth);
+      if (list is V2GetOk &&
+          list.snapshot.devices.any(
+            (device) => device.deviceId == guest && !device.revoked,
+          )) {
+        return true;
+      }
+      return closed && (list is V2GetOk || list is V2GetNotFound)
+          ? false
+          : null;
+    } on Object {
+      return null;
+    }
+  }
+
+  void _requireOfferFormat(int format) {
+    if ((format == kCommonEnvelopeV4Version) !=
+        (_session.offer.minCommonFormat == kCommonEnvelopeV4Version)) {
+      throw const PairingV2VersionMismatchException();
+    }
+  }
 
   /// La aprobación firmada (ADR 0005, §6 y B7) del estado exacto [published]
   /// que hay en el servidor en `out.version`, bajo la cola de la familia, y
   /// los hashes del checkpoint que el Worker copia con el mismo `If-Match`.
   ///
-  /// Antes de firmar, este móvil autentica lo que aprueba: abre el común con
-  /// sus claves (nunca firma «lo que diga el siguiente GET») y busca el
-  /// reparto de su candidata al invitado. Tras el corte (un común en formato
-  /// 2) entrega el paquete v4 de esa candidata y el formato mínimo 2, y ya
-  /// no sella la `familyKey` en v3. Sin corte, la `familyKey` en v3 como
-  /// hasta ahora. Lanza [PairingException] (antes de aprobar: no queda
-  /// ninguna credencial) si no puede.
+  /// Abre y autentica los bytes publicados antes de entregar la clave simple
+  /// o los paquetes de la candidata por época que los abren.
   Future<(Map<String, Object?>, V2CheckpointClaim, FamilyDoc)> _package(
     V2SyncOutcome out,
     String guest,
     V2Published published,
   ) async {
-    late final FamilyDoc approvedCommon;
     final view = out.view;
-    final registry = await _local.registry();
+    final syncId = _local.identity.syncId;
+    final answer = _session.answer!;
+    final negotiated =
+        _session.offer.commonSignature != null &&
+        answer.commonSignature != null;
     final floor = await _local.commonFormatFloor();
-    final format2 = isFamilyEnvelope(published.common);
-    if (floor >= kCommonFormatLatest && !format2) {
-      throw const PairingException(
-        'el servidor ofrece un común del formato 1 tras el corte',
-      );
+    final format = _checkpointFormat(published.common);
+    final full = format == kCommonEnvelopeV4Version;
+    _requireOfferFormat(format);
+    if (format < floor || (full && !negotiated)) {
+      throw const PairingV2VersionMismatchException();
     }
-    if (format2 && _session.expectWeb && !kWebPairingCommonV2) {
-      throw const PairingException(
-        'la web todavía no sigue el formato 2 del común',
-      );
+    await _requireCheckpointNotice(_local, format);
+    final mode = full
+        ? await _local.commonKeyMode()
+        : format == kFamilyEnvelopeVersion
+        ? CommonKeyMode.epoch
+        : CommonKeyMode.simple;
+    if (mode == null) {
+      throw const PairingException('falta el modo de clave del común');
     }
-    final List<Map<String, Object?>> familyKeyPackages;
-    if (format2) {
-      final keys = await _local.readCommonKeys();
-      final String kid;
-      try {
-        final opened = await openFamilyEnvelope(
+
+    final registry = await _verifiedCheckpointRegistry(
+      published.registry,
+      anchor: view.anchor,
+      host: _session.offer.host,
+      guest: answer.guest,
+    );
+    final checkpointView = await _viewOf(_local, registry, floor);
+    late final FamilyDoc approvedCommon;
+    try {
+      if (mode == CommonKeyMode.epoch) {
+        approvedCommon = await _openEpochCheckpoint(
           published.common,
-          expectedListId: view.listId,
-          expectedSyncId: _local.identity.syncId,
-          resolveWriter: commonWriterResolver(view, registry),
-          keyring: (keys ?? CommonKeyState()).keyring,
+          full: full,
+          listId: view.listId,
+          syncId: syncId,
+          view: checkpointView,
+          registry: registry,
+          ring: (await _local.readCommonKeys() ?? CommonKeyState()).keyring,
         );
-        kid = opened.header.kid;
-        approvedCommon = opened.doc;
-      } on EnvelopeException {
-        throw const PairingException(
-          'este móvil no puede abrir el común que aprobaría',
+      } else {
+        approvedCommon = await _openSimpleCheckpoint(
+          published.common,
+          full: full,
+          listId: view.listId,
+          syncId: syncId,
+          familyKey: _local.familyKey,
         );
       }
+    } on EnvelopeException {
+      throw const PairingException(
+        'este móvil no puede abrir el común que aprobaría',
+      );
+    } on FormatException {
+      throw const PairingException(
+        'este móvil no puede abrir el común que aprobaría',
+      );
+    }
+    _requireCheckpointPerson(approvedCommon, answer.guest.personId);
+    final List<Map<String, Object?>> familyKeyPackages;
+    if (mode == CommonKeyMode.epoch) {
+      final kid = _checkpointKid(published.common, full: full);
       final me = _local.identity.deviceId;
       familyKeyPackages = [
         for (final p in published.keyPackages)
@@ -541,25 +716,12 @@ class PairingV2Host {
         );
       }
     } else {
-      try {
-        final opened = await env.open(
-          published.common,
-          key: _local.familyKey,
-          expectedListId: view.listId,
-        );
-        approvedCommon = FamilyDoc.fromJson(opened.doc);
-      } on EnvelopeException {
-        throw const PairingException(
-          'este móvil no puede abrir el común que aprobaría',
-        );
-      }
       final bundle = await KeyBundle.sealFamilyKey(
         sender: _local.keys,
-        view: view,
+        view: checkpointView,
         toDevice: guest,
-        epoch: view.epoch,
+        epoch: checkpointView.epoch,
         familyKey: _local.familyKey,
-        commonFormatV2: floor >= kCommonFormatLatest,
       );
       familyKeyPackages = [bundle.toJson()];
     }
@@ -571,25 +733,33 @@ class PairingV2Host {
       'registry',
       canonicalJsonText(published.registry),
     );
-    final slots = await _local.slots();
-    final answer = _session.answer!;
+    final slots = full ? null : await _local.slots();
     final package = <String, Object?>{
-      'v': kPairingPackageVersion,
+      'v': negotiated ? kPairingCommonPackageVersion : kPairingPackageVersion,
       'listId': view.listId,
       'syncId': _local.identity.syncId,
       'inviteId': inviteId,
-      'transcriptHash': _session.transcriptHash(inviteId),
+      'transcriptHash': _session.transcriptHash(
+        inviteId,
+        bindCommon: negotiated,
+      ),
       'hostRecord': _session.offer.host.digest,
       'guestRecord': answer.guest.digest,
       // La versión que deja la aprobación (la credencial sube una).
       'minVersion': out.version + 1,
       'commonCheckpointHash': commonHash,
       'registryCheckpointHash': registryHash,
-      'minCommonFormat': format2 ? kCommonFormatLatest : 1,
+      'minCommonFormat': format,
       'familyKeyPackages': familyKeyPackages,
       'slotFloors': {
-        for (final s in slots.all)
-          '${s.header.personId}/${s.header.writer}': s.header.revision,
+        if (slots != null)
+          for (final s in slots.all)
+            '${s.header.personId}/${s.header.writer}': s.header.revision,
+      },
+      if (negotiated) ...{
+        'commonMode': mode.wireValue,
+        'personId': answer.guest.personId,
+        'role': _session.expectWeb ? 'web' : 'device',
       },
       kWishProtocolField: kWishProtocol,
       // 1.0.6: la persona que eligió este móvil, firmada (el invitado la
@@ -609,6 +779,7 @@ class PairingV2Host {
 
   /// Cancela la invitación («No coinciden», cerrar o caducar).
   Future<void> cancel() async {
+    if (_approvalUncertain) return;
     try {
       await _transport.deleteInvite(_authOf(_local), inviteId);
     } on Object {
@@ -631,7 +802,9 @@ class PairingV2Joined {
     required this.snapshot,
     required this.hostAnchor,
     this.commonFormat = 1,
+    this.commonMode,
     this.commonKeys,
+    this.personId,
   });
 
   /// El documento común del checkpoint que aprobó el anfitrión (la base,
@@ -640,11 +813,16 @@ class PairingV2Joined {
   /// se fusiona en la primera vuelta.
   final FamilyDoc common;
 
-  /// El formato mínimo del común, firmado en la aprobación: con 2, este
-  /// móvil nace con la marca irreversible y nunca abre un formato 1.
+  /// Formato del checkpoint firmado y suelo de la identidad que se instala.
   final int commonFormat;
 
-  /// Con el formato 2, el llavero común con la candidata del checkpoint
+  /// Modo de la generación para un checkpoint RG 4.
+  final CommonKeyMode? commonMode;
+
+  /// Persona de la ficha del invitado que autentica la aprobación.
+  final String? personId;
+
+  /// En modo por época, el llavero común con la candidata del checkpoint
   /// (abierta del paquete v4 y referenciada como la del común). Se guarda
   /// antes de instalar.
   final CommonKeyState? commonKeys;
@@ -657,8 +835,8 @@ class PairingV2Joined {
   /// Identidad v2 de este móvil.
   final SyncIdentityV2 identity;
 
-  /// La clave de la familia (abierta del paquete v3 del anfitrión). Con el
-  /// formato 2 no viaja: es una clave local aleatoria que no abre nada.
+  /// La clave de la familia, abierta del paquete v3 en modo simple.
+  /// En modo por época es una clave local aleatoria.
   final FamilyKey familyKey;
 
   /// El registro, ya con la ficha y los avales de los dos.
@@ -732,7 +910,7 @@ class PairingV2Guest {
     void Function()? onRequest,
   }) async {
     onRequest?.call();
-    final got = await transport.getOffer(inviteId);
+    final got = await withPairingFormatError(transport.getOffer(inviteId));
     final offer = await PairingOffer.fromJson(got.offer);
     // 1.0.7: una oferta sin el protocolo de deseos es de un anfitrión
     // anterior: no se responde, no se crea ninguna credencial.
@@ -916,6 +1094,14 @@ class PairingV2Guest {
     if (_join != null) {
       throw const PairingException('ya se ha respondido');
     }
+    if (kind == DeviceKind.mobile &&
+        offer.minCommonFormat == kCommonEnvelopeV4Version &&
+        (!hostPicksPerson ||
+            withoutPerson ||
+            personId == null ||
+            personId != assignedPerson)) {
+      throw const PairingV2VersionMismatchException();
+    }
     // Un reintento (tras un 429 o un corte) manda la misma respuesta: el
     // mismo transcript, nunca otro.
     final prepared = _prepared;
@@ -936,6 +1122,7 @@ class PairingV2Guest {
           kind: kind,
           inviteId: inviteId,
           verifier: verifier,
+          supportsCommonV4: offer.commonFormat == kCommonEnvelopeV4Version,
         );
     _prepared = join;
     _preparedPerson = personId;
@@ -946,10 +1133,12 @@ class PairingV2Guest {
     onRequest?.call();
     _answerSent = true;
     try {
-      await _transport.answerInvite(
-        inviteId,
-        answer: join.answer.toJson(),
-        verifier: verifier,
+      await withPairingFormatError(
+        _transport.answerInvite(
+          inviteId,
+          answer: join.answer.toJson(),
+          verifier: verifier,
+        ),
       );
       _join = join;
     } finally {
@@ -991,9 +1180,11 @@ class PairingV2Guest {
 
   Future<V2InviteOutcome> _poll() {
     onRequest?.call();
-    return _transport.pollInviteResult(
-      inviteId,
-      credential: _keys.serviceCredential,
+    return withPairingFormatError(
+      _transport.pollInviteResult(
+        inviteId,
+        credential: _keys.serviceCredential,
+      ),
     );
   }
 
@@ -1005,11 +1196,9 @@ class PairingV2Guest {
   ///    lista, generación, invitación, transcript y fichas.
   /// 2. Descarga el checkpoint y exige los dos hashes exactos firmados.
   /// 3. Verifica el registro del checkpoint y lo fusiona con el suyo.
-  /// 4. Abre su paquete: el v4 de la candidata del común con el formato 2,
-  ///    o la `familyKey` en v3 sin el corte.
+  /// 4. Abre el paquete que corresponde al modo firmado.
   /// 5. Autentica y abre el común del checkpoint: es la base que se instala.
-  /// 6. Lee la instantánea actual solo para no aceptar una versión anterior a
-  ///    la aprobada; lo que traiga se fusiona en la primera vuelta.
+  /// 6. Construye la instantánea inicial con la revisión y el suelo firmados.
   ///
   /// Un servidor que retiene el checkpoint deja el emparejamiento pendiente
   /// (null), nunca instalado con otra base. Lanza [PairingException] si el
@@ -1031,9 +1220,6 @@ class PairingV2Guest {
       throw const PairingException('la revelación ha cambiado');
     }
     final package = outcome.package;
-    if (package['v'] != kPairingPackageVersion) {
-      throw const PairingV2VersionMismatchException();
-    }
     final approval = await _checkApproval(package, join, reveal, outcome);
 
     // 2. El checkpoint exacto.
@@ -1064,9 +1250,11 @@ class PairingV2Guest {
     final DeviceRegistry registry;
     try {
       registry = await join.registry.merge(
-        await DeviceRegistry.fromJsonVerified(
+        await _verifiedCheckpointRegistry(
           jsonDecode(checkpoint.registry),
           anchor: anchor,
+          host: offer.host,
+          guest: join.answer.guest,
         ),
         anchor: anchor,
       );
@@ -1078,6 +1266,7 @@ class PairingV2Guest {
     // Las personas no hacen falta para abrir la clave ni el común (el
     // contexto de la época no depende de ellas).
     final view = await registry.viewFor(
+      rules: identityRulesForCommonFormat(approval.commonFormat),
       me: anchor.deviceId,
       mySigningKey: anchor.signingKey,
       livePeople: livePeopleOf(FamilyDoc.empty(offer.listId)),
@@ -1092,6 +1281,12 @@ class PairingV2Guest {
             view.member(_deviceId)?.recordDigest != join.answer.guest.digest)) {
       throw const PairingException('la web no está avalada por el anfitrión');
     }
+    if (kind == DeviceKind.mobile &&
+        (view.revokedByOthers ||
+            !view.selfApproved ||
+            view.self.recordDigest != join.answer.guest.digest)) {
+      throw const PairingException('el móvil no está avalado por el anfitrión');
+    }
 
     // 4 y 5. La clave y la base.
     final Uint8List bytes;
@@ -1101,42 +1296,48 @@ class PairingV2Guest {
       throw const PairingException('documento común no válido');
     }
     if (encodeBase64Url(bytes) != checkpoint.common ||
-        isFamilyEnvelope(bytes) != (approval.commonFormat >= 2)) {
+        _checkpointFormat(bytes) != approval.commonFormat) {
       throw const PairingException('documento común no válido');
     }
+    final full = approval.commonFormat == kCommonEnvelopeV4Version;
     final FamilyKey familyKey;
     final FamilyDoc openedCommon;
     CommonKeyState? commonKeys;
-    if (approval.commonFormat >= 2) {
+    if (approval.commonMode == CommonKeyMode.epoch) {
       if (kind == DeviceKind.web && !kWebPairingCommonV2) {
         throw const PairingException(
           'la web todavía no sigue el formato 2 del común',
         );
       }
-      (openedCommon, commonKeys) = await _openFormat2(
+      (openedCommon, commonKeys) = await _openEpoch(
         bytes,
         approval.packages,
         view: view,
         registry: registry,
         syncId: outcome.syncId,
+        full: full,
       );
       // No viaja ninguna `familyKey`: la de este móvil es local y no abre
       // nada (nunca se abre un formato 1 con la marca).
       familyKey = await FamilyKey.generate();
     } else {
-      (openedCommon, familyKey) = await _openFormat1(
+      (openedCommon, familyKey) = await _openSimple(
         bytes,
         approval.packages,
         view: view,
+        syncId: outcome.syncId,
+        full: full,
       );
     }
     // The guest installs the host's checkpoint through the wish boundary
     // (ADR 0010): a host that is not on this version cannot hand over private
     // plan fields or a malformed wish as the family's common.
-    final common = openedCommon.wishBoundary();
+    final common = full ? openedCommon : openedCommon.wishBoundary();
     if (syncProtocolOf(common) != kSyncProtocolV2) {
       throw const PairingException('el documento común no es de v2');
     }
+    final personId = join.answer.guest.personId;
+    _requireCheckpointPerson(common, personId);
 
     // 6. Nada de lo que diga el servidor fuera del checkpoint entra aquí
     // (M1): la instantánea de partida (la que guarda la web en su caja) es
@@ -1166,6 +1367,7 @@ class PairingV2Guest {
       ],
       devices: const [],
       minCommonFormat: approval.commonFormat,
+      commonMode: full ? approval.commonMode.wireValue : null,
     );
     return PairingV2Joined(
       common: common,
@@ -1181,7 +1383,9 @@ class PairingV2Guest {
       minVersion: approval.minVersion,
       minSlotRevisions: approval.slotFloors,
       commonFormat: approval.commonFormat,
+      commonMode: full ? approval.commonMode : null,
       commonKeys: commonKeys,
+      personId: personId,
     );
   }
 
@@ -1194,12 +1398,21 @@ class PairingV2Guest {
     V2InviteApproved outcome,
   ) async {
     const bad = PairingException('aprobación sin autenticar');
+    final negotiated =
+        offer.commonSignature != null && join.answer.commonSignature != null;
+    final version = negotiated
+        ? kPairingCommonPackageVersion
+        : kPairingPackageVersion;
+    if (package['v'] != version) {
+      throw const PairingV2VersionMismatchException();
+    }
     // 1.0.6: la persona que eligió el anfitrión va firmada en la aprobación
     // ([kHostPicksPersonField]); es la única clave opcional.
     final picked = package.containsKey(kHostPicksPersonField);
-    if (package.length != _approvalKeys.length + (picked ? 1 : 0) ||
+    final required = {..._approvalKeys, if (negotiated) ..._commonApprovalKeys};
+    if (package.length != required.length + (picked ? 1 : 0) ||
         !package.keys.every(
-          (k) => _approvalKeys.contains(k) || k == kHostPicksPersonField,
+          (k) => required.contains(k) || k == kHostPicksPersonField,
         )) {
       throw bad;
     }
@@ -1213,7 +1426,8 @@ class PairingV2Guest {
     if (sig is! String ||
         minVersion is! int ||
         minVersion < 1 ||
-        (format != 1 && format != kCommonFormatLatest) ||
+        format is! int ||
+        !pairingCommonFormats.contains(format) ||
         packages is! List ||
         packages.isEmpty ||
         packages.length > kPairingMaxFamilyPackages ||
@@ -1240,14 +1454,47 @@ class PairingV2Guest {
     } on FormatException {
       throw bad;
     }
+    final full = format == kCommonEnvelopeV4Version;
+    final offerIsFull = offer.minCommonFormat == kCommonEnvelopeV4Version;
+    if (full != offerIsFull ||
+        (full && !negotiated) ||
+        format < (offer.minCommonFormat ?? kSimpleEnvelopeVersion)) {
+      throw const PairingV2VersionMismatchException();
+    }
+    final mode = switch (format) {
+      kSimpleEnvelopeVersion => CommonKeyMode.simple,
+      kFamilyEnvelopeVersion => CommonKeyMode.epoch,
+      _ => switch (package['commonMode']) {
+        0 => CommonKeyMode.simple,
+        1 => CommonKeyMode.epoch,
+        _ => throw bad,
+      },
+    };
     // Firmada por el anfitrión: ahora, ¿es de este emparejamiento?
     if (package['listId'] != offer.listId ||
         package['syncId'] != outcome.syncId ||
+        (offer.syncId != null && offer.syncId != outcome.syncId) ||
         package['inviteId'] != inviteId ||
         package['hostRecord'] != offer.host.digest ||
         package['guestRecord'] != join.answer.guest.digest ||
-        package['transcriptHash'] != join.transcriptHash(inviteId, reveal)) {
+        package['transcriptHash'] !=
+            join.transcriptHash(inviteId, reveal, bindCommon: negotiated)) {
       throw const PairingException('la aprobación es de otro emparejamiento');
+    }
+    if (negotiated &&
+        (package['commonMode'] is! int ||
+            package['commonMode'] != mode.wireValue ||
+            package['personId'] != join.answer.guest.personId ||
+            package['role'] != (kind == DeviceKind.web ? 'web' : 'device'))) {
+      throw const PairingException('la aprobación no corresponde al invitado');
+    }
+    if (full &&
+        kind == DeviceKind.web &&
+        (offer.host.personId == null ||
+            join.answer.guest.personId != offer.host.personId)) {
+      throw const PairingException(
+        'la web no pertenece a la persona anfitriona',
+      );
     }
     // 1.0.6: un móvil entra solo con la persona que eligió el anfitrión y
     // que este firma: así se sabe que la marca de la oferta era suya y que
@@ -1255,12 +1502,14 @@ class PairingV2Guest {
     // la oferta de un anfitrión viejo no llega firmada).
     if (kind == DeviceKind.mobile &&
         (assignedPerson == null ||
-            package[kHostPicksPersonField] != assignedPerson)) {
+            package[kHostPicksPersonField] != assignedPerson ||
+            (full && join.answer.guest.personId != assignedPerson))) {
       throw const PairingV2VersionMismatchException();
     }
     return _Approval(
       minVersion: minVersion,
-      commonFormat: format! as int,
+      commonFormat: format,
+      commonMode: mode,
       commonHash: cc,
       registryHash: rc,
       packages: [for (final p in packages) Map<String, Object?>.from(p as Map)],
@@ -1270,11 +1519,13 @@ class PairingV2Guest {
     );
   }
 
-  /// Sin el corte: la `familyKey` en v3 del anfitrión abre el común.
-  Future<(FamilyDoc, FamilyKey)> _openFormat1(
+  /// La `familyKey` en v3 del anfitrión abre el común en modo simple.
+  Future<(FamilyDoc, FamilyKey)> _openSimple(
     Uint8List bytes,
     List<Map<String, Object?>> packages, {
     required RegistryView view,
+    required String syncId,
+    required bool full,
   }) async {
     if (packages.length != 1) {
       throw const PairingException('paquete no válido');
@@ -1292,12 +1543,14 @@ class PairingV2Guest {
       throw const PairingException('la clave de la familia no se abre');
     }
     try {
-      final opened = await env.open(
+      final opened = await _openSimpleCheckpoint(
         bytes,
-        key: familyKey,
-        expectedListId: offer.listId,
+        full: full,
+        listId: offer.listId,
+        syncId: syncId,
+        familyKey: familyKey,
       );
-      return (FamilyDoc.fromJson(opened.doc), familyKey);
+      return (opened, familyKey);
     } on EnvelopeException {
       throw const PairingException('documento común no válido');
     } on FormatException {
@@ -1309,19 +1562,15 @@ class PairingV2Guest {
   /// como cualquier otro: emisor, audiencia, creador enlazado y `kid`) y el
   /// común firmado por un miembro activo. Devuelve la base y el llavero con
   /// esa candidata referenciada como la del común.
-  Future<(FamilyDoc, CommonKeyState)> _openFormat2(
+  Future<(FamilyDoc, CommonKeyState)> _openEpoch(
     Uint8List bytes,
     List<Map<String, Object?>> packages, {
     required RegistryView view,
     required DeviceRegistry registry,
     required String syncId,
+    required bool full,
   }) async {
-    final String kid;
-    try {
-      kid = peekFamilyEnvelope(bytes).kid;
-    } on EnvelopeException {
-      throw const PairingException('documento común no válido');
-    }
+    final kid = _checkpointKid(bytes, full: full);
     bool sealable(FamilyCandidate c) => c.sealableIn(view, syncId: syncId);
     var keyring = FamilyKeyring.empty;
     // B4: los que no abren se saltan; hace falta al menos uno válido.
@@ -1353,13 +1602,15 @@ class PairingV2Guest {
     }
     final FamilyDoc doc;
     try {
-      doc = (await openFamilyEnvelope(
+      doc = await _openEpochCheckpoint(
         bytes,
-        expectedListId: offer.listId,
-        expectedSyncId: syncId,
-        resolveWriter: commonWriterResolver(view, registry),
-        keyring: keyring,
-      )).doc;
+        full: full,
+        listId: offer.listId,
+        syncId: syncId,
+        view: view,
+        registry: registry,
+        ring: keyring,
+      );
     } on EnvelopeException {
       throw const PairingException('documento común no válido');
     }
@@ -1373,11 +1624,12 @@ class PairingV2Guest {
   }
 }
 
-/// La aprobación v4 ya comprobada.
+/// La aprobación ya comprobada.
 class _Approval {
   const _Approval({
     required this.minVersion,
     required this.commonFormat,
+    required this.commonMode,
     required this.commonHash,
     required this.registryHash,
     required this.packages,
@@ -1386,6 +1638,7 @@ class _Approval {
 
   final int minVersion;
   final int commonFormat;
+  final CommonKeyMode commonMode;
   final String commonHash;
   final String registryHash;
   final List<Map<String, Object?>> packages;
@@ -1396,10 +1649,113 @@ class _Approval {
 /// se para antes de publicar ninguna ficha, aval ni reparto.
 Future<void> _refuseWebAfterCut(SyncV2Local local) async {
   if (!kWebPairingCommonV2 &&
-      await local.commonFormatFloor() >= kCommonFormatLatest) {
+      await local.commonFormatFloor() >= kFamilyEnvelopeVersion) {
     throw const PairingException(
       'la web todavía no sigue el formato 2 del común',
     );
+  }
+}
+
+Future<void> _requireCheckpointNotice(SyncV2Local local, int format) async {
+  if (format != kCommonEnvelopeV4Version) return;
+  if (local is! SurpriseMigrationLocal ||
+      !SurpriseMigration.accepted(local, await local.readMigrationJournal())) {
+    throw const SurpriseMigrationNoticeRequired();
+  }
+}
+
+int _checkpointFormat(Uint8List bytes) {
+  try {
+    return commonEnvelopeVersion(bytes);
+  } on EnvelopeException {
+    throw const PairingException('documento común no válido');
+  }
+}
+
+String _checkpointKid(Uint8List bytes, {required bool full}) {
+  try {
+    return full
+        ? peekCommonEnvelopeV4(
+            bytes,
+            expectedMode: CommonKeyMode.epoch,
+          ).epoch!.kid
+        : peekFamilyEnvelope(bytes).kid;
+  } on EnvelopeException {
+    throw const PairingException('documento común no válido');
+  }
+}
+
+Future<FamilyDoc> _openSimpleCheckpoint(
+  Uint8List bytes, {
+  required bool full,
+  required String listId,
+  required String syncId,
+  required FamilyKey familyKey,
+}) async => full
+    ? (await openCommonEnvelopeV4Simple(
+        bytes,
+        expectedListId: listId,
+        expectedSyncId: syncId,
+        familyKey: familyKey,
+        purpose: FamilyDocPurpose.checkpoint,
+      )).doc
+    : FamilyDoc.fromJson(
+        (await env.open(bytes, key: familyKey, expectedListId: listId)).doc,
+      );
+
+Future<FamilyDoc> _openEpochCheckpoint(
+  Uint8List bytes, {
+  required bool full,
+  required String listId,
+  required String syncId,
+  required RegistryView view,
+  required DeviceRegistry registry,
+  required FamilyKeyring ring,
+}) async {
+  final resolveWriter = commonWriterResolver(view, registry);
+  return full
+      ? (await openCommonEnvelopeV4Epoch(
+          bytes,
+          expectedListId: listId,
+          expectedSyncId: syncId,
+          resolveWriter: resolveWriter,
+          keyring: ring,
+          purpose: FamilyDocPurpose.checkpoint,
+        )).doc
+      : (await openFamilyEnvelope(
+          bytes,
+          expectedListId: listId,
+          expectedSyncId: syncId,
+          resolveWriter: resolveWriter,
+          keyring: ring,
+        )).doc;
+}
+
+Future<DeviceRegistry> _verifiedCheckpointRegistry(
+  Object? json, {
+  required RegistryAnchor anchor,
+  required DeviceRecord host,
+  required DeviceRecord guest,
+}) async {
+  final DeviceRegistry registry;
+  try {
+    registry = await DeviceRegistry.fromJsonVerified(json, anchor: anchor);
+  } on RegistryException {
+    throw const PairingException('registro no válido');
+  }
+  if (!registry.vouches.any(
+    (v) => v.byRecord == host.digest && v.recordDigest == guest.digest,
+  )) {
+    throw const PairingException(
+      'el checkpoint no incluye el aval del anfitrión',
+    );
+  }
+  return registry;
+}
+
+void _requireCheckpointPerson(FamilyDoc doc, String? personId) {
+  if (personId != null && !livePeopleOf(doc).contains(personId)) {
+    throw const PairingException('la persona ya no existe');
   }
 }
 
@@ -1412,7 +1768,9 @@ V2Auth _authOf(SyncV2Local local) => V2Auth(
 Future<RegistryView> _viewOf(
   SyncV2Local local,
   DeviceRegistry registry,
+  int floor,
 ) async => registry.viewFor(
+  rules: identityRulesForCommonFormat(floor),
   me: local.identity.deviceId,
   mySigningKey: local.keys.publicKeys.signing,
   livePeople: livePeopleOf(await local.common()),

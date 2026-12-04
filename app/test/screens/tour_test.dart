@@ -61,6 +61,7 @@ Future<void> finishWelcome(WidgetTester tester, FakePhone phone) async {
   await tapText(tester, 'Empezar');
   await addPerson(tester, 'Aritz');
   await tapText(tester, 'Siguiente');
+  await chooseSelfInFirstRun(tester, 'Aritz');
   await tapText(tester, 'Siguiente');
   await tapText(tester, 'Siguiente');
   await tester.tap(find.text('Ahora no'));

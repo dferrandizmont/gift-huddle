@@ -4,6 +4,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/core/sync/wish_author.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 
 import 'protected_harness.dart';
@@ -315,6 +316,121 @@ void main() {
       expect(
         a.scope.merge(l.scope).canonicalJson(),
         l.scope.merge(a.scope).canonicalJson(),
+      );
+    });
+  });
+
+  group('planes en RG 4', () {
+    FamilyDoc full(FamilyDoc doc) =>
+        doc.commonBoundary(format: 4, purpose: FamilyDocPurpose.sync);
+
+    test('fusiona por plan y campo, conserva HLC y deja el deseo intacto', () {
+      final a = claimAs(family.aritz, emptyScope(), wishBike, planId: 'pa');
+      final l = claimAs(family.leo, emptyScope(), wishBike, planId: 'pl');
+      final base = common.merge(a.scope).merge(l.scope);
+      final purchase = base.set(
+        clockOf(family.aritz.id, 400),
+        Collections.wishPlans,
+        'pa',
+        {'status': GiftStatus.bought.name, 'actualCents': 1250},
+      );
+      final notes = base.set(
+        clockOf(family.leo.id, 500),
+        Collections.wishPlans,
+        'pa',
+        {'giverNote': 'Lo envuelvo yo'},
+      );
+      final merged = full(purchase.merge(notes));
+      expect(merged.sameContents(full(notes.merge(purchase))), isTrue);
+      expect(
+        merged.recordsIn(Collections.wishPlans).map((r) => r.id),
+        unorderedEquals(['pa', 'pl']),
+      );
+      final plan = merged.record(Collections.wishPlans, 'pa')!;
+      expect(
+        plan.field('recipientId'),
+        base.record(Collections.wishPlans, 'pa')!.field('recipientId'),
+      );
+      expect(
+        plan.field('actualCents'),
+        purchase.record(Collections.wishPlans, 'pa')!.field('actualCents'),
+      );
+      expect(
+        plan.field('giverNote'),
+        notes.record(Collections.wishPlans, 'pa')!.field('giverNote'),
+      );
+      expect(
+        merged.record(Collections.wishes, wishBike)!.fields,
+        common.record(Collections.wishes, wishBike)!.fields,
+      );
+    });
+
+    test('una lápida termina solo el registro de su colección', () {
+      final c = clockOf(family.aritz.id, 400);
+      final base = common
+          .merge(
+            claimAs(family.aritz, emptyScope(), wishBike, planId: 'same').scope,
+          )
+          .set(c, Collections.gifts, 'same', giftFields('nora', 'Libro'))
+          .set(c, Collections.surprises, 'same', giftFields('nora', 'Libro'));
+      final moved = base.delete(c, Collections.gifts, 'same');
+      final merged = full(base.merge(moved));
+      expect(merged.record(Collections.gifts, 'same')!.isDeleted, isTrue);
+      expect(
+        merged.record(Collections.surprises, 'same')!.fields,
+        base.record(Collections.surprises, 'same')!.fields,
+      );
+      final deleted = merged
+          .delete(c, Collections.surprises, 'same')
+          .delete(c, Collections.wishPlans, 'same');
+      final newer = clockOf(family.leo.id, 500);
+      final edited = merged
+          .set(newer, Collections.surprises, 'same', {'title': 'Mochila'})
+          .set(newer, Collections.wishPlans, 'same', {
+            'giverNote': 'Encargado',
+          });
+      final result = full(deleted.merge(edited));
+      for (final (collection, field) in [
+        (Collections.surprises, 'title'),
+        (Collections.wishPlans, 'giverNote'),
+      ]) {
+        final record = result.record(collection, 'same')!;
+        expect(record.isDeleted, isTrue);
+        expect(record[field], isNull);
+        expect(
+          record.field(field)!.stamp,
+          edited.record(collection, 'same')!.field(field)!.stamp,
+        );
+      }
+      expect(
+        result.record(Collections.wishes, wishBike)!.fields,
+        common.record(Collections.wishes, wishBike)!.fields,
+      );
+    });
+
+    test('usa el destinatario con deseo ausente o retirado y aparta referencias incompatibles', () {
+      final plan = claimAs(
+        family.aritz,
+        emptyScope(),
+        wishBike,
+        planId: 'p1',
+      ).scope.record(Collections.wishPlans, 'p1')!;
+      final c = clockOf(family.nora.id, 400);
+      final deleted = full(common.delete(c, Collections.wishes, wishBike));
+      final missingWish = commonWithPeople(c);
+      for (final doc in [common, missingWish, deleted]) {
+        final read = WishPlan.fromCommonRecord(plan, common: doc);
+        expect(read?.recipientId, 'nora');
+        expect(read?.sourceWishId, wishBike);
+        expect(read?.title, 'Bicicleta');
+      }
+      final mismatch = common.set(c, Collections.wishes, wishBike, {
+        'recipientId': 'leo',
+      });
+      expect(WishPlan.fromCommonRecord(plan, common: mismatch), isNull);
+      expect(
+        WishPlan.fromCommonRecord(plan, common: FamilyDoc.empty(kListId)),
+        isNull,
       );
     });
   });

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/theme/theme.dart';
@@ -9,18 +10,31 @@ import 'package:regalos/l10n/app_localizations.dart';
 class FakeGateActions implements WebGateActions {
   final List<String> calls = <String>[];
   WebPinChangeResult changeResult = WebPinChangeResult.changed;
+  VoidCallback? onSubmitPin;
+  Object? choosePinError;
 
   @override
   Future<void> restartPairing() async => calls.add('restartPairing');
 
   @override
-  Future<void> submitPin(String pin) async => calls.add('submitPin:$pin');
+  Future<void> submitPin(String pin) async {
+    calls.add('submitPin:$pin');
+    onSubmitPin?.call();
+  }
 
   @override
-  Future<void> choosePin(String pin) async => calls.add('choosePin:$pin');
+  Future<void> choosePin(String pin) async {
+    calls.add('choosePin:$pin');
+    if (choosePinError case final error?) {
+      throw error;
+    }
+  }
 
   @override
   Future<void> useHere() async => calls.add('useHere');
+
+  @override
+  Future<void> cancelTakeover() async => calls.add('cancelTakeover');
 
   @override
   Future<void> retry() async => calls.add('retry');
@@ -93,3 +107,11 @@ Future<void> unmount(WidgetTester tester) =>
 /// Los textos del idioma que está montado.
 AppLocalizations l10nOf(WidgetTester tester) =>
     AppLocalizations.of(tester.element(find.byType(Material).first));
+
+Future<void> sendPinUndo(WidgetTester tester) async {
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.keyZ);
+  await tester.sendKeyUpEvent(LogicalKeyboardKey.keyZ);
+  await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+  await tester.pump();
+}

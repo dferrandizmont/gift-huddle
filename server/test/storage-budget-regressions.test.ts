@@ -101,6 +101,45 @@ async function draft(id: Setup, parent?: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("transactional storage budget regressions", () => {
+  it("counts cold rows in bytes through replacement, deletion and rollback", async () => {
+    const id = await setup();
+    await runInDurableObject(list(id.syncId), (_o, s) => {
+      const raw = s.storage.sql;
+      const readMeta = () => JSON.parse(raw.exec<{ data: string }>("SELECT data FROM state").one().data);
+      const encoder = new TextEncoder();
+      const before = readMeta();
+      raw.exec("CREATE TABLE budget_fixture (name TEXT, idx INTEGER, data TEXT, blob BLOB, PRIMARY KEY (name, idx))");
+      raw.exec("INSERT INTO budget_fixture VALUES (?, ?, ?, ?)", "é", 1, "Nora\u0000💡", Uint8Array.of(1, 2, 3).buffer);
+      raw.exec("INSERT INTO budget_fixture VALUES (?, ?, ?, ?)", "Leo", 2, "Aritz", null);
+      const firstSize = 2 + 8 + encoder.encode("Nora\u0000💡").length + 3;
+      const secondSize = 3 + 8 + 5;
+      const metaSize = (m: object) => encoder.encode(JSON.stringify({ ...m, storedBytes: 0 })).length + 8;
+      const otherRows = before.storedBytes - metaSize(before);
+      delete before.storedBytes;
+      raw.exec("UPDATE state SET data = ?", JSON.stringify(before));
+      const checkSize = (fixtureBytes: number) => {
+        const m = readMeta();
+        expect(m.storedBytes).toBe(otherRows + metaSize(m) + fixtureBytes);
+      };
+
+      new ListStorageBudget(s.storage).transaction(() => undefined);
+      checkSize(firstSize + secondSize);
+      const budget = new ListStorageBudget(s.storage);
+      budget.sql.exec("INSERT OR REPLACE INTO budget_fixture VALUES (?, ?, ?, ?)", "é", 1, "Nora", null);
+      const replacementSize = 2 + 8 + 4;
+      checkSize(replacementSize + secondSize);
+      const failure = new Error("rollback");
+      expect(() => budget.transaction(() => {
+        budget.sql.exec("DELETE FROM budget_fixture WHERE idx = ?", 1);
+        budget.sql.exec("INSERT OR REPLACE INTO budget_fixture VALUES (?, ?, ?, ?)", "Leo", 2, "é", null);
+        throw failure;
+      })).toThrow(failure);
+      checkSize(replacementSize + secondSize);
+      budget.sql.exec("DELETE FROM budget_fixture WHERE idx = ?", 2);
+      checkSize(replacementSize);
+    });
+  });
+
   it("keeps uncommitted row-status caches out of the ledger balance", async () => {
     const id = await setup(); await fill(id);
     await runInDurableObject(list(id.syncId), (o, s) => {

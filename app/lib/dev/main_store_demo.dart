@@ -19,12 +19,15 @@ import 'package:regalos/app/licenses.dart';
 import 'package:regalos/core/platform/mobile_cryptography.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart' show CommonKeyMode;
+import 'package:regalos/core/sync/envelope.dart' show kCommonEnvelopeV4Version;
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/wish.dart';
+import 'package:regalos/core/sync/wish_author.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/authorized_projection_task.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
@@ -641,16 +644,18 @@ Future<void> _seed(
       'último guardado ${(last / 1000).toStringAsFixed(1)} ms',
     );
   }
-  await _seedWishes(c);
+  await _seedWishes(c, await container.read(familyControllerProvider.future));
   if (protect > 0) {
     final sw = Stopwatch()..start();
     await _seedProtection(container, protect);
     debugPrint('PERF protect: $protect en ${sw.elapsedMilliseconds} ms');
+  } else if (c.usesCommon4IdentityRules) {
+    await c.changeSelfPerson('leo');
   }
 }
 
 /// `DEMO_PROTECT=N` protege las primeras N personas de relleno. El anfitrión
-/// sella los regalos de quien usa la demo, que recibe el común y los slots.
+/// protege los regalos de quien usa la demo antes de entregar el común.
 Future<void> _seedProtection(ProviderContainer demo, int protect) async {
   // Con una sola persona de relleno protegida, Leo aporta el bloque cerrado
   // para que la demo pueda abrir el de la persona de relleno.
@@ -710,6 +715,12 @@ Future<void> _seedProtection(ProviderContainer demo, int protect) async {
       selfRecipientId: hostPerson,
     );
     final hostStore = host.read(familyStoreProvider);
+    final store = demo.read(familyStoreProvider);
+    final format = await store.readCommonFormatFloor();
+    if (format >= kCommonEnvelopeV4Version) {
+      await hostStore.saveCommonKeyMode(CommonKeyMode.simple);
+      await hostStore.raiseCommonFormatFloor(format);
+    }
     await hostStore.saveRegistry(paired.registry);
     await hostStore.saveSyncV2(v2.identity);
     await hostController.activateProtection(self);
@@ -726,7 +737,6 @@ Future<void> _seedProtection(ProviderContainer demo, int protect) async {
       setSelfRecipient: true,
       selfRecipientId: self,
     );
-    final store = demo.read(familyStoreProvider);
     await store.saveRegistry(paired.registry);
     await store.saveSyncV2(
       SyncIdentityV2(
@@ -833,18 +843,31 @@ const _kiteTitle = ['Cometa de colores', 'Estel de colors', 'Colourful kite'];
 
 const _planGiftId = 'gwish-kite';
 
-/// Los apunta Nora desde su móvil (un móvil sin emparejar, por el atajo de un
-/// solo teléfono) y se quita su «Yo» al acabar: el móvil de muestra no es de
-/// nadie. El deseo [_kiteTitle] lo ha cogido Aritz: su plan es un regalo más
-/// de la lista (como lo trae la proyección en un móvil real).
-Future<void> _seedWishes(FamilyController c) async {
-  Future<void> wish(
+/// Los apunta Nora en el documento de muestra. El deseo [_kiteTitle] lo ha
+/// cogido Aritz: su plan es un regalo más de la lista.
+Future<void> _seedWishes(FamilyController c, FamilyState family) async {
+  var doc = family.doc;
+  final node = family.identity!.node;
+  final clock = HlcClock(node: node, last: doc.maxStamp);
+  final author = WishContext.singlePhone(
+    identity: () => LocalWishIdentity(
+      listId: doc.listId,
+      selfRecipientId: 'nora',
+      paired: false,
+    ),
+    registry: () => null,
+    livePeople: () => livePeopleOf(doc),
+  );
+
+  void wish(
     List<String> title, {
     String? occasion,
     List<String>? size,
     List<String>? description,
-  }) async {
-    final write = await c.createOwnWish(
+  }) {
+    final write = doc.createOwnWish(
+      clock,
+      author,
       VisibleWishPatch(
         title: title[_i],
         year: 2026,
@@ -854,10 +877,10 @@ Future<void> _seedWishes(FamilyController c) async {
       ),
     );
     if (!write.ok) throw StateError('wish not saved: ${write.error}');
+    doc = write.doc;
   }
 
-  await c.setSelfRecipient('nora');
-  await wish(
+  wish(
     [
       'Bicicleta con ruedines',
       'Bicicleta amb rodetes',
@@ -870,28 +893,28 @@ Future<void> _seedWishes(FamilyController c) async {
       '14-inch wheels',
     ],
   );
-  await wish(
+  wish(
     ['Botas de agua amarillas', 'Botes d\'aigua grogues', 'Yellow rain boots'],
     occasion: 'seed-santa',
     size: const ['28', '28', '28'],
   );
-  await wish([
+  wish([
     'Set de instrumentos musicales',
     'Joc d\'instruments musicals',
     'Musical instrument set',
   ], occasion: 'birthday-nora');
-  await wish([
+  wish([
     'Prismáticos de explorador',
     'Prismàtics d\'explorador',
     'Explorer binoculars',
   ], occasion: 'birthday-nora');
-  await wish(_kiteTitle, occasion: 'birthday-nora');
-  await wish([
+  wish(_kiteTitle, occasion: 'birthday-nora');
+  wish([
     'Libro «El monstruo de colores»',
     'Llibre «El monstre de colors»',
     'Book «The Colour Monster»',
   ]);
-  await c.setSelfRecipient(null);
+  await c.mergeCommon(doc, fromNode: node);
 
   await c.upsertGift(
     Gift(

@@ -57,6 +57,7 @@ String protectionReasonText(
   ProtectedPersonReason.writerSlotsFull =>
     l10n.protectionReason_writerSlotsFull(name),
   ProtectedPersonReason.slotsFull => l10n.protectionReason_slotsFull(name),
+  ProtectedPersonReason.pendingShare => l10n.pendingGiftsAwaitingShare,
   ProtectedPersonReason.requiresV2 =>
     web
         ? l10n.protectionReason_webUseMobile(name)
@@ -67,6 +68,15 @@ String protectionReasonText(
     name,
   ),
 };
+
+String protectedGiftRejectedText(
+  AppLocalizations l10n,
+  ProtectedPersonReason reason,
+  String name, {
+  required bool web,
+}) =>
+    '${protectionReasonText(l10n, reason, name, web: web)} '
+    '${l10n.giftProtectedRejected}';
 
 /// El nombre corto del estado de la protección.
 String protectionStatusText(

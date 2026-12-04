@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -14,6 +16,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/generation_storage.dart';
@@ -54,8 +57,13 @@ class _Secrets extends MemorySecretStore {
   final _Faults faults;
   _ReadBarrier? barrier;
   bool failActivation = false;
+  String? failNextRead;
   @override
   Future<String?> read(String key) async {
+    if (key == failNextRead) {
+      failNextRead = null;
+      throw _Interrupted();
+    }
     final value = await super.read(key);
     final paused = barrier;
     if (paused?.name == key) {
@@ -87,8 +95,10 @@ class _Files extends MemoryFileStore {
   _Files(this.faults);
   final _Faults faults;
   _ReadBarrier? barrier;
+  void Function(String)? beforeRead;
   @override
   Future<Uint8List?> read(String name) async {
+    beforeRead?.call(name);
     final value = await super.read(name);
     final paused = barrier;
     if (paused?.name == name) {
@@ -358,6 +368,377 @@ void main() {
         expect(active.record(Collections.gifts, 'own-gift')?.isDeleted, isTrue);
       },
     );
+  }
+
+  for (final accepted in [false, true]) {
+    test(
+      'RG 4 continuing reset replays the identity and notice ($accepted)',
+      () async {
+        final disk = source.copy();
+        final stored = (await disk.family.load())!;
+        final old = (await disk.family.readSyncV2())!;
+        final sourceKeys = (await disk.keys.read())!;
+        await disk.family.saveIdentity(
+          stored.identity.copyWith(paired: true).withSelfRecipient('nora'),
+        );
+        await disk.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+        if (accepted) {
+          await disk.family.updateSurpriseMigrationJournal(
+            old,
+            (journal) =>
+                journal.acceptPrivacy(sha256Hex(sourceKeys.serviceCredential)),
+          );
+        }
+
+        disk.secrets.failActivation = true;
+        await expectLater(
+          disk.generations.startLocalGeneration(continueFamily: true),
+          throwsA(isA<_Interrupted>()),
+        );
+        expect(await disk.generations.activeSyncId(), old.syncId);
+        disk.restart();
+        await disk.generations.recover();
+
+        final current = (await disk.family.readSyncV2())!;
+        final installed = (await disk.family.load())!;
+        final signing = (await disk.family.readVerifiedRegistry(
+          installed.doc,
+        ))!;
+        final notice = await disk.family.readSurpriseMigrationJournal(current);
+        expect(current.syncId, isNot(old.syncId));
+        expect(installed.identity.selfRecipientId, 'aritz');
+        expect(installed.identity.formerSelf, contains('nora'));
+        expect(signing.view.self.personId, 'aritz');
+        expect(
+          notice.privacyAccepted(sha256Hex(signing.keys.serviceCredential)),
+          accepted,
+        );
+      },
+    );
+  }
+
+  for (final damaged in [false, true]) {
+    test('RG 4 local reset with a ${damaged ? 'damaged' : 'missing'} '
+        'registry keeps gifts closed without an identity', () async {
+      final disk = source.copy();
+      final stored = (await disk.family.load())!;
+      await disk.family.saveIdentity(
+        stored.identity.copyWith(paired: true).withSelfRecipient(null),
+      );
+      final ordinary = stored.doc.set(
+        HlcClock(node: stored.identity.node),
+        Collections.gifts,
+        'ordinary',
+        {
+          'recipientId': 'nora',
+          'title': 'Tren',
+          'year': 2026,
+          'status': 'idea',
+          'surprise': false,
+        },
+      );
+      await disk.family.saveDoc(ordinary);
+      await disk.family.saveCommonKeyMode(CommonKeyMode.simple);
+      await disk.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+      if (damaged) {
+        await disk.files.writeAtomic('family.registry', Uint8List(1));
+      } else {
+        await disk.files.delete('family.registry');
+      }
+
+      await disk.generations.startLocalGeneration();
+      disk.restart();
+      final local = (await disk.family.load())!;
+      expect(local.identity.inheritedSharedList, isTrue);
+      expect(local.identity.formerSelf, isEmpty);
+      expect(local.doc.record(Collections.gifts, 'ordinary'), isNotNull);
+      final phone = FakePhone(secrets: disk.secrets, files: disk.files);
+      addTearDown(phone.dispose);
+      final controller = phone.container.read(
+        familyControllerProvider.notifier,
+      );
+      expect(
+        (await controller.currentPersonView())!.giftRecord('ordinary'),
+        isNull,
+      );
+      await controller.changeSelfPerson('leo');
+      expect((await disk.family.load())!.identity.selfRecipientId, 'leo');
+      expect(
+        (await controller.currentPersonView())!.giftRecord('ordinary'),
+        isNull,
+      );
+      phone.restart();
+      final reopened = phone.container.read(familyControllerProvider.notifier);
+      expect(
+        (await reopened.currentPersonView())!.giftRecord('ordinary'),
+        isNull,
+      );
+      expect(
+        (await disk.family.load())!.doc.record(Collections.gifts, 'ordinary'),
+        isNotNull,
+      );
+    });
+  }
+
+  test(
+    'RG 4 local reset keeps former identities hidden after restart',
+    () async {
+      final disk = source.copy();
+      final stored = (await disk.family.load())!;
+      await disk.family.saveIdentity(stored.identity.withFormerSelf({'nora'}));
+      final clock = HlcClock(node: stored.identity.node);
+      var doc = stored.doc;
+      for (final person in ['aritz', 'nora', 'leo']) {
+        doc = doc.set(clock, Collections.surprises, 'secret-$person', {
+          'recipientId': person,
+          'title': 'Tren',
+          'status': 'idea',
+          'surprise': true,
+          'year': 2026,
+        });
+      }
+      doc = doc.set(clock, Collections.gifts, 'late-own', {
+        'recipientId': 'nora',
+        'title': 'Tren',
+        'status': 'idea',
+        'surprise': false,
+        'year': 2026,
+      });
+      doc = doc.set(clock, Collections.gifts, 'current-own', {
+        'recipientId': 'leo',
+        'title': 'Libro',
+        'status': 'idea',
+        'surprise': false,
+        'year': 2026,
+      });
+      await disk.family.saveDoc(doc);
+      await disk.family.saveCommonKeyMode(CommonKeyMode.simple);
+      await disk.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+      await expectLater(
+        disk.generations.prepare(operationId: _sourceId),
+        throwsStateError,
+      );
+      expect(await disk.generations.journal.read(), isNull);
+      disk.secrets.failActivation = true;
+      await expectLater(
+        disk.generations.startLocalGeneration(),
+        throwsA(isA<_Interrupted>()),
+      );
+      final pending = (await disk.generations.journal.read())!;
+
+      disk.restart();
+      await disk.generations.recover();
+      expect(await disk.generations.activeSyncId(), pending.destinationSyncId);
+      final active = (await disk.family.load())!;
+      expect(active.identity.formerSelf, unorderedEquals(['aritz', 'nora']));
+      expect(active.identity.selfRecipientId, isNull);
+      expect(await disk.family.readCommonKeyMode(), CommonKeyMode.simple);
+      expect(
+        active.doc.record(Collections.surprises, 'secret-nora'),
+        isNotNull,
+      );
+
+      final phone = FakePhone(secrets: disk.secrets, files: disk.files);
+      addTearDown(phone.dispose);
+      final view = (await phone.container
+          .read(familyControllerProvider.notifier)
+          .currentPersonView())!;
+      expect(view.doc.record(Collections.surprises, 'secret-aritz'), isNull);
+      expect(view.doc.record(Collections.surprises, 'secret-nora'), isNull);
+      expect(view.ownPeople, containsAll(['aritz', 'nora']));
+      final controller = phone.container.read(
+        familyControllerProvider.notifier,
+      );
+      await controller.changeSelfPerson('leo');
+      final changed = (await controller.currentPersonView())!;
+      expect(changed.ownPeople, containsAll(['aritz', 'nora', 'leo']));
+      expect(changed.giftRecord('secret-aritz'), isNull);
+      expect(changed.giftRecord('secret-nora'), isNull);
+      expect(changed.giftRecord('late-own'), isNull);
+      expect(changed.giftRecord('current-own'), isNull);
+      expect((await disk.family.load())!.identity.selfRecipientId, 'leo');
+    },
+  );
+
+  test(
+    'local reset carries pending deletions across an interrupted activation',
+    () async {
+      final disk = source.copy();
+      final phone = FakePhone(secrets: disk.secrets, files: disk.files);
+      addTearDown(phone.dispose);
+      var now = DateTime(2026, 11, 9);
+      await withClock(Clock(() => now), () async {
+        final installed = (await disk.family.load())!;
+        await disk.family.saveDoc(
+          installed.doc.set(
+            HlcClock(
+              node: installed.identity.node,
+              last: installed.doc.maxStamp,
+            ),
+            Collections.gifts,
+            'public-gift',
+            {'title': 'Tren', 'recipientId': 'leo'},
+          ),
+        );
+        final controller = phone.container.read(
+          familyControllerProvider.notifier,
+        );
+        expect(await controller.deleteGiftWithUndo('public-gift'), isTrue);
+        expect(await controller.deleteGiftWithUndo('gift'), isTrue);
+        final deadline = controller.pendingGiftDeleteDeadline('public-gift');
+        disk.secrets.failActivation = true;
+        await expectLater(
+          controller.switchStoredGenerationWithinLock(
+            disk.generations.startLocalGeneration,
+          ),
+          throwsA(isA<_Interrupted>()),
+        );
+        final pending = (await disk.generations.journal.read())!;
+        final prepared = await disk.generations.open(pending.destinationSyncId);
+        final staged = await prepared.giftDeletes.read(
+          (await prepared.family.load())!.identity,
+        );
+        expect(staged.keys, unorderedEquals(['public-gift', 'gift']));
+        expect(staged['public-gift']!.expiresAt, deadline);
+        expect(await controller.undoDeleteGift('gift'), isTrue);
+        phone.restart();
+        await disk.generations.recover();
+        final reopened = phone.container.read(
+          familyControllerProvider.notifier,
+        );
+        await phone.container.read(familyControllerProvider.future);
+        expect(reopened.pendingGiftDeleteDeadline('public-gift'), deadline);
+        expect(reopened.pendingGiftDeleteDeadline('gift'), isNull);
+        now = deadline!;
+        await reopened.flushPendingDeletes(expiredOnly: true);
+        phone.restart();
+        final saved = await phone.container.read(
+          familyControllerProvider.future,
+        );
+        expect(
+          saved.doc.record(Collections.gifts, 'public-gift')!.isDeleted,
+          isTrue,
+        );
+        expect(
+          (await disk.family.readScope('nora'))!
+              .record(Collections.gifts, 'gift')!
+              .isDeleted,
+          isFalse,
+        );
+      });
+    },
+  );
+
+  for (final onSource in [true, false]) {
+    for (final keyFailure in [true, false]) {
+      for (final undone in [true, false]) {
+        test(
+          'interrupted local reset waits for the ${onSource ? 'source' : 'target'} '
+          'journal ${keyFailure ? 'key' : 'file'} (undone: $undone)',
+          () async {
+            final disk = source.copy();
+            final phone = FakePhone(secrets: disk.secrets, files: disk.files);
+            addTearDown(phone.dispose);
+            var now = DateTime(2026, 11, 9);
+            await withClock(Clock(() => now), () async {
+              const giftId = 'public-gift';
+              final installed = (await disk.family.load())!;
+              await disk.family.saveDoc(
+                installed.doc.set(
+                  HlcClock(
+                    node: installed.identity.node,
+                    last: installed.doc.maxStamp,
+                  ),
+                  Collections.gifts,
+                  giftId,
+                  {'title': 'Tren', 'recipientId': 'leo'},
+                ),
+              );
+              final controller = phone.container.read(
+                familyControllerProvider.notifier,
+              );
+              expect(await controller.deleteGiftWithUndo(giftId), isTrue);
+              final deadline = controller.pendingGiftDeleteDeadline(giftId)!;
+              disk.secrets.failActivation = true;
+              await expectLater(
+                controller.switchStoredGenerationWithinLock(
+                  disk.generations.startLocalGeneration,
+                ),
+                throwsA(isA<_Interrupted>()),
+              );
+              final pending = (await disk.generations.journal.read())!;
+              final sourceName = disk.files.files.keys.singleWhere(
+                (name) => name.startsWith('family.giftDeletes.'),
+              );
+              final targetName = disk.files.files.keys.singleWhere(
+                (name) => name.contains('.family.giftDeletes.'),
+              );
+              final target = await disk.generations.open(
+                pending.destinationSyncId,
+              );
+              final targetIdentity = (await target.family.load())!.identity;
+              expect((await target.giftDeletes.read(targetIdentity)).keys, [
+                giftId,
+              ]);
+              if (undone) {
+                expect(await controller.undoDeleteGift(giftId), isTrue);
+              }
+              final sourceBytes = Uint8List.fromList(
+                disk.files.files[sourceName]!,
+              );
+              final targetBytes = Uint8List.fromList(
+                disk.files.files[targetName]!,
+              );
+              var readAttempts = 0;
+              disk.files.beforeRead = (name) {
+                if (name != (onSource ? sourceName : targetName)) return;
+                readAttempts++;
+                if (!keyFailure) throw _Interrupted();
+                disk.secrets.failNextRead =
+                    '${name.substring(0, name.indexOf('family.giftDeletes.'))}'
+                    'family.localKey';
+              };
+
+              phone.restart();
+              final opened = await phone.container.read(
+                familyControllerProvider.future,
+              );
+              expect(opened.identity!.node, 'source-device');
+              expect(
+                await disk.generations.activeSyncId(),
+                pending.sourceSyncId,
+              );
+              expect(readAttempts, isPositive);
+              expect(disk.files.files[sourceName], sourceBytes);
+              expect(disk.files.files[targetName], targetBytes);
+
+              disk.files.beforeRead = null;
+              final reopened = phone.container.read(
+                familyControllerProvider.notifier,
+              );
+              await reopened.switchStoredGenerationWithinLock(() async {
+                await disk.generations.recover();
+              });
+              expect(
+                await disk.generations.activeSyncId(),
+                pending.destinationSyncId,
+              );
+              expect(
+                reopened.pendingGiftDeleteDeadline(giftId),
+                undone ? null : deadline,
+              );
+              now = deadline;
+              await reopened.flushPendingDeletes(expiredOnly: true);
+              final saved = (await disk.family.load())!.doc.record(
+                Collections.gifts,
+                giftId,
+              );
+              expect(saved!.isDeleted, !undone);
+            });
+          },
+        );
+      }
+    }
   }
 
   test(

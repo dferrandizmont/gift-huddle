@@ -27,6 +27,7 @@ import '../../sync/application/family_device_review.dart';
 import '../../sync/application/family_device_rows.dart';
 import '../../sync/application/sync_controller.dart'
     show localRegistryViewProvider;
+import '../../sync/presentation/identity_rules_ui.dart';
 import 'self_person_change_sheets.dart';
 
 /// Lo que devuelve la hoja para «Nadie» (el proveedor lo guarda como `null`).
@@ -39,6 +40,10 @@ const double _avatarSize = 32;
 /// Fila «Este móvil es de» de Ajustes (ADR 0004, «Yo»): enseña a la derecha
 /// el nombre de la persona dueña de este móvil, o «Nadie», y abre la hoja
 /// para cambiarla. Al volver, el valor nuevo entra desde abajo.
+///
+/// Con las reglas nuevas (RG 4) la persona se elige una vez, al instalar o
+/// al unirse, y queda fija: la fila solo se lee, y dice cómo cambiarla (salir
+/// de la familia y volver a unirse).
 ///
 /// Sin familia v2 solo vale en este móvil. En una familia v2 con otros
 /// móviles, cambiar de persona publica una ficha nueva que otro móvil debe
@@ -65,6 +70,16 @@ class _SelfRecipientRowState extends ConsumerState<SelfRecipientRow> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final self = ref.watch(selfRecipientProvider);
+    if (ref.watch(identityIsCommon4Provider)) {
+      return SettingsRow(
+        icon: SettingsIcons.phone,
+        title: l10n.settingsSelf,
+        value: self?.name ?? l10n.settingsSelfNobody,
+        hint: self == null ? null : l10n.identitySelfFixedHint,
+        chevron: false,
+        focusNode: _focus,
+      );
+    }
     final waiting = ref.watch(
       localRegistryViewProvider.select((v) {
         final view = v.value;

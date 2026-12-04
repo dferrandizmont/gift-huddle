@@ -25,9 +25,20 @@ abstract interface class FileStore {
   Future<void> delete(String name);
 }
 
+/// Revision of an atomically replaced file whose header changes on each write.
+abstract interface class FileRevisionStore implements FileStore {
+  /// Metadata and the first [headerLength] bytes, or null if absent.
+  Future<Object?> readRevision(String name, {required int headerLength});
+}
+
 /// Confirmed cryptographic erasure, including secrets unknown to this version.
 abstract interface class ErasableSecretStore implements SecretStore {
   Future<void> eraseAllSecrets();
+}
+
+/// Inventory of secure-storage names without exposing stored values.
+abstract interface class ListableSecretStore implements SecretStore {
+  Future<List<String>> listKeys();
 }
 
 /// Flat directory inventory independent of encrypted indexes.

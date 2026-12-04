@@ -188,12 +188,61 @@ void main() {
       await tester.enterText(_fieldAt(0), 'actual123');
       await tester.enterText(_fieldAt(1), 'una frase larga');
       await tester.enterText(_fieldAt(2), 'una frase larga');
+      final fields = tester
+          .widgetList<TextField>(find.byType(TextField))
+          .toList();
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await _route(tester, 800);
       expect(actions.calls, ['changePin:actual123:una frase larga']);
+      for (final field in fields) {
+        expect(field.controller!.text, isEmpty);
+      }
+      expect(tester.testTextInput.hasAnyClients, isFalse);
       expect(find.text(l10n.webSettingsChangePinTitle), findsNothing);
       expect(find.text(l10n.webSettingsPinChanged), findsOneWidget);
       await tester.pump(const Duration(seconds: 6));
+    });
+
+    testWidgets('si falla el cambio, deshacer deja los tres PIN vacíos', (
+      tester,
+    ) async {
+      final actions = FakeGateActions()
+        ..changeResult = WebPinChangeResult.failed;
+      await pumpWeb(tester, _page(actions));
+      final l10n = l10nOf(tester);
+      await openSheet(tester);
+      const pins = ['123456', '654321', '654321'];
+      for (var i = 0; i < pins.length; i++) {
+        await tester.enterText(_fieldAt(i), pins[i]);
+        await tester.pump(const Duration(milliseconds: 600));
+      }
+      final editable = find.byType(EditableText);
+      final oldFields = tester.stateList(editable).toList();
+      await tester.tap(find.text(l10n.actionSave));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['changePin:123456:654321']);
+      expect(find.text(l10n.webSettingsChangeFailed), findsOneWidget);
+
+      for (var i = 0; i < pins.length; i++) {
+        expect(tester.state(editable.at(i)), isNot(same(oldFields[i])));
+        await tester.showKeyboard(_fieldAt(i));
+        await sendPinUndo(tester);
+        expect(tester.widget<TextField>(_fieldAt(i)).controller!.text, isEmpty);
+      }
+    });
+
+    testWidgets('cancelar vacía el PIN sin enviarlo', (tester) async {
+      final actions = FakeGateActions();
+      await pumpWeb(tester, _page(actions));
+      final l10n = l10nOf(tester);
+      await openSheet(tester);
+      await tester.enterText(_fieldAt(0), '246810');
+      final controller = tester.widget<TextField>(_fieldAt(0)).controller!;
+      await tester.tap(find.text(l10n.actionCancel));
+      await _route(tester, 800);
+      expect(actions.calls, isEmpty);
+      expect(controller.text, isEmpty);
+      expect(tester.testTextInput.hasAnyClients, isFalse);
     });
   });
 }

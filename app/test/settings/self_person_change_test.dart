@@ -15,6 +15,7 @@ import 'package:regalos/features/sync/application/family_device_review.dart';
 import 'package:regalos/features/sync/application/family_device_rows.dart';
 import 'package:regalos/features/sync/application/family_devices.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/other_phone.dart';
 import '../helpers/screens.dart';
@@ -85,6 +86,8 @@ Future<void> _pick(WidgetTester tester, String name) async {
 
 void main() {
   setUp(() {
+    // Cambiar de persona con aprobación es del formato anterior.
+    useLegacyFamilyFormat();
     _rows = [_selfRow, _otherRow];
     _review = DeviceReview.empty;
   });

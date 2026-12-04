@@ -125,6 +125,9 @@ final class WishWrite {
 
   /// Si se hizo.
   bool get ok => error == null;
+
+  WishWrite withDoc(FamilyDoc view) =>
+      WishWrite._(view, error, wishId, authorError);
 }
 
 /// Cambios a los campos visibles de un deseo. Tipo propio: no es un

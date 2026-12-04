@@ -63,6 +63,7 @@ const _webNora = FamilyDeviceRow(
 Future<(SyncPhone, FakeHost)> _open(
   WidgetTester tester, {
   required List<FamilyDeviceRow> rows,
+  List<FamilyDeviceRow> Function()? readRows,
   bool canConnectWeb = false,
   Size size = phone375,
   FamilyDeviceActions? actions,
@@ -94,7 +95,7 @@ Future<(SyncPhone, FakeHost)> _open(
       container: a.c,
       child: ProviderScope(
         overrides: [
-          familyDeviceRowsProvider.overrideWith((ref) async => rows),
+          familyDeviceRowsProvider.overrideWith((ref) async => readRows?.call() ?? rows),
           deviceReviewProvider.overrideWith((ref) async => DeviceReview.empty),
           pairingV2HostProvider.overrideWith(() => host),
           pairingV2AvailableProvider.overrideWithValue(canConnectWeb),
@@ -170,6 +171,219 @@ void main() {
   });
 
   group('la hoja de una web', () {
+    testWidgets('la web sin aval sigue identificada y se puede quitar', (
+      tester,
+    ) async {
+      final actions = _Actions();
+      await _open(
+        tester,
+        rows: const [
+          _self,
+          FamilyDeviceRow(
+            deviceId: 'w',
+            isSelf: false,
+            personId: 'nora',
+            isWeb: true,
+            needsWebVouch: true,
+          ),
+        ],
+        actions: actions,
+      );
+      expect(find.text('Web de Nora'), findsOneWidget);
+      expect(
+        find.text(
+          'Este ordenador necesita un aval para ver los regalos en secreto',
+        ),
+        findsOneWidget,
+      );
+      await _tapText(tester, 'Web de Nora');
+      expect(
+        find
+            .text(
+              'Este ordenador necesita un aval para ver los regalos en secreto',
+            )
+            .hitTestable(),
+        findsOneWidget,
+      );
+      await _tapText(tester, 'Quitar esta web');
+      await _tapText(tester, 'Quitar web');
+      expect(actions.removed, ['w']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('aprobar el cambio a Leo mantiene el aviso de la web de Nora', (
+      tester,
+    ) async {
+      late List<FamilyDeviceRow> rows;
+      await tester.runAsync(() async {
+        final a = await Phone.create('aritz-phone', 'aritz', 1);
+        final n = await Phone.create('nora-phone', 'nora', 2);
+        final w = await Phone.create('nora-web', 'nora', 3);
+        final ra = await a.record();
+        final rn = await n.record();
+        final rw = await DeviceRecord.create(
+          keys: w.keys,
+          listId: kListId,
+          deviceId: w.id,
+          personId: 'nora',
+          kind: DeviceKind.web,
+        );
+        var registry = await DeviceRegistry.empty(kListId).withDeclarations(
+          records: [ra, rn, rw],
+          vouches: [
+            await Vouch.create(keys: a.keys, voucher: ra, record: rn),
+            await Vouch.create(keys: n.keys, voucher: rn, record: ra),
+            await Vouch.create(keys: n.keys, voucher: rn, record: rw),
+          ],
+        );
+        final initial = await familyDeviceRows(
+          await a.viewOf(registry),
+          activePhones: {a.id, n.id},
+        );
+        expect(
+          initial.singleWhere((r) => r.deviceId == w.id).needsWebVouch,
+          isFalse,
+        );
+        registry = (await changePerson(
+          registry: registry,
+          view: await n.viewOf(registry),
+          myKeys: n.keys,
+          personId: 'leo',
+        )).registry;
+        final changed = registry.records.singleWhere(
+          (r) => r.deviceId == n.id && r.seq == 2,
+        );
+        registry = await registry.withVouch(
+          await Vouch.create(keys: a.keys, voucher: ra, record: changed),
+        );
+        final approved = await a.viewOf(registry);
+        expect(approved.member(w.id), isNotNull);
+        expect(approved.member(n.id)?.personId, 'leo');
+        rows = await familyDeviceRows(approved, activePhones: {a.id, n.id});
+      });
+      await _open(tester, rows: rows);
+      final notice = find.text(
+        'Este ordenador necesita un aval para ver los regalos en secreto',
+      );
+      expect(notice, findsOneWidget);
+      await _tapText(tester, 'Web de Nora');
+      expect(notice.hitTestable(), findsOneWidget);
+      expect(find.text('Conectado').hitTestable(), findsNothing);
+      expect(find.text('Quitar esta web'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('la hoja abierta se actualiza al perderse la última credencial del aval', (
+      tester,
+    ) async {
+      late List<FamilyDeviceRow> connected;
+      late List<FamilyDeviceRow> rows;
+      await tester.runAsync(() async {
+        final a = await Phone.create('aritz-phone', 'aritz', 1);
+        final n = await Phone.create('nora-other-phone', 'nora', 2);
+        final w = await Phone.create('nora-web', 'nora', 3);
+        final ra = await a.record();
+        final rn = await n.record();
+        final rw = await DeviceRecord.create(
+          keys: w.keys,
+          listId: kListId,
+          deviceId: w.id,
+          personId: 'nora',
+          kind: DeviceKind.web,
+        );
+        final registry = await DeviceRegistry.empty(kListId).withDeclarations(
+          records: [ra, rn, rw],
+          vouches: [
+            await Vouch.create(keys: a.keys, voucher: ra, record: rn),
+            await Vouch.create(keys: n.keys, voucher: rn, record: ra),
+            await Vouch.create(keys: n.keys, voucher: rn, record: rw),
+          ],
+        );
+        final view = await a.viewOf(registry);
+        expect(view.member(w.id), isNotNull);
+        connected = await familyDeviceRows(
+          view,
+          activePhones: {a.id, n.id},
+        );
+        expect(
+          connected.singleWhere((r) => r.deviceId == w.id).needsWebVouch,
+          isFalse,
+        );
+        rows = await familyDeviceRows(view, activePhones: {a.id});
+      });
+      var currentRows = connected;
+      await _open(tester, rows: connected, readRows: () => currentRows);
+      final notice = find.text(
+        'Este ordenador necesita un aval para ver los regalos en secreto',
+      );
+      expect(notice, findsNothing);
+      await _tapText(tester, 'Web de Nora');
+      expect(find.text('Conectado').hitTestable(), findsWidgets);
+
+      currentRows = rows;
+      ProviderScope.containerOf(tester.element(find.byType(ShareScreen)))
+          .invalidate(familyDeviceRowsProvider);
+      await settleMobile(tester);
+      expect(find.text('Quitar esta web'), findsOneWidget);
+      expect(notice.hitTestable(), findsOneWidget);
+      expect(find.text('Conectado').hitTestable(), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('las webs sin cadena activa se identifican con y sin persona', (
+      tester,
+    ) async {
+      late List<FamilyDeviceRow> rows;
+      await tester.runAsync(() async {
+        final a = await Phone.create('aritz-phone', 'aritz', 1);
+        final n = await Phone.create('nora-phone', 'nora', 2);
+        final ra = await a.record();
+        final rn = await n.record();
+        final webs = [
+          for (final (id, person) in [('nora-web', 'nora'), ('web', null)])
+            await DeviceRecord.create(
+              keys: (await Phone.create(id, 'nora', 3)).keys,
+              listId: kListId,
+              deviceId: id,
+              personId: person,
+              kind: DeviceKind.web,
+            ),
+        ];
+        final registry = await DeviceRegistry.empty(kListId).withDeclarations(
+          records: [ra, rn, ...webs],
+          vouches: [
+            await Vouch.create(keys: a.keys, voucher: ra, record: rn),
+            for (final web in webs)
+              await Vouch.create(keys: n.keys, voucher: rn, record: web),
+          ],
+        );
+        final removal = await revokeDevice(
+          registry: registry,
+          view: await a.viewOf(registry),
+          myKeys: a.keys,
+          deviceId: n.id,
+        );
+        final view = await a.viewOf(removal.registry);
+        expect(
+          view.inactiveWebs.map((w) => w.deviceId),
+          unorderedEquals(['nora-web', 'web']),
+        );
+        rows = await familyDeviceRows(view, activePhones: {a.id});
+        expect(rows.where((r) => r.isInactiveWeb), hasLength(2));
+      });
+      await _open(tester, rows: rows, size: const Size(400, 900));
+      final notice = find.text(
+        'Este ordenador ya no tiene un móvil que lo avale. Quítalo si no lo reconoces.',
+      );
+      expect(notice, findsNWidgets(2));
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('Ordenador conectado a esta familia'), findsNothing);
+      await _tapText(tester, 'Web');
+      expect(notice.hitTestable(), findsOneWidget);
+      expect(find.text('Quitar esta web'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('sin aprobar ni cambiar persona; con permitir desbloquear y '
         'quitar', (tester) async {
       await _open(tester, rows: const [_self, _webNora]);
@@ -325,7 +539,7 @@ void main() {
         signingKey: a.keys.publicKeys.signing,
       ),
     );
-    final rows = familyDeviceRows(await a.viewOf(registry));
+    final rows = await familyDeviceRows(await a.viewOf(registry));
     expect(rows.map((r) => (r.deviceId, r.isWeb)).toList(), [
       ('aritz-phone', false),
       ('nora-web', true),

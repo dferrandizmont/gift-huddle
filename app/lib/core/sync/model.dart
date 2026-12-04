@@ -43,17 +43,33 @@ abstract final class Collections {
   /// móviles anteriores la conservan sin entenderla. Sus lápidas no se
   /// compactan nunca.
   static const String wishes = 'wishes';
+
+  /// Regalos ocultos en el común RG 4. El ID del regalo y su
+  /// `recipientId` identifican la sorpresa durante toda su vida.
+  static const String surprises = 'surprises';
+
+  /// Original versions of surprises with an unresolved recipient, in RG 4.
+  static const String surpriseConflicts = 'surpriseConflicts';
+
+  /// Reservas del común RG 4, con ID propio y destinatario estable.
+  static const String wishPlans = 'wishPlans';
+
+  /// Colecciones conocidas que pueden viajar en una copia ordinaria.
+  static const Set<String> publicNames = {
+    recipients,
+    givers,
+    occasions,
+    gifts,
+    meta,
+    policies,
+    wishes,
+  };
 }
 
-/// Colecciones que solo existen dentro del bloque secreto de una persona
-/// (`surprise:P`, ADR 0010, 1.0.7). Nunca están en el documento común, ni en
-/// una exportación legible, ni en la vista de la persona protegida.
+/// Colecciones del bloque secreto heredado (`surprise:P`, ADR 0010).
 abstract final class ScopeCollections {
-  /// Lo que hacen los demás con un deseo visible de la persona protegida
-  /// (cogerlo, comprarlo...). Cada registro es un plan; su enlace con el
-  /// deseo (`sourceWishId`) solo existe aquí dentro. Sus lápidas se compactan
-  /// con la misma regla que las de los regalos, pero por colección.
-  static const String wishPlans = 'wishPlans';
+  /// Nombre compartido con RG 4. En RG 1/2 solo viaja en el bloque secreto.
+  static const String wishPlans = Collections.wishPlans;
 }
 
 /// Where a gift is in its way to the recipient.
@@ -1525,9 +1541,10 @@ class FamilyView {
         everyGift.add(gift);
       }
     }
-    final gifts = everyGift
-        .where((gift) => year == null || gift.year == year)
-        .toList();
+    final allGifts = _sortedByName(everyGift);
+    final yearGifts = year == null
+        ? everyGift
+        : everyGift.where((gift) => gift.year == year).toList();
     // Visible wishes: every reader sees them, whoever the wish is for. A wish
     // of a deleted person is left out like their gifts.
     final everyWish = <Wish>[
@@ -1542,8 +1559,10 @@ class FamilyView {
       recipients: _sortedByName(recipients),
       givers: const [],
       occasions: _sortedByName(occasions),
-      gifts: _sortedByName(gifts),
-      allGifts: _sortedByName(everyGift),
+      gifts: yearGifts.length == everyGift.length
+          ? allGifts
+          : _sortedByName(yearGifts),
+      allGifts: allGifts,
       allGivers: _sortedByName(everyGiver),
       includeArchived: includeArchived,
       allRecipientsById: Map.unmodifiable(allRecipientsById),
@@ -1560,9 +1579,39 @@ class FamilyView {
     );
   }
 
+  /// Adds archived people and givers using the records already in this view.
+  late final FamilyView withArchived = includeArchived
+      ? this
+      : FamilyView(
+          recipients: recipients.length == allRecipientsById.length
+              ? recipients
+              : _sortedByName(allRecipientsById.values.toList()),
+          givers: givers,
+          occasions: occasions,
+          gifts: gifts,
+          allGifts: allGifts,
+          allGivers: allGivers,
+          includeArchived: true,
+          allRecipientsById: allRecipientsById,
+          visibleWishes: visibleWishes,
+          allVisibleWishes: allVisibleWishes,
+          plansByWish: plansByWish,
+          planGiftIds: planGiftIds,
+        );
+
+  late final Map<String, List<Gift>> _giftsByRecipient = _indexGifts();
+
+  Map<String, List<Gift>> _indexGifts() {
+    final byRecipient = <String, List<Gift>>{};
+    for (final gift in gifts) {
+      (byRecipient[gift.recipientId] ??= []).add(gift);
+    }
+    return byRecipient;
+  }
+
   /// The gifts of one recipient, sorted by title.
   List<Gift> giftsFor(String recipientId) =>
-      gifts.where((gift) => gift.recipientId == recipientId).toList();
+      List.of(_giftsByRecipient[recipientId] ?? const <Gift>[]);
 
   /// The gifts of one recipient from the year before [year], sorted by
   /// title.

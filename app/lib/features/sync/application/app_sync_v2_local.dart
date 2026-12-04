@@ -6,22 +6,31 @@ library;
 
 import 'dart:typed_data';
 
+import '../../family/data/surprise_migration_journal.dart';
+import 'surprise_migration.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/access_policy.dart';
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/pairing_v2.dart';
+import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../family/application/family_controller.dart';
+import '../../family/application/person_view_provider.dart';
+import '../../family/application/protection_providers.dart'
+    show pendingProtectedGiftsProvider;
 import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
 import 'common_v2.dart';
 import '../data/sync_transport_v2.dart';
 import 'family_snapshot.dart';
-import 'pairing_v2_flow.dart' show pairingConfirmInProgress, revokeUnapprovedGuest;
+import 'pairing_v2_flow.dart'
+    show pairingConfirmInProgress, revokeUnapprovedGuest;
 import 'sync_v2_engine.dart';
 import 'v2_family_lock.dart';
 
@@ -32,13 +41,16 @@ final v2FamilyLockProvider = Provider<V2FamilyLock>((ref) => V2FamilyLock());
 class AppSyncV2Local
     implements
         SyncV2Local,
+        SurpriseMigrationLocal,
+        SurpriseMigrationProjectionLocal,
+        RegistryRevisionLocal,
         ProtectionSyncLocal,
         RecoverySyncLocal,
         RecoveryBootstrapLocal {
   AppSyncV2Local._(
     this._ref,
     this.identity,
-    this.keys,
+    this._storedKeys,
     this.node,
     this.familyKey, [
     this._onProjectionChange,
@@ -55,7 +67,7 @@ class AppSyncV2Local
         .recoverProtectionWithinLock();
     final fam = await familySnapshot(ref);
     final key = ref.read(familyControllerProvider.notifier).familyKey;
-    final keys = await ref.read(deviceKeysStoreProvider).read();
+    final keys = await ref.read(deviceKeysStoreProvider).readWithRevision();
     final identity = fam.identity;
     if (identity == null ||
         key == null ||
@@ -80,13 +92,18 @@ class AppSyncV2Local
   /// Notify the controller before writing inputs used by the projection.
   AppSyncV2Local trackProjectionChanges(
     void Function({bool preservesProjection}) onChange,
-  ) => AppSyncV2Local._(_ref, identity, keys, node, familyKey, onChange);
+  ) => AppSyncV2Local._(_ref, identity, _storedKeys, node, familyKey, onChange);
 
   @override
   final SyncIdentityV2 identity;
 
+  final StoredDeviceKeys _storedKeys;
+
   @override
-  final DeviceKeys keys;
+  DeviceKeys get keys => _storedKeys.keys;
+
+  Future<bool> keysStillCurrent() =>
+      _ref.read(deviceKeysStoreProvider).matchesRevision(_storedKeys);
 
   @override
   final String node;
@@ -98,18 +115,23 @@ class AppSyncV2Local
 
   @override
   Future<V2SnapshotUpload?> readRecoveryBootstrap() async =>
-      await _store.recoveryActivationPending()
-      ? recoveryBootstrapFromJson(await _store.readRecoveryBootstrap())
-      : null;
+      recoveryBootstrapFromJson(
+        await _store.readRecoveryBootstrap(identity.syncId),
+      );
   @override
-  Future<void> saveRecoveryBootstrap(V2SnapshotUpload body) async {
-    if (await _store.recoveryActivationPending()) {
-      await _store.saveRecoveryBootstrap(recoveryBootstrapJson(body));
-    }
-  }
+  Future<void> saveRecoveryBootstrap(V2SnapshotUpload body) => _store
+      .saveRecoveryBootstrap(identity.syncId, recoveryBootstrapJson(body));
+  @override
+  Future<void> clearRecoveryBootstrap() => _store.clearRecoveryBootstrap();
 
   @override
   Future<void> assertSyncWritable() async {
+    final active = await _store.readSyncV2();
+    if (active?.syncId != identity.syncId ||
+        active?.deviceId != identity.deviceId ||
+        !await keysStillCurrent()) {
+      throw const V2TransferredException();
+    }
     await _store.assertWritable();
     if (await _store.recoveryPersonInvalidationPending()) {
       throw const V2RecoveryInvalidationPendingException();
@@ -150,7 +172,7 @@ class AppSyncV2Local
   @override
   Future<void> mergeCommon(FamilyDoc remote, {required String fromNode}) => _ref
       .read(familyControllerProvider.notifier)
-      .mergeRemoteWithinLock(remote, fromNode: fromNode);
+      .mergeCommonWithinLock(remote, fromNode: fromNode);
 
   @override
   Future<DeviceRegistry> registry() async =>
@@ -162,6 +184,10 @@ class AppSyncV2Local
       _store.saveRegistry(registry);
 
   @override
+  Future<Future<bool> Function()> captureRegistryRevision() =>
+      _store.captureRegistryRevision();
+
+  @override
   Future<SlotSet> slots() => _store.readSlots();
 
   @override
@@ -169,6 +195,10 @@ class AppSyncV2Local
     _onProjectionChange?.call(preservesProjection: preservesProjection);
     return _store.saveSlots(slots);
   }
+
+  @override
+  Future<SurpriseKeyring> readKeyring() =>
+      _ref.read(deviceKeysStoreProvider).readKeyring(identity.listId);
 
   @override
   Future<SurpriseKeyring> updateKeyring(
@@ -229,11 +259,73 @@ class AppSyncV2Local
   Future<void> markCommonKeys() => _store.markCommonKeys();
 
   @override
+  Future<PersonView> migrationPersonView(FamilyDoc doc) => _ref
+      .read(familyControllerProvider.notifier)
+      .migrationPersonViewWithinLock(doc);
+
+  @override
+  Future<bool> hasPendingMigrationUndo() => _ref
+      .read(familyControllerProvider.notifier)
+      .hasPendingMigrationUndoWithinLock();
+
+  @override
+  Future<bool> installFullCommon(
+    FamilyDoc doc, {
+    required FamilyDoc replacing,
+    required String fromNode,
+    required Future<void> Function() beforeInstall,
+  }) => _ref
+      .read(familyControllerProvider.notifier)
+      .installMigratedCommonWithinLock(
+        doc,
+        replacing: replacing,
+        fromNode: fromNode,
+        beforeInstall: beforeInstall,
+      );
+
+  @override
+  Future<SurpriseMigrationJournal> readMigrationJournal() =>
+      _store.readSurpriseMigrationJournal(identity);
+
+  @override
+  Future<void> updateMigrationJournal(
+    void Function(SurpriseMigrationJournal) edit,
+  ) => _store.updateSurpriseMigrationJournal(identity, edit);
+
+  @override
+  Future<Map<String, ({FamilyDoc? scope, FamilyDoc? overflow})>>
+  readMigrationScopes() => _store.readLegacyMigrationScopes();
+
+  @override
+  Future<void> clearConfirmedMigrationOverflow(
+    String person,
+    FamilyDoc original,
+  ) async {
+    await _store.clearConfirmedMigrationOverflow(person, original);
+    if (_ref.mounted) _ref.invalidate(pendingProtectedGiftsProvider);
+  }
+
+  @override
   Future<int> commonFormatFloor() => _store.readCommonFormatFloor();
 
   @override
-  Future<void> raiseCommonFormatFloor(int format) =>
-      _store.raiseCommonFormatFloor(format);
+  Future<void> raiseCommonFormatFloor(int format) async {
+    final switching =
+        format == kCommonEnvelopeV4Version &&
+        format > await commonFormatFloor();
+    if (switching) {
+      _onProjectionChange?.call(preservesProjection: false);
+    }
+    await _store.raiseCommonFormatFloor(format);
+    if (switching && _ref.mounted) _ref.invalidate(personViewProvider);
+  }
+
+  @override
+  Future<CommonKeyMode?> commonKeyMode() => _store.readCommonKeyMode();
+
+  @override
+  Future<void> saveCommonKeyMode(CommonKeyMode mode) =>
+      _store.saveCommonKeyMode(mode);
 
   @override
   Future<List<RetainedCommon>> readRetainedCommons() async {

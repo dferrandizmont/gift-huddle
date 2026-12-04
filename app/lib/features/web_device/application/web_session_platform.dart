@@ -9,6 +9,7 @@ enum SessionLifecycle {
   pageshow,
   pageshowPersisted,
   activity,
+  online,
 }
 
 abstract interface class SessionLease {
@@ -16,12 +17,22 @@ abstract interface class SessionLease {
   Future<void> release();
 }
 
+abstract interface class SessionTakeover {
+  /// The exclusive vault lock, or null if the request was aborted.
+  Future<SessionLease?> get granted;
+
+  /// Cancels the pending lock request and withdraws the takeover notice.
+  void abort();
+}
+
 abstract interface class SessionPlatform {
   bool get hidden;
   Stream<SessionLifecycle> get lifecycle;
-  Stream<void> get takeoverRequests;
-  Future<SessionLease?> acquire({required bool wait});
-  void requestTakeover();
+
+  /// Each notice can be checked against the current browser lock queue.
+  Stream<Future<bool> Function()> get takeoverRequests;
+  Future<SessionLease?> acquire();
+  SessionTakeover requestTakeover(Duration limit);
   Future<void> dispose();
 }
 

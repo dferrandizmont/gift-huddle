@@ -64,7 +64,7 @@ class SecretBlockList extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final web = ref.watch(webAppProvider);
     // El bloque fijo de la propia persona se llama «Sorpresas» (ADR 0010).
-    final own = ref.watch(ownHiddenPeopleProvider);
+    final own = ref.watch(surprisesBlockPeopleProvider);
     final l10n = AppLocalizations.of(context);
     var order = 0;
     return AnimatedRows(

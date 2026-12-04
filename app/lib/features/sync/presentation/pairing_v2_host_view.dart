@@ -22,7 +22,10 @@ import '../application/family_device_rows.dart';
 import '../application/family_devices.dart' show FamilyDeviceRow;
 import '../application/pairing_v2_controller.dart';
 import 'code_card.dart';
+import 'identity_rules_ui.dart';
 import 'person_picker.dart';
+import 'surprise_notice.dart';
+import 'sync_texts.dart';
 import 'who_are_you_step.dart';
 
 /// El emparejamiento v2 desde el móvil que invita: el QR («Está aquí») o el
@@ -50,6 +53,7 @@ class PairingV2HostView extends ConsumerStatefulWidget {
 class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
   late final PairingV2HostController _controller;
   bool _asking = false;
+  bool _noticing = false;
 
   /// Los móviles con nombre cuando se dio acceso (1.0.6, QA m3): cuando
   /// aparece otro, el invitado ha terminado y «Acceso enviado» se cierra
@@ -117,6 +121,17 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
     }
   }
 
+  /// Falta aceptar el aviso de las sorpresas (RG 4): se enseña aquí mismo, sin
+  /// el error genérico, y al aceptarlo el emparejamiento se reintenta solo.
+  Future<void> _askNotice() async {
+    if (_noticing) return;
+    _noticing = true;
+    final accepted = await showSurpriseNotice(context);
+    _noticing = false;
+    if (!mounted || !accepted) return;
+    await _controller.retryAfterNotice();
+  }
+
   Future<void> _share(BuildContext context, String link) async {
     final l10n = AppLocalizations.of(context);
     final box = context.findRenderObject();
@@ -142,6 +157,12 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
       if (next.phase == PairingV2HostPhase.confirmMigration &&
           previous?.phase != PairingV2HostPhase.confirmMigration) {
         unawaited(_askMigration());
+      }
+      if (next.phase == PairingV2HostPhase.failed &&
+          next.needsPrivacyNotice &&
+          !(previous?.phase == PairingV2HostPhase.failed &&
+              previous!.needsPrivacyNotice)) {
+        unawaited(_askNotice());
       }
       if (next.phase == PairingV2HostPhase.done &&
           previous?.phase != PairingV2HostPhase.done) {
@@ -230,10 +251,22 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
           text: l10n.pairingV2HostCancelled,
           onRestart: _controller.choose,
         );
+      case PairingV2HostPhase.failed when state.needsPrivacyNotice:
+        // Por si hay que volver a leerlo: la hoja del aviso no se cierra sin
+        // aceptar, pero este botón la abre otra vez en cualquier caso.
+        body = _Failure(
+          text: l10n.pairingV2NoticeNeeded,
+          actionLabel: l10n.pairingV2NoticeRead,
+          onRestart: _askNotice,
+        );
       case PairingV2HostPhase.failed:
         body = _Failure(
-          text: state.needsSelfPerson
+          text: state.rateLimited
+              ? pairingRateLimitText(l10n, state.retryAfter)
+              : state.needsSelfPerson
               ? l10n.inviteForNeedsSelf
+              : state.hostPending
+              ? l10n.selfWaitingHint
               : state.protectFailed
               ? l10n.pairingV2ProtectFailed(name)
               : state.guestOutdated
@@ -243,7 +276,7 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
               : state.notReady
               ? l10n.pairingV2NotReady
               : l10n.pairingV2HostFailed,
-          onRestart: _controller.choose,
+          onRestart: state.rateLimited ? null : _controller.choose,
         );
     }
     // Cada fase entra con el mismo cambio de paso que las hojas, y la altura
@@ -287,6 +320,10 @@ class _Progress extends StatelessWidget {
 /// «¿Para quién es el móvil nuevo?» (1.0.6) y, antes, «¿Quién eres?» si este
 /// móvil no es de nadie. Elegir a alguien que aún no tenía los regalos en
 /// secreto lo avisa antes de seguir ([PersonPicker]).
+///
+/// Con las reglas nuevas (RG 4) quien invita elige siempre a alguien: de la
+/// lista o una persona nueva, sin «Nadie». Esa persona queda fija en el móvil
+/// nuevo.
 class _ChoosePerson extends ConsumerWidget {
   const _ChoosePerson({
     required this.people,
@@ -310,6 +347,7 @@ class _ChoosePerson extends ConsumerWidget {
     if (needsSelf) {
       return WhoAreYouStep(people: people, onAnswered: onSelfAnswered);
     }
+    final common4 = ref.watch(identityIsCommon4Provider);
     // Quien ya tiene los regalos en secreto, o solo regala, o es la persona de
     // este móvil, no recibe el aviso. Sin saberlo todavía, se avisa.
     final access = ref.watch(giftRecipientAccessProvider).value;
@@ -325,10 +363,12 @@ class _ChoosePerson extends ConsumerWidget {
 
     return PersonPicker(
       title: l10n.inviteForTitle,
-      body: l10n.inviteForBody,
+      body: common4 ? l10n.identityInviteBody : l10n.inviteForBody,
       people: people,
-      notOnListLabel: l10n.inviteForNotOnList,
-      nobodyLabel: l10n.inviteForNobody,
+      notOnListLabel: common4
+          ? l10n.identityInviteNew
+          : l10n.inviteForNotOnList,
+      nobodyLabel: common4 ? null : l10n.inviteForNobody,
       nameLabel: l10n.inviteForNameLabel,
       noticeFor: noticeFor,
       newNotice: l10n.inviteForSecretNotice,
@@ -648,10 +688,15 @@ class _DoneState extends State<_Done> {
 }
 
 class _Failure extends StatelessWidget {
-  const _Failure({required this.text, required this.onRestart});
+  const _Failure({
+    required this.text,
+    required this.onRestart,
+    this.actionLabel,
+  });
 
   final String text;
-  final VoidCallback onRestart;
+  final VoidCallback? onRestart;
+  final String? actionLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -661,8 +706,13 @@ class _Failure extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Semantics(liveRegion: true, child: WarningBox(text)),
-        const SizedBox(height: 16),
-        FilledButton(onPressed: onRestart, child: Text(l10n.joinInviteRestart)),
+        if (onRestart != null) ...[
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: onRestart,
+            child: Text(actionLabel ?? l10n.joinInviteRestart),
+          ),
+        ],
       ],
     );
   }

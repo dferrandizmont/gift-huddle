@@ -351,6 +351,8 @@ class _DemoGateActions implements WebGateActions {
   @override
   Future<void> useHere() async {}
   @override
+  Future<void> cancelTakeover() async {}
+  @override
   Future<void> retry() async {}
   @override
   Future<void> reconnect() async {}

@@ -1,5 +1,7 @@
+import 'package:flutter/foundation.dart' show immutable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/sync/person_view.dart';
 import '../../family/application/family_controller.dart';
 import '../presentation/web_gate_model.dart';
 import 'web_secrets.dart';
@@ -11,6 +13,73 @@ final webGateActionsProvider = Provider<WebGateActions>(
 );
 final webSyncEngineProvider = Provider<WebSyncEngine>(
   (ref) => throw StateError('No web session'),
+);
+
+/// Lo que decide quién ve qué en esta web, resumido para detectar cambios
+/// (ADR 0011): el aval, el bloqueo o la revocación de su persona. Sale de
+/// `PersonView` y del estado de la sesión, nunca del contenido: cambia cuando
+/// cambia la identidad, no cuando otra persona añade una sorpresa o compra un
+/// deseo. Con dos valores iguales, lo abierto (editor, marca del teclado,
+/// filtro) sigue valiendo.
+@immutable
+class WebViewIdentity {
+  /// Crea el resumen.
+  const WebViewIdentity({
+    this.connected = true,
+    this.approved = false,
+    this.canWrite = false,
+    this.personId,
+    this.ownPeople = '',
+  });
+
+  /// El de una web sin vista todavía.
+  static const WebViewIdentity none = WebViewIdentity();
+
+  /// Resume [view] con el estado [status] de la sesión.
+  factory WebViewIdentity.of(WebSyncStatus status, PersonView? view) =>
+      WebViewIdentity(
+        connected: status != WebSyncStatus.disconnected,
+        approved: view?.hasApprovedIdentity ?? false,
+        canWrite: view?.canWrite ?? false,
+        personId: view?.personId,
+        ownPeople: view == null
+            ? ''
+            : (view.ownPeople.toList()..sort()).join(','),
+      );
+
+  /// Falso con la web revocada o desconectada.
+  final bool connected;
+
+  /// Si la vista tiene una identidad verificada.
+  final bool approved;
+
+  /// Si puede escribir.
+  final bool canWrite;
+
+  /// Su persona.
+  final String? personId;
+
+  /// Las personas cuyos regalos no pinta, ordenadas y unidas.
+  final String ownPeople;
+
+  @override
+  bool operator ==(Object other) =>
+      other is WebViewIdentity &&
+      other.connected == connected &&
+      other.approved == approved &&
+      other.canWrite == canWrite &&
+      other.personId == personId &&
+      other.ownPeople == ownPeople;
+
+  @override
+  int get hashCode =>
+      Object.hash(connected, approved, canWrite, personId, ownPeople);
+}
+
+/// Acepta el aviso de privacidad de RG 4 de esta web. Lo cambian las pruebas;
+/// dentro de la sesión desbloqueada lo hace el motor.
+final webPrivacyNoticeAcceptProvider = Provider<Future<void> Function()>(
+  (ref) => ref.watch(webSyncEngineProvider).acceptRg4PrivacyNotice,
 );
 
 class WebDeviceState {
@@ -29,7 +98,34 @@ class WebDeviceState {
     this.heldPlanChanges = 0,
     this.rejectedSecretRecipientDeletes = 0,
     this.rejectedDevicePersonNames = const [],
+    this.commonV4 = false,
+    this.identity = WebViewIdentity.none,
+    this.familyAccess = WebFamilyAccess.legacy,
+    this.privacyNoticeRequired = false,
+    this.ownChangesUnconfirmed = false,
   });
+
+  /// Si la web opera en RG 4 (ADR 0011). Entonces no hay buzón protegido, ni
+  /// claves de sorpresas, ni «secretos pendientes»: esos avisos callan y el
+  /// único estado de cambios propios es [ownChangesUnconfirmed].
+  final bool commonV4;
+
+  /// Identidad y permisos de la proyección que se muestra.
+  final WebViewIdentity identity;
+
+  /// Acceso familiar según el móvil emparejador en RG 4.
+  final WebFamilyAccess familyAccess;
+
+  /// Compatibilidad temporal con los widgets de la versión anterior.
+  bool get needsVoucher => false;
+
+  /// Si falta aceptar el aviso de privacidad de RG 4: el mismo texto y el
+  /// mismo momento para toda persona, tenga o no sorpresas.
+  final bool privacyNoticeRequired;
+
+  /// Si esta web tiene cambios propios sin confirmar en la lista familiar.
+  /// Solo habla de lo suyo: ni cuántos ni de qué persona.
+  final bool ownChangesUnconfirmed;
 
   /// Wish plans kept in the queue because another phone of the family does
   /// not understand them yet («Actualiza los demás móviles», ADR 0010).
@@ -89,7 +185,14 @@ final webFailedAttemptsDismissedProvider =
 final webDeviceStateProvider = Provider<WebDeviceState>((ref) {
   ref.watch(familyControllerProvider);
   final engine = ref.watch(webSyncEngineProvider);
+  final commonV4 = engine.isCommonV4;
+  final unconfirmed = engine.ownChangesUnconfirmed;
   return WebDeviceState(
+    commonV4: commonV4,
+    identity: WebViewIdentity.of(engine.status, engine.personView),
+    familyAccess: engine.familyAccess,
+    privacyNoticeRequired: engine.rg4PrivacyNoticeRequired,
+    ownChangesUnconfirmed: unconfirmed,
     status: engine.status,
     hasRoots: engine.hasRoots,
     setAsideChanges: engine.setAsideCount,
@@ -99,12 +202,16 @@ final webDeviceStateProvider = Provider<WebDeviceState>((ref) {
     activity: engine.activity,
     lastUnlockFailedAttempts: engine.vault.lastUnlockFailedAttempts,
     secrets: engine.secrets.state,
-    pendingSecretGifts: engine.pendingSecretGiftIds.length,
+    // En RG 4 el aviso de «olvidar este ordenador» usa el mismo contador:
+    // 1 si hay cambios propios sin confirmar, 0 si no (nunca cuántos).
+    pendingSecretGifts: commonV4
+        ? (unconfirmed ? 1 : 0)
+        : engine.pendingSecretGiftIds.length,
     heldSecretChanges: engine.heldSecretCount,
     droppedSecretChanges: engine.discardedSecretCount,
-    heldPlanChanges: engine.heldPlanCount,
+    heldPlanChanges: commonV4 ? 0 : engine.heldPlanCount,
     heldInboxNames: [
-      for (final id in engine.heldInboxPeople)
+      for (final id in commonV4 ? const <String>[] : engine.heldInboxPeople)
         ?ref
             .watch(familyControllerProvider)
             .value

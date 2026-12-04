@@ -2,30 +2,44 @@
 // la pantalla principal, Ajustes reducidos con «Este ordenador», rutas que no
 // existen en la web, marco de escritorio y aviso claro ante una acción que la
 // web no hace.
+import 'dart:async';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/model.dart' show Collections;
 import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/l10n/app_localizations.dart';
 import 'package:regalos/app/app.dart';
 import 'package:regalos/app/router.dart';
+import 'package:regalos/app/web_bootstrap.dart';
 import 'package:regalos/core/widgets/regalos_nav_rail.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/settings/application/locale_provider.dart';
 import 'package:regalos/features/web_board/application/web_board.dart';
 import 'package:regalos/features/web_device/application/web_app_provider.dart';
 import 'package:regalos/features/web_device/application/web_device_providers.dart';
+import 'package:regalos/features/web_device/application/web_gate_controller.dart';
 import 'package:regalos/features/web_device/application/web_sync_engine.dart'
-    show WebOperationException, WebSyncActivity, WebSyncStatus;
+    show
+        WebFamilyAccess,
+        WebOperationException,
+        WebSyncActivity,
+        WebSyncStatus;
+import 'package:regalos/features/web_device/data/vault_store.dart';
 import 'package:regalos/features/web_device/presentation/web_desktop_frame.dart';
+import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 import 'package:regalos/features/web_device/presentation/web_operation_guard.dart';
 import 'package:regalos/features/web_device/presentation/web_status_strip.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/fonts.dart';
 import '../../helpers/memory_stores.dart';
 import '../../helpers/screens.dart';
+import '../test_support.dart' show FakeLockHub, FakeSessionPlatform;
+import '../web_engine_support.dart';
 import 'gate_test_support.dart';
 
 const _confirmed = WebDeviceState(
@@ -62,8 +76,93 @@ Future<void> _mountWeb(WidgetTester tester, FakePhone phone) async {
 
 const _sizes = [Size(375, 812), Size(1280, 800)];
 
+class _DelayedVaultRead extends MemoryVaultStore {
+  final started = Completer<void>();
+  final resume = Completer<void>();
+  bool delayNextRead = false;
+
+  @override
+  Future<VaultState> read() async {
+    if (delayNextRead) {
+      delayNextRead = false;
+      started.complete();
+      await resume.future;
+    }
+    return super.read();
+  }
+}
+
 void main() {
   setUpAll(loadInter);
+
+  testWidgets(
+    'la web descarta una lectura de familia que termina tras bloquear',
+    (tester) async {
+      late final _DelayedVaultRead store;
+      late final WebHarness harness;
+      late final SharedPreferences preferences;
+      late final WebGateController gate;
+      await tester.runAsync(() async {
+        store = _DelayedVaultRead();
+        harness = WebHarness(store: store);
+        await harness.setup().timeout(const Duration(seconds: 10));
+        harness.engine.stop();
+        harness.vault.lock();
+        SharedPreferences.setMockInitialValues({});
+        preferences = await SharedPreferences.getInstance();
+      });
+      addTearDown(harness.close);
+      await tester.pumpWidget(
+        WebBootstrap(
+          preferences: preferences,
+          gateFactory: (create, dispose, changed) => gate = WebGateController(
+            vault: harness.vault,
+            platform: FakeSessionPlatform(FakeLockHub()),
+            transport: () => harness.client,
+            createContainer: create,
+            disposeContainer: dispose,
+            candidateChanged: changed,
+          ),
+        ),
+      );
+      await settle(tester);
+      await tester.runAsync(
+        () => gate.submitPin('123456').timeout(const Duration(seconds: 10)),
+      );
+      await settle(tester);
+      expect(gate.view, isA<WebGateOpen>());
+      expect(find.byType(RegalosApp), findsOneWidget);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(RegalosApp)),
+        listen: false,
+      );
+      final before = container.read(familyControllerProvider).requireValue;
+      expect(before.doc.record(Collections.gifts, 'gift'), isNotNull);
+      store.delayNextRead = true;
+      final reload = container
+          .read(familyControllerProvider.notifier)
+          .reloadStoredCandidate();
+      final completed = expectLater(reload, completes);
+      await settle(tester);
+      expect(store.started.isCompleted, isTrue);
+      try {
+        await tester.runAsync(
+          () => gate.lock().timeout(const Duration(seconds: 10)),
+        );
+        expect(gate.view, isA<WebGateUnlock>());
+      } finally {
+        store.resume.complete();
+      }
+      await settle(tester);
+      await tester.runAsync(
+        () => completed.timeout(const Duration(seconds: 10)),
+      );
+      expect(find.byType(RegalosApp), findsNothing);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   for (final size in _sizes) {
     final label = '${size.width.toInt()}';
@@ -107,25 +206,62 @@ void main() {
       ),
     );
 
+    // Plan B (1.0.11): con las reglas nuevas la web es de la persona del móvil
+    // que la emparejó. No pide confirmar nada ni habla de avales.
     screenTest(
-      'sin confirmar: lo dice y no hay aviso de apartados · $label',
+      'reglas nuevas: la web dice de quién es y no pide confirmar · $label',
       (tester, phone) async {
         await _mountWeb(tester, phone);
+        expect(find.text('Abierta como Nora'), findsOneWidget);
         expect(
           find.text('Pendiente de confirmación desde un móvil'),
-          findsOneWidget,
+          findsNothing,
         );
-        expect(find.text('Guardado'), findsNothing);
-        expect(find.textContaining('que no se pueden subir'), findsNothing);
+        expect(find.textContaining('aval'), findsNothing);
         expect(tester.takeException(), isNull);
       },
       size: size,
       overrides: _web(
         state: const WebDeviceState(
+          // En RG 4 el estado antiguo «pendiente» ya no se pregunta a nadie.
           status: WebSyncStatus.pending,
           hasRoots: true,
           setAsideChanges: 0,
           persistenceDenied: false,
+          commonV4: true,
+          familyAccess: WebFamilyAccess.open,
+          identity: WebViewIdentity(
+            approved: true,
+            canWrite: true,
+            personId: 'nora',
+          ),
+        ),
+      ),
+    );
+
+    screenTest(
+      'reglas nuevas: con el acceso abierto no se pide conectar el ordenador '
+      'ni se habla de aval · $label',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        final l10n = AppLocalizations.of(
+          tester.element(find.byType(Scaffold).first),
+        );
+        expect(find.text(l10n.webSyncAwaitingConfirm), findsNothing);
+        expect(find.text(l10n.webSecretsPending), findsNothing);
+        await tapText(tester, 'Ajustes');
+        expect(find.text('Olvidar este ordenador'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+      size: size,
+      overrides: _web(
+        state: const WebDeviceState(
+          status: WebSyncStatus.confirmed,
+          hasRoots: true,
+          setAsideChanges: 0,
+          persistenceDenied: false,
+          commonV4: true,
+          familyAccess: WebFamilyAccess.open,
         ),
       ),
     );

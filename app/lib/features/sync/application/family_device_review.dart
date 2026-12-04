@@ -49,6 +49,7 @@ class DeviceReviewItem {
     this.recordDigest,
     this.active = false,
     this.recordChanged = false,
+    this.frozenPending = false,
     this.becauseOf,
   });
 
@@ -72,6 +73,14 @@ class DeviceReviewItem {
   /// le da derecho a avalar a otros móviles, sea cual sea el motivo de la
   /// revisión.
   final bool recordChanged;
+
+  /// La ficha sigue pendiente aunque el slot congelado tenga prioridad.
+  final bool frozenPending;
+
+  bool get isPending =>
+      frozenPending ||
+      reason == DeviceReviewReason.newcomer ||
+      reason == DeviceReviewReason.personChanged;
 
   /// Mientras la revocación de este móvil no esté guardada, el huérfano está
   /// solo «preparado»: no se enseña hasta que [becauseOf] (el móvil que se
@@ -187,7 +196,8 @@ class FamilyDeviceEntry {
   bool get isSelf => row.isSelf;
 
   /// Si ya es un móvil activo de la familia.
-  bool get isActive => status != FamilyDeviceStatus.pending;
+  bool get isActive =>
+      !row.isInactiveWeb && status != FamilyDeviceStatus.pending;
 }
 
 /// La lista de móviles con su estado: los activos de [rows] (cada uno con lo
@@ -380,11 +390,13 @@ final deviceReviewProvider = FutureProvider<DeviceReview>((ref) async {
           recordDigest: d.recordDigest,
           active: view.member(id) != null,
           recordChanged: changed(d.recordDigest),
+          frozenPending: view.pending.any((pending) => pending.deviceId == id),
         ),
       );
     }
   }
   for (final d in view.pending) {
+    if (d.kind == DeviceKind.web) continue;
     final seq = registry?.recordByDigest(d.recordDigest)?.seq ?? 1;
     add(
       DeviceReviewItem(
@@ -412,7 +424,11 @@ final deviceReviewProvider = FutureProvider<DeviceReview>((ref) async {
     // Uno que se revocó después está resuelto. Los demás siguen hasta que se
     // aprueben o se quiten, estén o no ya en el registro (si no se aprueban,
     // no recuperan el derecho a las sorpresas de los demás).
-    if (view.revoked.contains(o.deviceId)) continue;
+    if (view.revoked.contains(o.deviceId) ||
+        view.device(o.deviceId)?.kind == DeviceKind.web ||
+        view.inactiveWebs.any((web) => web.deviceId == o.deviceId)) {
+      continue;
+    }
     final because = o.becauseOf;
     if (because != null && !revocationSaved(because)) continue;
     // Si ya está en el registro con otra ficha (publicó una nueva), la que se
@@ -510,14 +526,15 @@ class _SyncDeviceActions implements FamilyDeviceActions {
     final registry = await (await AppSyncV2Local.load(_ref))?.registry();
     return [
       for (final d in devices)
-        DeviceReviewItem(
-          deviceId: d.deviceId,
-          personId: d.personId,
-          reason: DeviceReviewReason.orphan,
-          recordDigest: d.recordDigest,
-          recordChanged:
-              (registry?.recordByDigest(d.recordDigest)?.seq ?? 1) > 1,
-        ),
+        if (d.kind != DeviceKind.web)
+          DeviceReviewItem(
+            deviceId: d.deviceId,
+            personId: d.personId,
+            reason: DeviceReviewReason.orphan,
+            recordDigest: d.recordDigest,
+            recordChanged:
+                (registry?.recordByDigest(d.recordDigest)?.seq ?? 1) > 1,
+          ),
     ];
   }
 

@@ -17,7 +17,9 @@ void main() {
   WebSessionController build(
     FakeSessionPlatform adapter, {
     Future<void> Function(String)? unlock,
+    void Function(Duration)? onTakeoverWait,
   }) => WebSessionController(
+    onTakeoverWait: onTakeoverWait,
     secretsOpen: () => secretsOpen,
     platform: adapter,
     clock: clock,
@@ -27,8 +29,11 @@ void main() {
     disposeContainer: () => events.add('dispose'),
     createContainer: () => events.add('create'),
     unlockVault: unlock ?? (_) async {},
+    prepareTakeoverUnlock: (pin) async =>
+        () async => unlock?.call(pin),
     onVisible: () => events.add('visible'),
     onHidden: () => events.add('hidden'),
+    onOnline: () => events.add('online'),
   );
   setUp(() {
     clock = FakeSessionClock();
@@ -41,16 +46,19 @@ void main() {
     secretsOpen = false;
     return session.dispose();
   });
-  test('M4: surprises that open after unlocking still lock at 5 minutes', () async {
-    await session.unlock('123456');
-    clock.elapse(const Duration(seconds: 10));
-    secretsOpen = true;
-    session.secretsChanged();
-    clock.elapse(const Duration(minutes: 4, seconds: 49));
-    expect(session.state, WebSessionState.abierta);
-    clock.elapse(const Duration(seconds: 2));
-    expect(session.state, WebSessionState.bloqueada);
-  });
+  test(
+    'M4: surprises that open after unlocking still lock at 5 minutes',
+    () async {
+      await session.unlock('123456');
+      clock.elapse(const Duration(seconds: 10));
+      secretsOpen = true;
+      session.secretsChanged();
+      clock.elapse(const Duration(minutes: 4, seconds: 49));
+      expect(session.state, WebSessionState.abierta);
+      clock.elapse(const Duration(seconds: 2));
+      expect(session.state, WebSessionState.bloqueada);
+    },
+  );
   test('B2: after a second unlock, surprises that open later still lock at '
       '5 minutes', () async {
     secretsOpen = true;
@@ -125,6 +133,14 @@ void main() {
     expect(session.state, WebSessionState.abierta);
     expect(events.where((e) => e == 'visible'), hasLength(1));
     expect(events.where((e) => e == 'hidden'), hasLength(1));
+  });
+  test('online reaches only an open visible session', () async {
+    platform.life.add(SessionLifecycle.online);
+    await session.unlock('123456');
+    platform.life.add(SessionLifecycle.online);
+    platform.life.add(SessionLifecycle.hidden);
+    platform.life.add(SessionLifecycle.online);
+    expect(events.where((e) => e == 'online'), hasLength(1));
   });
   test(
     'hidden timer locks at five minutes; hidden activity does not extend',
@@ -211,6 +227,77 @@ void main() {
     expect(unlocked, isTrue);
     await other.dispose();
   });
+  test(
+    'finding 16: the takeover waits for the PIN, not for the click',
+    () async {
+      await session.unlock('123456');
+      final lease = platform;
+      var asked = 0;
+      final sub = lease.takeover.stream.listen((_) => asked++);
+      final other = build(FakeSessionPlatform(hub));
+      await other.unlock('123456');
+      expect(other.state, WebSessionState.otraPestana);
+      // Showing the PIN field (a plain unlock attempt) never asks the first tab
+      // to close.
+      expect(asked, 0);
+      expect(session.state, WebSessionState.abierta);
+      await sub.cancel();
+      await other.dispose();
+    },
+  );
+  test('finding 16: a frozen tab that keeps the lock times out and can be '
+      'retried', () async {
+    await session.unlock('123456');
+    hub.releaseGate = Completer<void>(); // the first tab never lets go
+    Duration? announced;
+    final other = build(
+      FakeSessionPlatform(hub),
+      onTakeoverWait: (limit) => announced = limit,
+    );
+    await other.unlock('123456');
+    final takeover = other.unlock('123456', useHere: true);
+    await Future<void>.delayed(Duration.zero);
+    expect(announced, kWebTakeoverWait);
+    expect(other.state, WebSessionState.desbloqueando);
+    clock.elapse(kWebTakeoverWait - const Duration(seconds: 1));
+    expect(other.state, WebSessionState.desbloqueando);
+    clock.elapse(const Duration(seconds: 2));
+    await takeover;
+    expect(other.state, WebSessionState.otraPestana);
+    expect(other.takeoverTimedOut, isTrue);
+    // The lock arriving late is released at once: no tab is left holding it.
+    hub.releaseGate!.complete();
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    expect(hub.owner, isNull);
+    expect(other.state, WebSessionState.otraPestana);
+    // A retry starts a fresh wait with a clean flag.
+    hub.releaseGate = null;
+    await other.unlock('123456', useHere: true);
+    expect(other.state, WebSessionState.abierta);
+    expect(other.takeoverTimedOut, isFalse);
+    await other.dispose();
+  });
+  test('finding 16: cancelling the wait goes back to another tab without a '
+      'lock', () async {
+    await session.unlock('123456');
+    hub.releaseGate = Completer<void>();
+    final other = build(FakeSessionPlatform(hub));
+    await other.unlock('123456');
+    events.clear();
+    final takeover = other.unlock('123456', useHere: true);
+    await Future<void>.delayed(Duration.zero);
+    other.cancelTakeover();
+    await takeover;
+    expect(other.state, WebSessionState.otraPestana);
+    expect(other.takeoverTimedOut, isFalse);
+    expect(events, isNot(contains('create')));
+    hub.releaseGate!.complete();
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    expect(hub.owner, isNull);
+    await other.dispose();
+  });
   test('404 becomes disconnected and 423 suspended', () async {
     await session.dispose();
     platform = FakeSessionPlatform(hub);
@@ -243,7 +330,7 @@ void main() {
             FakeSessionPlatform? owner;
             if (waitLock) {
               owner = FakeSessionPlatform(hub);
-              await owner.acquire(wait: false);
+              await owner.acquire();
             }
             platform = FakeSessionPlatform(hub);
             var calls = 0;

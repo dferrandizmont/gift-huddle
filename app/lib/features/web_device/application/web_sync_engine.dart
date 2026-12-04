@@ -3,6 +3,7 @@ import 'dart:math' show max;
 import 'dart:typed_data';
 
 import '../../../core/sync/access_policy.dart';
+import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -13,8 +14,10 @@ import '../../../core/sync/family_envelope.dart';
 import '../../../core/sync/family_key_bundle.dart';
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/key_bundle.dart';
+import '../../../core/sync/legacy_contribution.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/sync/pairing_v2.dart' show syncProtocolOf;
+import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
 import '../../../core/sync/wish.dart';
@@ -27,6 +30,7 @@ import '../../sync/application/sync_v2_engine.dart' show V2RollbackException;
 import '../../sync/data/sync_transport.dart';
 import '../../sync/data/sync_transport_v2.dart';
 import '../data/vault_store.dart';
+import 'legacy_queue_migration.dart';
 import 'pending_queue.dart';
 import 'vault_service.dart';
 import 'web_common.dart';
@@ -36,6 +40,17 @@ import 'web_secrets.dart';
 /// inbox slots it sealed (epoch, revision and the queue entries inside).
 const String kWebInboxField = 'webInbox';
 
+/// Whether the user explicitly accepted the RG 4 privacy notice on this web
+/// before announcing `commonFormat: 4` (ADR 0011). Independent of surprises.
+const String kWebRg4PrivacyAcceptedField = 'rg4PrivacyNoticeAccepted';
+
+const String _webPairingPeopleField = 'pairingPeople';
+
+/// Monotonic revision of the signed pre-cutover [LegacyInventory] uploaded by
+/// this web.
+const String kWebMigrationInventoryRevisionField = 'migrationInventoryRev';
+const String _webMigrationContributionField = 'migrationContribution';
+
 /// The people of all the records of each phone that vouched [screen]'s own
 /// record (the web's current one) while that phone was of the web's person
 /// (final review, M1). If the phone that connected the web later changes
@@ -43,24 +58,46 @@ const String kWebInboxField = 'webInbox';
 /// waits; the web cannot change person, so it hides them too. A phone of
 /// another person that vouched the web (an older flow) adds nothing.
 Set<String> webPhonePeople(DeviceRegistry registry, RegistryView screen) {
-  final web = screen.self;
-  final person = web.personId;
-  if (person == null) return const {};
-  final byDigest = {for (final r in registry.records) r.digest: r};
   final phones = <String>{
-    for (final v in registry.vouches)
-      if (v.recordDigest == web.recordDigest)
-        if (byDigest[v.byRecord] case final then?
-            when then.kind == DeviceKind.mobile &&
-                then.personId == person &&
-                then.deviceId != web.deviceId)
-          then.deviceId,
+    for (final record in _webVoucherRecords(registry, screen.self))
+      record.deviceId,
   };
   return {
     for (final r in registry.records)
       if (phones.contains(r.deviceId) && r.personId != null) r.personId!,
   };
 }
+
+Iterable<DeviceRecord> _webVoucherRecords(
+  DeviceRegistry registry,
+  KnownDevice web,
+) sync* {
+  if (web.kind != DeviceKind.web || web.personId == null) return;
+  for (final vouch in registry.vouches) {
+    if (vouch.recordDigest != web.recordDigest) continue;
+    if (registry.recordByDigest(vouch.byRecord) case final phone?
+        when phone.kind == DeviceKind.mobile &&
+            phone.personId == web.personId &&
+            phone.deviceId != web.deviceId) {
+      yield phone;
+    }
+  }
+}
+
+bool _webVoucherIsPending(
+  V2Snapshot snap,
+  DeviceRegistry registry,
+  RegistryView root,
+  KnownDevice web,
+) => _webVoucherRecords(registry, web).any((phone) {
+  final current = root.device(phone.deviceId);
+  return current != null &&
+      activeCredential(snap.devices, phone.deviceId)?.role == 'device' &&
+      constantTimeEquals(current.signingKey, phone.keys.signing) &&
+      (current.deviceId == root.me
+          ? !root.selfApproved
+          : root.member(current.deviceId) == null);
+});
 
 /// Inbox slots one web may hold at once (`V2_MAX_WEB_SLOTS`).
 const int kMaxWebInboxSlots = 8;
@@ -178,6 +215,9 @@ bool webEntryAllowed(
 
 enum WebSyncStatus { pending, confirmed, disconnected }
 
+/// Family access after the PIN has opened the vault.
+enum WebFamilyAccess { legacy, checking, open, noPerson, revoked, rePair }
+
 /// What a confirmed engine is doing with the network right now. Read-only
 /// hint for the status line; it never feeds publication decisions.
 enum WebSyncActivity {
@@ -204,6 +244,7 @@ class WebSyncEngine {
     this.onError,
     DateTime Function()? now,
     this.commonV2Ready = kCommonV2Ready,
+    this.rg4Ready = true,
     this.refreshInterval = const Duration(seconds: 60),
     bool Function()? isVisible,
   }) : now = now ?? DateTime.now,
@@ -219,10 +260,70 @@ class WebSyncEngine {
   /// the vault does).
   final bool commonV2Ready;
 
-  /// What happened to the remote common in format 2 on the last read; null
-  /// before the cut. Read-only hint: anything but
+  /// ADR 0011: when true and [rg4PrivacyNoticeAccepted] is true, this web
+  /// announces `commonFormat: 4` before the cutover. Following a cut to RG 4
+  /// never depends on it.
+  final bool rg4Ready;
+
+  /// What happened to the remote common in format 2 or RG 4 on the last read;
+  /// null before the cut in format 1. Read-only hint: anything but
   /// [RemoteCommonStatus.opened] retains the queue.
   RemoteCommonStatus? commonStatus;
+
+  /// Whether this web is currently operating in RG 4 (cutover completed or
+  /// installed directly in RG 4).
+  bool _isCommonV4 = false;
+  bool get isCommonV4 =>
+      _isCommonV4 ||
+      (vault.status == VaultStatus.open &&
+          webCommonFloor(vault.opened.data) == kCommonEnvelopeV4Version);
+
+  WebFamilyAccess _rg4Access = WebFamilyAccess.checking;
+  WebFamilyAccess get familyAccess {
+    if (!isCommonV4) return WebFamilyAccess.legacy;
+    if (_rg4Access == WebFamilyAccess.open &&
+        (personView?.canWrite != true ||
+            personView?.personId != _rg4Identity?.personId)) {
+      return WebFamilyAccess.checking;
+    }
+    return _rg4Access;
+  }
+
+  bool _ownChangesUnconfirmed = false;
+  bool get ownChangesUnconfirmed => isCommonV4 && _ownChangesUnconfirmed;
+
+  /// Fixed key mode once in RG 4 (`simple` or `epoch`), null before RG 4.
+  CommonKeyMode? _commonMode;
+  CommonKeyMode? get commonMode => _commonMode;
+
+  /// Authoritative [PersonView] for the current RG 4 session (ADR 0011). Null
+  /// before RG 4 or before the first candidate is constructed.
+  PersonView? personView;
+
+  /// Latest verified [PersonViewIdentity] computed from the own-phone root in
+  /// RG 4.
+  PersonViewIdentity? _rg4Identity;
+
+  /// Whether the user has accepted the RG 4 privacy notice on this web
+  /// (required before announcing capability 4, independent of surprises).
+  bool get rg4PrivacyNoticeAccepted =>
+      vault.status == VaultStatus.open &&
+      vault.opened.data[kWebRg4PrivacyAcceptedField] == true;
+
+  /// Whether the RG 4 privacy notice still needs acceptance before this web
+  /// can announce capability 4.
+  bool get rg4PrivacyNoticeRequired =>
+      (rg4Ready || isCommonV4) && !rg4PrivacyNoticeAccepted;
+
+  /// Persists explicit acceptance of the RG 4 privacy notice in the encrypted
+  /// vault so the next sync announces `commonFormat: 4` (ADR 0011).
+  Future<void> acceptRg4PrivacyNotice() => _serial((g) async {
+    final data = vault.opened.data;
+    if (data[kWebRg4PrivacyAcceptedField] == true) return;
+    await vault.saveData({...data, kWebRg4PrivacyAcceptedField: true});
+    _check(g);
+    onChanged?.call();
+  });
 
   /// A v4 package did not fit in the keyring (hard limit).
   bool commonKeyringFull = false;
@@ -230,9 +331,15 @@ class WebSyncEngine {
   /// The candidate this web may seal with (see [webSealingCandidate]).
   FamilyCandidate? _sealing;
 
-  /// After the cut, changes wait encrypted in the queue: the key, the
-  /// confirmation or the distribution is missing.
-  bool get commonHeld => commonStatus != null && _sealing == null;
+  /// After a format 2 or RG 4 epoch cut, changes wait encrypted in the queue
+  /// until the key, confirmation and distribution are present. In RG 4 simple
+  /// mode, sealing only requires the opened common.
+  bool get commonHeld =>
+      commonStatus != null &&
+      !(_isCommonV4 &&
+          _commonMode == CommonKeyMode.simple &&
+          commonStatus == RemoteCommonStatus.opened) &&
+      _sealing == null;
   final SyncV2Transport transport;
   final VaultService vault;
   final PendingQueue queue;
@@ -257,14 +364,16 @@ class WebSyncEngine {
 
   /// The people whose gifts this web never paints: its own (screen layer,
   /// [screenView]) and [phonePeople].
-  Set<String> get screenHiddenPeople => {
-    ...ownHiddenPeople(
-      view: screenView,
-      selfRecipientId: vault.opened.data['personId'] as String?,
-      paired: true,
-    ),
-    ...phonePeople,
-  };
+  Set<String> get screenHiddenPeople => isCommonV4
+      ? personView?.ownPeople ?? phonePeople
+      : {
+          ...ownHiddenPeople(
+            view: screenView,
+            selfRecipientId: vault.opened.data['personId'] as String?,
+            paired: true,
+          ),
+          ...phonePeople,
+        };
 
   /// Session-only surprise keys, slots and opened scopes (1.0.6, ADR 0009).
   final WebSecrets secrets = WebSecrets();
@@ -331,11 +440,15 @@ class WebSyncEngine {
   Timer? _retry;
   Timer? _syncRetry;
   DateTime? _notBefore;
+  DateTime? _serverNotBefore;
+  bool _networkBackoff = false;
+  bool _handlingOnline = false;
   Timer? _refresh;
   int _syncRequests = 0;
   int _syncing = 0;
   Timer? _undoDeadline;
   int _failures = 0;
+  int _socketFailures = 0;
   int _undoRevision = 0;
   bool _uploading = false, _syncOffline = false, _socketDown = false;
 
@@ -402,6 +515,28 @@ class WebSyncEngine {
     await requestSync();
   }
 
+  /// A browser network recovery invalidates only local network backoff.
+  void online() {
+    if (!_started || _stopped || !isVisible() || _handlingOnline) return;
+    _handlingOnline = true;
+    _clearNetworkBackoff();
+    unawaited(
+      requestSync()
+          .catchError((Object _) {})
+          .whenComplete(() => _handlingOnline = false),
+    );
+  }
+
+  bool _clearNetworkBackoff() {
+    if (!_networkBackoff) return false;
+    _failures = 0;
+    _notBefore = null;
+    _networkBackoff = false;
+    _syncRetry?.cancel();
+    _syncRetry = null;
+    return true;
+  }
+
   /// Closing the subscription also cancels transport pings and their deadline.
   /// Keep the session open: its existing five-minute hidden lock still applies.
   void suspend() {
@@ -440,15 +575,23 @@ class WebSyncEngine {
   }
 
   bool _deferSync() {
-    final deadline = _notBefore;
+    final deadline = _deadline;
     if (deadline == null || !now().isBefore(deadline)) return false;
     _armSyncRetry();
     return true;
   }
 
+  DateTime? get _deadline {
+    final local = _notBefore;
+    final server = _serverNotBefore;
+    if (local == null) return server;
+    if (server == null || local.isAfter(server)) return local;
+    return server;
+  }
+
   void _armSyncRetry() {
     if (_stopped || !isVisible() || _syncRetry != null) return;
-    final delay = _notBefore!.difference(now());
+    final delay = _deadline!.difference(now());
     _syncRetry = Timer(delay.isNegative ? Duration.zero : delay, () {
       _syncRetry = null;
       unawaited(requestSync());
@@ -471,8 +614,14 @@ class WebSyncEngine {
     var delay = Duration(
       seconds: [5, 15, 45, 120, 300][(_failures++).clamp(0, 4)],
     );
-    if (e.retryAfter != null && e.retryAfter! > delay) delay = e.retryAfter!;
     _notBefore = now().add(delay);
+    _networkBackoff = e.failure == SyncFailure.network;
+    if (e.retryAfter != null) {
+      final deadline = now().add(e.retryAfter!);
+      if (_serverNotBefore == null || deadline.isAfter(_serverNotBefore!)) {
+        _serverNotBefore = deadline;
+      }
+    }
     _syncRetry?.cancel();
     _syncRetry = null;
     _armSyncRetry();
@@ -509,6 +658,11 @@ class WebSyncEngine {
     candidate = null;
     _commonDoc = null;
     _publicationCandidate = null;
+    personView = null;
+    _rg4Identity = null;
+    _rg4Access = WebFamilyAccess.checking;
+    _isCommonV4 = false;
+    _commonMode = null;
     view = null;
     screenView = null;
     phonePeople = const {};
@@ -516,12 +670,18 @@ class WebSyncEngine {
     _inbox = const {};
     _heldPlans.clear();
     pendingSecretGiftIds = const {};
+    pendingPlanIds = const {};
   }
 
   void _disconnect() {
     if (_stopped) return;
+    final commonV4 = isCommonV4;
     status = WebSyncStatus.disconnected;
     stop();
+    if (commonV4) {
+      _isCommonV4 = true;
+      _rg4Access = WebFamilyAccess.revoked;
+    }
     vault.disconnect();
     onDisconnected?.call();
   }
@@ -544,11 +704,14 @@ class WebSyncEngine {
               _disconnect();
               return;
             }
+            var clearedNetworkBackoff = false;
             if (event is SyncOpenEvent) {
-              _failures = 0;
+              _socketFailures = 0;
+              clearedNetworkBackoff = _clearNetworkBackoff();
               _flag(socketDown: false);
             }
-            if (event is SyncOpenEvent && syncOnOpen ||
+            if (event is SyncOpenEvent &&
+                    (syncOnOpen || clearedNetworkBackoff) ||
                 event is SyncVersionEvent && event.version > version) {
               unawaited(requestSync());
             }
@@ -567,7 +730,7 @@ class WebSyncEngine {
             if (!current()) return;
             _socket = null;
             _flag(socketDown: true);
-            final delay = [1, 2, 5, 15, 30][(_failures++).clamp(0, 4)];
+            final delay = [1, 2, 5, 15, 30][(_socketFailures++).clamp(0, 4)];
             _retry = Timer(Duration(seconds: delay), _watch);
           },
         );
@@ -633,6 +796,31 @@ class WebSyncEngine {
             throw const WebOperationException('wishInvalid');
           }
         }
+      } else if (_isCommonV4 && cascade && c.key == Collections.wishPlans) {
+        final deletedGivers = {
+          for (final g
+              in (delta.collections[Collections.givers] ?? const {}).values)
+            if (g.isDeleted) g.id,
+        };
+        for (final plan in c.value.values) {
+          final old = before.record(Collections.wishPlans, plan.id);
+          final recipient = old?['recipientId'];
+          final isRecipientDelete =
+              recipient is String &&
+              delta.record(Collections.recipients, recipient)?.isDeleted ==
+                  true &&
+              plan.isDeleted;
+          final isGiverClear =
+              plan.fields.length == 1 &&
+              plan.fields.containsKey('giverId') &&
+              plan['giverId'] == null &&
+              deletedGivers.contains(old?['giverId']);
+          if (old == null ||
+              old.isDeleted ||
+              (!isRecipientDelete && !isGiverClear)) {
+            throw const WebOperationException('restrictedDocument');
+          }
+        }
       } else if (!allowed.contains(c.key) ||
           c.key == Collections.meta && c.value.containsKey('protocol')) {
         throw const WebOperationException('restrictedDocument');
@@ -649,6 +837,86 @@ class WebSyncEngine {
     };
     final entry = PendingEntry('', delta, giftPeople: giftPeople);
     final deletedPeople = _deletedPeople(entry);
+    if (isCommonV4) {
+      final pv = personView;
+      if (pv == null || familyAccess != WebFamilyAccess.open) {
+        throw const WebOperationException('restrictedDocument');
+      }
+      if (deletedPeople.isNotEmpty &&
+          (!_canDeletePeople(deletedPeople) ||
+              deletedPeople.any(pv.ownPeople.contains))) {
+        throw const WebOperationException('deleteProtectedReferences');
+      }
+      final confirmed = await savedCommon();
+      _check(g);
+      final rg4Gifts = <String, SyncRecord>{};
+      final rg4Surprises = <String, SyncRecord>{};
+      final rawGifts = delta.collections[Collections.gifts];
+      if (rawGifts != null) {
+        for (final r in rawGifts.values) {
+          final beforeRec = before.record(Collections.gifts, r.id);
+          final afterRec = after.record(Collections.gifts, r.id);
+          final knownRec = pv.giftRecord(r.id);
+          if (knownRec == null &&
+              (confirmed.record(Collections.gifts, r.id) != null ||
+                  confirmed.record(Collections.surprises, r.id) != null ||
+                  beforeRec != null)) {
+            throw const WebOperationException('restrictedDocument');
+          }
+          final recipients = {
+            ...?giftPeople[r.id],
+            if (knownRec?['recipientId'] case final String id) id,
+          };
+          if (recipients.any(pv.ownPeople.contains)) {
+            throw const WebOperationException('restrictedDocument');
+          }
+          final existingCollection = pv.giftCollection(r.id);
+          if (existingCollection == Collections.surprises) {
+            if (!r.isDeleted &&
+                afterRec?['recipientId'] != knownRec?['recipientId']) {
+              throw const WebOperationException('restrictedDocument');
+            }
+            rg4Surprises[r.id] = r;
+          } else if (existingCollection == Collections.gifts) {
+            rg4Gifts[r.id] = r;
+          } else {
+            final target = afterRec?['recipientId'];
+            if (target is! String || pv.ownPeople.contains(target)) {
+              throw const WebOperationException('restrictedDocument');
+            }
+            if (publishedPolicy(confirmed, target)?.hideOwnGifts == false) {
+              rg4Gifts[r.id] = r;
+            } else {
+              rg4Surprises[r.id] = r;
+            }
+          }
+        }
+      }
+      final rg4Delta = FamilyDoc(
+        listId: delta.listId,
+        collections: {
+          for (final c in delta.collections.entries)
+            if (c.key != Collections.gifts && c.value.isNotEmpty) c.key: c.value,
+          if (rg4Gifts.isNotEmpty) Collections.gifts: rg4Gifts,
+          if (rg4Surprises.isNotEmpty) Collections.surprises: rg4Surprises,
+        },
+      );
+      await queue.add(
+        rg4Delta,
+        undoGiftId: undoGiftId,
+        publishAfter: publishAfter,
+        giftPeople: giftPeople,
+        newGifts: {
+          for (final id
+              in delta.collections[Collections.gifts]?.keys ?? <String>[])
+            if (pv.giftRecord(id) == null) id,
+        },
+        commonV4: true,
+      );
+      _check(g);
+      await _candidate(g);
+      return;
+    }
     if (cascade &&
         deletedPeople.isNotEmpty &&
         (!_canDeletePeople(deletedPeople) ||
@@ -682,6 +950,7 @@ class WebSyncEngine {
   Future<bool> undoGiftDelete(String id) async {
     final g = _generation;
     _check(g);
+    if (isCommonV4 && familyAccess != WebFamilyAccess.open) return false;
     _undoRevision++;
     // Register durably under the vault lock, without waiting for network I/O.
     final undone = await queue.undoGiftDelete(id, now());
@@ -715,6 +984,8 @@ class WebSyncEngine {
     try {
       await _syncOnce(g);
       _notBefore = null;
+      _serverNotBefore = null;
+      _networkBackoff = false;
       _failures = 0;
       _syncRetry?.cancel();
       _syncRetry = null;
@@ -728,21 +999,38 @@ class WebSyncEngine {
 
   Future<void> _syncOnce(int g) async {
     try {
+      await acknowledgeWebCheckpoint(vault, transport);
+      _check(g);
       var inboxWrites = 0;
+      var migrationWrites = 0;
       for (var attempt = 0; attempt < 4; attempt++) {
+        final previousUiState = _observableUiState();
         final snap = await _read(g);
         if (snap == null) return;
-        var admitted = await _candidate(g);
+        // A previous PUT may have committed even if its response was lost.
+        var admitted = await _candidate(
+          g,
+          acknowledgeCommonAt: snap.version,
+          previousUiState: previousUiState,
+        );
         if (status != WebSyncStatus.confirmed) return;
-        // 1.0.6 (ADR 0009): the inbox for the owner's phone first. A write
-        // moves the version: read again. Inbox writes do not spend the
-        // conflict attempts (B7), up to two per inbox slot.
-        if (await _syncInbox(g, snap)) {
-          if (++inboxWrites <= 2 * kMaxWebInboxSlots) attempt--;
-          continue;
+        // Before cutover (RG 1/2): keep legacy inbox and fulfill pre-cutover
+        // migration inventory / contribution requests if capability 4 is active.
+        if (!_isCommonV4) {
+          if (await _syncInbox(g, snap)) {
+            if (++inboxWrites <= 2 * kMaxWebInboxSlots) attempt--;
+            continue;
+          }
+          if (_stopped) return;
+          if (await _syncLegacyMigration(g, snap)) {
+            if (++migrationWrites <= 8) attempt--;
+            continue;
+          }
         }
         if (_stopped) return;
-        if (commonStatus == null || commonStatus == RemoteCommonStatus.opened) {
+        if (!_isCommonV4 &&
+            (commonStatus == null ||
+                commonStatus == RemoteCommonStatus.opened)) {
           final beforeRepair = _publicationCandidate!;
           final repaired = reconcileGiverCopies(
             beforeRepair,
@@ -753,15 +1041,73 @@ class WebSyncEngine {
             await queue.add(webDelta(beforeRepair, repaired));
             admitted = await _candidate(g);
           }
+        } else if (_isCommonV4 &&
+            commonStatus == RemoteCommonStatus.opened &&
+            personView != null &&
+            personView!.canWrite) {
+          final visible = personView!.doc;
+          final repaired = reconcileGiverCopies(
+            visible,
+            HlcClock(node: auth.deviceId, last: visible.maxStamp),
+          );
+          if (!identical(repaired, visible)) {
+            _check(g);
+            await queue.add(webDelta(visible, repaired), commonV4: true);
+            admitted = await _candidate(g);
+          }
         }
         // Old phones can leave live wishes behind a recipient tombstone.
         // Publish their repair through the same version check as queued edits.
         if (admitted.isEmpty && !_needsWishRepair) return;
+        if (_isCommonV4 &&
+            (!rg4PrivacyNoticeAccepted || personView?.canWrite != true)) {
+          return;
+        }
         _check(g);
         final data = vault.opened.data;
         final sealedCandidate = _publicationCandidate!.canonicalJson();
         final Uint8List bytes;
-        if (commonStatus != null) {
+        if (_isCommonV4) {
+          if (_commonMode == CommonKeyMode.epoch) {
+            final sealing = _sealing;
+            final writer = view?.member(auth.deviceId);
+            if (sealing == null || writer == null) return;
+            final ks = webCommonKeys(data);
+            final revision = ks.revision + 1;
+            await vault.saveData({
+              ...data,
+              kWebCommonKeysField: CommonKeyState(
+                keyring: ks.keyring,
+                revision: revision,
+                lastKid: ks.lastKid,
+              ).toJson(),
+            });
+            _check(g);
+            bytes = await sealCommonEnvelopeV4Epoch(
+              doc: _publicationCandidate!,
+              candidate: sealing,
+              writer: writer,
+              revision: revision,
+              signer: await DeviceKeys.fromJson(
+                Map<String, Object?>.from(data['deviceKeys'] as Map),
+              ),
+              purpose: FamilyDocPurpose.sync,
+            );
+          } else {
+            final revision = webCommonV4Revision(data) + 1;
+            await vault.saveData({...data, kWebCommonRevisionField: revision});
+            _check(g);
+            final key = FamilyKey.fromBase64Url(data['familyKey'] as String);
+            bytes = await sealCommonEnvelopeV4Simple(
+              doc: _publicationCandidate!,
+              syncId: auth.syncId,
+              writer: auth.deviceId,
+              revision: revision,
+              familyKey: key,
+              purpose: FamilyDocPurpose.sync,
+            );
+          }
+        } else if (commonStatus != null) {
           // Format 2: never without a distributed candidate (B6 of the security review).
           // The queue is retained, encrypted, until a mobile fixes it.
           final sealing = _sealing;
@@ -823,6 +1169,7 @@ class WebSyncEngine {
         }
         final accepted = (put as V2WriteOk).version;
         // Persist a coherent server snapshot before removing any accepted delta.
+        final previousUiStateAfterPut = _observableUiState();
         final confirmed = await _read(g);
         if (confirmed == null) return;
         if (confirmed.version < accepted) {
@@ -831,23 +1178,12 @@ class WebSyncEngine {
         // Security review, M1: an entry is confirmed only when the common this web
         // could open after the PUT already contains it. A common it cannot
         // open (format 2) or one without the delta keeps the queue.
-        if (commonStatus != null && commonStatus != RemoteCommonStatus.opened) {
-          await _candidate(g);
-          return;
-        }
-        final saved = await savedCommon();
-        final savedJson = saved.canonicalJson();
-        final byId = {for (final e in await queue.entries()) e.id: e};
-        for (final id in admitted) {
-          _check(g);
-          final entry = byId[id];
-          if (entry == null ||
-              saved.merge(entry.delta).canonicalJson() != savedJson) {
-            continue;
-          }
-          await queue.ack(id, confirmation: {'version': accepted});
-        }
-        await _candidate(g);
+        await _candidate(
+          g,
+          acknowledgeCommonAt: accepted,
+          sentCommon: admitted.toSet(),
+          previousUiState: previousUiStateAfterPut,
+        );
         return;
       }
       throw const SyncTransportException(
@@ -859,18 +1195,40 @@ class WebSyncEngine {
         _disconnect();
         return;
       }
+      if (isCommonV4 &&
+          _rg4Access != WebFamilyAccess.revoked &&
+          e.failure == SyncFailure.protocol) {
+        _closeRg4Identity(WebFamilyAccess.rePair);
+      }
+      rethrow;
+    } on EnvelopeException {
+      if (isCommonV4 && _rg4Access != WebFamilyAccess.revoked) {
+        _closeRg4Identity(WebFamilyAccess.rePair);
+      }
       rethrow;
     }
   }
 
   /// The common document of the saved snapshot (format 1 before the cut,
-  /// format 2 opened by `kid` afterwards).
+  /// format 2 opened by `kid` afterwards, or full RG 4 after the RG 4 cut).
   ///
-  /// It enters through the wish boundary (ADR 0010): an old web or phone that
-  /// wrote plan fields into the common never reaches the queue, the candidate
-  /// or a publication.
-  Future<FamilyDoc> savedCommon() async =>
-      (await _openSavedCommon()).wishBoundary();
+  /// In RG 1/2 it enters through the legacy wish boundary (ADR 0010); in RG 4
+  /// it enters through the full RG 4 boundary preserving `surprises` and
+  /// `wishPlans` (ADR 0011).
+  Future<FamilyDoc> savedCommon() async {
+    final doc = await _openSavedCommon();
+    final data = vault.opened.data;
+    final snapshot = data['snapshot'] as Map;
+    final bytes = decodeBase64Url(snapshot['common'] as String);
+    if (isCommonEnvelopeV4(bytes) ||
+        webCommonFloor(data) == kCommonEnvelopeV4Version) {
+      return doc.commonBoundary(
+        format: kCommonEnvelopeV4Version,
+        purpose: FamilyDocPurpose.sync,
+      );
+    }
+    return doc.wishBoundary();
+  }
 
   Future<FamilyDoc> _openSavedCommon() => openSavedCommon(
     vault.opened.data,
@@ -908,7 +1266,7 @@ class WebSyncEngine {
       );
     }
     final s = got.snapshot;
-    final data = vault.opened.data;
+    var data = vault.opened.data;
     final previous = data['snapshot'] as Map?;
     final seen = data[kWebSeenVersionField];
     final floor = [
@@ -918,43 +1276,78 @@ class WebSyncEngine {
     if (s.version < floor) {
       throw V2RollbackException(known: floor, served: s.version);
     }
-    // ADR 0005, B5: the format cut-over. A later minimum or local mark needs
-    // an update; with [commonV2Ready] this web announces the capability once
-    // (it changes the version) so a family with a web can cut.
+    // ADR 0005 / ADR 0011: format cut-over. Unsupported minimums (e.g. 3 or
+    // > 4) require an update. Before the RG 4 cutover, announce capability 4
+    // once the user accepted the privacy notice (independent of surprises),
+    // or fall back to capability 2 if commonV2Ready.
     final formatFloor = webCommonFloor(data);
-    if (s.minCommonFormat > kCommonFormatLatest ||
-        formatFloor > kCommonFormatLatest ||
+    final wasCommon4 = isCommonV4;
+    final format4 = wasCommon4 || s.minCommonFormat == kCommonEnvelopeV4Version;
+    if (format4) {
+      _isCommonV4 = true;
+      if (!wasCommon4) {
+        _clearRg4Projection();
+        onChanged?.call();
+        _check(g);
+      }
+    }
+    if (!isSupportedCommonFormat(s.minCommonFormat) ||
+        !isSupportedCommonFormat(formatFloor) ||
         laterCommonFormat(s.common)) {
       throw const EnvelopeFormatException(
         'la familia usa un formato posterior del común: hay que actualizar',
       );
     }
     final mine = activeCredential(s.devices, auth.deviceId);
-    if (commonV2Ready &&
-        !announced &&
+    final desiredFormat = rg4Ready && rg4PrivacyNoticeAccepted
+        ? kCommonEnvelopeV4Version
+        : commonV2Ready
+        ? kCommonFormatLatest
+        : kSimpleEnvelopeVersion;
+    if (!announced &&
         mine != null &&
         mine.role == 'web' &&
-        mine.commonFormat < kCommonFormatLatest) {
+        mine.commonFormat < desiredFormat) {
       // Best effort (security review, B3): only a lost credential stops the read; on
       // any other failure this snapshot is read as is and it retries later.
       var sent = false;
       try {
-        await transport.announceCommonFormat(auth, kCommonFormatLatest);
+        await transport.announceCommonFormat(auth, desiredFormat);
         sent = true;
       } on Exception catch (e) {
         if (e is SyncTransportException &&
             e.failure == SyncFailure.unauthorized) {
           rethrow;
         }
+        if (desiredFormat == kCommonEnvelopeV4Version &&
+            commonV2Ready &&
+            mine.commonFormat < kCommonFormatLatest) {
+          try {
+            await transport.announceCommonFormat(auth, kCommonFormatLatest);
+            sent = true;
+          } on Exception catch (fallbackError) {
+            if (fallbackError is SyncTransportException &&
+                fallbackError.failure == SyncFailure.unauthorized) {
+              rethrow;
+            }
+          }
+        }
       }
       _check(g);
       if (sent) return _read(g, announced: true);
     }
-    // Followed by the mark, not by the switch: once set, format 1 is never
-    // opened from the network again.
+    // Followed by the mark, not by the switch: once set, an older format is
+    // never opened from the network again.
+    if (format4 && !isCommonEnvelopeV4(s.common)) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el servidor pide el formato 4 con un común que no lo es',
+      );
+    }
     final format2 =
-        formatFloor >= kCommonFormatLatest ||
-        s.minCommonFormat >= kCommonFormatLatest;
+        !format4 &&
+        (formatFloor >= kCommonFormatLatest ||
+            s.minCommonFormat >= kCommonFormatLatest);
     if (format2 && !isFamilyEnvelope(s.common)) {
       // The Worker never allows it: a lying server.
       throw const SyncTransportException(
@@ -963,6 +1356,9 @@ class WebSyncEngine {
       );
     }
     final roots = pinnedRoots(data['roots']);
+    final rules = identityRulesForCommonFormat(
+      format4 ? kCommonEnvelopeV4Version : formatFloor,
+    );
     RegistryView? selected;
     DeviceRegistry? registry;
     RegistryView? revokedRootView;
@@ -990,10 +1386,12 @@ class WebSyncEngine {
           reg = await old.merge(reg, anchor: root);
         }
         _check(g);
+        if (reg.listId != listId && format4) continue;
         final v = await reg.viewFor(
           me: root.deviceId,
           mySigningKey: root.signingKey,
           livePeople: const {},
+          rules: rules,
         );
         if (v.self.kind != DeviceKind.mobile) continue;
         if (v.revokedByOthers) {
@@ -1008,8 +1406,14 @@ class WebSyncEngine {
       }
     }
     _check(g);
-    if (selected != null &&
-        webStatusIn(selected, auth.deviceId) == WebDeviceStatus.revoked) {
+    if (format4
+        ? s.devices.any((d) => d.deviceId == auth.deviceId && d.revoked) ||
+              (selected ?? revokedRootView)?.explicitlyRevoked.contains(
+                    auth.deviceId,
+                  ) ==
+                  true
+        : selected != null &&
+              webStatusIn(selected, auth.deviceId) == WebDeviceStatus.revoked) {
       _disconnect();
       return null;
     }
@@ -1017,9 +1421,22 @@ class WebSyncEngine {
     final keys = await DeviceKeys.fromJson(
       Map<String, Object?>.from(data['deviceKeys'] as Map),
     );
+    if (!data.containsKey(kWebPairingMobileField) &&
+        registry != null &&
+        mine?.role == 'web') {
+      final recovered = _recoverPairingMobile(
+        registry,
+        keys,
+        approvedBy: mine?.approvedBy,
+      );
+      if (recovered != null) {
+        data = {...data, kWebPairingMobileField: rootJson(recovered)};
+      }
+    }
     final recipient = selected?.member(auth.deviceId);
     status =
         selected != null &&
+            (!format4 || mine?.role == 'web') &&
             webStatusIn(selected, auth.deviceId) == WebDeviceStatus.confirmed &&
             recipient != null &&
             constantTimeEquals(recipient.signingKey, keys.publicKeys.signing) &&
@@ -1029,8 +1446,33 @@ class WebSyncEngine {
             )
         ? WebSyncStatus.confirmed
         : WebSyncStatus.pending;
+    // A verified, revoked pin without a trusted successor cannot confirm
+    // the web again. Keep its saved common closed to private content.
+    final sponsorRemoved = selected == null && revokedRootView != null;
+    if (format4) {
+      final pin = _pairingMobile(data);
+      if (pin != null &&
+          _pairingMobileRevoked(s, selected ?? revokedRootView, pin)) {
+        _closeRg4Identity(WebFamilyAccess.revoked);
+        _check(g);
+      }
+      return _readFormat4(
+        g,
+        s,
+        data: data,
+        keys: keys,
+        selected: selected,
+        registry: registry,
+        formatFloor: formatFloor,
+        revokedRootView: revokedRootView,
+      );
+    }
     if (format2) {
-      return _readFormat2(
+      _isCommonV4 = false;
+      _commonMode = null;
+      personView = null;
+      _rg4Identity = null;
+      final result = await _readFormat2(
         g,
         s,
         data: data,
@@ -1039,7 +1481,13 @@ class WebSyncEngine {
         registry: registry,
         formatFloor: formatFloor,
       );
+      if (sponsorRemoved) secrets.state = WebSecretsState.reconnect;
+      return result;
     }
+    _isCommonV4 = false;
+    _commonMode = null;
+    personView = null;
+    _rg4Identity = null;
     commonStatus = null;
     _sealing = null;
     if (status == WebSyncStatus.confirmed) {
@@ -1075,6 +1523,7 @@ class WebSyncEngine {
         me: selected.me,
         mySigningKey: selected.self.signingKey,
         livePeople: livePeopleOf(remote),
+        rules: IdentityRules.legacy,
       );
     }
     final newRoots = selected == null
@@ -1104,6 +1553,7 @@ class WebSyncEngine {
     });
     _check(g);
     await _refreshSecrets(g, s, registry, selected, keys);
+    if (sponsorRemoved) secrets.state = WebSecretsState.reconnect;
     version = s.version;
     view = selected;
     return s;
@@ -1264,6 +1714,7 @@ class WebSyncEngine {
         livePeople: livePeopleOf(
           remote ?? await openSavedCommon(data, listId: listId, syncId: syncId),
         ),
+        rules: IdentityRules.legacy,
       );
       _check(g);
     }
@@ -1322,6 +1773,942 @@ class WebSyncEngine {
     return s;
   }
 
+  /// [_read] once the family uses RG 4 (ADR 0011). Supports both
+  /// [CommonKeyMode.simple] (families from RG 1) and [CommonKeyMode.epoch]
+  /// (families from RG 2), preserving the fixed key mode derived locally.
+  Future<V2Snapshot?> _readFormat4(
+    int g,
+    V2Snapshot s, {
+    required VaultJson data,
+    required DeviceKeys keys,
+    required RegistryView? selected,
+    required DeviceRegistry? registry,
+    required int formatFloor,
+    required RegistryView? revokedRootView,
+  }) async {
+    final syncId = auth.syncId;
+    final expectedMode = webCommonMode(data);
+    // Snapshot any authenticated s/ps/x marks observed before cutover while
+    // legacy secrets were still open in this session.
+    final preCutOutcomes = !secrets.isCommonV4 && secrets.opened.isNotEmpty
+        ? mergeInboxOutcomesFromSecrets(
+            existing: parseWebInboxOutcomes(data[kWebInboxOutcomesField]),
+            secrets: secrets,
+            webDeviceId: auth.deviceId,
+          )
+        : parseWebInboxOutcomes(data[kWebInboxOutcomesField]);
+    final encodedOutcomes = encodeWebInboxOutcomes(preCutOutcomes);
+
+    if (expectedMode == CommonKeyMode.simple) {
+      var key = FamilyKey.fromBase64Url(data['familyKey'] as String);
+      if (status == WebSyncStatus.confirmed && selected != null) {
+        final bundles = <KeyBundle>[];
+        for (final raw in s.keyPackages) {
+          try {
+            final b = KeyBundle.fromJson(raw);
+            if (b.scope == KeyScope.family && b.toDevice == auth.deviceId) {
+              bundles.add(b);
+            }
+          } on KeyBundleException {
+            // Untrusted package.
+          }
+        }
+        bundles.sort((a, b) => a.epoch.compareTo(b.epoch));
+        for (final b in bundles) {
+          try {
+            key = await b.openFamilyKey(mine: keys, view: selected);
+          } on KeyBundleException {
+            // Never open surprise packages.
+          }
+        }
+      }
+      final opened = await openCommonEnvelopeV4Simple(
+        s.common,
+        expectedListId: listId,
+        expectedSyncId: syncId,
+        familyKey: key,
+        purpose: FamilyDocPurpose.sync,
+      );
+      _check(g);
+      final remote = opened.doc;
+      if (syncProtocolOf(remote) == null) {
+        throw const EnvelopeFormatException('documento de otro protocolo');
+      }
+      var current = selected;
+      if (current != null && registry != null) {
+        current = await registry.viewFor(
+          me: current.me,
+          mySigningKey: current.self.signingKey,
+          livePeople: livePeopleOf(remote),
+          rules: IdentityRules.common4,
+        );
+        _check(g);
+      }
+      final pairingPeople = await _refreshRg4Identity(
+        g,
+        s,
+        data,
+        current ?? revokedRootView,
+        keys,
+        remote,
+      );
+      _check(g);
+      final newRoots = current == null
+          ? <RegistryAnchor>[]
+          : [
+              for (final id in current.members)
+                if (current.member(id)!.kind == DeviceKind.mobile)
+                  RegistryAnchor(
+                    deviceId: id,
+                    signingKey: current.member(id)!.signingKey,
+                  ),
+            ];
+      await vault.saveData({
+        ...data,
+        'familyKey': key.toBase64Url(),
+        kWebCommonFloorField: kCommonEnvelopeV4Version,
+        kWebCommonModeField: CommonKeyMode.simple.wireValue,
+        kWebSeenVersionField: s.version,
+        _webPairingPeopleField: ?pairingPeople,
+        if (encodedOutcomes.isNotEmpty) kWebInboxOutcomesField: encodedOutcomes,
+        if (current != null) 'roots': newRoots.map(rootJson).toList(),
+        'snapshot': snapshotJson(s),
+        if (current != null && registry != null)
+          'registryLocal': registry.toLocalStoreJson(),
+      });
+      _check(g);
+      _isCommonV4 = true;
+      _commonMode = CommonKeyMode.simple;
+      commonStatus = RemoteCommonStatus.opened;
+      commonKeyringFull = false;
+      _sealing = null;
+      version = s.version;
+      view = current;
+      if (_rg4Access == WebFamilyAccess.open) {
+        await _reconcileLegacyQueueIfNeeded(g, remote);
+      }
+      return s;
+    }
+
+    // CommonKeyMode.epoch
+    var ks = webCommonKeys(data);
+    CommonEnvelopeV4Header? peeked;
+    try {
+      peeked = peekCommonEnvelopeV4(s.common, expectedMode: CommonKeyMode.epoch);
+    } on EnvelopeException {
+      peeked = null;
+    }
+    final remoteKid = peeked?.epoch?.kid;
+    final wanted = <String>{?remoteKid, ?ks.lastKid};
+    var keyring = ks.keyring;
+    var keyringFull = false;
+    if (selected != null && registry != null) {
+      if (status == WebSyncStatus.confirmed) {
+        final v = selected;
+        for (final raw in s.keyPackages) {
+          if (!FamilyKeyBundle.isV4(raw) || raw['to'] != auth.deviceId) {
+            continue;
+          }
+          final kid = raw['kid'];
+          final known = kid is String ? keyring.entry(kid) : null;
+          if (known != null &&
+              (known.own ||
+                  known.senders.length >= kMaxCandidateSenders ||
+                  known.senders.any((m) => m.deviceId == raw['from']))) {
+            continue;
+          }
+          try {
+            final bundle = FamilyKeyBundle.fromJson(raw);
+            final cand = await bundle.open(
+              mine: keys,
+              view: v,
+              registry: registry,
+              syncId: syncId,
+            );
+            keyring = keyring.withReceivedCandidate(
+              cand,
+              from: bundle.fromDevice,
+              fromRecord: bundle.senderRecord,
+              sealable: (c) => c.sealableIn(v, syncId: syncId),
+              wanted: wanted,
+            );
+          } on FamilyKeyringFullException {
+            keyringFull = true;
+          } on KeyBundleException {
+            continue;
+          } on FamilyKeyException {
+            continue;
+          }
+          _check(g);
+        }
+      }
+      keyring = trimCommonKeyring(
+        keyring.pruneRevoked(selected, wanted: wanted),
+        selected,
+        syncId: syncId,
+        wanted: wanted,
+      );
+    }
+
+    var remoteStatus = RemoteCommonStatus.forged;
+    var verified = false;
+    FamilyDoc? remote;
+    List<int>? writerKey;
+    if (peeked != null &&
+        peeked.epoch != null &&
+        selected != null &&
+        registry != null) {
+      final resolve = commonWriterResolver(selected, registry);
+      if (reallyRevoked(selected, peeked.writer)) {
+        remoteStatus = RemoteCommonStatus.revokedWriter;
+      } else {
+        try {
+          final opened = await openCommonEnvelopeV4Epoch(
+            s.common,
+            expectedListId: listId,
+            expectedSyncId: syncId,
+            resolveWriter: resolve,
+            keyring: keyring,
+            purpose: FamilyDocPurpose.sync,
+          );
+          verified = true;
+          writerKey = await resolve(peeked.writer, peeked.epoch!.writerRecord);
+          remote = opened.doc;
+          remoteStatus = RemoteCommonStatus.opened;
+        } on EnvelopeUnknownWriterException {
+          remoteStatus = RemoteCommonStatus.unknownWriter;
+        } on EnvelopeMissingKeyException {
+          // openCommonEnvelopeV4Epoch verifies the active member signature
+          // before resolving the candidate in the keyring.
+          verified = true;
+          remoteStatus = RemoteCommonStatus.missingKey;
+        } on EnvelopeAuthException {
+          remoteStatus = RemoteCommonStatus.forged;
+        } on EnvelopeException {
+          remoteStatus = RemoteCommonStatus.unreadable;
+        }
+      }
+    } else if (peeked != null) {
+      remoteStatus = RemoteCommonStatus.unknownWriter;
+    }
+    _check(g);
+    final raise = formatFloor < kCommonEnvelopeV4Version;
+    if (remote != null && syncProtocolOf(remote) == null) {
+      throw const EnvelopeFormatException('documento de otro protocolo');
+    }
+    final opened = remote != null;
+    final lastKid = opened ? remoteKid : ks.lastKid;
+    ks = CommonKeyState(
+      keyring: withCommonReferences(
+        keyring,
+        lastKid: lastKid,
+        outbox: const [],
+        retained: const [],
+      ),
+      revision: ks.revision,
+      lastKid: lastKid,
+    );
+    var current = selected;
+    final basisDoc =
+        remote ?? await openSavedCommon(data, listId: listId, syncId: syncId);
+    if (current != null && registry != null) {
+      current = await registry.viewFor(
+        me: current.me,
+        mySigningKey: current.self.signingKey,
+        livePeople: livePeopleOf(basisDoc),
+        rules: IdentityRules.common4,
+      );
+      _check(g);
+    }
+    final pairingPeople = await _refreshRg4Identity(
+      g,
+      s,
+      data,
+      current ?? revokedRootView,
+      keys,
+      basisDoc,
+      hasCommon:
+          opened ||
+          (!raise &&
+              isCommonEnvelopeV4(
+                decodeBase64Url((data['snapshot'] as Map)['common'] as String),
+              )),
+    );
+    _check(g);
+    if (raise && !verified) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el común del formato 4 no lo firma un miembro activo',
+      );
+    }
+    final newRoots = current == null
+        ? <RegistryAnchor>[]
+        : [
+            for (final id in current.members)
+              if (current.member(id)!.kind == DeviceKind.mobile)
+                RegistryAnchor(
+                  deviceId: id,
+                  signingKey: current.member(id)!.signingKey,
+                ),
+          ];
+    await vault.saveData({
+      ...data,
+      kWebCommonKeysField: ks.toJson(),
+      if (raise) kWebCommonFloorField: kCommonEnvelopeV4Version,
+      kWebCommonModeField: CommonKeyMode.epoch.wireValue,
+      if (verified) kWebSeenVersionField: s.version,
+      _webPairingPeopleField: ?pairingPeople,
+      if (encodedOutcomes.isNotEmpty) kWebInboxOutcomesField: encodedOutcomes,
+      if (current != null) 'roots': newRoots.map(rootJson).toList(),
+      if (opened)
+        'snapshot': {
+          ...snapshotJson(s),
+          kWebWriterKeyField: encodeBase64Url(writerKey!),
+        },
+      if (current != null && registry != null)
+        'registryLocal': registry.toLocalStoreJson(),
+    });
+    _check(g);
+    _isCommonV4 = true;
+    _commonMode = CommonKeyMode.epoch;
+    commonStatus = remoteStatus;
+    commonKeyringFull = keyringFull;
+    _sealing = opened && status == WebSyncStatus.confirmed && current != null
+        ? await webSealingCandidate(
+            keyring: ks.keyring,
+            remoteKid: remoteKid,
+            writer: peeked!.writer,
+            view: current,
+            registry: registry!,
+            syncId: syncId,
+            me: auth.deviceId,
+            packages: s.keyPackages,
+          )
+        : null;
+    _check(g);
+    version = s.version;
+    view = current;
+    if (remote != null && _rg4Access == WebFamilyAccess.open) {
+      await _reconcileLegacyQueueIfNeeded(g, remote);
+    }
+    return s;
+  }
+
+  Future<RegistryView?> _verifiedScreenView(
+    DeviceRegistry registry,
+    RegistryView root,
+    DeviceKeys keys,
+  ) async {
+    try {
+      return await registry.viewFor(
+        me: auth.deviceId,
+        mySigningKey: keys.publicKeys.signing,
+        livePeople: root.livePeople,
+        rules: root.rules,
+      );
+    } on RegistryException {
+      return null;
+    }
+  }
+
+  /// Older boxes can recover the QR host using the service's enrollment
+  /// pointer and a matching signed approval of this web's first record.
+  /// A later approval from another mobile cannot replace that host.
+  RegistryAnchor? _recoverPairingMobile(
+    DeviceRegistry registry,
+    DeviceKeys keys, {
+    required String? approvedBy,
+  }) {
+    if (approvedBy == null) return null;
+    final hosts = _signedPairingMobiles(registry, keys, approvedBy);
+    final unique = {
+      for (final host in hosts) encodeBase64Url(host.signingKey): host,
+    };
+    return unique.length == 1 ? unique.values.single : null;
+  }
+
+  Iterable<RegistryAnchor> _signedPairingMobiles(
+    DeviceRegistry registry,
+    DeviceKeys keys,
+    String hostId,
+  ) sync* {
+    if (registry.listId != listId) return;
+    // The verified registry has already authenticated both records and the
+    // vouch. Match the first web record against both installed public keys.
+    final webId = vault.opened.header.deviceId;
+    for (final approval in registry.vouches) {
+      if (approval.deviceId != webId || approval.by != hostId) continue;
+      final web = registry.recordByDigest(approval.recordDigest);
+      final host = registry.recordByDigest(approval.byRecord);
+      if (web != null &&
+          web.kind == DeviceKind.web &&
+          web.seq == 1 &&
+          constantTimeEquals(web.keys.signing, keys.publicKeys.signing) &&
+          constantTimeEquals(web.keys.agreement, keys.publicKeys.agreement) &&
+          host?.kind == DeviceKind.mobile) {
+        yield RegistryAnchor(deviceId: hostId, signingKey: host!.keys.signing);
+      }
+    }
+  }
+
+  RegistryAnchor? _pairingMobile(VaultJson data) {
+    final raw = data[kWebPairingMobileField];
+    if (raw is! Map ||
+        raw['deviceId'] is! String ||
+        raw['signingKey'] is! String) {
+      return null;
+    }
+    try {
+      return pinnedRoots([raw]).single;
+    } on FormatException {
+      return null;
+    } on RegistryException {
+      return null;
+    }
+  }
+
+  bool _pairingMobileRevoked(
+    V2Snapshot snap,
+    RegistryView? verified,
+    RegistryAnchor pin,
+  ) =>
+      snap.devices.any((d) => d.deviceId == pin.deviceId && d.revoked) ||
+      verified?.explicitlyRevoked.contains(pin.deviceId) == true ||
+      (verified?.me == pin.deviceId && verified!.selfRevoked);
+
+  void _closeRg4Identity(WebFamilyAccess reason) {
+    final changed =
+        _rg4Access != reason || personView != null || candidate != null;
+    _rg4Access = reason;
+    _rg4Identity = null;
+    _clearRg4Projection();
+    screenView = null;
+    phonePeople = const {};
+    _ownChangesUnconfirmed = false;
+    _undoDeadline?.cancel();
+    secrets.configureForCommonV4(
+      phoneView: null,
+      personId: null,
+      nextState: reason == WebFamilyAccess.noPerson
+          ? WebSecretsState.noPerson
+          : WebSecretsState.off,
+    );
+    if (changed) onChanged?.call();
+  }
+
+  void _clearRg4Projection() {
+    candidate = null;
+    _commonDoc = null;
+    _publicationCandidate = null;
+    _needsWishRepair = false;
+    personView = null;
+  }
+
+  /// Resolves the access identity independently of the root used to open
+  /// the common. Returns the verified history to persist with the snapshot.
+  Future<Map<String, Object?>?> _refreshRg4Identity(
+    int g,
+    V2Snapshot snap,
+    VaultJson data,
+    RegistryView? verified,
+    DeviceKeys keys,
+    FamilyDoc doc, {
+    bool hasCommon = true,
+  }) async {
+    final pin = _pairingMobile(data);
+    final webId = auth.deviceId;
+    final webCredential = activeCredential(snap.devices, webId);
+    final registry = verified?.registry;
+    final phoneCredential = pin == null
+        ? null
+        : activeCredential(snap.devices, pin.deviceId);
+    if (pin != null && _pairingMobileRevoked(snap, verified, pin)) {
+      _closeRg4Identity(WebFamilyAccess.revoked);
+      return null;
+    }
+    if (pin == null ||
+        pin.deviceId == webId ||
+        registry == null ||
+        phoneCredential?.role != 'device' ||
+        webCredential?.role != 'web' ||
+        (webCredential?.approvedBy != null &&
+            webCredential!.approvedBy != pin.deviceId) ||
+        !_signedPairingMobiles(
+          registry,
+          keys,
+          pin.deviceId,
+        ).any((host) => constantTimeEquals(host.signingKey, pin.signingKey))) {
+      _closeRg4Identity(WebFamilyAccess.rePair);
+      return null;
+    }
+
+    final live = livePeopleOf(doc);
+    final RegistryView root;
+    try {
+      root =
+          verified!.me == pin.deviceId &&
+              constantTimeEquals(verified.self.signingKey, pin.signingKey)
+          ? verified
+          : await registry.viewFor(
+              me: pin.deviceId,
+              mySigningKey: pin.signingKey,
+              livePeople: live,
+              rules: IdentityRules.common4,
+            );
+    } on RegistryException {
+      _closeRg4Identity(WebFamilyAccess.rePair);
+      return null;
+    }
+    _check(g);
+    if (root.selfRevoked || root.explicitlyRevoked.contains(webId)) {
+      _closeRg4Identity(WebFamilyAccess.revoked);
+      return null;
+    }
+    final web = root.member(webId);
+    if (!root.selfApproved ||
+        root.revokedByOthers ||
+        root.self.kind != DeviceKind.mobile ||
+        web == null ||
+        web.kind != DeviceKind.web ||
+        !constantTimeEquals(web.signingKey, keys.publicKeys.signing) ||
+        !constantTimeEquals(web.agreementKey, keys.publicKeys.agreement)) {
+      _closeRg4Identity(WebFamilyAccess.rePair);
+      return null;
+    }
+
+    final mine = root.myPerson;
+    final previous = data[_webPairingPeopleField];
+    final previousPerson = previous is Map ? previous['personId'] : null;
+    final former = {
+      if (previous is Map && previous['history'] is List)
+        ...(previous['history'] as List).whereType<String>(),
+      if (previousPerson case final String id when id != mine) id,
+      if (data['personId'] case final String id when id != mine) id,
+      if (web.personId case final String id when id != mine) id,
+      for (final record in registry.records)
+        if (record.deviceId == root.me &&
+            record.kind == DeviceKind.mobile &&
+            record.digest != root.self.recordDigest &&
+            constantTimeEquals(record.keys.signing, pin.signingKey))
+          ?record.personId,
+    };
+    final remembered = <String, Object?>{
+      'personId': mine,
+      'history': former.toList()..sort(),
+    };
+
+    if (!hasCommon) {
+      _closeRg4Identity(WebFamilyAccess.checking);
+      return remembered;
+    }
+    if (mine == null || !live.contains(mine)) {
+      _closeRg4Identity(WebFamilyAccess.noPerson);
+      return remembered;
+    }
+    final identity = PersonViewIdentity.web(
+      root: root,
+      webDeviceId: webId,
+      localPersonId: data['personId'] as String?,
+      rootHistory: former,
+    );
+    if (identity.state != PersonIdentityState.webApproved) {
+      _closeRg4Identity(WebFamilyAccess.rePair);
+      return null;
+    }
+    final screen = await _verifiedScreenView(registry, root, keys);
+    _check(g);
+    if (screen == null || screen.revokedByOthers) {
+      _closeRg4Identity(WebFamilyAccess.rePair);
+      return null;
+    }
+    status = WebSyncStatus.confirmed;
+    _rg4Access = WebFamilyAccess.open;
+    screenView = screen;
+    phonePeople = former;
+    _rg4Identity = identity;
+    secrets.configureForCommonV4(
+      phoneView: root,
+      personId: mine,
+      nextState: WebSecretsState.open,
+      people: live.difference(identity.ownHiddenPeople),
+    );
+    final previousView = personView;
+    if (previousView != null &&
+        (previousView.personId != mine ||
+            !previousView.ownPeople.containsAll(identity.ownHiddenPeople))) {
+      _clearRg4Projection();
+      onChanged?.call();
+    }
+    return remembered;
+  }
+
+  /// Reconciles legacy queue entries and authenticated inbox outcomes (`s`,
+  /// `ps`, `x`) once against a confirmed RG 4 common, committing updates,
+  /// receipts and legacy inbox history cleanup in a single atomic transaction.
+  Future<void> _reconcileLegacyQueueIfNeeded(
+    int g,
+    FamilyDoc confirmedRg4,
+  ) async {
+    final blocked = await queue.blockedPeople();
+    _check(g);
+    final pv = PersonView.fromDoc(confirmedRg4, _rg4Identity!);
+    var discarded = 0;
+    await queue.rewriteAtomic(
+      plan: (current, data) {
+        final history = parseWebInboxHistory(data[kWebInboxField]);
+        final reconciliation = reconcileLegacyWebQueue(
+          entries: current,
+          confirmedRg4: confirmedRg4,
+          personView: pv,
+          inboxHistory: history,
+          inboxOutcomes: parseWebInboxOutcomes(data[kWebInboxOutcomesField]),
+          blockedPeople: blocked,
+          ownPeople: pv.ownPeople,
+          registryView: view,
+          syncId: auth.syncId,
+          owner: auth.deviceId,
+          ownerRecord: view?.member(auth.deviceId)?.recordDigest,
+          confirmedVersion: version,
+        );
+        discarded = reconciliation.discardedCount;
+        return (
+          entries: reconciliation.entryUpdates,
+          acknowledgements: reconciliation.acknowledgements,
+          data: reconciliation.clearLegacyInboxHistory
+              ? (Map<String, Object?>.of(data)
+                  ..remove(kWebInboxField)
+                  ..[kWebLegacyReconciledField] = true)
+              : null,
+        );
+      },
+    );
+    _check(g);
+    discardedSecretCount += discarded;
+  }
+
+  /// Pre-cutover migration bridge (ADR 0011): once this web has accepted the
+  /// privacy notice and announced `commonFormat: 4`, publishes its signed
+  /// [LegacyInventory] (including `webQueue` entries or empty) and answers
+  /// finalizer contribution requests assigned to this web.
+  Future<bool> _syncLegacyMigration(int g, V2Snapshot snap) async {
+    if (_isCommonV4 ||
+        !rg4Ready ||
+        !rg4PrivacyNoticeAccepted ||
+        status != WebSyncStatus.confirmed) {
+      return false;
+    }
+    final mine = activeCredential(snap.devices, auth.deviceId);
+    if (mine == null || mine.commonFormat < kCommonEnvelopeV4Version) {
+      return false;
+    }
+    final v = view;
+    final data = vault.opened.data;
+    if (v == null || data['registryLocal'] == null) return false;
+    final selfMember = v.member(auth.deviceId);
+    if (selfMember == null) return false;
+    final registry = await DeviceRegistry.fromLocalStoreJson(
+      data['registryLocal'],
+    );
+    _check(g);
+    final myRecord = registry.recordByDigest(selfMember.recordDigest);
+    if (myRecord == null) return false;
+
+    final V2MigrationResult<V2MigrationManifest> got;
+    try {
+      got = await transport.getMigration(auth, version: snap.version);
+    } on V2MigrationException {
+      return false;
+    } on SyncTransportException catch (e) {
+      if (e.failure == SyncFailure.unauthorized) rethrow;
+      return false;
+    }
+    _check(g);
+    if (got is V2MigrationStale<V2MigrationManifest>) return true;
+    if (got is! V2MigrationOk<V2MigrationManifest>) return false;
+    final manifest = got.value;
+    if (manifest.closed) return false;
+
+    final entries = await queue.entries();
+    _check(g);
+    final queueSources =
+        <String, ({PendingEntry entry, Map<String, Object?> records})>{};
+    final inventoryEntries = <LegacyInventoryEntry>[];
+    for (final entry in entries) {
+      if (entry.commonV4) continue;
+      final person = entry.inboxPerson;
+      final hasPerson = person != null && kSyncIdPattern.hasMatch(person);
+      final inventoryEntry = webQueueInventoryEntry(entry);
+      inventoryEntries.add(inventoryEntry);
+      // Keep ambiguous or undoable sources in the signed inventory and wait
+      // until their provenance and intent can be verified before sending data.
+      if (hasPerson && !entry.setAside && entry.publishAfter == null) {
+        queueSources[inventoryEntry.id] = (
+          entry: entry,
+          records: webQueueRecords(entry),
+        );
+      }
+    }
+    inventoryEntries.sort((a, b) => a.id.compareTo(b.id));
+
+    V2MigrationInventoryStatus? existingInv;
+    for (final inv in manifest.inventories) {
+      if (inv.signed.inventory.owner == auth.deviceId) {
+        existingInv = inv;
+        break;
+      }
+    }
+    final desiredEntriesJson = canonicalJsonOf(
+      inventoryEntries.map((e) => e.toJson()).toList(),
+    );
+    final existingEntriesJson = existingInv == null
+        ? null
+        : canonicalJsonOf(
+            existingInv.signed.inventory.entries
+                .map((e) => e.toJson())
+                .toList(),
+          );
+    final keys = await DeviceKeys.fromJson(
+      Map<String, Object?>.from(data['deviceKeys'] as Map),
+    );
+    _check(g);
+    final savedInvRev = data[kWebMigrationInventoryRevisionField];
+    final lastLocalRev = savedInvRev is int ? savedInvRev : 0;
+    if (existingInv == null ||
+        existingInv.stale ||
+        existingInv.signed.inventory.syncId != auth.syncId ||
+        desiredEntriesJson != existingEntriesJson ||
+        !await existingInv.signed.verify(myRecord)) {
+      final nextRev =
+          max(lastLocalRev, existingInv?.signed.inventory.revision ?? 0) + 1;
+      await vault.saveData({
+        ...vault.opened.data,
+        kWebMigrationInventoryRevisionField: nextRev,
+      });
+      _check(g);
+      final inventory = LegacyInventory(
+        listId: listId,
+        syncId: auth.syncId,
+        owner: auth.deviceId,
+        ownerRecord: myRecord.digest,
+        revision: nextRev,
+        entries: inventoryEntries,
+      );
+      final signed = await SignedLegacyInventory.sign(
+        inventory,
+        record: myRecord,
+        signer: keys,
+      );
+      _check(g);
+      try {
+        final put = await transport.putMigrationInventory(
+          auth,
+          version: snap.version,
+          inventory: signed,
+        );
+        _check(g);
+        if (put is V2MigrationOk || put is V2MigrationStale) return true;
+      } on V2MigrationResponseLost {
+        return true;
+      } on V2MigrationException {
+        return false;
+      }
+    }
+
+    _check(g);
+    // Fulfill contribution requests assigned to this web by the finalizer.
+    final List<int>? commonSecret;
+    final CommonKeyMode mode;
+    final String? kid;
+    if (commonStatus != null) {
+      final sealing = _sealing;
+      if (sealing == null) return false;
+      mode = CommonKeyMode.epoch;
+      kid = sealing.kid;
+      commonSecret = sealing.secret;
+    } else {
+      mode = CommonKeyMode.simple;
+      kid = null;
+      commonSecret = FamilyKey.fromBase64Url(data['familyKey'] as String).bytes;
+    }
+    final currentInv = existingInv?.signed.inventory;
+    for (final req in manifest.requests) {
+      if (req.assignedTo != auth.deviceId ||
+          req.assignedRecord != myRecord.digest ||
+          req.contributionSha256 != null) {
+        continue;
+      }
+      final requester = v.member(req.requestedBy);
+      final requesterCredential = activeCredential(
+        snap.devices,
+        req.requestedBy,
+      );
+      if (requester?.kind != DeviceKind.mobile ||
+          requester?.recordDigest != req.requestedByRecord ||
+          requesterCredential == null ||
+          requesterCredential.role == 'web' ||
+          requesterCredential.commonFormat < kCommonEnvelopeV4Version) {
+        continue;
+      }
+      final desc = req.source.descriptor;
+      if (desc['listId'] != listId || desc['syncId'] != auth.syncId) continue;
+      final request = <String, Object?>{
+        'requestId': req.requestId,
+        'requestedBy': req.requestedBy,
+        'requestedByRecord': req.requestedByRecord,
+        'assignedTo': req.assignedTo,
+        'assignedRecord': req.assignedRecord,
+        'sourceId': req.source.sourceId,
+        'descriptor': desc,
+        'mode': mode.wireValue,
+        'kid': kid,
+      };
+      final journal = vault.opened.data[_webMigrationContributionField];
+      final canResume =
+          journal is Map &&
+          canonicalJsonOf(journal['request']) == canonicalJsonOf(request) &&
+          (desc['kind'] != 'webQueue' || queueSources.containsKey(desc['id']));
+      if (canResume) {
+        final sealed = LegacyContributionEnvelope.fromJson(journal['envelope']);
+        if (await _putLegacyContribution(g, snap, req, sealed)) return true;
+        continue;
+      }
+      LegacyContributionPayload? payload;
+      if (desc['kind'] == 'webQueue' && desc['id'] is String) {
+        final match = queueSources[desc['id'] as String];
+        if (match != null && currentInv != null) {
+          LegacyInventoryEntry? invEntry;
+          for (final e in currentInv.entries) {
+            if (e.id == desc['id']) {
+              invEntry = e;
+              break;
+            }
+          }
+          if (invEntry != null &&
+              legacyMigrationDigest(currentInv.descriptor(invEntry)) ==
+                  req.source.sourceId) {
+            payload = LegacyContributionPayload(
+              descriptor: desc,
+              records: match.records,
+              provenance: [
+                {
+                  'kind': 'webQueue',
+                  'entryId': match.entry.id,
+                  'personId': match.entry.inboxPerson,
+                },
+              ],
+              seen: const {},
+            );
+          }
+        }
+      } else if (desc['kind'] == 'inbox' &&
+          desc['writer'] == auth.deviceId &&
+          desc['writerRecord'] == myRecord.digest &&
+          desc['personId'] is String) {
+        final person = desc['personId'] as String;
+        final gotSlot = await transport.getSlot(
+          auth,
+          version: snap.version,
+          personId: person,
+          deviceId: auth.deviceId,
+        );
+        _check(g);
+        if (gotSlot is V2SlotStale) return true;
+        if (gotSlot is V2SlotOk) {
+          try {
+            final slot = SealedSlot.parse(gotSlot.data);
+            final surpriseKey = secrets.keyring.keyFor(
+              person,
+              slot.header.epoch,
+              slot.header.kid,
+            );
+            if (surpriseKey != null &&
+                slot.header.personId == person &&
+                slot.header.writer == auth.deviceId &&
+                slot.header.epoch == desc['epoch'] &&
+                slot.header.kid == desc['kid'] &&
+                slot.header.revision == req.source.revision &&
+                sha256Hex(slot.bytes) == req.source.sha256) {
+              final openedSlot = await slot.open(
+                key: surpriseKey,
+                signingKey: keys.publicKeys.signing,
+                expectedListId: listId,
+              );
+              _check(g);
+              payload = LegacyContributionPayload(
+                descriptor: desc,
+                records: openedSlot.doc.toJson(),
+                provenance: [
+                  {
+                    'kind': 'inbox',
+                    'personId': person,
+                    'epoch': slot.header.epoch,
+                    'revision': slot.header.revision,
+                  },
+                ],
+                seen: const {},
+              );
+            }
+          } on ProtectedEnvelopeException {
+            // Unreadable inbox slot; cannot contribute it.
+          }
+        }
+      }
+      if (payload == null) continue;
+      final header = LegacyContributionHeader(
+        listId: listId,
+        syncId: auth.syncId,
+        requestId: req.requestId,
+        sourceId: req.source.sourceId,
+        sourceRevision: req.source.revision,
+        sourceSha256: req.source.sha256,
+        from: auth.deviceId,
+        fromRecord: myRecord.digest,
+        mode: mode,
+        kid: kid,
+      );
+      final sealed = await LegacyContributionEnvelope.seal(
+        header: header,
+        payload: payload,
+        commonSecret: commonSecret,
+        record: myRecord,
+        signer: keys,
+      );
+      _check(g);
+      await vault.saveData({
+        ...vault.opened.data,
+        _webMigrationContributionField: {
+          'request': request,
+          'envelope': sealed.toJson(),
+        },
+      });
+      _check(g);
+      if (await _putLegacyContribution(g, snap, req, sealed)) return true;
+    }
+    return false;
+  }
+
+  Future<bool> _putLegacyContribution(
+    int g,
+    V2Snapshot snap,
+    V2MigrationRequest request,
+    LegacyContributionEnvelope envelope,
+  ) async {
+    try {
+      final result = await transport.putMigrationSource(
+        auth,
+        version: snap.version,
+        request: request,
+        envelope: envelope,
+      );
+      _check(g);
+      return result is V2MigrationOk || result is V2MigrationStale;
+    } on V2MigrationResponseLost {
+      return true;
+    } on V2MigrationException {
+      return false;
+    }
+  }
+
   /// Rebuilds the screen view and the session surprises from snapshot [s]
   /// (1.0.6, ADR 0009). [root] is the verified phone view of this read.
   Future<void> _refreshSecrets(
@@ -1331,48 +2718,65 @@ class WebSyncEngine {
     RegistryView? root,
     DeviceKeys keys,
   ) async {
-    screenView = null;
-    phonePeople = const {};
     if (registry == null || root == null) {
+      screenView = null;
+      phonePeople = const {};
       secrets.clear();
       return;
     }
-    try {
-      screenView = await registry.viewFor(
-        me: auth.deviceId,
-        mySigningKey: keys.publicKeys.signing,
-        livePeople: root.livePeople,
-      );
-    } on RegistryException {
-      screenView = null;
-    }
+    final screen = await _verifiedScreenView(registry, root, keys);
     _check(g);
-    final screen = screenView;
-    if (screen != null) phonePeople = webPhonePeople(registry, screen);
+    final history = screen == null
+        ? const <String>{}
+        : webPhonePeople(registry, screen);
     if (status != WebSyncStatus.confirmed) {
       secrets.clear();
-      return;
+      if (screen != null &&
+          root.everMembers.contains(screen.me) &&
+          !_webVoucherIsPending(s, registry, root, screen.self)) {
+        secrets.state = WebSecretsState.reconnect;
+      }
+    } else {
+      await secrets.refresh(
+        snap: s,
+        root: root,
+        webDeviceId: auth.deviceId,
+        keys: keys,
+        transport: transport,
+        auth: auth,
+        check: () => _check(g),
+      );
+      _check(g);
+      if (secrets.opened.isNotEmpty) {
+        final data = vault.opened.data;
+        final existing = parseWebInboxOutcomes(data[kWebInboxOutcomesField]);
+        final merged = mergeInboxOutcomesFromSecrets(
+          existing: existing,
+          secrets: secrets,
+          webDeviceId: auth.deviceId,
+        );
+        final encoded = encodeWebInboxOutcomes(merged);
+        if (encoded.isNotEmpty &&
+            canonicalJsonOf(encoded) !=
+                canonicalJsonOf(data[kWebInboxOutcomesField])) {
+          await vault.saveData({...data, kWebInboxOutcomesField: encoded});
+          _check(g);
+        }
+      }
     }
-    await secrets.refresh(
-      snap: s,
-      registry: registry,
-      root: root,
-      webDeviceId: auth.deviceId,
-      keys: keys,
-      transport: transport,
-      auth: auth,
-      check: () => _check(g),
-    );
+    screenView = screen;
+    phonePeople = history;
   }
 
   // ----------------------------------------------------------------------
   // ADR 0010 (1.0.7): own wishes and wish plans from the web.
 
-  /// The person of this web (its record), or null: with it the web paints the
-  /// fixed «Sorpresas» block for that person from the start, whether or not
-  /// anything is inside or the keys are open (ADR 0010, decision 5). The
-  /// block never depends on the secrets: do not derive it from them.
-  String? get ownPersonId => vault.opened.data['personId'] as String?;
+  /// The fixed enrollment person in RG 1/2 or the QR mobile's person in RG 4.
+  String? get ownPersonId => isCommonV4
+      ? familyAccess == WebFamilyAccess.open
+            ? _rg4Identity!.personId
+            : null
+      : vault.opened.data['personId'] as String?;
 
   /// Whether the screen must show the fixed «Sorpresas» block of this web's
   /// own person (see [ownPersonId]).
@@ -1436,9 +2840,20 @@ class WebSyncEngine {
 
   /// The private scope of [personId] as the web sees it: what its phones
   /// wrote plus the web's own changes waiting for its inbox (gifts and wish
-  /// plans). Null unless that person's surprises are open. Never exists for
-  /// the web's own person.
+  /// plans). In RG 4, returns the [PersonView] document when [personId] is a
+  /// visible non-own person. Null unless that person's surprises are open.
+  /// Never exists for the web's own person.
   FamilyDoc? scopeDocFor(String personId) {
+    if (_isCommonV4) {
+      final pv = personView;
+      if (pv == null ||
+          !pv.hasApprovedIdentity ||
+          pv.ownPeople.contains(personId) ||
+          pv.doc.record(Collections.recipients, personId)?.isDeleted != false) {
+        return null;
+      }
+      return pv.doc;
+    }
     if (_commonDoc?.record(Collections.recipients, personId)?.isDeleted ==
         true) {
       return null;
@@ -1455,6 +2870,9 @@ class WebSyncEngine {
   /// The wish rows of [personId] with their plans (claimed, in conflict,
   /// removed from the list). Empty unless that person's surprises are open.
   List<WishPlanRow> wishPlanRows(String personId) {
+    if (_isCommonV4) {
+      return personView?.wishPlanRows(personId) ?? const [];
+    }
     final scope = scopeDocFor(personId);
     final common = _commonDoc;
     if (scope == null || common == null) return const [];
@@ -1465,10 +2883,10 @@ class WebSyncEngine {
     );
   }
 
-  /// The context that resolves the author of a wish from this web's record:
-  /// the phone view that vouches it ([WishContext.web]). Null if there is no
-  /// such view yet.
+  /// The web signs for its current person using its own device keys.
   Future<WishContext?> wishContext() async {
+    final commonV4 = isCommonV4;
+    if (commonV4 && familyAccess != WebFamilyAccess.open) return null;
     final root = secrets.view ?? view;
     if (root == null) return null;
     final keys = await DeviceKeys.fromJson(
@@ -1478,6 +2896,8 @@ class WebSyncEngine {
       rootView: () => secrets.view ?? view ?? root,
       webDeviceId: auth.deviceId,
       webKeys: keys,
+      canWrite: () =>
+          !(commonV4 || isCommonV4) || familyAccess == WebFamilyAccess.open,
     );
   }
 
@@ -1546,8 +2966,9 @@ class WebSyncEngine {
     }
   }
 
-  /// Takes a wish of someone else for this web's person: a private plan for
-  /// that person's inbox (W5). Needs that person's surprises open.
+  /// Takes a wish of someone else for this web's person: in RG 4 writes
+  /// directly to `Collections.wishPlans` in the common; before cutover writes
+  /// a private plan for that person's inbox (W5).
   Future<WishPlanWrite> claimWish(
     String wishId, {
     String? giverId,
@@ -1558,13 +2979,14 @@ class WebSyncEngine {
     ];
     return _planAction(
       recipient is String ? recipient : null,
-      (scope, clock, view, common) => scope.claimWish(
+      (scope, clock, view, common, commonFormat) => scope.claimWish(
         clock,
         view,
         common,
         wishId,
         planId: planId,
         giverId: giverId,
+        commonFormat: commonFormat,
       ),
     );
   }
@@ -1576,20 +2998,38 @@ class WebSyncEngine {
     PrivatePlanPatch patch,
   ) => _planAction(
     personId,
-    (scope, clock, view, _) => scope.editPlan(clock, view, planId, patch),
+    (scope, clock, view, _, commonFormat) => scope.editPlan(
+      clock,
+      view,
+      planId,
+      patch,
+      commonFormat: commonFormat,
+    ),
   );
 
   /// Releases a plan of this web's person (the wish becomes available).
   Future<WishPlanWrite> releasePlan(String personId, String planId) =>
       _planAction(
         personId,
-        (scope, clock, view, _) => scope.releasePlan(clock, view, planId),
+        (scope, clock, view, _, commonFormat) => scope.releasePlan(
+          clock,
+          view,
+          planId,
+          commonFormat: commonFormat,
+        ),
       );
 
   /// Whether every phone entitled to read [personId]'s surprises announces it
   /// understands wish plans (a 1.0.6 would reject the whole scope, gifts
-  /// included). False without the surprises open.
+  /// included). In RG 4 wish plans are native for all approved non-own people.
   bool wishPlansAllowedFor(String personId) {
+    if (isCommonV4) {
+      final pv = personView;
+      return pv != null &&
+          pv.hasApprovedIdentity &&
+          !pv.ownPeople.contains(personId) &&
+          secrets.writablePeople.contains(personId);
+    }
     final v = secrets.view;
     final opened = secrets.opened[personId];
     if (v == null || opened == null) return false;
@@ -1605,9 +3045,48 @@ class WebSyncEngine {
       HlcClock clock,
       RegistryView view,
       FamilyDoc common,
+      bool commonFormat,
     )
     act,
   ) => _serial((g) async {
+    if (_isCommonV4) {
+      final pv = personView;
+      final phoneView = secrets.view;
+      if (personId == null ||
+          pv == null ||
+          familyAccess != WebFamilyAccess.open ||
+          pv.ownPeople.contains(personId) ||
+          phoneView == null ||
+          !secrets.writablePeople.contains(personId)) {
+        return WishPlanWrite.failed(
+          pv?.doc ?? FamilyDoc.empty(listId),
+          WishPlanError.unavailable,
+        );
+      }
+      final scope = pv.doc;
+      final write = act(scope, newPublicClock(), phoneView, scope, true);
+      if (!write.ok) return write;
+      final delta = webDelta(scope, write.scope);
+      for (final c in delta.collections.entries) {
+        if (c.value.isNotEmpty && c.key != Collections.wishPlans) {
+          throw const WebOperationException('restrictedDocument');
+        }
+      }
+      final plans = delta.collections[Collections.wishPlans];
+      if (plans == null || plans.isEmpty) return write;
+      _check(g);
+      await queue.add(
+        delta,
+        commonV4: true,
+        newPlans: {
+          for (final id in plans.keys)
+            if (scope.record(Collections.wishPlans, id) == null) id,
+        },
+      );
+      _check(g);
+      await _candidate(g);
+      return write;
+    }
     final view = secrets.view;
     final common = _commonDoc;
     final scope = personId == null ? null : scopeDocFor(personId);
@@ -1624,7 +3103,7 @@ class WebSyncEngine {
     if (!wishPlansAllowedFor(personId)) {
       return WishPlanWrite.failed(scope, WishPlanError.devicesNeedUpdate);
     }
-    final write = act(scope, newScopeClock(personId), view, common);
+    final write = act(scope, newScopeClock(personId), view, common, false);
     if (!write.ok) return write;
     final delta = webDelta(scope, write.scope);
     for (final c in delta.collections.entries) {
@@ -1743,42 +3222,16 @@ class WebSyncEngine {
     );
   }
 
-  Map<String, List<({int epoch, int revision, Set<String> ids})>>
-  _inboxHistory() {
-    final raw = vault.opened.data[kWebInboxField];
-    return {
-      if (raw is Map)
-        for (final e in raw.entries)
-          if (e.key is String && e.value is List)
-            e.key as String: [
-              for (final item in e.value as List)
-                if (item is Map &&
-                    item['e'] is int &&
-                    item['r'] is int &&
-                    item['ids'] is List)
-                  (
-                    epoch: item['e'] as int,
-                    revision: item['r'] as int,
-                    ids: {...(item['ids'] as List).whereType<String>()},
-                  ),
-            ],
-    };
-  }
+  Map<String, List<WebInboxRecord>> _inboxHistory() =>
+      parseWebInboxHistory(vault.opened.data[kWebInboxField]);
 
   Future<void> _saveInboxHistory(
     int g,
-    Map<String, List<({int epoch, int revision, Set<String> ids})>> history,
+    Map<String, List<WebInboxRecord>> history,
   ) async {
     await vault.saveData({
       ...vault.opened.data,
-      kWebInboxField: {
-        for (final e in history.entries)
-          if (e.value.isNotEmpty)
-            e.key: [
-              for (final h in e.value)
-                {'e': h.epoch, 'r': h.revision, 'ids': (h.ids.toList()..sort())},
-            ],
-      },
+      kWebInboxField: encodeWebInboxHistory(history),
     });
     _check(g);
   }
@@ -1819,6 +3272,9 @@ class WebSyncEngine {
         auth,
         version: snap.version,
         personId: person,
+        commonFormat: isFamilyEnvelope(snap.common)
+            ? kFamilyEnvelopeVersion
+            : kSimpleEnvelopeVersion,
         data: data,
       );
       _check(g);
@@ -1894,14 +3350,12 @@ class WebSyncEngine {
       ];
       final past = history[person] ?? const [];
       final remaining = <PendingEntry>[];
+      final receipts = <String, Object>{};
+      var discarded = 0;
       for (final entry in all) {
         if (entry.publishAfter != null) continue;
         final gifts = _scopeBits(entry.delta, opened.doc.listId);
-        final inSlot = phones.any(
-          (part) =>
-              part.doc.merge(gifts).canonicalJson() ==
-              part.doc.canonicalJson(),
-        );
+        final inSlot = phones.any((part) => part.doc.covers(gifts));
         // Match the exact revision declared in `s[web]`. An inbox recorded
         // before a failed PUT may never have reached the server. Entries in
         // a replaced inbox stay pending until a phone declares a revision
@@ -1919,7 +3373,7 @@ class WebSyncEngine {
                   part.planInboxSeen[me] != seen)) {
             continue;
           }
-          ({int epoch, int revision, Set<String> ids})? read;
+          WebInboxRecord? read;
           for (final h in past) {
             if (h.epoch == seen.epoch && h.revision == seen.revision) {
               read = h;
@@ -1933,23 +3387,20 @@ class WebSyncEngine {
           }
         }
         if (inSlot || (declared && !rejected)) {
-          await queue.ack(entry.id, confirmation: {'inbox': person});
-          _check(g);
-          acked = true;
+          receipts[entry.id] = {'inbox': person};
         } else if (declared) {
-          await queue.ack(
-            entry.id,
-            confirmation: {'inbox': person, 'dropped': true, 'rejected': true},
-          );
-          _check(g);
-          discardedSecretCount++;
-          acked = true;
+          receipts[entry.id] = {
+            'inbox': person,
+            'dropped': true,
+            'rejected': true,
+          };
+          discarded++;
         } else {
           remaining.add(entry);
         }
       }
       final waiting = all.any((e) => e.publishAfter != null);
-      if (!secrets.writablePeople.contains(person) || waitHeld) continue;
+      final writable = secrets.writablePeople.contains(person) && !waitHeld;
       // Gifts and wish plans never share an inbox (security review, A1/B3):
       // a phone that cannot read plans rejects the whole inbox, so a plan
       // can never take gift edits with it. Gift changes go first; plans
@@ -1958,10 +3409,19 @@ class WebSyncEngine {
       WebInboxBuild? build;
       var heldNow = 0;
       var deferredAny = false;
-      for (final group in [
-        [for (final e in remaining) if (!_entryHasPlans(e)) e],
-        [for (final e in remaining) if (_entryHasPlans(e)) e],
-      ]) {
+      for (final group
+          in writable
+              ? [
+                  [
+                    for (final e in remaining)
+                      if (!_entryHasPlans(e)) e,
+                  ],
+                  [
+                    for (final e in remaining)
+                      if (_entryHasPlans(e)) e,
+                  ],
+                ]
+              : const <List<PendingEntry>>[]) {
         if (group.isEmpty) continue;
         final next = buildWebInbox(
           personId: person,
@@ -1979,16 +3439,22 @@ class WebSyncEngine {
           ],
         );
         for (final id in [...next.moot, ...next.discarded]) {
-          await queue.ack(id, confirmation: {'inbox': person, 'dropped': true});
-          _check(g);
-          acked = true;
+          receipts[id] = {'inbox': person, 'dropped': true};
         }
-        discardedSecretCount += next.discarded.length;
+        discarded += next.discarded.length;
         heldNow += next.held.length;
         deferredAny = deferredAny || next.deferred.isNotEmpty;
         build = next;
         if (!next.isEmpty) break;
       }
+      if (receipts.isNotEmpty) {
+        _check(g);
+        await queue.ackAll(receipts);
+        _check(g);
+        discardedSecretCount += discarded;
+        acked = true;
+      }
+      if (!writable) continue;
       if (heldNow > 0) {
         _heldPlans[person] = heldNow;
       } else {
@@ -2002,7 +3468,9 @@ class WebSyncEngine {
       final onServer = secrets.ownInbox.containsKey(person);
       if (build.isEmpty) {
         if (!waiting && !deferredAny) {
-          if (history.remove(person) != null) await _saveInboxHistory(g, history);
+          if (history.remove(person) != null) {
+            await _saveInboxHistory(g, history);
+          }
           if (onServer) {
             final put = await _putInbox(g, snap, person, null);
             if (put == null) continue;
@@ -2082,10 +3550,12 @@ class WebSyncEngine {
       // The history goes first: an inbox may enter without an answer.
       final kept = [
         ...past,
-        (
+        WebInboxRecord(
           epoch: slot.header.epoch,
           revision: slot.header.revision,
           ids: build.included.toSet(),
+          kid: slot.header.kid,
+          sha256: sha256Hex(slot.bytes),
         ),
       ];
       history[person] = kept.length > 16
@@ -2125,12 +3595,34 @@ class WebSyncEngine {
   }
 
   bool _hasConnectedDevice(RegistryView registry, String personId) =>
-      personId == vault.opened.data['personId'] ||
-      registry.members.any((id) => registry.member(id)!.personId == personId);
+      personId == ownPersonId ||
+      registry.members.any((id) {
+        final device = registry.member(id)!;
+        return device.personId == personId &&
+            (!isCommonV4 || device.kind == DeviceKind.mobile);
+      });
 
-  Future<List<String>> _candidate(int g) async {
+  Future<List<String>> _candidate(
+    int g, {
+    int? acknowledgeCommonAt,
+    Set<String>? sentCommon,
+    Object? previousUiState,
+  }) async {
     final data = vault.opened.data;
     final snapshot = data['snapshot'] as Map;
+    final savedBytes = decodeBase64Url(snapshot['common'] as String);
+    if (_isCommonV4 ||
+        webCommonFloor(data) == kCommonEnvelopeV4Version ||
+        isCommonEnvelopeV4(savedBytes)) {
+      _isCommonV4 = true;
+      _commonMode ??= webCommonMode(data);
+      return _candidateRg4(
+        g,
+        acknowledgeCommonAt: acknowledgeCommonAt,
+        sentCommon: sentCommon,
+        previousUiState: previousUiState,
+      );
+    }
     final raw = await _openSavedCommon();
     _needsWishRepair = !identical(
       raw.tombstoneWishesForDeletedRecipients(),
@@ -2147,6 +3639,11 @@ class WebSyncEngine {
       },
     );
     final entries = await queue.entries(expireUndoAt: now());
+    final canAcknowledgeCommon =
+        acknowledgeCommonAt != null &&
+        status == WebSyncStatus.confirmed &&
+        (commonStatus == null || commonStatus == RemoteCommonStatus.opened);
+    final receipts = <String, Object>{};
     final admitted = <String>[];
     final inbox = <String, List<PendingEntry>>{};
     var held = 0;
@@ -2155,18 +3652,22 @@ class WebSyncEngine {
     setAsideCount = 0;
     rejectedSecretRecipientDeletes = 0;
     final rejectedDeviceNames = <String>[];
+    final droppedInboxes = <String, String>{};
     for (final entry in entries) {
       _check(g);
       final target = entry.inboxPerson;
       if (target != null &&
           confirmed.record(Collections.recipients, target)?.isDeleted == true) {
-        await queue.ack(
-          entry.id,
-          confirmation: {'inbox': target, 'dropped': true},
-        );
-        _check(g);
-        _heldPlans.remove(target);
-        discardedSecretCount++;
+        droppedInboxes[entry.id] = target;
+        continue;
+      }
+      if (canAcknowledgeCommon &&
+          entry.kind == PendingKind.publicChange &&
+          !entry.setAside &&
+          entry.publishAfter == null &&
+          (sentCommon == null || sentCommon.contains(entry.id)) &&
+          confirmed.covers(entry.delta)) {
+        receipts[entry.id] = {'version': acknowledgeCommonAt};
         continue;
       }
       final due = entry.publishAfter;
@@ -2245,6 +3746,20 @@ class WebSyncEngine {
       }
     }
     _check(g);
+    if (receipts.isNotEmpty || droppedInboxes.isNotEmpty) {
+      await queue.ackAll({
+        ...receipts,
+        for (final entry in droppedInboxes.entries)
+          entry.key: {'inbox': entry.value, 'dropped': true},
+      });
+      _check(g);
+    }
+    if (droppedInboxes.isNotEmpty) {
+      for (final person in droppedInboxes.values) {
+        _heldPlans.remove(person);
+      }
+      discardedSecretCount += droppedInboxes.length;
+    }
     _inbox = inbox;
     rejectedDevicePersonNames = List.unmodifiable(rejectedDeviceNames);
     doc = doc.normalizedWishes();
@@ -2272,4 +3787,393 @@ class WebSyncEngine {
     onChanged?.call();
     return admitted;
   }
+
+  /// RG 4 candidate builder (ADR 0011): preserves the full common document
+  /// (including hidden foreign surprises, wish plans and tombstones) in
+  /// [_publicationCandidate], derives [personView] from [PersonViewIdentity.web],
+  /// projects [candidate] strictly from [personView], acknowledges queued
+  /// deltas only when the reopened confirmed RG 4 common covers them, and
+  /// emits [onChanged] only when visible contents or observable UI status
+  /// actually changed.
+  Future<List<String>> _candidateRg4(
+    int g, {
+    int? acknowledgeCommonAt,
+    Set<String>? sentCommon,
+    Object? previousUiState,
+  }) async {
+    if (_rg4Access != WebFamilyAccess.open) return const [];
+    final previousPersonView = personView;
+    previousUiState ??= _observableUiState();
+
+    final raw = await _openSavedCommon();
+    _needsWishRepair = !identical(
+      raw.tombstoneWishesForDeletedRecipients(),
+      raw,
+    );
+    final confirmed = raw.commonBoundary(
+      format: kCommonEnvelopeV4Version,
+      purpose: FamilyDocPurpose.sync,
+    );
+    var fullDoc = confirmed;
+    var publication = confirmed;
+    final identity = _rg4Identity!;
+    final confirmedView = PersonView.web(
+      confirmed,
+      pairingMobile: secrets.view!,
+      webDeviceId: auth.deviceId,
+      localPersonId: identity.localPersonId,
+      rootHistory: phonePeople,
+    );
+    final entries = await queue.entries(expireUndoAt: now());
+    final canAcknowledgeCommon =
+        acknowledgeCommonAt != null &&
+        status == WebSyncStatus.confirmed &&
+        commonStatus == RemoteCommonStatus.opened;
+    final receipts = <String, Object>{};
+    final admitted = <String>[];
+    final undoHiddenGiftIds = <String>{};
+    var held = 0;
+    DateTime? deadline;
+    _undoDeadline?.cancel();
+    setAsideCount = 0;
+    rejectedSecretRecipientDeletes = 0;
+    final rejectedDeviceNames = <String>[];
+
+    for (final entry in entries) {
+      _check(g);
+      if (entry.isLegacyPrivate &&
+          confirmedView.ownPeople.contains(entry.inboxPerson)) {
+        continue;
+      }
+      if (canAcknowledgeCommon &&
+          entry.commonV4 &&
+          !entry.setAside &&
+          entry.publishAfter == null &&
+          (sentCommon == null || sentCommon.contains(entry.id)) &&
+          isEntryCoveredByConfirmedRg4(entry, confirmed)) {
+        receipts[entry.id] = webQueueReceipt(
+          entry,
+          syncId: auth.syncId,
+          confirmedVersion: version,
+        );
+        continue;
+      }
+      final due = entry.publishAfter;
+      final waiting = due != null;
+      if (waiting) {
+        if (deadline == null || due.isBefore(deadline)) deadline = due;
+        if (entry.undoGiftId != null) undoHiddenGiftIds.add(entry.undoGiftId!);
+      }
+      final deletedPeople = _deletedPeople(entry);
+      if (deletedPeople.isNotEmpty) {
+        final registry = view;
+        final connectedPeople = [
+          if (registry != null)
+            for (final id in deletedPeople)
+              if (_hasConnectedDevice(registry, id)) id,
+        ];
+        if (entry.setAside || connectedPeople.isNotEmpty) {
+          final names =
+              entry.blockingDevicePersonNames ??
+              connectedPeople
+                  .map(
+                    (id) => confirmed.record(Collections.recipients, id)?['name'],
+                  )
+                  .whereType<String>()
+                  .toList();
+          if (!entry.setAside) {
+            await queue.setAside(entry.id, blockingDevicePersonNames: names);
+          }
+          if (names.isEmpty) {
+            rejectedSecretRecipientDeletes++;
+          } else {
+            rejectedDeviceNames.addAll(names);
+          }
+          continue;
+        }
+        if (registry == null) continue;
+      }
+      if (entry.setAside) {
+        setAsideCount++;
+        continue;
+      }
+      if (!entry.commonV4) {
+        if (entry.isLegacyPrivate) held++;
+        continue;
+      }
+      if (!waiting) {
+        final current = PersonView.fromDoc(publication, identity);
+        if (!current.canWrite || commonHeld) continue;
+        final merged = publication.merge(rg4DeltaOn(entry, publication));
+        if (!_allowsRg4Entry(entry, publication, merged, current)) {
+          await queue.setAside(entry.id);
+          setAsideCount++;
+          continue;
+        }
+        admitted.add(entry.id);
+        publication = merged;
+        fullDoc = merged;
+      }
+    }
+    _check(g);
+    if (receipts.isNotEmpty) {
+      await queue.ackAll(receipts);
+      _check(g);
+    }
+
+    final publicationView = identical(fullDoc, confirmed)
+        ? confirmedView
+        : PersonView.fromDoc(fullDoc, identity);
+    final nextPersonView = undoHiddenGiftIds.isEmpty
+        ? publicationView
+        : PersonView.fromDoc(
+            fullDoc,
+            identity,
+            hiddenGiftIds: undoHiddenGiftIds,
+          );
+    _ownChangesUnconfirmed =
+        admitted.isNotEmpty &&
+        !confirmedView.sameVisibleContents(publicationView);
+    _inbox = const {};
+    _heldPlans.clear();
+    rejectedDevicePersonNames = List.unmodifiable(rejectedDeviceNames);
+    personView = nextPersonView;
+    _commonDoc = nextPersonView.doc;
+    heldSecretCount = held;
+    pendingSecretGiftIds = const {};
+    pendingPlanIds = const {};
+    candidate = _candidateFromPersonView(nextPersonView, confirmed);
+    _publicationCandidate = publication.commonBoundary(
+      format: kCommonEnvelopeV4Version,
+      purpose: FamilyDocPurpose.sync,
+    );
+    _uploading = ownChangesUnconfirmed;
+    if (deadline != null) {
+      _undoDeadline = Timer(
+        deadline.difference(now()),
+        () => unawaited(requestSync()),
+      );
+    }
+    final nextUiState = _observableUiState();
+    final visibleChanged =
+        previousPersonView == null ||
+        !previousPersonView.sameVisibleContents(nextPersonView) ||
+        previousUiState != nextUiState;
+    if (visibleChanged) {
+      onChanged?.call();
+    }
+    return admitted;
+  }
+
+  bool _allowsRg4Entry(
+    PendingEntry entry,
+    FamilyDoc base,
+    FamilyDoc merged,
+    PersonView current,
+  ) {
+    final live = livePeopleOf(base);
+    final deletedPeople = _deletedPeople(entry);
+    for (final collection in [Collections.gifts, Collections.surprises]) {
+      for (final record
+          in (entry.delta.collections[collection] ??
+                  const <String, SyncRecord>{})
+              .values) {
+        final prior = base.record(collection, record.id);
+        final result = merged.record(collection, record.id);
+        if (result == null) return false;
+        final recipient = result['recipientId'] ?? prior?['recipientId'];
+        final people = {
+          ...?entry.giftPeople[record.id],
+          if (prior?['recipientId'] case final String id) id,
+          if (recipient case final String id) id,
+        };
+        if (people.any(current.ownPeople.contains) ||
+            (collection == Collections.surprises && people.length > 1)) {
+          return false;
+        }
+        if (prior == null) {
+          final other = collection == Collections.gifts
+              ? Collections.surprises
+              : Collections.gifts;
+          final policy = recipient is String
+              ? publishedPolicy(base, recipient)?.hideOwnGifts
+              : null;
+          final canCreatePublic = policy == false ||
+              (policy == null && entry.migrationSource != null);
+          if (!entry.newGifts.contains(record.id) ||
+              base.record(other, record.id)?.isDeleted == false ||
+              record.isDeleted ||
+              (collection == Collections.gifts && !canCreatePublic)) {
+            return false;
+          }
+        } else if (current.giftCollection(record.id) != collection) {
+          return false;
+        }
+        if (record.isDeleted) continue;
+        if (recipient is! String ||
+            !live.contains(recipient) ||
+            Gift.fromRecord(result) == null ||
+            merged.hasGiftRecipientConflict(record.id) ||
+            (collection == Collections.surprises &&
+                prior != null &&
+                recipient != prior['recipientId']) ||
+            (collection == Collections.gifts &&
+                prior != null &&
+                recipient != prior['recipientId'] &&
+                publishedPolicy(base, recipient)?.hideOwnGifts != false)) {
+          return false;
+        }
+      }
+    }
+
+    final me = current.personId;
+    for (final record
+        in (entry.delta.collections[Collections.wishes] ??
+                const <String, SyncRecord>{})
+            .values) {
+      final prior = base.record(Collections.wishes, record.id);
+      final result = merged.record(Collections.wishes, record.id)!;
+      final recipient = prior?['recipientId'] ?? result['recipientId'];
+      if (record.isDeleted && deletedPeople.contains(recipient)) continue;
+      if (me == null || recipient != me || validateWishRecord(result) != null) {
+        return false;
+      }
+      if (prior == null) {
+        if (result.isDeleted ||
+            result['authorPersonId'] != me ||
+            result['suggested'] != false) {
+          return false;
+        }
+      } else if (current.doc.record(Collections.wishes, record.id) == null ||
+          (!result.isDeleted &&
+              (result['recipientId'] != recipient ||
+                  result['authorPersonId'] != prior['authorPersonId'] ||
+                  result['suggested'] != prior['suggested']))) {
+        return false;
+      }
+    }
+
+    for (final record
+        in (entry.delta.collections[Collections.wishPlans] ??
+                const <String, SyncRecord>{})
+            .values) {
+      final prior = base.record(Collections.wishPlans, record.id);
+      final result = merged.record(Collections.wishPlans, record.id)!;
+      final recipient = prior?['recipientId'] ?? result['recipientId'];
+      if (me == null ||
+          recipient is! String ||
+          current.ownPeople.contains(recipient) ||
+          !live.contains(recipient)) {
+        return false;
+      }
+      if (prior == null) {
+        if (!entry.newPlans.contains(record.id) || record.isDeleted) {
+          return false;
+        }
+      } else {
+        if (current.doc.record(Collections.wishPlans, record.id) == null) {
+          return false;
+        }
+        if (record.isDeleted && deletedPeople.contains(recipient)) continue;
+        final giver = prior['giverId'];
+        if (record.fields.length == 1 &&
+            record.fields.containsKey('giverId') &&
+            result['giverId'] == null &&
+            giver is String &&
+            entry.delta.record(Collections.givers, giver)?.isDeleted == true) {
+          continue;
+        }
+      }
+      if ((prior?['claimantPersonId'] ?? result['claimantPersonId']) != me) {
+        return false;
+      }
+      if (!result.isDeleted &&
+          (result['recipientId'] != recipient ||
+              result['claimantPersonId'] != me ||
+              (prior != null &&
+                  result['sourceWishId'] != prior['sourceWishId']) ||
+              WishPlan.fromCommonRecord(result, common: merged) == null)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Projects a [FamilyDoc] for [WebFamilyStore] / [FamilyController] strictly
+  /// from [view]: merges visible gifts and visible surprises into
+  /// [Collections.gifts] while never including hidden foreign records or
+  /// `ownPeople`'s gifts/surprises/plans.
+  FamilyDoc _candidateFromPersonView(PersonView view, FamilyDoc confirmed) {
+    final visibleGifts = <String, SyncRecord>{
+      ...?view.doc.collections[Collections.gifts],
+      ...?view.doc.collections[Collections.surprises],
+    };
+    final policies = confirmed.collections[Collections.policies];
+    return FamilyDoc(
+      listId: view.doc.listId,
+      collections: {
+        Collections.recipients:
+            view.doc.collections[Collections.recipients] ?? const {},
+        Collections.givers:
+            view.doc.collections[Collections.givers] ?? const {},
+        Collections.occasions:
+            view.doc.collections[Collections.occasions] ?? const {},
+        Collections.gifts: visibleGifts,
+        Collections.wishes:
+            view.doc.collections[Collections.wishes] ?? const {},
+        if (policies != null && policies.isNotEmpty)
+          Collections.policies: {
+            for (final e in policies.entries) e.key: e.value.scrubbed(),
+          },
+      },
+    );
+  }
+
+  /// Builds the RG 4 cascade base document strictly through [PersonView]
+  /// (never exposing `ownPeople`'s hidden surprises or wish plans), keeping
+  /// undoable visible gifts present so cascades still update their references.
+  Future<FamilyDoc> cascadeDocRg4() async {
+    if (familyAccess != WebFamilyAccess.open) {
+      throw const WebOperationException('restrictedDocument');
+    }
+    final entries = await queue.entries();
+    final confirmed = await savedCommon();
+    var doc = confirmed;
+    for (final entry in entries) {
+      if (entry.undoGiftId == null && !entry.setAside && entry.commonV4) {
+        doc = doc.merge(rg4DeltaOn(entry, doc));
+      }
+    }
+    if (familyAccess != WebFamilyAccess.open) {
+      throw const WebOperationException('restrictedDocument');
+    }
+    final pv = PersonView.fromDoc(doc, _rg4Identity!);
+    final base = _candidateFromPersonView(pv, confirmed);
+    final plans = pv.doc.collections[Collections.wishPlans];
+    if (plans == null || plans.isEmpty) return base;
+    return FamilyDoc(
+      listId: base.listId,
+      collections: {...base.collections, Collections.wishPlans: plans},
+    );
+  }
+
+  /// Non-secret observable UI status tuple used alongside
+  /// [PersonView.sameVisibleContents] so hidden foreign RG 4 changes emit zero
+  /// signal while real status changes still notify listeners.
+  Object _observableUiState() => (
+    status,
+    familyAccess,
+    activity,
+    ownChangesUnconfirmed,
+    commonStatus,
+    commonHeld,
+    commonKeyringFull,
+    secrets.state,
+    setAsideCount,
+    heldSecretCount,
+    discardedSecretCount,
+    rejectedSecretRecipientDeletes,
+    rejectedDevicePersonNames.join(','),
+    rg4PrivacyNoticeAccepted,
+  );
 }

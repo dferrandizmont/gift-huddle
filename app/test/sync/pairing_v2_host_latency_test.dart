@@ -52,6 +52,33 @@ T complete<T>(FakeAsync time, Future<T> future) {
   return value;
 }
 
+// Invitation setup decrypts and seals the common in real isolates. Drive
+// its fake HTTP timers while giving isolate replies time to reach this test.
+Future<void> completeWithIsolates(
+  FakeAsync time,
+  Future<void> operation,
+) async {
+  var done = false;
+  Object? error;
+  StackTrace? stack;
+  unawaited(
+    operation.then<void>(
+      (_) => done = true,
+      onError: (Object e, StackTrace s) {
+        error = e;
+        stack = s;
+        done = true;
+      },
+    ),
+  );
+  for (var i = 0; i < 3000 && !done; i++) {
+    time.elapse(const Duration(milliseconds: 10));
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+  }
+  expect(done, isTrue, reason: 'operation completes with isolate replies');
+  if (error != null) Error.throwWithStackTrace(error!, stack!);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -65,109 +92,116 @@ void main() {
     final scenario = 'lock busy: $busyFamily, answer delay: $answerDelay';
     test('host reveals on the first poll with an answer ($scenario)', () async {
       final prefs = await mockPrefs();
-      fakeAsync((time) {
-        final worker = FakeWorkerV2();
-        Duration? answerAt, detectedAt, revealAt;
-        Duration? lastEmptyPollAt, answerPollWait;
-        var detectingPolls = 0;
-        var listRequestsAfterAnswer = 0;
-        final transport = SyncV2Client(
-          base: Uri.parse('https://sync.test'),
-          sendRequest: (method, uri, {body, headers = const {}}) async {
-            final requestAt = time.elapsed;
-            if (answerAt != null && !uri.path.contains('/invites/')) {
-              listRequestsAfterAnswer++;
-            }
-            if (uri.path.endsWith('/reveal')) revealAt = requestAt;
-            // Both clients use the real HTTP codec, with 100 ms per request.
-            await Future<void>.delayed(const Duration(milliseconds: 100));
-            final response = await worker.send(
-              method,
-              uri,
-              body: body,
-              headers: headers,
-            );
-            if (uri.path.endsWith('/answer') && response.status == 201) {
-              answerAt = time.elapsed;
-            }
-            if (method == 'GET' &&
-                uri.path.contains('/lists/') &&
-                uri.path.contains('/invites/')) {
-              if (response.json()['answer'] == null) {
-                lastEmptyPollAt = time.elapsed;
-              } else {
-                detectingPolls++;
-                detectedAt = time.elapsed;
-                answerPollWait = requestAt - lastEmptyPollAt!;
-              }
-            }
-            return response;
-          },
-        );
-        final phone = FakePhone(
-          prefs: prefs,
-          syncHost: null,
-          extraOverrides: [
-            familyStoreProvider.overrideWith(
-              (ref) => FamilyStore(
-                secrets: ref.watch(secretStoreProvider),
-                files: ref.watch(fileStoreProvider),
-                deviceKeys: ref.watch(deviceKeysStoreProvider),
-                runDocumentTask: inline.runTask,
-              ),
-            ),
-            syncHostProvider.overrideWithValue('sync.test'),
-            invitationOriginProvider.overrideWithValue(''),
-            syncTransportProvider.overrideWithValue(FakeSyncServer().connect()),
-            syncV2TransportProvider.overrideWithValue(transport),
-            pairingV2HostProvider.overrideWith(
-              () => PairingV2HostController(
-                pollRandom: Random(7),
-                pollElapsed: () => time.elapsed,
-              ),
-            ),
-            // Keep the production polling intervals.
-            syncTimingProvider.overrideWithValue(
-              const SyncTiming(debounce: Duration(days: 1)),
-            ),
-          ],
-        );
-        try {
-          complete(time, phone.container.read(familyControllerProvider.future));
-          final family = phone.container.read(
-            familyControllerProvider.notifier,
-          );
-          complete(time, family.createFamily(deviceName: 'Aritz'));
-          complete(
-            time,
-            family.upsertRecipient(
-              const Recipient(
-                id: 'nora',
-                name: 'Nora',
-                colorIndex: 1,
-                archived: false,
-              ),
-            ),
-          );
-          final web = complete(
-            time,
-            WebPairingGuest.create(transport: transport),
-          );
-          complete(time, hostWithPerson(phone));
-          final host = phone.container.read(pairingV2HostProvider.notifier);
-          complete(time, host.startWeb(web.qr.url(), guestPerson: 'nora'));
-          time.elapse(answerDelay);
-          expect(lastEmptyPollAt, isNotNull);
-
-          final release = Completer<void>();
-          Future<void>? held;
-          if (busyFamily) {
-            held = phone.container
-                .read(v2FamilyLockProvider)
-                .run(() => release.future);
-            time.flushMicrotasks();
+      final time = FakeAsync();
+      var measuring = false;
+      final worker = FakeWorkerV2();
+      Duration? answerAt, detectedAt, revealAt;
+      Duration? lastEmptyPollAt, answerPollWait;
+      var detectingPolls = 0;
+      var listRequestsAfterAnswer = 0;
+      final transport = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          final requestAt = time.elapsed;
+          if (answerAt != null && !uri.path.contains('/invites/')) {
+            listRequestsAfterAnswer++;
           }
-          try {
+          if (uri.path.endsWith('/reveal')) revealAt = requestAt;
+          // Both clients use the real HTTP codec, with 100 ms per request.
+          if (measuring) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+          }
+          final response = await worker.send(
+            method,
+            uri,
+            body: body,
+            headers: headers,
+          );
+          if (uri.path.endsWith('/answer') && response.status == 201) {
+            answerAt = time.elapsed;
+          }
+          if (method == 'GET' &&
+              uri.path.contains('/lists/') &&
+              uri.path.contains('/invites/')) {
+            if (response.json()['answer'] == null) {
+              lastEmptyPollAt = time.elapsed;
+            } else {
+              detectingPolls++;
+              detectedAt = time.elapsed;
+              answerPollWait = requestAt - lastEmptyPollAt!;
+            }
+          }
+          return response;
+        },
+      );
+      final phone = FakePhone(
+        prefs: prefs,
+        syncHost: null,
+        extraOverrides: [
+          familyStoreProvider.overrideWith(
+            (ref) => FamilyStore(
+              secrets: ref.watch(secretStoreProvider),
+              files: ref.watch(fileStoreProvider),
+              deviceKeys: ref.watch(deviceKeysStoreProvider),
+              runDocumentTask: inline.runTask,
+            ),
+          ),
+          syncHostProvider.overrideWithValue('sync.test'),
+          invitationOriginProvider.overrideWithValue(''),
+          syncTransportProvider.overrideWithValue(FakeSyncServer().connect()),
+          syncV2TransportProvider.overrideWithValue(transport),
+          pairingV2HostProvider.overrideWith(
+            () => PairingV2HostController(
+              pollRandom: Random(7),
+              pollElapsed: () => time.elapsed,
+            ),
+          ),
+          // Keep the production polling intervals.
+          syncTimingProvider.overrideWithValue(
+            const SyncTiming(debounce: Duration(days: 1)),
+          ),
+        ],
+      );
+      try {
+        await phone.container.read(familyControllerProvider.future);
+        final family = phone.container.read(familyControllerProvider.notifier);
+        await family.createFamily(deviceName: 'Aritz');
+        await family.upsertRecipient(
+          const Recipient(
+            id: 'nora',
+            name: 'Nora',
+            colorIndex: 1,
+            archived: false,
+          ),
+        );
+        await hostWithPerson(phone);
+        await acceptRg4PrivacyNotice(phone);
+        measuring = true;
+        final web = time.run(
+          (time) =>
+              complete(time, WebPairingGuest.create(transport: transport)),
+        );
+        final host = phone.container.read(pairingV2HostProvider.notifier);
+        await completeWithIsolates(
+          time,
+          time.run((_) => host.startWeb(web.qr.url(), guestPerson: 'aritz')),
+        );
+        final release = Completer<void>();
+        Future<void>? held;
+        try {
+          if (busyFamily) {
+            final entered = Completer<void>();
+            held = time.run(
+              (_) => phone.container.read(v2FamilyLockProvider).run(() {
+                entered.complete();
+                return release.future;
+              }),
+            );
+            await completeWithIsolates(time, entered.future);
+          }
+          time.run((time) {
+            time.elapse(answerDelay);
+            expect(lastEmptyPollAt, isNotNull);
             complete(time, web.poll()); // POST /answer -> 201.
             expect(answerAt, isNotNull);
             if (earlyAnswer) expect(revealAt, isNull);
@@ -212,15 +246,15 @@ void main() {
               phone.container.read(pairingV2HostProvider).code,
               reason: 'the web verified the nonce commitment',
             );
-          } finally {
-            release.complete();
-            if (held != null) complete(time, held);
-          }
+          });
         } finally {
-          phone.dispose();
-          time.flushMicrotasks();
+          release.complete();
+          if (held != null) await completeWithIsolates(time, held);
         }
-      });
+      } finally {
+        phone.dispose();
+        time.flushMicrotasks();
+      }
     });
   }
 }

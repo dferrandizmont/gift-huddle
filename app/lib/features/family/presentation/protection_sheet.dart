@@ -18,7 +18,8 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../sync/application/sync_controller.dart'
     show localRegistryReadProvider;
-import '../application/family_controller.dart' show familyControllerProvider;
+import '../application/family_controller.dart'
+    show familyControllerProvider, GiftDeletionPendingException;
 import '../application/family_providers.dart';
 import '../data/family_store.dart' show familyStoreProvider;
 import '../domain/family_errors.dart' show DevicePersonOwner;
@@ -220,6 +221,9 @@ class _ProtectionSheetState extends ConsumerState<ProtectionSheet> {
       }
     } on ProtectedPersonException catch (e) {
       error = protectionReasonText(l10n, e.reason, name, ownPhone: ownPhone);
+      haptics.error();
+    } on GiftDeletionPendingException {
+      error = l10n.protectionWaitForGiftDeletion;
       haptics.error();
     } on Object {
       error = l10n.protectionChangeFailed;

@@ -84,8 +84,7 @@ class InvitePollPacer {
   final _sent = ListQueue<Duration>();
   int _limited = 0;
 
-  /// Hasta cuándo (en el reloj monótono) no se puede volver a preguntar por
-  /// un 429.
+  /// Hasta cuándo (en el reloj monótono) no se puede volver a sondear.
   Duration? _retryAt;
 
   /// Peticiones hechas dentro de la ventana actual.
@@ -133,6 +132,11 @@ class InvitePollPacer {
       if (wait > maxBackoff) wait = maxBackoff;
     }
     if (wait > maxWait) wait = maxWait;
+    return defer(wait);
+  }
+
+  /// Programa un sondeo respetando el plazo completo indicado por el servidor.
+  Duration defer(Duration wait) {
     final now = _elapsed();
     final until = now + wait;
     final current = _retryAt;
@@ -140,7 +144,7 @@ class InvitePollPacer {
     return _schedule(_jitter(base, spread), now);
   }
 
-  /// Lo que falta del plazo de un 429 (cero si no hay).
+  /// Lo que falta del plazo de espera (cero si no hay).
   Duration get retryRemaining => _retryLeft(_elapsed());
 
   Duration _retryLeft(Duration now) {

@@ -7,12 +7,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart' show SecretBlock;
 import 'package:regalos/core/widgets/secret_block.dart';
+import 'package:regalos/features/family/application/common_v4_notices.dart'
+    show isCommonV4AnyProvider;
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart'
     show syncLikelyBlockedProvider;
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fonts.dart';
 import '../helpers/screens.dart';
 
@@ -55,6 +58,7 @@ void main() {
   );
 
   group('la ficha de la propia persona (1.0.6)', () {
+    setUp(useLegacyFamilyFormat);
     final overrides = [
       ownHiddenPeopleProvider.overrideWithValue({'aritz'}),
       secretBlocksProvider.overrideWithValue(const [
@@ -105,12 +109,16 @@ void main() {
     'la web marca «Pendiente» (primera etiqueta) en el regalo con cambios sin '
     'recoger, y el texto largo va en la ayuda y en la lectura',
     (tester, phone) async {
+      useLegacyFamilyFormat();
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       await tapText(tester, 'Aritz');
       expect(find.text('Pendiente'), findsOneWidget);
       expect(find.byTooltip('Pendiente de tu móvil'), findsOneWidget);
-      expect(find.bySemanticsLabel(RegExp('Pendiente de tu móvil')), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(RegExp('Pendiente de tu móvil')),
+        findsOneWidget,
+      );
 
       expect(tester.takeException(), isNull);
     },
@@ -120,8 +128,30 @@ void main() {
   );
 
   screenTest(
+    'en RG 4 no hay marca «Pendiente» aunque el almacén aún guarde ids '
+    '(ni en el regalo con sorpresa ni en el que no)',
+    (tester, phone) async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await tapText(tester, 'Aritz');
+      expect(find.text('Pendiente'), findsNothing);
+      expect(find.byTooltip('Pendiente de tu móvil'), findsNothing);
+      expect(
+        find.bySemanticsLabel(RegExp('Pendiente de tu móvil')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+    overrides: [
+      webPendingSecretGiftIdsProvider.overrideWithValue(const {'g2', 'g4'}),
+      isCommonV4AnyProvider.overrideWithValue(true),
+    ],
+  );
+
+  screenTest(
     '«Pendiente» va antes que «Sorpresa» en la misma fila',
     (tester, phone) async {
+      useLegacyFamilyFormat();
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       await tapText(tester, 'Aritz');

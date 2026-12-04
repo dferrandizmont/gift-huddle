@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -82,6 +84,10 @@ final webSecretsNoticeDismissedProvider =
 /// - con cambios descartados: cuántos y por qué (se puede cerrar; en la sesión
 ///   siguiente parte de cero).
 ///
+/// En RG 4 (ADR 0011) no hay buzón ni claves ni «pendiente de tu móvil»: esos
+/// avisos callan y solo queda un estado neutro de los cambios propios sin
+/// confirmar ([_UnconfirmedCard]), el mismo para toda persona.
+///
 /// Fuera de la web no ocupa nada. Cada aviso se funde y estira el hueco con
 /// `fold`; con «Reducir movimiento», solo se funde.
 class WebSecretsNotice extends ConsumerWidget {
@@ -92,21 +98,23 @@ class WebSecretsNotice extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     if (!ref.watch(webAppProvider)) return const SizedBox.shrink();
     final state = ref.watch(webDeviceStateProvider);
+    final l10n = AppLocalizations.of(context);
+    final reconnect = _FoldingCard(
+      show: state.secrets == WebSecretsState.reconnect,
+      icon: SettingsIcons.computer,
+      text: l10n.webSecretsReconnect,
+    );
+    if (state.needsVoucher) return reconnect;
     final dismissed = ref.watch(webSecretsNoticeDismissedProvider);
     final notifier = ref.read(webSecretsNoticeDismissedProvider.notifier);
-    final l10n = AppLocalizations.of(context);
     final dropped = state.droppedSecretChanges;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        reconnect,
         _FoldingCard(
-          show: state.secrets == WebSecretsState.reconnect,
-          icon: SettingsIcons.computer,
-          text: l10n.webSecretsReconnect,
-        ),
-        _FoldingCard(
-          show: state.secrets == WebSecretsState.waitingKeys,
+          show: !state.commonV4 && state.secrets == WebSecretsState.waitingKeys,
           icon: SettingsIcons.phone,
           text: l10n.webSecretsWaitingPhone,
         ),
@@ -119,14 +127,14 @@ class WebSecretsNotice extends ConsumerWidget {
           onDismiss: notifier.dismissSharedComputer,
         ),
         _FoldingCard(
-          show: state.heldInboxNames.isNotEmpty,
+          show: !state.commonV4 && state.heldInboxNames.isNotEmpty,
           icon: SettingsIcons.phone,
           text: l10n.webSecretsHeld(state.heldInboxNames.join(', ')),
         ),
         // Los cambios de deseos cogidos esperan a que los demás móviles
         // estén en la 1.0.7 (ADR 0010); se aplican solos.
         _FoldingCard(
-          show: state.heldPlanChanges > 0,
+          show: !state.commonV4 && state.heldPlanChanges > 0,
           icon: SettingsIcons.phone,
           text: l10n.webPlansHeld(state.heldPlanChanges),
         ),
@@ -136,7 +144,65 @@ class WebSecretsNotice extends ConsumerWidget {
           text: l10n.webSecretsDropped(dropped),
           onDismiss: () => notifier.dismissDropped(dropped),
         ),
+        const _UnconfirmedCard(),
       ],
+    );
+  }
+}
+
+/// El estado neutro de RG 4 («Tus cambios aún no se han confirmado en la lista
+/// familiar»): solo para quien tiene cambios propios sin confirmar, sin decir
+/// cuántos ni sobre qué persona. Sale pasados [delay] de subida sin
+/// confirmación, para que un guardado normal (un segundo) no lo haga parpadear:
+/// la línea «Guardando…» ya cubre ese rato.
+class _UnconfirmedCard extends ConsumerStatefulWidget {
+  const _UnconfirmedCard();
+
+  /// Lo que se espera antes de enseñarlo.
+  static const Duration delay = Duration(seconds: 4);
+
+  @override
+  ConsumerState<_UnconfirmedCard> createState() => _UnconfirmedCardState();
+}
+
+class _UnconfirmedCardState extends ConsumerState<_UnconfirmedCard> {
+  Timer? _timer;
+  bool _show = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (ref.read(webDeviceStateProvider).ownChangesUnconfirmed) _arm();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _arm() {
+    _timer ??= Timer(_UnconfirmedCard.delay, () {
+      if (mounted) setState(() => _show = true);
+    });
+  }
+
+  void _disarm() {
+    _timer?.cancel();
+    _timer = null;
+    if (_show) setState(() => _show = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<bool>(
+      webDeviceStateProvider.select((s) => s.ownChangesUnconfirmed),
+      (previous, unconfirmed) => unconfirmed ? _arm() : _disarm(),
+    );
+    return _FoldingCard(
+      show: _show,
+      icon: SettingsIcons.lock,
+      text: AppLocalizations.of(context).surprisesV4ChangesUnconfirmed,
     );
   }
 }

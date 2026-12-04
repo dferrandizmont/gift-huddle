@@ -19,6 +19,7 @@ library;
 
 import 'dart:typed_data';
 
+import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -28,9 +29,39 @@ import '../../../core/sync/family_envelope.dart';
 import '../../../core/sync/family_key_bundle.dart';
 import '../../../core/sync/key_bundle.dart' show KeyBundleException;
 import '../../../core/sync/access_policy.dart' show livePeopleOf;
+import '../../../core/sync/wish_boundary.dart';
 import '../../sync/application/common_v2.dart';
 import '../../sync/application/common_v2_cutover.dart';
+import '../../sync/data/sync_transport_v2.dart';
 import '../data/vault_store.dart';
+import 'vault_service.dart';
+
+/// Installation acknowledgement committed with the encrypted identity.
+const webPendingCheckpointField = 'pendingCheckpoint';
+
+Future<void> acknowledgeWebCheckpoint(
+  VaultService vault,
+  SyncV2Transport transport, {
+  void Function()? onRequest,
+}) async {
+  final data = vault.opened.data;
+  final inviteId = data[webPendingCheckpointField];
+  if (inviteId is! String) return;
+  onRequest?.call();
+  await transport.releaseInviteCheckpoint(
+    inviteId,
+    credential: decodeBase64Url(data['credential'] as String),
+  );
+  await vault.atomicUpdate((current, open) async {
+    if (open.data[webPendingCheckpointField] != inviteId) {
+      return (next: current, data: null);
+    }
+    return (
+      next: current,
+      data: {...open.data}..remove(webPendingCheckpointField),
+    );
+  });
+}
 
 /// El estado de la clave común en la caja.
 const String kWebCommonKeysField = 'commonKeys';
@@ -38,11 +69,29 @@ const String kWebCommonKeysField = 'commonKeys';
 /// La marca irreversible del formato mínimo del común en la caja.
 const String kWebCommonFloorField = 'commonFormatFloor';
 
+/// El modo de clave de RG 4 (`0` = simple, `1` = por época) fijado por la
+/// generación (ADR 0011).
+const String kWebCommonModeField = 'commonMode';
+
+/// Revisión monótona del común RG 4 en modo simple, guardada antes de sellar.
+const String kWebCommonRevisionField = 'commonV4Revision';
+
 /// La versión más alta del servidor que ha visto esta web.
 const String kWebSeenVersionField = 'seenVersion';
 
 /// La clave del escritor del común guardado, dentro de `snapshot`.
 const String kWebWriterKeyField = 'writerKey';
+
+/// Formatos de común que entiende esta versión (RG 1, RG 2 y RG 4; el 3 es de
+/// archivos, nunca del común).
+bool isSupportedCommonFormat(int format) =>
+    format == kSimpleEnvelopeVersion ||
+    format == kFamilyEnvelopeVersion ||
+    format == kCommonEnvelopeV4Version;
+
+/// Si [bytes] dicen ser un sobre común RG 4.
+bool isCommonEnvelopeV4(Uint8List bytes) =>
+    commonEnvelopeVersion(bytes) == kCommonEnvelopeV4Version;
 
 /// La marca del formato mínimo de la caja: 1 si no la hay; una que no se
 /// entiende cuenta como 2 (como en los móviles); una posterior se devuelve
@@ -54,13 +103,47 @@ int webCommonFloor(VaultJson data) {
   return kCommonFormatLatest;
 }
 
-/// El estado de la clave común de la caja. Sin él y con la marca puesta,
-/// lanza [CommonStateException]: perder las claves no se arregla empezando
-/// con un llavero vacío. Un estado dañado lanza [FamilyKeyException].
+/// Modo de clave RG 4 esperado para la caja (ADR 0011). Se deriva de la marca
+/// guardada o, antes del corte, del formato heredado (RG 1 -> modo simple,
+/// RG 2 -> modo por época); jamás se fía del campo `m` recibido de la red.
+CommonKeyMode webCommonMode(VaultJson data) {
+  final raw = data[kWebCommonModeField];
+  if (raw == CommonKeyMode.simple.wireValue) return CommonKeyMode.simple;
+  if (raw == CommonKeyMode.epoch.wireValue) return CommonKeyMode.epoch;
+  if (webCommonFloor(data) == kFamilyEnvelopeVersion) {
+    return CommonKeyMode.epoch;
+  }
+  final snapshot = data['snapshot'];
+  if (snapshot is Map && snapshot['common'] is String) {
+    try {
+      final bytes = decodeBase64Url(snapshot['common'] as String);
+      if (isFamilyEnvelope(bytes)) return CommonKeyMode.epoch;
+    } on FormatException {
+      // Fall through to simple.
+    }
+  }
+  return CommonKeyMode.simple;
+}
+
+/// Revisión monótona del común RG 4 en modo simple guardada en la caja.
+int webCommonV4Revision(VaultJson data) {
+  final v = data[kWebCommonRevisionField];
+  return v is int && v >= 0 ? v : 0;
+}
+
+/// El estado de la clave común de la caja. Sin él y con la marca puesta para
+/// formato 2 o RG 4 en modo por época, lanza [CommonStateException]: perder
+/// las claves no se arregla empezando con un llavero vacío. Un estado dañado
+/// lanza [FamilyKeyException].
 CommonKeyState webCommonKeys(VaultJson data) {
   final raw = data[kWebCommonKeysField];
   if (raw == null) {
-    if (webCommonFloor(data) >= kCommonFormatLatest) {
+    final floor = webCommonFloor(data);
+    final needsEpochKeys =
+        floor == kFamilyEnvelopeVersion ||
+        (floor == kCommonEnvelopeV4Version &&
+            webCommonMode(data) == CommonKeyMode.epoch);
+    if (needsEpochKeys) {
       throw const CommonStateException('falta el estado de la clave común');
     }
     return CommonKeyState();
@@ -68,11 +151,12 @@ CommonKeyState webCommonKeys(VaultJson data) {
   return CommonKeyState.fromJson(raw);
 }
 
-/// Abre el común de la instantánea guardada en la caja. El formato 2 se abre
-/// con su candidata (por `kid`, referenciada como `common`) y la clave del
-/// escritor con la que se verificó al guardarlo. El formato 1 solo puede
-/// estar guardado si se guardó antes de la marca: tras ella la web nunca
-/// guarda una instantánea en formato 1.
+/// Abre el común de la instantánea guardada en la caja.
+/// - RG 4 modo simple: con `familyKey` y el modo fijado en la caja.
+/// - RG 4 modo por época: con la candidata por `kid` y `writerKey`.
+/// - Formato 2: con su candidata (por `kid`, referenciada como `common`) y
+///   `writerKey`.
+/// - Formato 1: solo si se guardó antes de la marca.
 Future<FamilyDoc> openSavedCommon(
   VaultJson data, {
   required String listId,
@@ -80,6 +164,29 @@ Future<FamilyDoc> openSavedCommon(
 }) async {
   final snapshot = data['snapshot'] as Map;
   final bytes = decodeBase64Url(snapshot['common'] as String);
+  if (isCommonEnvelopeV4(bytes)) {
+    final mode = webCommonMode(data);
+    if (mode == CommonKeyMode.epoch) {
+      final writerKey = decodeBase64Url(snapshot[kWebWriterKeyField] as String);
+      final opened = await openCommonEnvelopeV4Epoch(
+        bytes,
+        expectedListId: listId,
+        expectedSyncId: syncId,
+        resolveWriter: (_, _) => writerKey,
+        keyring: webCommonKeys(data).keyring,
+        purpose: FamilyDocPurpose.sync,
+      );
+      return opened.doc;
+    }
+    final opened = await openCommonEnvelopeV4Simple(
+      bytes,
+      expectedListId: listId,
+      expectedSyncId: syncId,
+      familyKey: FamilyKey.fromBase64Url(data['familyKey'] as String),
+      purpose: FamilyDocPurpose.sync,
+    );
+    return opened.doc;
+  }
   if (isFamilyEnvelope(bytes)) {
     final writerKey = decodeBase64Url(snapshot[kWebWriterKeyField] as String);
     final opened = await openFamilyEnvelope(
@@ -220,37 +327,26 @@ Future<bool> webDeliveredPackage(
   );
 }
 
-/// Si [bytes] dicen ser un sobre "RG" de un formato posterior al 2.
-bool laterCommonFormat(Uint8List bytes) =>
-    bytes.length >= 3 &&
-    bytes[0] == 0x52 &&
-    bytes[1] == 0x47 &&
-    bytes[2] > kFamilyEnvelopeVersion;
+/// Si [bytes] dicen ser un sobre "RG" de un formato de común no soportado
+/// (p. ej. 3, que es de archivos, o > 4).
+bool laterCommonFormat(Uint8List bytes) {
+  final version = commonEnvelopeVersion(bytes);
+  return !isSupportedCommonFormat(version);
+}
 
-/// Los campos de la caja de una web que se empareja con una familia que ya
-/// usa el formato 2 del común (B7: `PairingV2Joined.commonFormat` y
-/// `commonKeys`). Devuelve [data] (lo que la web guarda hoy al emparejarse)
-/// con la marca, el llavero y una instantánea que la web sabe reabrir.
+/// Ancla del móvil verificado por el QR, independiente de las raíces
+/// cambiantes que sirven para verificar el común.
+const String kWebPairingMobileField = 'pairingMobile';
+
+/// Instala el móvil emparejador en todos los formatos y prepara la base
+/// local del común para los formatos 2 y 4 (B7 y ADR 0011).
 ///
-/// - Con [commonFormat] 1 devuelve [data] tal cual (el camino de siempre).
-/// - Con 2: [commonKeys] tiene que traer en `lastKid` la candidata del
-///   checkpoint; si no, [CommonStateException]. Un formato posterior lanza
+/// - Con [commonFormat] 1 conserva la instantánea del alta.
+/// - Con 2 o 4 (modo por época): [commonKeys] tiene que traer en `lastKid` la
+///   candidata del checkpoint; si no, [CommonStateException].
+/// - Con 4 (modo simple): sella la base solo en local con `familyKey`.
+/// - Un formato no soportado (p. ej. 3 o posterior a 4) lanza
 ///   [EnvelopeFormatException].
-/// - La instantánea guardada lleva como común la base aprobada [common],
-///   sellada **solo en local** con esa candidata y firmada por la propia web
-///   ([keys]), con su `writerKey`: no se publica nunca. El resto de la
-///   instantánea (versión, slots) es el de `data['snapshot']`. La primera
-///   vuelta del motor la sustituye por el común remoto si lo abre.
-/// - [registry] y [root] (el ancla del anfitrión) dan la vista con la que se
-///   comprueba que la web es miembro con esas claves.
-/// - [commonKeys] solo puede traer candidatas que hayan salido de
-///   `FamilyKeyBundle.open` (con el creador verificado): aquí no se vuelven a
-///   comprobar.
-/// - [commonFormat] tiene que salir de la aprobación **firmada** por el
-///   anfitrión, nunca del mínimo del servidor (que no va firmado).
-/// - [syncId] es el de la caja (su cabecera) y el `listId`, el de [data]: al
-///   final se reabre lo sellado con [openSavedCommon] y, si no abre, lanza
-///   [CommonStateException] (no se instala una caja que no se puede leer).
 Future<VaultJson> webCommonInstall(
   VaultJson data, {
   required int commonFormat,
@@ -261,13 +357,103 @@ Future<VaultJson> webCommonInstall(
   required DeviceRegistry registry,
   required RegistryAnchor root,
   required String syncId,
+  CommonKeyMode? commonMode,
 }) async {
-  if (commonFormat > kCommonFormatLatest) {
+  if (!isSupportedCommonFormat(commonFormat)) {
     throw const EnvelopeFormatException(
       'la familia usa un formato posterior del común: hay que actualizar',
     );
   }
-  if (commonFormat < kCommonFormatLatest) return data;
+  final installedData = <String, Object?>{
+    ...data,
+    kWebPairingMobileField: {
+      'deviceId': root.deviceId,
+      'signingKey': encodeBase64Url(root.signingKey),
+    },
+  };
+  if (commonFormat == kSimpleEnvelopeVersion) return installedData;
+  if (commonFormat == kCommonEnvelopeV4Version) {
+    final mode = commonMode;
+    if (mode == null || (mode == CommonKeyMode.simple && commonKeys != null)) {
+      throw const CommonStateException('modo del checkpoint no válido');
+    }
+    final VaultJson installed;
+    if (mode == CommonKeyMode.simple) {
+      final bytes = await sealCommonEnvelopeV4Simple(
+        doc: common,
+        syncId: syncId,
+        writer: deviceId,
+        revision: 0,
+        familyKey: FamilyKey.fromBase64Url(data['familyKey']! as String),
+        purpose: FamilyDocPurpose.checkpoint,
+      );
+      installed = <String, Object?>{
+        ...installedData,
+        kWebCommonFloorField: kCommonEnvelopeV4Version,
+        kWebCommonModeField: CommonKeyMode.simple.wireValue,
+        kWebCommonRevisionField: 0,
+        'snapshot': {
+          ...(data['snapshot']! as Map).cast<String, Object?>(),
+          'common': encodeBase64Url(bytes),
+        },
+      };
+    } else {
+      final lastKid = commonKeys?.lastKid;
+      final entry = lastKid == null ? null : commonKeys!.keyring.entry(lastKid);
+      if (entry == null) {
+        throw const CommonStateException('falta la clave común del checkpoint');
+      }
+      final view = await registry.viewFor(
+        me: root.deviceId,
+        mySigningKey: root.signingKey,
+        livePeople: livePeopleOf(common),
+        rules: identityRulesForCommonFormat(commonFormat),
+      );
+      final writer = view.member(deviceId);
+      if (writer == null) {
+        throw const CommonStateException('la web no es miembro de la familia');
+      }
+      final bytes = await sealCommonEnvelopeV4Epoch(
+        doc: common,
+        candidate: entry.candidate,
+        writer: writer,
+        revision: commonKeys!.revision,
+        signer: keys,
+        purpose: FamilyDocPurpose.checkpoint,
+      );
+      final state = CommonKeyState(
+        keyring: withCommonReferences(
+          commonKeys.keyring,
+          lastKid: lastKid,
+          outbox: const [],
+          retained: const [],
+        ),
+        revision: commonKeys.revision,
+        lastKid: lastKid,
+      );
+      installed = <String, Object?>{
+        ...installedData,
+        kWebCommonKeysField: state.toJson(),
+        kWebCommonFloorField: kCommonEnvelopeV4Version,
+        kWebCommonModeField: CommonKeyMode.epoch.wireValue,
+        'snapshot': {
+          ...(data['snapshot']! as Map).cast<String, Object?>(),
+          'common': encodeBase64Url(bytes),
+          kWebWriterKeyField: encodeBase64Url(keys.publicKeys.signing),
+        },
+      };
+    }
+    try {
+      await openSavedCommon(
+        installed,
+        listId: data['listId']! as String,
+        syncId: syncId,
+      );
+    } on Exception {
+      throw const CommonStateException('la base instalada no se puede abrir');
+    }
+    return installed;
+  }
   final lastKid = commonKeys?.lastKid;
   final entry = lastKid == null ? null : commonKeys!.keyring.entry(lastKid);
   if (entry == null) {
@@ -277,6 +463,7 @@ Future<VaultJson> webCommonInstall(
     me: root.deviceId,
     mySigningKey: root.signingKey,
     livePeople: livePeopleOf(common),
+    rules: identityRulesForCommonFormat(commonFormat),
   );
   final writer = view.member(deviceId);
   if (writer == null) {
@@ -300,7 +487,7 @@ Future<VaultJson> webCommonInstall(
     lastKid: lastKid,
   );
   final installed = <String, Object?>{
-    ...data,
+    ...installedData,
     kWebCommonKeysField: state.toJson(),
     kWebCommonFloorField: kCommonFormatLatest,
     'snapshot': {

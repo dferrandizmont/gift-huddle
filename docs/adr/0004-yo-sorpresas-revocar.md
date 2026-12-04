@@ -1,5 +1,7 @@
 # ADR 0004 · «Yo», sorpresas ocultas de verdad y revocar un móvil
 
+**Sustituido en parte por [0011](0011-sorpresas-en-el-comun.md).** En RG 4 las sorpresas van en el común cifrado y se ocultan por identidad. Las reglas de ámbitos y slots sirven para el puente y la recogida heredada.
+
 Recuperación remota: [ADR 0007](0007-recuperacion-con-codigo.md) fija el contrato
 personal v2 y sustituye la propuesta R-b por una cápsula en el Worker. R-c sigue
 siendo complementaria; sustituir credencial no equivale a revocar las claves.
@@ -178,6 +180,7 @@ La primera versión de esta sección daba por cerrados los requisitos 2, 6, 13 y
 - **Un móvil que pasa a tener derecho después** (se emparejó o lo aprobaron más tarde) recibe de cualquiera de los que ya lo tienen la clave de la época actual (`shareSurpriseKeysWith`), con la audiencia ampliada con él (en el paquete y en el llavero de quien la da), nunca las de épocas anteriores: lo sellado con ellas lo verá cuando sus escritores vuelvan a sellar.
 
 ### Slots (`protected_envelope.dart` y `protected_doc.dart`; 7 a 10, 13, 14 y N1)
+- **Conservación local al aceptar (1.0.10):** bajo el cerrojo de la familia, cada móvil autorizado fusiona en su copia cifrada los regalos y planes que puede abrir con el registro vigente. Conserva sus ids, HLC y lápidas, incluso si aún no le toca publicar o si solo cabe publicar una parte. Si llegan claves para slots ya guardados, también los recoge. Guarda los cambios antes de hacer visibles los nuevos slots y conserva la cadencia y los acuses de publicación. Al actualizar, la primera vuelta y «Quitar móvil» pueden recoger los slots que ya estaban guardados y que todavía se pueden verificar y abrir con la vista local antes del corte. Los descargados se verifican con el registro fusionado. Tras reconocer una revocación firmada, sobrevive la copia de los móviles que ya la conservaban, incluidos los slots publicados por otros escritores autorizados.
 - **Formato v2:** la cabecera firmada (que es el AAD) lleva además la política y el `kid`. La política autenticada se lee y se comprueba sin la clave, así que un móvil autorizado que aún no la tiene, y el de la persona protegida, ya no se creen la publicada. Sin ninguna política autenticada ocultan si hay slots, alguna clave **o cualquier registro `policies/P`**, diga lo que diga: un «publicar» solo vale firmado, también cuando los slots que lo firmaban se han podado o son de escritores que este móvil no acepta.
 - **Revisión del futuro:** un slot cuya revisión va más de un día (`kMaxSlotClockSkew`, la holgura de las marcas HLC) por delante de este reloj no entra; si no, dejaría a su escritor sin poder publicar uno más nuevo.
 - **Un slot por móvil con derecho,** tenga o no algo que decir; su número es el de móviles con derecho, que es público.
@@ -224,7 +227,7 @@ No se ve: el contenido, cuántas sorpresas hay, cuáles se editan ni si la recon
 3. **Cadencia de una hora:** una sorpresa editada puede tardar hasta una hora en llegar a los otros móviles si no hay ningún cambio público entre medias. Bajarla cuesta 131 KB por persona protegida en cada subida.
 4. **Con la protección puesta, la persona protegida no puede añadir regalos para sí misma desde su móvil** (requisito 14). ¿Se le dice así en la pantalla, o su móvil los guarda como petición aparte?
 5. **Lo que no cabe se queda solo en el móvil que activó o reconcilió** hasta que alguien lo revise. Hace falta una pantalla para verlo.
-6. **Lo que solo estaba en el slot de un móvil revocado se pierde.** La alternativa es que quien revoca lo fusione antes, sin poder saber si lo escribió el dueño o quien se llevó el móvil.
+6. **Conservación tras revocar (decidida en 1.0.10):** las copias ya aceptadas sobreviven en los móviles que las conservan. Se pierde lo que solo quede en el slot del escritor revocado.
 7. **Aprobar un cambio de persona es dar confianza** (hallazgo 5). Los avales que dio un móvil cuando era de P no cuentan para las sorpresas de P aunque después pase a ser de otra persona y lo aprueben; pero lo que avale desde su ficha nueva sí cuenta. La pantalla que aprueba «este móvil ahora es de Leo» tiene que decirlo así. (Se apartó un poco de lo que pedía la revisión, «el aval solo cuenta si es la ficha actual del avalista»: con eso, el móvil que corrige su «Yo» dejaba de ver a toda la familia hasta volver a confirmarla, y mientras tanto, creyéndose solo, compactaba lápidas que los demás aún tenían vivas. El ataque se cierra igual.)
 8. **Lo congelado se queda en el móvil** (hallazgo 2): un móvil revocado por otro, pendiente de aprobación o con la persona borrada conserva claves y copia sin poder abrirlas. Si nadie lo vuelve a aprobar, se queda así hasta que se borre la familia. ¿Se ofrece borrar a mano esa copia desde el aviso?
 

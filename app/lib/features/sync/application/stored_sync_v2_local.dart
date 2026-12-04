@@ -1,7 +1,11 @@
 import 'dart:typed_data';
 
+import '../../family/data/surprise_migration_journal.dart';
+import 'surprise_migration.dart';
+
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/access_policy.dart';
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
@@ -21,6 +25,9 @@ import 'sync_v2_engine.dart';
 class StoredSyncV2Local
     implements
         SyncV2Local,
+        SurpriseMigrationLocal,
+        RecoveryMigrationLocal,
+        RegistryRevisionLocal,
         RecoverySyncLocal,
         RecoveryBootstrapLocal,
         RecoverySlotCacheLocal {
@@ -30,9 +37,11 @@ class StoredSyncV2Local
     required this.identity,
     required this.keys,
     required this.familyKey,
+    this.recoverySource,
   });
   final FamilyStore store;
   final DeviceKeysStore deviceKeys;
+  final FamilyStore? recoverySource;
   @override
   final SyncIdentityV2 identity;
   @override
@@ -48,7 +57,14 @@ class StoredSyncV2Local
   @override
   Future<void> mergeCommon(FamilyDoc remote, {required String fromNode}) async {
     final merged = (await common())
-        .merge(remote.wishBoundary())
+        .merge(
+          await commonFormatFloor() >= kCommonEnvelopeV4Version
+              ? remote.commonBoundary(
+                  format: kCommonEnvelopeV4Version,
+                  purpose: FamilyDocPurpose.sync,
+                )
+              : remote.wishBoundary(),
+        )
         .normalizedWishes();
     await store.saveDoc(
       reconcileGiverCopies(
@@ -58,40 +74,50 @@ class StoredSyncV2Local
     );
   }
 
-  @override
-  Future<Uint8List?> readRecoverySlot(int snapshot, V2SlotRef ref) async {
-    final raw = await store.readRecoverySlotCache();
-    if (raw is! Map || raw['snapshot'] != snapshot) return null;
-    final entry = (raw['slots'] as Map)[ref.key];
-    if (entry is! Map || entry['version'] != ref.version) return null;
-    return decodeBase64Url(entry['bytes'] as String);
+  late final _legacyRecoverySlots = _readLegacyRecoverySlots();
+
+  Future<Object?> _readLegacyRecoverySlots() async {
+    try {
+      return await store.readLegacyRecoverySlotCache();
+    } on FamilyStoreException {
+      await store.clearLegacyRecoverySlotCache();
+      return null;
+    }
   }
 
   @override
-  Future<void> saveRecoverySlot(
-    int snapshot,
-    V2SlotRef ref,
-    Uint8List bytes,
-  ) async {
-    final raw = await store.readRecoverySlotCache();
-    final slots = raw is Map && raw['snapshot'] == snapshot
-        ? Map<String, Object?>.from(raw['slots'] as Map)
-        : <String, Object?>{};
-    slots[ref.key] = {'version': ref.version, 'bytes': encodeBase64Url(bytes)};
-    await store.saveRecoverySlotCache({'snapshot': snapshot, 'slots': slots});
+  Future<Uint8List?> readRecoverySlot(int snapshot, V2SlotRef ref) async {
+    final block = await store.readRecoverySlotBlock(ref.key, ref.version);
+    if (block != null) return block;
+    final raw = await _legacyRecoverySlots;
+    if (raw is! Map || raw['snapshot'] != snapshot || raw['slots'] is! Map) {
+      return null;
+    }
+    final entry = (raw['slots'] as Map)[ref.key];
+    if (entry is! Map || entry['version'] != ref.version) return null;
+    final bytes = entry['bytes'];
+    if (bytes is! String) return null;
+    try {
+      return decodeBase64Url(bytes);
+    } on FormatException {
+      return null;
+    }
   }
+
+  @override
+  Future<void> saveRecoverySlot(int snapshot, V2SlotRef ref, Uint8List bytes) =>
+      store.saveRecoverySlotBlock(ref.key, ref.version, bytes);
 
   @override
   Future<V2SnapshotUpload?> readRecoveryBootstrap() async =>
-      await store.recoveryActivationPending()
-      ? recoveryBootstrapFromJson(await store.readRecoveryBootstrap())
-      : null;
+      recoveryBootstrapFromJson(
+        await store.readRecoveryBootstrap(identity.syncId),
+      );
   @override
-  Future<void> saveRecoveryBootstrap(V2SnapshotUpload body) async {
-    if (await store.recoveryActivationPending()) {
-      await store.saveRecoveryBootstrap(recoveryBootstrapJson(body));
-    }
-  }
+  Future<void> saveRecoveryBootstrap(V2SnapshotUpload body) =>
+      store.saveRecoveryBootstrap(identity.syncId, recoveryBootstrapJson(body));
+  @override
+  Future<void> clearRecoveryBootstrap() => store.clearRecoveryBootstrap();
 
   @override
   Future<void> assertSyncWritable() async {
@@ -119,11 +145,19 @@ class StoredSyncV2Local
       store.saveRegistry(registry);
 
   @override
+  Future<Future<bool> Function()> captureRegistryRevision() =>
+      store.captureRegistryRevision();
+
+  @override
   Future<SlotSet> slots() => store.readSlots();
 
   @override
   Future<void> saveSlots(SlotSet slots, {bool preservesProjection = false}) =>
       store.saveSlots(slots);
+
+  @override
+  Future<SurpriseKeyring> readKeyring() =>
+      deviceKeys.readKeyring(identity.listId);
 
   @override
   Future<SurpriseKeyring> updateKeyring(
@@ -168,11 +202,55 @@ class StoredSyncV2Local
   Future<void> markCommonKeys() => store.markCommonKeys();
 
   @override
+  Future<bool> installFullCommon(
+    FamilyDoc doc, {
+    required FamilyDoc replacing,
+    required String fromNode,
+    required Future<void> Function() beforeInstall,
+  }) async {
+    if (!(await common()).sameContents(replacing)) return false;
+    await beforeInstall();
+    await store.saveDoc(doc);
+    return true;
+  }
+
+  @override
+  Future<SurpriseMigrationJournal> readMigrationJournal() =>
+      store.readSurpriseMigrationJournal(identity);
+
+  @override
+  Future<void> updateMigrationJournal(
+    void Function(SurpriseMigrationJournal) edit,
+  ) => store.updateSurpriseMigrationJournal(identity, edit);
+
+  @override
+  Future<Map<String, ({FamilyDoc? scope, FamilyDoc? overflow})>>
+  readMigrationScopes() =>
+      (recoverySource ?? store).readLegacyMigrationScopes();
+
+  @override
+  Future<SlotSet> readRecoveryMigrationSlots() =>
+      (recoverySource ?? store).readSlots();
+
+  @override
+  Future<void> clearConfirmedMigrationOverflow(
+    String person,
+    FamilyDoc original,
+  ) => store.clearConfirmedMigrationOverflow(person, original);
+
+  @override
   Future<int> commonFormatFloor() => store.readCommonFormatFloor();
 
   @override
   Future<void> raiseCommonFormatFloor(int format) =>
       store.raiseCommonFormatFloor(format);
+
+  @override
+  Future<CommonKeyMode?> commonKeyMode() => store.readCommonKeyMode();
+
+  @override
+  Future<void> saveCommonKeyMode(CommonKeyMode mode) =>
+      store.saveCommonKeyMode(mode);
 
   @override
   Future<List<RetainedCommon>> readRetainedCommons() async {

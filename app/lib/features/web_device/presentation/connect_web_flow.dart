@@ -21,6 +21,8 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/self_person_gate.dart';
+import '../../family/application/self_recipient_provider.dart'
+    show selfRecipientProvider;
 import '../../sharing/presentation/join_qr_screen.dart'
     show scannerBuilderProvider;
 import '../../sharing/presentation/qr_camera_scanner.dart';
@@ -28,6 +30,9 @@ import '../../sharing/presentation/scan_viewfinder.dart';
 import '../../sync/application/pairing_v2_controller.dart';
 import '../../sync/application/pairing_v2_flow.dart';
 import '../../sync/presentation/code_card.dart';
+import '../../sync/presentation/identity_rules_ui.dart';
+import '../../sync/presentation/surprise_notice.dart';
+import '../../sync/presentation/sync_texts.dart';
 import '../../sync/presentation/who_are_you_step.dart';
 
 /// Si «Conectar la web» ofrece pegar el texto del QR en vez de escanearlo.
@@ -83,6 +88,7 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
   // Falló antes de que el anfitrión llegara a empezar (persona o QR).
   bool _startFailed = false;
   bool _asking = false;
+  bool _noticing = false;
 
   @override
   void initState() {
@@ -201,6 +207,15 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
     }
   }
 
+  Future<void> _askNotice() async {
+    if (_noticing) return;
+    _noticing = true;
+    final accepted = await showSurpriseNotice(context);
+    _noticing = false;
+    if (!mounted || !accepted) return;
+    await _controller.retryAfterNotice();
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
@@ -209,6 +224,12 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
       if (next.phase == PairingV2HostPhase.confirmMigration &&
           previous?.phase != PairingV2HostPhase.confirmMigration) {
         unawaited(_askMigration());
+      }
+      if (next.phase == PairingV2HostPhase.failed &&
+          next.needsPrivacyNotice &&
+          !(previous?.phase == PairingV2HostPhase.failed &&
+              previous!.needsPrivacyNotice)) {
+        unawaited(_askNotice());
       }
       // La persona la eligió este móvil: si el ordenador responde con otra, no
       // se da acceso. Si es la misma, se confirma sin preguntar otra vez.
@@ -234,6 +255,7 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
       _Step.pairing => _PairingStep(
         startFailed: _startFailed,
         onScanAgain: _scanAgain,
+        onReadNotice: _askNotice,
         onClose: () => Navigator.of(context).maybePop(),
       ),
     };
@@ -404,11 +426,13 @@ class _PairingStep extends ConsumerWidget {
   const _PairingStep({
     required this.startFailed,
     required this.onScanAgain,
+    required this.onReadNotice,
     required this.onClose,
   });
 
   final bool startFailed;
   final VoidCallback onScanAgain;
+  final VoidCallback onReadNotice;
   final VoidCallback onClose;
 
   @override
@@ -437,8 +461,18 @@ class _PairingStep extends ConsumerWidget {
           );
         case PairingV2HostPhase.compare:
           step = 'compare';
+          // Sin aprobaciones (RG 4) la web se abre como la persona de este
+          // móvil: se dice cuál.
+          final self = ref.watch(selfRecipientProvider)?.name.trim();
+          final inherits =
+              ref.watch(identityIsCommon4Provider) &&
+              self != null &&
+              self.isNotEmpty;
           body = _Compare(
             code: state.code ?? '',
+            notice: inherits
+                ? l10n.identityWebConnectNotice(self)
+                : l10n.webApproveSecretsNotice,
             onMatch: controller.confirm,
             onNoMatch: controller.cancel,
           );
@@ -455,11 +489,22 @@ class _PairingStep extends ConsumerWidget {
             text: l10n.connectWebCancelled,
             onScanAgain: onScanAgain,
           );
+        case PairingV2HostPhase.failed when state.needsPrivacyNotice:
+          step = 'notice';
+          body = _Failure(
+            text: l10n.pairingV2NoticeNeeded,
+            actionLabel: l10n.pairingV2NoticeRead,
+            onScanAgain: onReadNotice,
+          );
         case PairingV2HostPhase.failed:
           step = 'failed';
           body = _Failure(
-            text: state.needsSelfPerson
+            text: state.rateLimited
+                ? pairingRateLimitText(l10n, state.retryAfter)
+                : state.needsSelfPerson
                 ? l10n.inviteForNeedsSelf
+                : state.hostPending
+                ? l10n.selfWaitingHint
                 : state.guestOutdated
                 ? l10n.pairingV2GuestOutdated
                 : state.approveFailed
@@ -469,7 +514,7 @@ class _PairingStep extends ConsumerWidget {
                 : (state.notReady
                       ? l10n.pairingV2NotReady
                       : l10n.connectWebFailed),
-            onScanAgain: onScanAgain,
+            onScanAgain: state.rateLimited ? null : onScanAgain,
           );
       }
     }
@@ -518,11 +563,13 @@ class _Progress extends StatelessWidget {
 class _Compare extends StatelessWidget {
   const _Compare({
     required this.code,
+    required this.notice,
     required this.onMatch,
     required this.onNoMatch,
   });
 
   final String code;
+  final String notice;
   final VoidCallback onMatch;
   final VoidCallback onNoMatch;
 
@@ -548,7 +595,7 @@ class _Compare extends StatelessWidget {
         // B9 (ADR 0009): avalar una web le entrega las claves de los regalos en
         // secreto de los demás.
         const SizedBox(height: 12),
-        SoftNote(icon: SettingsIcons.lock, text: l10n.webApproveSecretsNotice),
+        SoftNote(icon: SettingsIcons.lock, text: notice),
         const SizedBox(height: 20),
         FilledButton(onPressed: onMatch, child: Text(l10n.pairingV2Match)),
         const SizedBox(height: 8),
@@ -609,10 +656,15 @@ class _Done extends StatelessWidget {
 }
 
 class _Failure extends StatelessWidget {
-  const _Failure({required this.text, required this.onScanAgain});
+  const _Failure({
+    required this.text,
+    required this.onScanAgain,
+    this.actionLabel,
+  });
 
   final String text;
-  final VoidCallback onScanAgain;
+  final VoidCallback? onScanAgain;
+  final String? actionLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -643,11 +695,13 @@ class _Failure extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 16),
-        FilledButton(
-          onPressed: onScanAgain,
-          child: Text(l10n.connectWebScanAgain),
-        ),
+        if (onScanAgain != null) ...[
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: onScanAgain,
+            child: Text(actionLabel ?? l10n.connectWebScanAgain),
+          ),
+        ],
       ],
     );
   }

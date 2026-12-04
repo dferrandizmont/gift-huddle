@@ -15,6 +15,7 @@ import '../../../core/sync/wish_boundary.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/generation_store.dart';
 import '../../family/data/recovery_store.dart';
+import '../../family/data/surprise_migration_journal.dart';
 import '../data/recovery_transport.dart';
 import 'common_v2.dart';
 import 'migration_v2.dart' show kLegacyV1MaxAge;
@@ -36,8 +37,9 @@ abstract interface class RecoveryReader {
   Future<RecoveryDownload> download(
     RecoveryCapsulePayload capsule,
     Map<String, Object?> progress,
-    GenerationContext? local,
-  );
+    GenerationContext? local, {
+    bool keepForInstall = true,
+  });
 }
 
 class RecoveryIncomplete implements Exception {
@@ -65,23 +67,27 @@ class RecoveryInstallation {
     required this.doc,
     required this.slots,
     required this.scopes,
+    this.migration,
   });
   final RecoveryCapsulePayload payload;
   final FamilyDoc doc;
   final SlotSet slots;
   final Map<String, FamilyDoc> scopes;
+  final SurpriseMigrationJournal? migration;
 
   Map<String, Object?> toJson() => {
     'payload': payload.toJson(),
     'doc': doc.toJson(),
     'slots': slots.toJson(),
     'scopes': {for (final e in scopes.entries) e.key: e.value.toJson()},
+    if (migration != null) 'migration': migration!.toJson(),
   };
 
   static Future<RecoveryInstallation> fromJson(Object? raw) async {
     final j = raw as Map;
+    final payload = await RecoveryCapsulePayload.fromJson(j['payload']);
     return RecoveryInstallation(
-      payload: await RecoveryCapsulePayload.fromJson(j['payload']),
+      payload: payload,
       doc: FamilyDoc.fromJson(Map<String, Object?>.from(j['doc'] as Map)),
       slots: SlotSet.fromLocalStoreJson(j['slots']),
       scopes: {
@@ -90,6 +96,9 @@ class RecoveryInstallation {
             Map<String, Object?>.from(e.value as Map),
           ),
       },
+      migration: j['migration'] == null
+          ? null
+          : SurpriseMigrationJournal.fromJson(j['migration'], payload.identity),
     );
   }
 }
@@ -257,21 +266,61 @@ class RecoveryController {
     return c;
   }
 
-  void _sameIdentity(RecoveryCapsulePayload a, RecoveryCapsulePayload b) {
+  void _sameIdentity(
+    RecoveryCapsulePayload a,
+    RecoveryCapsulePayload b, {
+    bool allowNewCredential = false,
+  }) {
     if (canonicalJsonOf(a.identity.toJson()) !=
             canonicalJsonOf(b.identity.toJson()) ||
         a.personId != b.personId ||
-        a.familyKey.toBase64Url() != b.familyKey.toBase64Url()) {
+        a.familyKey.toBase64Url() != b.familyKey.toBase64Url() ||
+        canonicalJsonOf({...a.deviceKeys.toJson()}..remove('c')) !=
+            canonicalJsonOf({...b.deviceKeys.toJson()}..remove('c'))) {
       throw const RecoveryIncomplete('identity_changed');
     }
-    if (canonicalJsonOf(a.deviceKeys.toJson()) !=
-        canonicalJsonOf(b.deviceKeys.toJson())) {
-      if (canonicalJsonOf({...a.deviceKeys.toJson()}..remove('c')) ==
-          canonicalJsonOf({...b.deviceKeys.toJson()}..remove('c'))) {
-        throw const RecoveryIncomplete('credential_replaced');
-      }
-      throw const RecoveryIncomplete('identity_changed');
+    if (!allowNewCredential &&
+        !constantTimeEquals(
+          a.deviceKeys.serviceCredential,
+          b.deviceKeys.serviceCredential,
+        )) {
+      throw const RecoveryIncomplete('credential_replaced');
     }
+  }
+
+  Future<RecoveryCapsulePayload> _keepVerifiedFloor(
+    RecoveryCapsulePayload previous,
+    RecoveryCapsulePayload current,
+  ) async {
+    _sameIdentity(previous, current, allowNewCredential: true);
+    final previousMode = previous.expectedCommonMode;
+    final currentMode = current.expectedCommonMode;
+    if (previousMode != null &&
+        currentMode != null &&
+        previousMode != currentMode) {
+      throw const RecoveryIncomplete('common_mode_conflict');
+    }
+    return RecoveryCapsulePayload.fromJson({
+      ...current.toJson(),
+      if (previous.formerSelf.isNotEmpty)
+        'formerSelf': {...previous.formerSelf, ...current.formerSelf}.toList()
+          ..sort(),
+      if (previous.inheritedSharedList) 'inheritedSharedList': true,
+      'commonFormatFloor': max(
+        previous.commonFormatFloor,
+        current.commonFormatFloor,
+      ),
+      if (previous.commonMode case final mode?) 'commonMode': mode.wireValue,
+      'resume': {
+        ...current.resume.toJson(),
+        'versionFloor': max(
+          previous.resume.versionFloor,
+          current.resume.versionFloor,
+        ),
+        'commonFormatV2':
+            previous.resume.commonFormatV2 || current.resume.commonFormatV2,
+      },
+    });
   }
 
   Future<RecoveryJournal> resume() async {
@@ -300,6 +349,9 @@ class RecoveryController {
             code,
             expectedRevision: peekRecoveryCapsule(current.bytes).revision,
           );
+          final previous = j.data['payload'] == null
+              ? null
+              : await RecoveryCapsulePayload.fromJson(j.data['payload']);
           final next = RecoveryJournal(
             operationId: encodeBase64Url(secureRandomBytes(16)),
             phase: RecoveryPhase.located,
@@ -310,7 +362,11 @@ class RecoveryController {
               'replaceExisting': j.data['replaceExisting'],
               'claimSent': j.claimSent,
               'capsule': current.toJson(),
-              'payload': opened.toJson(),
+              'payload':
+                  (previous == null
+                          ? opened
+                          : await _keepVerifiedFloor(previous, opened))
+                      .toJson(),
             },
           );
           await generations
@@ -448,6 +504,7 @@ class RecoveryController {
                 'Bearer ${encodeBase64Url(payload.deviceKeys.serviceCredential)}',
             'X-Recovery-Cap': locator.readCap,
             'If-Match': '"$revision"',
+            'X-Recovery-List-Version': '"${payload.resume.versionFloor}"',
           },
           body: {
             'v': 2,
@@ -463,6 +520,13 @@ class RecoveryController {
           'claimedPayload': claimed.toJson(),
         });
       case RecoveryPhase.claimPrepared:
+        final request = RecoveryRequest.fromJson(j.data['request']);
+        if (!j.claimSent &&
+            !request.headers.containsKey('X-Recovery-List-Version')) {
+          // Revalidate an unsent request prepared by a previous version.
+          next = j.next(RecoveryPhase.located);
+          break;
+        }
         // A prepared request alone does not imply transfer. Persist the point
         // where POST may reach the service before attempting any network I/O.
         if (!j.claimSent) {
@@ -470,9 +534,24 @@ class RecoveryController {
           await store.saveRestore(j);
           onClaimSent?.call();
         }
-        final request = RecoveryRequest.fromJson(j.data['request']);
         final r = await _send(request);
-        if (r.status == 412 ||
+        final stillActive =
+            r.status == 412 ||
+            (r.status == 409 && r.error == 'common_format_too_old');
+        if (stillActive && local != null) {
+          final localKeys = await local.deviceKeys.read();
+          if (localKeys != null &&
+              constantTimeEquals(
+                localKeys.serviceCredential,
+                payload.deviceKeys.serviceCredential,
+              )) {
+            // These preconditions are checked after authenticating the
+            // credential. Abandoning this rejected claim keeps that copy.
+            j = j.next(j.phase, {'claimSent': false});
+            await store.saveRestore(j);
+          }
+        }
+        if (stillActive ||
             (r.status == 403 && r.error == 'credential_replaced')) {
           final current = await _get(locator);
           final opened = await openRecoveryCapsule(
@@ -487,30 +566,20 @@ class RecoveryController {
               canonicalJsonOf(own.deviceKeys.toJson())) {
             // Recognition is not permission to skip current-service validation.
             _sameIdentity(own, opened);
-            await reader.verify(opened, local);
+            final verified = await reader.verify(
+              await _keepVerifiedFloor(own, opened),
+              local,
+            );
             next = j.next(RecoveryPhase.claimConfirmed, {
-              'payload': opened.toJson(),
+              'payload': verified.toJson(),
               'receiptRevision': peekRecoveryCapsule(current.bytes).revision,
             });
           } else {
             // Another claimant changes only the service credential. Re-open
             // and validate it through the read-only engine before a new claim.
-            _sameIdentity(
-              await RecoveryCapsulePayload.fromJson({
-                ...payload.toJson(),
-                'deviceKeys': opened.deviceKeys.toJson(),
-              }),
-              opened,
-            );
-            if (canonicalJsonOf(
-                  {...payload.deviceKeys.toJson()}..remove('c'),
-                ) !=
-                canonicalJsonOf({...opened.deviceKeys.toJson()}..remove('c'))) {
-              throw const RecoveryIncomplete('identity_changed');
-            }
             next = j.next(RecoveryPhase.located, {
               'capsule': current.toJson(),
-              'payload': opened.toJson(),
+              'payload': (await _keepVerifiedFloor(payload, opened)).toJson(),
             });
           }
         } else {
@@ -546,7 +615,10 @@ class RecoveryController {
           throw const RecoveryIncomplete('capsule_rollback');
         }
         next = j.next(RecoveryPhase.downloading, {
-          'currentPayload': opened.toJson(),
+          'currentPayload': (await _keepVerifiedFloor(
+            payload,
+            opened,
+          )).toJson(),
           'progress': <String, Object?>{},
         });
       case RecoveryPhase.downloading:
@@ -571,12 +643,21 @@ class RecoveryController {
         }
         return next;
       case RecoveryPhase.installPrepared:
+        // The encrypted journal now owns the complete verified installation.
+        // Retry cleanup here too if the app closed just after that write.
+        try {
+          await generations.recoveryReader(sid).family.clearRecoveryWorkspace();
+        } on Object {
+          // Startup pruning can remove this workspace after installation.
+        }
         j = await _checkSource(j, sid);
         final installation = await RecoveryInstallation.fromJson(
           j.data['installation'],
         );
         _sameIdentity(payload, installation.payload);
-        await _install(j, installation, local);
+        if (!await generations.isRecoveryActive(j.operationId, sid)) {
+          await _install(j, installation, local);
+        }
         // The recovered credential is installed in another namespace. Old
         // pinned handles remain read-only after the global restore gate opens.
         final previousKeys = await local?.deviceKeys.read();
@@ -598,6 +679,9 @@ class RecoveryController {
           'receiptRevision': j.data['receiptRevision'],
           'revision': j.data['receiptRevision'],
           'personId': payload.personId,
+          'commonFormatFloor': installation.payload.commonFormatFloor,
+          if (installation.payload.commonMode case final mode?)
+            'commonMode': mode.wireValue,
         });
         return (await store.readRestore())!;
       default:
@@ -647,8 +731,8 @@ class RecoveryController {
     var doc = i.doc;
     var registry = p.registry;
     var slots = i.slots;
-    var floor = p.commonFormatFloor;
-    var marked = p.commonKeysMarked;
+    final floor = p.commonFormatFloor;
+    final full = floor == kCommonEnvelopeV4Version;
     var hlc = p.resume.hlc;
     final floors = {
       for (final e in p.resume.slotRevisions.entries)
@@ -660,7 +744,13 @@ class RecoveryController {
         throw const RecoveryIncomplete('local_identity_conflict');
       }
       final old = await local.family.load();
-      if (old != null) doc = doc.merge(old.doc);
+      if (old != null) {
+        // The reader has already converted legacy common data using the
+        // authenticated RG 4 document. Merge the original only in its format.
+        if (!full || await local.family.readCommonFormatFloor() == floor) {
+          doc = doc.merge(old.doc);
+        }
+      }
       final oldRegistry = await local.family.readRegistry();
       if (oldRegistry != null) {
         registry = await unionRecoveryRegistry(
@@ -673,34 +763,31 @@ class RecoveryController {
         );
       }
       final localSlots = await local.family.readSlots();
-      final view = await registry.viewFor(
-        me: p.identity.deviceId,
-        mySigningKey: p.deviceKeys.publicKeys.signing,
-        livePeople: {
-          for (final r
-              in (doc.collections[Collections.recipients] ?? {}).values)
-            if (!r.isDeleted) r.id,
-        },
-      );
-      slots = (await slots.merge(localSlots.all, view: view)).$1;
+      if (!full) {
+        final view = await registry.viewFor(
+          rules: IdentityRules.legacy,
+          me: p.identity.deviceId,
+          mySigningKey: p.deviceKeys.publicKeys.signing,
+          livePeople: {
+            for (final r
+                in (doc.collections[Collections.recipients] ?? {}).values)
+              if (!r.isDeleted) r.id,
+          },
+        );
+        slots = (await slots.merge(localSlots.all, view: view)).$1;
+      }
       for (final slot in localSlots.all) {
         final h = slot.header;
         final key = '${h.personId}/${h.writer}';
         floors[key] = max(floors[key] ?? 0, h.revision);
       }
-      floor = max(floor, await local.family.readCommonFormatFloor());
-      // Keep the await out of bool |=: dart2wasm emits an invalid stack type.
-      final localMarked = await local.family.commonKeysMarked();
-      marked = marked | localMarked;
       final previous = await local.family.readRecoveryRevisionFloors();
       for (final e in previous.slots.entries) {
         floors[e.key] = max(floors[e.key] ?? 0, e.value);
       }
       if (previous.hlc != null && previous.hlc! > hlc) hlc = previous.hlc!;
     }
-    // Frontera de los deseos (ADR 0010): lo recuperado entra en su única forma
-    // y sin nada privado de los planes.
-    doc = doc.wishBoundary();
+    doc = doc.commonBoundary(format: floor, purpose: FamilyDocPurpose.restore);
     final retired = {
       for (final record
           in (doc.collections[Collections.recipients] ?? {}).values)
@@ -717,31 +804,45 @@ class RecoveryController {
       floors[key] = max(floors[key] ?? 0, h.revision);
     }
     final target = generations.recoveryStaging(j.operationId);
+    if (!await generations.isRecoveryActive(j.operationId, p.identity.syncId)) {
+      await target.family.touchRecoveryWorkspace();
+    }
     await target.deviceKeys.restore(p.deviceKeys);
     await target.deviceKeys.purgePerson(p.personId);
     await target.deviceKeys.saveKeyring(p.identity.listId, p.surpriseKeys);
-    await target.family.saveFamily(
-      StoredFamily(
-        identity: FamilyIdentity(
-          listId: p.identity.listId,
-          node: p.identity.deviceId,
-          deviceName: p.deviceName,
-          peerName: p.peerName,
-          paired: p.paired,
-          selfRecipientId: p.personId,
-        ),
-        key: p.familyKey,
-        doc: doc,
-      ),
+    final identity = FamilyIdentity(
+      listId: p.identity.listId,
+      node: p.identity.deviceId,
+      deviceName: p.deviceName,
+      peerName: p.peerName,
+      paired: p.paired,
+      selfRecipientId: p.personId,
+      formerSelf: p.formerSelf,
+      inheritedSharedList: p.inheritedSharedList,
     );
+    await target.family.saveFamily(
+      StoredFamily(identity: identity, key: p.familyKey, doc: doc),
+    );
+    if (local != null) {
+      final deletes = await local.giftDeletes.read(identity);
+      if (deletes.isNotEmpty) await target.giftDeletes.save(identity, deletes);
+    }
     await target.family.saveSyncV2(p.identity);
     await target.family.saveRegistry(registry);
     await target.family.saveSlots(slots.withoutPeople(retired));
-    final scopes = {...i.scopes};
-    if (local != null) {
-      for (final e in (await local.family.readRecoveryScopes()).entries) {
-        if (e.key != p.personId) {
-          scopes[e.key] = scopes[e.key]?.merge(e.value) ?? e.value;
+    final scopes = full ? <String, FamilyDoc>{} : {...i.scopes};
+    if (!full && local != null) {
+      final legacyScopes = await local.family.readLegacyMigrationScopes();
+      for (final e in legacyScopes.entries) {
+        if (e.key == p.personId || retired.contains(e.key)) continue;
+        if (e.value.scope case final scope?) {
+          scopes[e.key] = scopes[e.key]?.merge(scope) ?? scope;
+        }
+        if (e.value.overflow case final overflow?) {
+          await target.family.replaceOverflow(
+            e.key,
+            overflow.recordsIn(Collections.gifts).toList(),
+          );
         }
       }
     }
@@ -772,11 +873,21 @@ class RecoveryController {
         pendingUnbackedRevocations: p.resume.pendingUnbackedRevocations,
         revocationOperations: p.resume.revocationOperations,
         keyPackageOutbox: p.resume.keyPackageOutbox,
-        commonFormatV2: p.resume.commonFormatV2 || floor >= 2,
+        commonFormatV2: p.resume.commonFormatV2,
       ).toJson(),
     );
+    if (p.commonMode case final mode?) {
+      await target.family.saveCommonKeyMode(mode);
+    }
     await target.family.raiseCommonFormatFloor(floor);
-    if (marked) await target.family.markCommonKeys();
+    if (i.migration case final migration?) {
+      await target.family.updateSurpriseMigrationJournal(
+        p.identity,
+        (_) {},
+        recovered: migration,
+      );
+    }
+    if (p.commonKeysMarked) await target.family.markCommonKeys();
     final proof = p.transition.v1Proof;
     final proofExpired =
         proof != null &&

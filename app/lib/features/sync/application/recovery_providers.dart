@@ -18,11 +18,13 @@ import '../data/sync_config.dart';
 import '../data/sync_transport_common.dart';
 import '../data/sync_transport_v2.dart';
 import 'app_sync_v2_local.dart';
+import 'identity_rules_provider.dart' show identityRulesProvider;
 import 'family_snapshot.dart';
 import 'pairing_v2_controller.dart';
 import 'recovery_controller.dart';
 import 'recovery_engine.dart';
 import 'recovery_maintenance.dart';
+import 'surprise_migration.dart';
 import 'sync_controller.dart';
 import 'sync_v2_engine.dart';
 
@@ -84,9 +86,11 @@ final recoveryControllerProvider = Provider<RecoveryController?>((ref) {
 /// the isolated reader; it cannot wait on FamilyController's own future.
 Future<void> resumeRecoveryBeforeFamily(Ref ref) async {
   if (!ref.read(recoverySupportedProvider)) return;
-  await ref.read(generationStoreProvider).recover();
+  final generations = ref.read(generationStoreProvider);
+  await generations.recover();
   final store = ref.read(recoveryStoreProvider);
   final journal = await store.readRestore();
+  await generations.pruneRecoveryWorkspaces(journal);
   if (journal == null) return;
   if (journal.phase == RecoveryPhase.active) {
     await store.clearCompletedRestoreGate();
@@ -202,6 +206,14 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     } on RecoverySourceException catch (e) {
       _failure(RecoveryReadiness.needsAttention, e.code);
       throw RecoveryApplicationException(e.code);
+    } on SurpriseMigrationNoticeRequired {
+      ref
+          .read(surpriseMigrationStatusProvider.notifier)
+          .set(SurpriseMigrationStatus.noticeRequired);
+      throw const RecoveryApplicationException(
+        'privacy_notice_required',
+        retryable: true,
+      );
     } on SyncTransportException catch (e) {
       final retryable = {
         SyncFailure.network,
@@ -267,7 +279,8 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     }
     final code = RecoveryCode.generate();
     await familySnapshot(ref);
-    await ref.read(v2FamilyLockProvider).run(() async {
+    final lock = ref.read(v2FamilyLockProvider);
+    final (local, engine, maintenance) = await lock.run(() async {
       final family = ref.read(familyStoreProvider);
       final existingIdentity = await family.readSyncV2();
       if (existingIdentity != null) {
@@ -304,9 +317,22 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       if (transport == null) {
         throw const RecoveryApplicationException('not_configured');
       }
-      final engine = SyncV2Engine(transport: transport, local: local);
+      final engine = SyncV2Engine(
+        transport: transport,
+        local: local,
+        withinRoundLock: lock.run,
+      );
       await engine.ensureCreated();
+      return (local, engine, maintenance);
+    });
+    try {
       await engine.sync();
+    } finally {
+      if (ref.mounted) ref.invalidate(identityRulesProvider);
+    }
+    await lock.run(() async {
+      await local.assertSyncWritable();
+      final family = ref.read(familyStoreProvider);
       await family.setRecoveryActivationPending(false);
       await maintenance.resume();
       state = await maintenance.status();
@@ -428,6 +454,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       );
       if (registry != null) {
         final view = await registry.viewFor(
+          rules: identityRulesForCommonFormat(await store.readCommonFormatFloor()),
           me: identity.deviceId,
           mySigningKey: keys.publicKeys.signing,
           // Only membership matters here, not surprise entitlements.
@@ -436,7 +463,8 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
         stops =
             stops &&
             !view.members.any(other) &&
-            !view.pending.any((d) => other(d.deviceId));
+            !view.pending.any((d) => other(d.deviceId)) &&
+            !view.inactiveWebs.any((w) => other(w.deviceId));
       }
       final transport = ref.read(syncV2TransportProvider);
       if (transport == null) return stops;

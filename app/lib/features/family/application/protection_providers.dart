@@ -27,6 +27,7 @@ import '../data/device_keys_store.dart';
 import '../data/family_store.dart';
 import 'authorized_projection_task.dart';
 import 'family_controller.dart';
+import 'person_view_provider.dart';
 
 enum PersonProtectionStatus { unprotected, requested, active }
 
@@ -66,6 +67,26 @@ class PendingProtectedGift {
   final String personId;
   final Gift gift;
   final ProtectedPersonReason reason;
+}
+
+class PendingProtectedGiftsRead {
+  const PendingProtectedGiftsRead(this.gifts)
+    : _authorized = true,
+      awaitingApproval = false;
+
+  const PendingProtectedGiftsRead.unavailable({this.awaitingApproval = false})
+    : gifts = const [],
+      _authorized = false;
+
+  final List<PendingProtectedGift> gifts;
+  final bool awaitingApproval;
+  final bool _authorized;
+
+  bool confirmedEmpty(String? personId) =>
+      _authorized &&
+      (personId == null
+          ? gifts.isEmpty
+          : !gifts.any((gift) => gift.personId == personId));
 }
 
 /// While async authorization is loading, remove gifts rather than reusing a
@@ -130,6 +151,13 @@ final _ownHiddenOfDevice = Provider<Set<String>>((ref) {
   final family = ref.watch(familyControllerProvider).value;
   final identity = family?.identity;
   if (family == null || identity == null) return const <String>{};
+  if (ref.read(familyControllerProvider.notifier).usesCommon4IdentityRules) {
+    final snapshot = ref.watch(personViewProvider).value?.snapshot;
+    if (snapshot != null && snapshot.viewer == viewerKeyOf(identity)) {
+      return snapshot.view.ownPeople;
+    }
+    return {...identity.formerSelf, ?identity.selfRecipientId};
+  }
   final registry = ref.watch(screenRegistryViewProvider);
   final fallback = ownHiddenPeople(
     view: null,
@@ -190,9 +218,12 @@ class _ProjectionInputs {
   late final _keyringRevision = const DartSha256().hashSync(
     utf8.encode(jsonEncode(keyring.toJson())),
   );
-  late final _scopeContents = {
-    for (final e in scopes.entries) e.key: e.value.canonicalJson(),
-  };
+  bool _sameScopes(Map<String, FamilyDoc> other) =>
+      scopes.length == other.length &&
+      scopes.entries.every((entry) {
+        final previous = other[entry.key];
+        return previous != null && entry.value.sameContents(previous);
+      });
 
   bool samePermissions(
     _ProjectionInputs other, {
@@ -206,8 +237,7 @@ class _ProjectionInputs {
           _keyringRevision == other._keyringRevision &&
           // Un slot nuevo también puede cambiar la política autenticada.
           (verifiedWrites ||
-              (identical(slots, other.slots) &&
-                  mapEquals(_scopeContents, other._scopeContents))));
+              (identical(slots, other.slots) && _sameScopes(other.scopes))));
 }
 
 final _projectionInputsProvider = FutureProvider<_ProjectionInputs?>((
@@ -261,6 +291,11 @@ final authorizedProjectionProvider = FutureProvider<AuthorizedProjection?>((
   if (family == null || !ref.read(familyStoreProvider).supportsSecretScopes) {
     return null;
   }
+  // RG 4: todo sale de la vista de esta identidad.
+  final v4 = await _readPersonView(ref);
+  if (v4 != null) {
+    return v4.toProjection(extraLocked: ref.watch(_stableOwnHiddenProvider));
+  }
   final timeline = TimelineTask()..start('authorizedProjectionProvider');
   try {
     final inputs = await ref.watch(_projectionInputsProvider.future);
@@ -289,6 +324,87 @@ final authorizedProjectionProvider = FutureProvider<AuthorizedProjection?>((
   }
 });
 
+/// La vista RG 4 de ahora, o `null` en el formato anterior. Se calcula en el
+/// momento: quien la pide ya se vuelve a ejecutar cuando cambia la familia.
+Future<PersonViewSnapshot?> _readPersonView(Ref ref) async =>
+    (await readPersonViewNow(ref)).snapshot;
+
+/// Qué se sabe del formato de la familia para pintar: [unknown] mientras no
+/// hay una vista fiable de esta identidad (se cierra todo), [legacy] hasta el
+/// corte y [v4] con la proyección de la `PersonView`.
+enum _ReadMode { unknown, legacy, v4 }
+
+class _V4Read {
+  const _V4Read(this.mode, [this.projection]);
+  final _ReadMode mode;
+  final AuthorizedProjection? projection;
+}
+
+/// La proyección RG 4, compartida por todos los que pintan. Mientras la vista
+/// recarga se conserva solo si es de la misma identidad; si cambia quién mira
+/// (otro «Yo», otro móvil, otra lista), no se pinta ni un fotograma de la
+/// anterior.
+final _v4ReadProvider = Provider<_V4Read>((ref) {
+  if (!ref.read(familyStoreProvider).supportsSecretScopes) {
+    return const _V4Read(_ReadMode.legacy);
+  }
+  final async = ref.watch(personViewProvider);
+  final identity = ref.watch(
+    familyControllerProvider.select((state) => state.value?.identity),
+  );
+  if (async.hasError) return const _V4Read(_ReadMode.unknown);
+  final snapshot = async.value?.snapshot;
+  if (snapshot == null) {
+    return ref.read(familyControllerProvider.notifier).usesCommon4IdentityRules
+        ? const _V4Read(_ReadMode.unknown)
+        : const _V4Read(_ReadMode.legacy);
+  }
+  if (identity == null || snapshot.viewer != viewerKeyOf(identity)) {
+    return const _V4Read(_ReadMode.unknown);
+  }
+  final person = snapshot.view.personId;
+  if (person != null && snapshot.view.hasApprovedIdentity) {
+    final live = ref.watch(
+      familyControllerProvider.select(
+        (state) =>
+            state.value?.doc
+                .record(Collections.recipients, person)
+                ?.isDeleted ==
+            false,
+      ),
+    );
+    if (!live) return const _V4Read(_ReadMode.unknown);
+  }
+  return _V4Read(
+    _ReadMode.v4,
+    snapshot.toProjection(extraLocked: ref.watch(_stableOwnHiddenProvider)),
+  );
+});
+
+/// Las personas cuyo bloque fijo se llama «Sorpresas» (ADR 0010 y 0011): las
+/// de esta identidad. En RG 4 todo bloque cerrado es de ese tipo; antes del
+/// corte, solo los de la capa de pantalla ([ownHiddenPeopleProvider]).
+final surprisesBlockPeopleProvider = Provider<Set<String>>((ref) {
+  final own = ref.watch(_stableOwnHiddenProvider);
+  if (!ref.watch(isCommonV4ViewProvider)) return own;
+  return {for (final block in ref.watch(secretBlocksProvider)) block.personId};
+});
+
+/// Si lo que se pinta sale ya de la `PersonView` (RG 4).
+final isCommonV4ViewProvider = Provider<bool>(
+  (ref) =>
+      ref.watch(_v4ReadProvider.select((read) => read.mode)) == _ReadMode.v4,
+);
+
+/// [ownHiddenPeopleProvider] sin emitir otra vez cuando solo cambia la
+/// instancia del conjunto.
+final _stableOwnHiddenProvider = Provider<Set<String>>((ref) {
+  final key = ref.watch(
+    ownHiddenPeopleProvider.select((people) => ([...people]..sort()).join('|')),
+  );
+  return key.isEmpty ? const <String>{} : key.split('|').toSet();
+});
+
 /// La última proyección que se pintó y de quién era.
 class _RetainedProjection {
   (String, String, String?, bool, String, String)? viewer;
@@ -312,6 +428,16 @@ final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
   final current = ref.watch(familyControllerProvider);
   if (current.isLoading || current.hasError) return null;
   final family = current.value;
+  final v4 = ref.watch(_v4ReadProvider);
+  switch (v4.mode) {
+    case _ReadMode.v4:
+      return v4.projection;
+    case _ReadMode.unknown:
+      // Sin vista de esta identidad no se pinta nada del documento.
+      return null;
+    case _ReadMode.legacy:
+      break;
+  }
   final projected = ref.watch(authorizedProjectionProvider);
   final write = ref.watch(syncProjectionWriteProvider);
   final updating =
@@ -373,7 +499,8 @@ final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
   }
   final newTombstones =
       family.protectedGiftTombstones != retained.protectedGiftTombstones;
-  final resealed = write.revision?.$1 == family.doc.listId &&
+  final resealed =
+      write.revision?.$1 == family.doc.listId &&
       write.revision != retained.syncRevision;
   // El borrado local solo añade lápidas y el resellado verificado conserva
   // los ámbitos. Una escritura incierta invalida esta autorización retenida.
@@ -389,7 +516,10 @@ final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
       revoked.value == previousInputs.revoked;
   if (inputsKnown && !updating) {
     if (inputs == null ||
-        !inputs.samePermissions(previousInputs, verifiedWrites: verifiedWrites)) {
+        !inputs.samePermissions(
+          previousInputs,
+          verifiedWrites: verifiedWrites,
+        )) {
       return null;
     }
   } else if (!verifiedWrites) {
@@ -438,6 +568,27 @@ final projectedFamilyDocProvider = Provider<FamilyDoc>((ref) {
   // última proyección solo se reutiliza si es del mismo móvil y persona.
   final projected = ref.watch(_paintedProjectionProvider);
   if (projected != null) return projected.doc;
+  if (ref.watch(_v4ReadProvider).mode == _ReadMode.unknown) {
+    if (ref.watch(localRegistryReadProvider).value?.hasV2Identity != true) {
+      final local = ref
+          .read(familyControllerProvider.notifier)
+          .initialLocalPersonView(family);
+      if (local != null) return local.doc;
+    }
+    return FamilyDoc(
+      listId: family.doc.listId,
+      collections: {
+        ...family.doc.collections,
+        Collections.gifts: const {},
+        Collections.surprises: const {},
+        if (ref
+            .read(familyControllerProvider.notifier)
+            .usesCommon4IdentityRules)
+          Collections.wishes: const {},
+        Collections.wishPlans: const {},
+      },
+    );
+  }
   final store = ref.read(familyStoreProvider);
   return safeCommonProjection(
     family.doc,
@@ -521,6 +672,17 @@ final giftRecipientAccessProvider = FutureProvider<List<GiftRecipientAccess>>((
   final family = ref.watch(familyControllerProvider).value;
   if (family == null) return const [];
   final store = ref.read(familyStoreProvider);
+  // En RG 4 los permisos proceden de la vista, sin buscar otro confirmador.
+  final v4 = store.supportsSecretScopes ? await _readPersonView(ref) : null;
+  if (v4 != null) {
+    return [
+      for (final person in v4.view.toFamilyView().recipients)
+        _wrapOwnHidden(
+          _accessV4(person, v4),
+          v4.view.ownPeople.contains(person.id),
+        ),
+    ];
+  }
   // Share the projection's verified snapshot for policy and eligibility.
   VerifiedRegistry? snapshot;
   ProtectedPersonReason? registryFailure;
@@ -619,6 +781,47 @@ Future<GiftRecipientAccess> _accessFor(
     registryFailure,
     candidateViews,
   );
+  return _wrapOwnHidden(base, ownHidden);
+}
+
+/// RG 4 (ADR 0011): una persona protegida se elige si esta identidad puede
+/// escribir y no es ella; no hay épocas ni claves que esperar.
+GiftRecipientAccess _accessV4(Recipient person, PersonViewSnapshot v4) {
+  final view = v4.view;
+  final protected = v4.policies[person.id]?.hideOwnGifts == true;
+  final viewerIsRecipient = view.personId == person.id;
+  if (!protected) {
+    final requestReason = view.hasApprovedIdentity
+        ? null
+        : view.canWrite
+        ? ProtectedPersonReason.requiresV2
+        : ProtectedPersonReason.noEntitlement;
+    return GiftRecipientAccess(
+      recipient: person,
+      status: PersonProtectionStatus.unprotected,
+      canSelect: view.canWrite,
+      reason: view.canWrite ? null : ProtectedPersonReason.registryUnavailable,
+      canRequest: requestReason == null,
+      requestReason: requestReason,
+      viewerIsRecipient: viewerIsRecipient,
+    );
+  }
+  final ProtectedPersonReason? reason = !view.hasApprovedIdentity
+      ? ProtectedPersonReason.registryUnavailable
+      : view.ownPeople.contains(person.id)
+      ? ProtectedPersonReason.ownRequestsRestricted
+      : null;
+  return GiftRecipientAccess(
+    recipient: person,
+    status: PersonProtectionStatus.active,
+    canSelect: reason == null,
+    reason: reason,
+    viewerIsRecipient: viewerIsRecipient,
+    canDeactivate: reason == null,
+  );
+}
+
+GiftRecipientAccess _wrapOwnHidden(GiftRecipientAccess base, bool ownHidden) {
   if (!ownHidden) return base;
   // Capa de pantalla (1.0.6): en el móvil de esta persona no se elige ni se
   // ve nada suyo, tenga o no política. Solo otro móvil puede cambiarlo. La
@@ -736,85 +939,130 @@ final ownGiftRequestStateProvider = FutureProvider<OwnGiftRequestState>((
 
 /// Includes transition overflow and records left out of the current writer's
 /// sealed slot. It is never populated for a viewer without current entitlement.
-final pendingProtectedGiftsProvider =
-    FutureProvider<List<PendingProtectedGift>>((ref) async {
-      if (!ref.read(familyStoreProvider).supportsSecretScopes) return const [];
-      final family = ref.watch(familyControllerProvider).value;
-      final projection = await ref.watch(authorizedProjectionProvider.future);
-      final view = await ref.watch(localRegistryViewProvider.future);
-      if (family == null || projection == null || view == null) return const [];
-      final store = ref.read(familyStoreProvider);
-      final slots = await store.readSlots();
-      final keys = await ref
-          .read(deviceKeysStoreProvider)
-          .readKeyring(family.doc.listId);
-      final raw = await store.readSyncV2State();
-      final versions = raw is Map ? raw['s'] as Map? ?? {} : const {};
-      final ownSlots = versions.keys
-          .where((k) => (k as String).endsWith('/${view.me}'))
-          .length;
-      final deletedPeople = {
-        for (final person
-            in family.doc.collections[Collections.recipients]?.values ??
-                const <SyncRecord>[])
-          if (person.isDeleted) person.id,
-      };
+final pendingProtectedGiftsProvider = FutureProvider<PendingProtectedGiftsRead>(
+  (ref) async {
+    final store = ref.read(familyStoreProvider);
+    const unavailable = PendingProtectedGiftsRead.unavailable();
+    const awaitingApproval = PendingProtectedGiftsRead.unavailable(
+      awaitingApproval: true,
+    );
+    if (!store.supportsSecretScopes) return unavailable;
+    final v4 = (await ref.watch(personViewProvider.future)).snapshot;
+    if (await ref.watch(syncProjectionRevokedProvider.future)) {
+      return unavailable;
+    }
+    // The visible view can stay identical while an overflow ID becomes
+    // conflicted in the common.
+    final family = ref.watch(familyControllerProvider).asData?.value;
+    if (family == null) return unavailable;
+    if (v4 != null) {
+      final identity = family.identity;
+      if (identity == null || v4.viewer != viewerKeyOf(identity)) {
+        return unavailable;
+      }
+      final view = v4.view;
+      if (!view.hasApprovedIdentity) return unavailable;
       final result = <PendingProtectedGift>[];
-      for (final person in keys.people) {
-        if (!view.selfEntitled(person)) continue;
-        final pending = <String, SyncRecord>{
-          for (final r in await store.readOverflow(person)) r.id: r,
-        };
-        final scope = await store.readScope(person);
-        var reason = ProtectedPersonReason.blockFull;
-        if (!versions.containsKey('$person/${view.me}')) {
-          if (ownSlots >= kV2MaxSlotsPerWriter) {
-            reason = ProtectedPersonReason.writerSlotsFull;
-          } else if (versions.length >= kMaxSlotsPerList) {
-            reason = ProtectedPersonReason.slotsFull;
-          }
+      final overflow = await store.readPendingOverflow();
+      for (final entry in overflow.entries) {
+        for (final record in entry.value) {
+          if (record.isDeleted) continue;
+          final gift = view.visiblePendingSurprise(
+            family.doc,
+            record,
+            scope: entry.key,
+            hiddenGiftIds: family.hiddenGiftIds,
+          );
+          if (gift == null) continue;
+          result.add(
+            PendingProtectedGift(
+              entry.key,
+              gift,
+              ProtectedPersonReason.pendingShare,
+            ),
+          );
         }
-        if (scope != null) {
-          final opened = projection.openedScopes[person];
-          final sealed = opened?.parts[view.me]?.doc;
-          for (final r
-              in scope.collections[Collections.gifts]?.values ??
-                  const <SyncRecord>[]) {
-            if (r.isDeleted) continue;
-            if (reason != ProtectedPersonReason.blockFull ||
-                sealed?.record(Collections.gifts, r.id) == null ||
-                slots.slotOf(person, view.me) == null) {
-              pending[r.id] = r;
-            }
-          }
+      }
+      return PendingProtectedGiftsRead(result);
+    }
+    final projection = await ref.watch(authorizedProjectionProvider.future);
+    final view = await ref.watch(localRegistryViewProvider.future);
+    if (projection == null || view == null || view.revokedByOthers) {
+      return unavailable;
+    }
+    if (!view.selfApproved) return awaitingApproval;
+    final slots = await store.readSlots();
+    final keys = await ref
+        .read(deviceKeysStoreProvider)
+        .readKeyring(family.doc.listId);
+    final raw = await store.readSyncV2State();
+    final versions = raw is Map ? raw['s'] as Map? ?? {} : const {};
+    final ownSlots = versions.keys
+        .where((k) => (k as String).endsWith('/${view.me}'))
+        .length;
+    final deletedPeople = {
+      for (final person
+          in family.doc.collections[Collections.recipients]?.values ??
+              const <SyncRecord>[])
+        if (person.isDeleted) person.id,
+    };
+    final result = <PendingProtectedGift>[];
+    for (final person in keys.people) {
+      if (!view.selfEntitled(person)) continue;
+      final pending = <String, SyncRecord>{
+        for (final r in await store.readOverflow(person)) r.id: r,
+      };
+      final scope = await store.readScope(person);
+      var reason = ProtectedPersonReason.blockFull;
+      if (!versions.containsKey('$person/${view.me}')) {
+        if (ownSlots >= kV2MaxSlotsPerWriter) {
+          reason = ProtectedPersonReason.writerSlotsFull;
+        } else if (versions.length >= kMaxSlotsPerList) {
+          reason = ProtectedPersonReason.slotsFull;
         }
-        final resolved = (scope ?? FamilyDoc.empty(family.doc.listId))
-            .merge(
-              projection.openedScopes[person]?.doc ??
-                  FamilyDoc.empty(family.doc.listId),
-            )
-            .merge(
-              FamilyDoc(
-                listId: family.doc.listId,
-                collections: {Collections.gifts: pending},
-              ),
-            );
-        for (final record in pending.values) {
-          final effective = resolved.record(Collections.gifts, record.id)!;
-          if (effective.isDeleted) continue;
-          final gift = Gift.fromRecord(effective, deletedPeople: deletedPeople);
-          if (gift != null) {
-            result.add(
-              PendingProtectedGift(
-                person,
-                gift,
-                surpriseRecordBytes(record) > kMaxSurpriseGiftBytes
-                    ? ProtectedPersonReason.giftTooLarge
-                    : reason,
-              ),
-            );
+      }
+      if (scope != null) {
+        final opened = projection.openedScopes[person];
+        final sealed = opened?.parts[view.me]?.doc;
+        for (final r
+            in scope.collections[Collections.gifts]?.values ??
+                const <SyncRecord>[]) {
+          if (r.isDeleted) continue;
+          if (reason != ProtectedPersonReason.blockFull ||
+              sealed?.record(Collections.gifts, r.id) == null ||
+              slots.slotOf(person, view.me) == null) {
+            pending[r.id] = r;
           }
         }
       }
-      return result;
-    });
+      final resolved = (scope ?? FamilyDoc.empty(family.doc.listId))
+          .merge(
+            projection.openedScopes[person]?.doc ??
+                FamilyDoc.empty(family.doc.listId),
+          )
+          .merge(
+            FamilyDoc(
+              listId: family.doc.listId,
+              collections: {Collections.gifts: pending},
+            ),
+          );
+      for (final record in pending.values) {
+        final effective = resolved.record(Collections.gifts, record.id)!;
+        if (effective.isDeleted) continue;
+        final gift = Gift.fromRecord(effective, deletedPeople: deletedPeople);
+        if (gift != null) {
+          result.add(
+            PendingProtectedGift(
+              person,
+              gift,
+              surpriseRecordBytes(record) > kMaxSurpriseGiftBytes
+                  ? ProtectedPersonReason.giftTooLarge
+                  : reason,
+            ),
+          );
+        }
+      }
+    }
+    return PendingProtectedGiftsRead(result);
+  },
+);

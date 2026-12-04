@@ -71,6 +71,24 @@ void main() {
 
   final envelope = Uint8List.fromList([1, 2, 3, 250, 251]);
 
+  test('sends a large migration contribution with root-level fields', () async {
+    final path = '/v2/lists/${auth.syncId}/migration/sources/${'a' * 64}';
+    final uri = Uri.parse('http://localhost:${server.port}$path');
+    final body = {
+      'aad': 'e30',
+      'nonce': encodeBase64Url(Uint8List(12)),
+      'ct': encodeBase64Url(Uint8List(2 * 1024 * 1024 - 128)),
+      'sig': encodeBase64Url(Uint8List(64)),
+    };
+    handler = (r, _) => reply(r, 200);
+    final result = await transport.send('PUT', uri, body: body);
+    expect(result.status, 200);
+    final request = seen.single;
+    expect(request.path, path);
+    expect(request.headers.contentLength, request.body.length);
+    expect(jsonDecode(request.body), body);
+  });
+
   test('la lista va por syncId, con Bearer y sin el listId', () async {
     handler = (r, b) =>
         reply(r, 200, {'version': 3, 'envelope': encodeBase64Url(envelope)});
@@ -160,6 +178,26 @@ void main() {
     );
   });
 
+  test(
+    'PUT v1 validates the Worker body before treating a 404 as missing',
+    () async {
+      handler = (r, b) =>
+          reply(r, 404, {'error': 'proxy_not_found'}, {'Retry-After': '5'});
+      await expectLater(
+        transport.putList(auth, baseVersion: 1, envelope: envelope),
+        throwsA(
+          isA<SyncTransportException>()
+              .having((e) => e.failure, 'failure', SyncFailure.server)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                const Duration(seconds: 5),
+              ),
+        ),
+      );
+    },
+  );
+
   test('errores: 401, 413, 429 con Retry-After, 5xx y sin servidor', () async {
     Future<SyncFailure> failure() async {
       try {
@@ -185,6 +223,22 @@ void main() {
       expect(e.failure, SyncFailure.rateLimited);
       expect(e.retryAfter, const Duration(seconds: 7));
     }
+    handler = (r, b) => reply(
+      r,
+      429,
+      {'error': 'rate_limited'},
+      {'Retry-After': '99999999999'},
+    );
+    await expectLater(
+      transport.getList(auth),
+      throwsA(
+        isA<SyncTransportException>().having(
+          (e) => e.retryAfter,
+          'retryAfter',
+          const Duration(hours: 24),
+        ),
+      ),
+    );
     await server.close(force: true);
     expect(await failure(), SyncFailure.network);
   });

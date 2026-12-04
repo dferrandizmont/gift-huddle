@@ -13,6 +13,7 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 
 import '../helpers/fake_haptics.dart';
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/screens.dart';
 import '../widgets/motion_shared_test.dart' show moving;
@@ -144,6 +145,8 @@ void main() {
 
   screenTest('Ajustes tiene cuatro grupos en orden de uso, con el valor de '
       'cada fila', (tester, phone) async {
+    // «Este móvil es de» sin persona (y con su flecha) es del formato anterior.
+    useLegacyFamilyFormat();
     await seedSample(tester, phone, pin: true);
     await pumpRegalos(tester, phone);
     await openSettings(tester);

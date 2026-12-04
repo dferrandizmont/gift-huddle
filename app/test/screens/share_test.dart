@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' show Provider;
@@ -27,9 +29,11 @@ import 'package:regalos/features/sync/application/v2_health_provider.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/domain/sync_keys.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
@@ -79,6 +83,7 @@ void main() {
   screenTest(
     'sin family.registry, la vista v2 da error y se muestran los avisos',
     (tester, phone) async {
+      useLegacyFamilyFormat();
       await seedSample(tester, phone);
       await tester.runAsync(() async {
         await familyOf(phone).setSelfRecipient('aritz');
@@ -181,6 +186,7 @@ void main() {
     screenTest(
       'Compartir permite reintentar la retirada v1 con sincronización apagada',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         final (v1Id, v2Id) = (await tester.runAsync(() async {
           final sync = phone.container.read(syncControllerProvider.notifier);
@@ -201,7 +207,24 @@ void main() {
           SyncFailure.server,
           '503',
         );
+        // El Worker falso no sirve el manifiesto RG 4. Simula el límite del
+        // manifiesto para dejar el corte pendiente en esta generación.
+        worker.tamper = (method, uri, response) =>
+            method == 'GET' && uri.path == '/v2/lists/$v2Id/migration'
+            ? SyncResponse(
+                413,
+                const {},
+                Uint8List.fromList(utf8.encode('{"error":"too_large"}')),
+              )
+            : response;
         await pumpRegalos(tester, phone);
+        final notice = find.text('Cómo se guardan las sorpresas');
+        expect(notice, findsOneWidget);
+        await tester.tap(find.text('Aceptar y continuar'));
+        for (var i = 0; i < 10 && notice.evaluate().isNotEmpty; i++) {
+          await settle(tester);
+        }
+        expect(notice, findsNothing);
         await openDevices(tester);
         Future<void> stop() async {
           await tapText(tester, 'Más opciones');

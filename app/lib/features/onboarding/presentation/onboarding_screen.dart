@@ -16,7 +16,9 @@ import '../../../core/motion/shared_axis_switcher.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/motion/step_segments.dart';
 import '../../../core/motion/value_switcher.dart';
+import '../../../core/prefs/shared_preferences_provider.dart';
 import '../../../core/theme/regalos_motion.dart';
+import '../../../core/sync/envelope.dart' show newFamiliesStartInCommonV4;
 import '../../../core/sync/model.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/filter_pill.dart';
@@ -28,14 +30,20 @@ import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/application/occasion_names.dart';
+import '../../family/application/own_gifts_notice.dart'
+    show markOwnGiftsHiddenSeen;
+import '../../family/data/family_store.dart' show familyStoreProvider;
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/giver_sheet.dart';
 import '../../family/presentation/occasion_sheet.dart';
 import '../../family/presentation/person_sheet.dart';
+import '../../family/presentation/protection_actions.dart';
 import '../../lock/application/lock_controller.dart';
 import '../../lock/presentation/pin_setup_screen.dart';
 import '../../recovery/presentation/recovery_parts.dart';
+import '../../sync/application/pairing_v2_controller.dart' show PairingV2Person;
 import '../../sync/application/recovery_providers.dart';
+import '../../sync/presentation/person_picker.dart';
 import '../../tour/application/tour_state.dart';
 import 'welcome_alternatives.dart';
 
@@ -44,6 +52,8 @@ class OnboardingDraft {
   /// Crea el borrador.
   OnboardingDraft({
     this.deviceName = '',
+    this.selfPersonId,
+    this.selfName = '',
     List<Recipient>? people,
     List<Giver>? givers,
     Set<OccasionKind>? kinds,
@@ -55,6 +65,14 @@ class OnboardingDraft {
 
   /// Nombre de este móvil para el otro.
   String deviceName;
+
+  /// Quién es quien usa este móvil, si la eligió de [people] (paso «¿Quién
+  /// eres tú?»). Es fija: después solo se cambia saliendo de la familia.
+  String? selfPersonId;
+
+  /// Quién es, si escribió su nombre en vez de elegirse de la lista. Se da de
+  /// alta al guardar. Vacío si eligió de [people] o no hay paso.
+  String selfName;
 
   /// Las personas a las que se regala.
   final List<Recipient> people;
@@ -81,11 +99,18 @@ String regionFor(Locale appLocale, Locale platformLocale) {
 
 /// Guarda todo lo elegido en el primer uso: crea la familia, las personas,
 /// quien regala y las ocasiones.
+///
+/// Con [draft] `selfPersonId` o `selfName` (familias nuevas, que ya nacen con
+/// las reglas sin aprobaciones) este móvil queda además asignado a esa persona,
+/// con sus regalos en secreto: [protect] pone en secreto los de una persona de
+/// la lista. Si asignarla falla, la familia ya está creada: la pregunta
+/// «¿Quién eres tú?» sale después, antes de usar la app.
 Future<void> commitOnboarding(
   FamilyController family,
   OnboardingDraft draft, {
   required String deviceName,
   required String region,
+  Future<void> Function(String personId)? protect,
 }) async {
   // Todo de una vez: la app sale del primer uso en cuanto hay familia, y no
   // debe ver Personas a medio rellenar.
@@ -97,11 +122,29 @@ Future<void> commitOnboarding(
     region: region,
     kinds: draft.kinds,
   );
+  final selfId = draft.selfPersonId;
+  final typed = draft.selfName.trim();
+  if (selfId == null && typed.isEmpty) {
+    return;
+  }
+  try {
+    if (selfId != null) {
+      await family.changeSelfPerson(selfId);
+      await protect?.call(selfId);
+    } else {
+      await family.createSelfPerson(typed);
+    }
+  } on Object {
+    // La familia ya existe y se queda sin persona: la hoja de «¿Quién eres
+    // tú?» la pide antes de enseñar nada.
+  }
 }
 
-enum _Step { welcome, people, givers, occasions, pin }
+enum _Step { welcome, people, self, givers, occasions, pin }
 
-/// El primer uso: bienvenida, personas, quién regala, ocasiones y PIN.
+/// El primer uso: bienvenida, personas, quién eres, quién regala, ocasiones y
+/// PIN. «¿Quién eres tú?» solo sale en una familia nueva (con las reglas sin
+/// aprobaciones); al unirse a una familia no hay primer uso.
 class OnboardingScreen extends ConsumerStatefulWidget {
   /// Crea la pantalla. [region] solo se da en las pruebas.
   const OnboardingScreen({super.key, this.region});
@@ -121,12 +164,20 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   bool _failed = false;
   bool _seeded = false;
 
+  /// Los pasos de este primer uso, en orden.
+  late List<_Step> _steps;
+
+  /// Manda en «Siguiente» durante «¿Quién eres tú?» (la pregunta es la misma de
+  /// siempre, con el botón del pie).
+  final PersonPickerController _self = PersonPickerController();
+
   /// La entrada de la bienvenida se ve una vez: al volver atrás no se repite.
   bool _welcomeSeen = false;
   late String _region;
 
   @override
   void dispose() {
+    _self.dispose();
     _deviceName.dispose();
     super.dispose();
   }
@@ -138,6 +189,13 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       return;
     }
     _seeded = true;
+    final asksSelf =
+        newFamiliesStartInCommonV4 &&
+        ref.read(familyStoreProvider).supportsSecretScopes;
+    _steps = [
+      for (final step in _Step.values)
+        if (step != _Step.self || asksSelf) step,
+    ];
     final l10n = AppLocalizations.of(context);
     _region =
         widget.region ??
@@ -157,7 +215,30 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     );
   }
 
-  int get _index => _step.index;
+  int get _index => _steps.indexOf(_step);
+
+  /// El nombre del campo «Nombre de este móvil» como propuesta para «¿Quién
+  /// eres tú?», salvo que sea el modelo del móvil o un nombre antiguo: eso no
+  /// es el nombre de nadie.
+  String _suggestedSelfName() {
+    final typed = _deviceName.text.trim();
+    if (typed.isEmpty || isLegacyDeviceName(typed)) {
+      return '';
+    }
+    final model = ref.read(suggestedDeviceNameProvider).value?.trim() ?? '';
+    return model.isNotEmpty && model.toLowerCase() == typed.toLowerCase()
+        ? ''
+        : typed;
+  }
+
+  /// Un cambio en las personas: si se quitó a quien se había elegido como «yo»,
+  /// la elección se descarta.
+  void _peopleChanged() => setState(() {
+    final self = _draft.selfPersonId;
+    if (self != null && !_draft.people.any((p) => p.id == self)) {
+      _draft.selfPersonId = null;
+    }
+  });
 
   void _go(_Step step) => setState(() {
     if (_step == _Step.welcome) {
@@ -168,13 +249,13 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
 
   void _back() {
     if (_index > 0) {
-      _go(_Step.values[_index - 1]);
+      _go(_steps[_index - 1]);
     }
   }
 
   void _next() {
-    if (_index < _Step.values.length - 1) {
-      _go(_Step.values[_index + 1]);
+    if (_index < _steps.length - 1) {
+      _go(_steps[_index + 1]);
     }
   }
 
@@ -221,13 +302,25 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       } else {
         await lock.skipSetup();
       }
+      // Quien acaba de decir quién es ya sabe que no verá sus regalos en este
+      // móvil: el aviso de una vez no sale encima de la guía.
+      if (_draft.selfPersonId != null || _draft.selfName.trim().isNotEmpty) {
+        markOwnGiftsHiddenSeen(ref.read(sharedPreferencesProvider));
+      }
       await commitOnboarding(
         family,
         _draft,
         deviceName: deviceNameToSend(ref, _deviceName.text),
         region: _region,
+        protect: ref.read(protectionActionsProvider).request,
       );
-      router.go(tourPending ? AppRoutes.tour : '/people');
+      // La ruta ya sale sola del primer uso en cuanto hay familia. Guardar la
+      // persona de este móvil tarda un poco más: si ya se salió (y la guía va
+      // por su página), no se vuelve a mandar, que la reiniciaría.
+      if (router.routerDelegate.currentConfiguration.uri.path ==
+          AppRoutes.welcome) {
+        router.go(tourPending ? AppRoutes.tour : '/people');
+      }
     } on Object catch (error) {
       tour.pending = false;
       if (error is RecoveryApplicationException &&
@@ -257,7 +350,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final total = _Step.values.length;
+    final total = _steps.length;
     return PopScope(
       canPop: _index == 0,
       onPopInvokedWithResult: (didPop, _) {
@@ -342,7 +435,13 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                           ),
                           _Step.people => _PeopleStep(
                             draft: _draft,
-                            onChanged: () => setState(() {}),
+                            onChanged: _peopleChanged,
+                          ),
+                          _Step.self => _SelfStep(
+                            draft: _draft,
+                            controller: _self,
+                            suggestedName: _suggestedSelfName(),
+                            onAnswered: _next,
                           ),
                           _Step.givers => _GiversStep(
                             draft: _draft,
@@ -391,12 +490,21 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                                 textAlign: TextAlign.center,
                               ),
                             ),
-                          FilledButton(
-                            onPressed:
-                                _step == _Step.people && _draft.people.isEmpty
-                                ? null
-                                : _next,
-                            child: Text(l10n.actionNext),
+                          // En «¿Quién eres tú?» el botón envía la respuesta de la
+                          // pregunta: sin elegir, no se avanza.
+                          ListenableBuilder(
+                            listenable: _self,
+                            builder: (context, _) => FilledButton(
+                              onPressed: switch (_step) {
+                                _Step.people when _draft.people.isEmpty => null,
+                                _Step.self =>
+                                  _self.canContinue
+                                      ? () => unawaited(_self.submit())
+                                      : null,
+                                _ => _next,
+                              },
+                              child: Text(l10n.actionNext),
+                            ),
                           ),
                         ],
                       ),
@@ -714,6 +822,66 @@ class _PeopleStepState extends State<_PeopleStep> {
             strokeWidth: 2.2,
           ),
           label: Text(l10n.obPeopleAdd),
+        ),
+      ],
+    );
+  }
+}
+
+/// «¿Quién eres tú?»: se elige de la lista que se acaba de escribir o se
+/// escribe el nombre. Es la persona de este móvil, sus regalos quedan ocultos
+/// aquí y después no se cambia. La pregunta es la de siempre ([PersonPicker]),
+/// con «Siguiente» del pie del primer uso; no hay «Nadie».
+class _SelfStep extends StatelessWidget {
+  const _SelfStep({
+    required this.draft,
+    required this.controller,
+    required this.suggestedName,
+    required this.onAnswered,
+  });
+
+  final OnboardingDraft draft;
+  final PersonPickerController controller;
+  final String suggestedName;
+  final VoidCallback onAnswered;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _StepTitle(title: l10n.identityWhoTitle, body: l10n.identityWhoBody),
+        PersonPicker(
+          showHeader: false,
+          showContinue: false,
+          controller: controller,
+          title: l10n.identityWhoTitle,
+          body: l10n.identityWhoBody,
+          people: [for (final p in draft.people) PairingV2Person(p.id, p.name)],
+          notOnListLabel: l10n.identityWhoWrite,
+          nameLabel: l10n.whoAreYouNameLabel,
+          suggestedName: suggestedName,
+          selectedPersonId: draft.selfPersonId,
+          initialNewName: draft.selfName,
+          sameNameAsk: SameNameAsk(
+            title: l10n.personSameNameTitle,
+            body: l10n.whoAreYouSameNameBody,
+            yes: l10n.whoAreYouSameNameYes,
+            no: l10n.personSameNameOther,
+          ),
+          onPerson: (id) {
+            draft
+              ..selfPersonId = id
+              ..selfName = '';
+            onAnswered();
+          },
+          onNew: (name, {required noGifts}) {
+            draft
+              ..selfPersonId = null
+              ..selfName = name.trim();
+            onAnswered();
+          },
         ),
       ],
     );

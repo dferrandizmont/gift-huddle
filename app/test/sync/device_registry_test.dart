@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/device_registry.dart';
+import 'package:regalos/core/sync/envelope.dart' show V2CommonUpdateRequired;
 
 import 'protected_harness.dart';
 
@@ -50,10 +51,12 @@ Future<RegistryView> _view(
   DeviceRegistry registry,
   Phone me, {
   Set<String> people = _people,
+  IdentityRules rules = IdentityRules.legacy,
 }) => registry.viewFor(
   me: me.id,
   mySigningKey: me.keys.publicKeys.signing,
   livePeople: people,
+  rules: rules,
 );
 
 void main() {
@@ -87,6 +90,204 @@ void main() {
     rAritz = await _record(aritz);
     rLeo = await _record(leo);
     rNora = await _record(nora);
+  });
+
+  group('identidad común RG 4', () {
+    const rules = IdentityRules.common4;
+
+    test('selecciona la regla por el suelo de formato', () {
+      expect(identityRulesForCommonFormat(1), IdentityRules.legacy);
+      expect(identityRulesForCommonFormat(2), IdentityRules.legacy);
+      expect(identityRulesForCommonFormat(4), rules);
+      for (final floor in [0, 3, 5]) {
+        expect(
+          () => identityRulesForCommonFormat(floor),
+          throwsA(isA<V2CommonUpdateRequired>()),
+        );
+      }
+    });
+
+    test('la ficha vigente conserva el alta sin un nuevo aval', () async {
+      final registry = await family();
+      final before = await _view(registry, nora, rules: rules);
+      final change = await changePerson(
+        registry: registry,
+        view: before,
+        myKeys: nora.keys,
+        personId: 'leo',
+      );
+      expect(change.rotates, isFalse);
+      expect(change.orphans, isEmpty);
+      expect(
+        change.registry.vouches.map((v) => v.toJson()),
+        registry.vouches.map((v) => v.toJson()),
+      );
+
+      final legacy = await _view(change.registry, aritz);
+      final common4 = await _view(change.registry, aritz, rules: rules);
+      expect(legacy.member(nora.id), isNull);
+      final pending = legacy.pending.single;
+      expect(pending.deviceId, nora.id);
+      expect(pending.personId, 'leo');
+      expect(common4.rules, rules);
+      expect(common4.pending, isEmpty);
+      expect(common4.member(nora.id)?.recordDigest, pending.recordDigest);
+      expect(common4.epoch, before.epoch + 1);
+      final mine = await _view(change.registry, nora, rules: rules);
+      expect(mine.selfApproved, isTrue);
+      expect(mine.approvedByActive, isTrue);
+      expect(mine.myPerson, 'leo');
+      final current = change.registry.recordByDigest(mine.self.recordDigest)!;
+      expect(current.seq, 2);
+      expect(current.listId, rNora.listId);
+      expect(current.kind, rNora.kind);
+      expect(current.keys.signing, rNora.keys.signing);
+      expect(current.keys.agreement, rNora.keys.agreement);
+      expect(await current.verify(), isTrue);
+      final repeated = await changePerson(
+        registry: change.registry,
+        view: mine,
+        myKeys: nora.keys,
+        personId: 'leo',
+      );
+      expect(repeated.registry, same(change.registry));
+      expect(repeated.rotates, isFalse);
+      await expectLater(
+        changePerson(
+          registry: change.registry,
+          view: mine,
+          myKeys: leo.keys,
+          personId: 'nora',
+        ),
+        throwsA(isA<RegistryException>()),
+      );
+
+      final revoked = await revokeDevice(
+        registry: change.registry,
+        view: common4,
+        myKeys: aritz.keys,
+        deviceId: nora.id,
+      );
+      expect(revoked.rotates, isTrue);
+      expect(
+        (await _view(revoked.registry, aritz, rules: rules)).member(nora.id),
+        isNull,
+      );
+      final revokedSelf = await _view(revoked.registry, nora, rules: rules);
+      expect(revokedSelf.selfRevoked, isTrue);
+      expect(revokedSelf.selfApproved, isFalse);
+      expect(revokedSelf.approvedByActive, isFalse);
+    });
+
+    test('el observador necesita un alta o ser el fundador local', () async {
+      final local = await DeviceRegistry.empty(kListId)
+          .withRecord(await _record(aritz, seq: 2));
+      final founder = await _view(local, aritz, rules: rules);
+      expect(founder.selfApproved, isTrue);
+      expect(founder.approvedByActive, isTrue);
+
+      final registry = await (await registryOf([aritz, leo])).withRecord(rNora);
+      final observer = await _view(registry, aritz, rules: rules);
+      expect(observer.member(nora.id), isNull);
+      final unadmitted = await _view(registry, nora, rules: rules);
+      expect(unadmitted.member(nora.id), isNotNull);
+      expect(unadmitted.selfApproved, isFalse);
+      expect(unadmitted.approvedByActive, isFalse);
+    });
+
+    test('la secuencia de la ficha vigente respeta su límite', () async {
+      final registry = await (await family()).withRecord(
+        await _record(nora, seq: kMaxDeviceSeq),
+      );
+      final mine = await _view(registry, nora, rules: rules);
+      await expectLater(
+        changePerson(
+          registry: registry,
+          view: mine,
+          myKeys: nora.keys,
+          personId: 'leo',
+        ),
+        throwsA(isA<RegistryException>()),
+      );
+    });
+
+    test('la vista derivada de un confirmador conserva las reglas', () async {
+      final registry = await (await registryOf([aritz, nora]))
+          .withRecord(await _record(aritz, person: 'leo', seq: 2));
+      final candidates = <String, Future<RegistryView>>{};
+      final block = await protectionRequestBlock(
+        registry: registry,
+        localView: await _view(registry, nora, rules: rules),
+        personId: 'nora',
+        candidateViews: candidates,
+      );
+      expect(block, isNull);
+      expect((await candidates[aritz.id]!).rules, rules);
+    });
+
+    test('un empate vigente no da pertenencia ni autoridad', () async {
+      final registry = await (await family()).withDeclarations(
+        records: [
+          await _record(nora, person: 'aritz', seq: 2),
+          await _record(nora, person: 'leo', seq: 2),
+        ],
+      );
+      final observer = await _view(registry, aritz, rules: rules);
+      expect(observer.member(nora.id), isNull);
+      expect(observer.revoked, contains(nora.id));
+      final mine = await _view(registry, nora, rules: rules);
+      expect(mine.revokedByOthers, isTrue);
+      expect(mine.selfApproved, isFalse);
+      expect(mine.approvedByActive, isFalse);
+    });
+
+    test('la revocación conserva los móviles admitidos aunque tengan una ficha nueva', () async {
+      final updated = await _record(leo, person: 'aritz', seq: 2);
+      final registry = await DeviceRegistry.empty(kListId).withDeclarations(
+        records: [rAritz, rNora, rLeo, updated],
+        vouches: [
+          await _vouch(aritz, rNora),
+          await _vouch(nora, rAritz),
+          await _vouch(nora, rLeo),
+          await _vouch(leo, rNora),
+        ],
+      );
+      final before = await _view(registry, aritz, rules: rules);
+      expect(before.member(leo.id)?.recordDigest, updated.digest);
+      final change = await revokeDevice(
+        registry: registry,
+        view: before,
+        myKeys: aritz.keys,
+        deviceId: nora.id,
+      );
+      final after = await _view(change.registry, aritz, rules: rules);
+      expect(change.orphans, isEmpty);
+      expect(after.members, unorderedEquals([aritz.id, leo.id]));
+      expect(after.selfApproved, isTrue);
+      expect(after.pending, isEmpty);
+      final survivor = await _view(change.registry, leo, rules: rules);
+      expect(survivor.members, unorderedEquals([aritz.id, leo.id]));
+      expect(survivor.selfApproved, isTrue);
+      expect(survivor.member(leo.id)?.recordDigest, updated.digest);
+      final removed = await _view(change.registry, nora, rules: rules);
+      expect(removed.selfRevoked, isTrue);
+      expect(removed.selfApproved, isFalse);
+
+      final legacyRegistry = await registry.withVouch(await _vouch(nora, updated));
+      final legacy = await revokeDevice(
+        registry: legacyRegistry,
+        view: await _view(legacyRegistry, aritz),
+        myKeys: aritz.keys,
+        deviceId: nora.id,
+      );
+      expect(legacy.orphans.map((device) => device.deviceId), [leo.id]);
+      expect((await _view(legacy.registry, aritz)).members, [aritz.id]);
+      expect((await _view(legacy.registry, leo)).selfApproved, isFalse);
+      expect(
+        legacy.registry.vouches.map((vouch) => vouch.toJson()),
+        unorderedEquals(legacyRegistry.vouches.map((vouch) => vouch.toJson())),
+      );
+    });
   });
 
   group('fichas, avales y revocaciones', () {

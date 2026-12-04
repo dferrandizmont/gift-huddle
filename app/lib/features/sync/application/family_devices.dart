@@ -4,9 +4,11 @@
 library;
 
 import '../../../core/sync/access_policy.dart' show livePeopleOf;
+import '../../../core/sync/envelope.dart' show kCommonEnvelopeV4Version;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/device_names.dart';
 import '../../../core/sync/family_doc.dart';
+import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
 import 'sync_v2_engine.dart';
 
@@ -33,6 +35,8 @@ class FamilyDeviceRow {
     this.personId,
     this.deviceName,
     this.isWeb = false,
+    this.isInactiveWeb = false,
+    this.needsWebVouch = false,
   });
 
   /// Id del móvil.
@@ -41,6 +45,12 @@ class FamilyDeviceRow {
   /// Si es una web (el navegador de un ordenador emparejado como un
   /// dispositivo más) y no un móvil.
   final bool isWeb;
+
+  /// Web conocida cuyo registro ya no tiene una cadena activa.
+  final bool isInactiveWeb;
+
+  /// La web tiene persona, pero ha perdido el aval de un móvil de esa persona.
+  final bool needsWebVouch;
 
   /// Si es este móvil.
   final bool isSelf;
@@ -53,26 +63,43 @@ class FamilyDeviceRow {
   final String? deviceName;
 }
 
-/// Los móviles activos de [view] como filas: este primero y luego los demás
-/// por nombre (y, a igualdad, por id, para que el orden sea estable).
-List<FamilyDeviceRow> familyDeviceRows(
+/// Los dispositivos activos de [view] y las webs sin cadena activa.
+/// Este móvil va primero y los demás van por nombre y, a igualdad, por id.
+Future<List<FamilyDeviceRow>> familyDeviceRows(
   RegistryView view, {
   String? selfName,
   FamilyDoc? common,
-}) {
+  Set<String> activePhones = const {},
+}) async {
   final name = selfName?.trim();
+  final inactiveWebs = {for (final web in view.inactiveWebs) web.deviceId};
   final rows = [
-    for (final id in view.members)
+    for (final device in [
+      for (final id in view.members) view.member(id)!,
+      ...view.inactiveWebs,
+    ])
       FamilyDeviceRow(
-        deviceId: id,
-        isSelf: id == view.me,
-        personId: view.member(id)!.personId,
-        isWeb: view.member(id)!.kind == DeviceKind.web,
-        deviceName: id == view.me && name != null && name.isNotEmpty
+        deviceId: device.deviceId,
+        isSelf: device.deviceId == view.me,
+        personId: device.personId,
+        isWeb: device.kind == DeviceKind.web,
+        isInactiveWeb: inactiveWebs.contains(device.deviceId),
+        needsWebVouch:
+            device.kind == DeviceKind.web &&
+            !inactiveWebs.contains(device.deviceId) &&
+            device.personId != null &&
+            await view.resolveOwnPhoneView(
+                  device.deviceId,
+                  device.personId!,
+                  phoneAvailable: activePhones.contains,
+                ) ==
+                null,
+        deviceName:
+            device.deviceId == view.me && name != null && name.isNotEmpty
             ? name
             : common == null
             ? null
-            : deviceNameIn(common, id),
+            : deviceNameIn(common, device.deviceId),
       ),
   ];
   rows.sort((a, b) {
@@ -94,6 +121,7 @@ V2Auth _auth(SyncV2Local local) => V2Auth(
 /// El registro de este móvil visto desde él.
 Future<RegistryView> localView(SyncV2Local local) async =>
     (await local.registry()).viewFor(
+      rules: identityRulesForCommonFormat(await local.commonFormatFloor()),
       me: local.identity.deviceId,
       mySigningKey: local.keys.publicKeys.signing,
       livePeople: livePeopleOf(await local.common()),
@@ -131,6 +159,23 @@ Future<RegistryChange> removeDevice({
   Future<void> Function(List<KnownDevice> orphans)? rememberOrphans,
   void Function(V2SyncOutcome outcome)? onSynced,
 }) async {
+  final change = await queueDeviceRemoval(
+    local: local,
+    deviceId: deviceId,
+    rememberOrphans: rememberOrphans,
+  );
+  final outcome = await SyncV2Engine(transport: transport, local: local).sync();
+  onSynced?.call(outcome);
+  return change;
+}
+
+/// Guarda la intención bajo el cerrojo para que el motor pueda reintentar
+/// la sincronización entre transacciones.
+Future<RegistryChange> queueDeviceRemoval({
+  required SyncV2Local local,
+  required String deviceId,
+  Future<void> Function(List<KnownDevice> orphans)? rememberOrphans,
+}) async {
   if (deviceId == local.identity.deviceId) {
     throw const RegistryException('para este móvil, salir de la familia');
   }
@@ -153,10 +198,6 @@ Future<RegistryChange> removeDevice({
       },
     ),
   );
-  await local.saveRegistry(change.registry);
-  await retireDeviceNames(local, [deviceId]);
-  final outcome = await SyncV2Engine(transport: transport, local: local).sync();
-  onSynced?.call(outcome);
   return change;
 }
 
@@ -171,8 +212,42 @@ Future<RegistryChange> removeDevice({
 Future<void> leaveFamily({
   required SyncV2Transport transport,
   required SyncV2Local local,
+  V2Snapshot? snapshot,
 }) async {
   final auth = _auth(local);
-  await transport.revoke(auth, auth.deviceId);
+  if ((snapshot?.minCommonFormat ?? await local.commonFormatFloor()) <
+      kCommonEnvelopeV4Version) {
+    await transport.revoke(auth, auth.deviceId);
+  } else {
+    for (var attempt = 0; ; attempt++) {
+      if (snapshot == null) {
+        final got = await transport.getList(auth);
+        if (got is V2GetNotFound) throw const V2ListGoneException();
+        if (got is! V2GetOk) {
+          throw const SyncTransportException(SyncFailure.protocol, '304');
+        }
+        snapshot = got.snapshot;
+      }
+      var version = snapshot.version;
+      try {
+        for (final web in snapshot.devices) {
+          if (web.role == 'web' &&
+              !web.revoked &&
+              web.approvedBy == auth.deviceId) {
+            version = await transport.revoke(
+              auth,
+              web.deviceId,
+              ifVersion: version,
+            );
+          }
+        }
+        await transport.revoke(auth, auth.deviceId, ifVersion: version);
+        break;
+      } on V2RevokeStaleException {
+        if (attempt >= 2) rethrow;
+        snapshot = null;
+      }
+    }
+  }
   await retireDeviceNames(local, [auth.deviceId]);
 }

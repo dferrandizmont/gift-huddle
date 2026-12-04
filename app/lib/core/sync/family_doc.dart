@@ -7,7 +7,10 @@ library;
 
 import 'dart:convert';
 
+import 'package:cryptography/dart.dart';
+
 import 'hlc.dart';
+import 'model.dart' show Collections;
 
 /// Version of the JSON format of the family document.
 const int kFamilyDocVersion = 1;
@@ -77,6 +80,14 @@ class SyncRecord {
         (entry) => entry.key != kDeletedField && entry.value.value != null,
       );
 
+  bool _sameFields(SyncRecord other) =>
+      identical(this, other) ||
+      _sameEntries(
+        fields,
+        other.fields,
+        (a, b) => a.stamp == b.stamp && _sameJsonValue(a.value, b.value),
+      );
+
   /// This record with the content of a tombstone cleared.
   ///
   /// A record that is not deleted, or that has nothing to clear, is returned
@@ -104,10 +115,9 @@ class SyncRecord {
 
 /// The document of one family list.
 ///
-/// It does not know anything about the domain: it only knows collections of
-/// records and stamped fields. Collections and fields that this version of
-/// the app does not know are kept untouched, so an old phone never drops the
-/// work of a newer one.
+/// Collections and fields that this version of the app does not know are
+/// kept untouched, so an old phone never drops the work of a newer one.
+/// Known surprises keep their original recipient for the life of the record.
 class FamilyDoc {
   /// Id of the list. Two documents of the same family share it.
   final String listId;
@@ -131,6 +141,10 @@ class FamilyDoc {
   SyncRecord? record(String collection, String id) =>
       collections[collection]?[id];
 
+  /// All records of [collection], including its tombstones.
+  Iterable<SyncRecord> recordsIn(String collection) =>
+      collections[collection]?.values ?? const <SyncRecord>[];
+
   /// Writes [changes] in a record and returns a new document.
   ///
   /// Every field of [changes] gets the same stamp, taken from [clock]. When
@@ -146,6 +160,17 @@ class FamilyDoc {
     Map<String, Object?> changes,
   ) {
     _checkJsonValues(changes);
+    final previous = record(collection, id);
+    if (collection == Collections.surprises &&
+        previous != null &&
+        !previous.isDeleted &&
+        changes[kDeletedField] != true &&
+        changes.containsKey('recipientId') &&
+        changes['recipientId'] != previous['recipientId']) {
+      throw ArgumentError(
+        'Moving a surprise requires a tombstone and a new ID',
+      );
+    }
     final stamp = clock.now();
     final nextCollections = Map<String, Map<String, SyncRecord>>.of(
       collections,
@@ -153,7 +178,6 @@ class FamilyDoc {
     final nextRecords = Map<String, SyncRecord>.of(
       nextCollections[collection] ?? const <String, SyncRecord>{},
     );
-    final previous = nextRecords[id];
     final nextFields = <String, FieldValue>{...?previous?.fields};
     for (final entry in changes.entries) {
       if (entry.key == kDeletedField &&
@@ -285,14 +309,22 @@ class FamilyDoc {
   /// Merges [other] into this document and returns a new document.
   ///
   /// Throws [ArgumentError] when the two documents belong to different lists.
+  /// Conflicting live surprises are set aside with their original stamps.
+  /// Callers that need to reject a source before accepting it can request
+  /// [rejectSurpriseRecipientConflicts] to throw [SurpriseRecipientConflict].
+  /// Records merge by collection and ID. A tombstone in one collection has
+  /// no effect on a record with the same ID in another collection.
   /// The merge keeps the newest stamp of every field, except for `deleted`:
   /// a true value wins over any other whatever its stamp, because a deletion
   /// is final. A record that ends up deleted loses the value of every other
   /// field (their stamps stay), so a concurrent edit on another phone cannot
-  /// bring a deleted record back or make its content readable again. All of
-  /// it depends only on the set of fields merged, so the merge is
-  /// commutative, associative and idempotent.
-  FamilyDoc merge(FamilyDoc other) {
+  /// bring a deleted record back or make its content readable again.
+  /// For compatible documents, the result depends only on the set of fields
+  /// merged, so the merge is commutative, associative and idempotent.
+  FamilyDoc merge(
+    FamilyDoc other, {
+    bool rejectSurpriseRecipientConflicts = false,
+  }) {
     if (other.listId != listId) {
       throw ArgumentError.value(
         other.listId,
@@ -301,6 +333,7 @@ class FamilyDoc {
       );
     }
     final nextCollections = <String, Map<String, SyncRecord>>{};
+    final conflicts = <String, List<SyncRecord>>{};
     final collectionNames = <String>{
       ...collections.keys,
       ...other.collections.keys,
@@ -313,6 +346,27 @@ class FamilyDoc {
       for (final id in <String>{...mine.keys, ...theirs.keys}) {
         final myRecord = mine[id];
         final theirRecord = theirs[id];
+        if (collection == Collections.surprises) {
+          final incompatible =
+              myRecord != null &&
+              theirRecord != null &&
+              _surpriseRecipientConflict(collection, myRecord, theirRecord);
+          if (incompatible && rejectSurpriseRecipientConflicts) {
+            throw SurpriseRecipientConflict(myRecord, theirRecord);
+          }
+          if (incompatible ||
+              record(Collections.surpriseConflicts, id) != null ||
+              other.record(Collections.surpriseConflicts, id) != null) {
+            final originals = [
+              for (final record in [?myRecord, ?theirRecord])
+                if (!record.isDeleted) record,
+            ];
+            if (originals.isNotEmpty) conflicts[id] = originals;
+            if (myRecord?.isDeleted != true && theirRecord?.isDeleted != true) {
+              continue;
+            }
+          }
+        }
         if (myRecord == null) {
           nextRecords[id] = theirRecord!.scrubbed();
           continue;
@@ -333,7 +387,72 @@ class FamilyDoc {
       }
       nextCollections[collection] = nextRecords;
     }
+    if (conflicts.isNotEmpty) {
+      final saved = nextCollections.putIfAbsent(
+        Collections.surpriseConflicts,
+        () => {},
+      );
+      for (final entry in conflicts.entries) {
+        saved[entry.key] = SyncRecord(
+          id: entry.key,
+          fields: {
+            ...?saved[entry.key]?.fields,
+            ...Map.fromEntries(entry.value.map(_archiveSurprise)),
+          },
+        );
+      }
+    }
     return FamilyDoc(listId: listId, collections: nextCollections);
+  }
+
+  /// Whether this ID needs recipient reconciliation before it can be used.
+  bool hasGiftRecipientConflict(String id) {
+    if (record(Collections.surpriseConflicts, id) != null) return true;
+    final ordinary = record(Collections.gifts, id);
+    final surprise = record(Collections.surprises, id);
+    return ordinary != null &&
+        !ordinary.isDeleted &&
+        surprise != null &&
+        !surprise.isDeleted &&
+        ordinary['recipientId'] != surprise['recipientId'];
+  }
+
+  /// Whether this document has the same canonical contents as [other],
+  /// including unknown fields, tombstones and stamps.
+  bool sameContents(FamilyDoc other) =>
+      identical(this, other) ||
+      (listId == other.listId &&
+          _sameEntries(
+            collections,
+            other.collections,
+            (a, b) => _sameEntries(a, b, (a, b) => a._sameFields(b)),
+          ));
+
+  /// Whether merging [delta] would leave the affected records unchanged.
+  bool covers(FamilyDoc delta) {
+    if (delta.listId != listId) return false;
+    for (final collection in delta.collections.entries) {
+      final records = collections[collection.key];
+      if (records == null) return false;
+      for (final entry in collection.value.entries) {
+        final current = records[entry.key];
+        if (current == null || current.hasTombstoneContent) return false;
+        if (_surpriseRecipientConflict(collection.key, current, entry.value)) {
+          return false;
+        }
+        for (final field in entry.value.fields.entries) {
+          final saved = current.fields[field.key];
+          if (saved == null) return false;
+          // A tombstone scrubs content even if the incoming value wins a
+          // tie. Its content fields still need to cover the incoming stamp.
+          final order = current.isDeleted && field.key != kDeletedField
+              ? saved.stamp.compareTo(field.value.stamp)
+              : _compareField(field.key, saved, field.value);
+          if (order < 0) return false;
+        }
+      }
+    }
+    return true;
   }
 
   /// The newest stamp of the document, or null when it is empty.
@@ -486,6 +605,43 @@ class FamilyDoc {
   String toString() => 'FamilyDoc($listId, ${collections.length} collections)';
 }
 
+/// A live surprise has two recipients. The original records are available
+/// for the caller to keep with their encrypted sources for reconciliation.
+class SurpriseRecipientConflict implements Exception {
+  const SurpriseRecipientConflict(this.left, this.right);
+
+  final SyncRecord left;
+  final SyncRecord right;
+}
+
+// Pack the original field pairs as text to preserve their values and stamps
+// without adding nesting to values that already reach the JSON depth limit.
+MapEntry<String, FieldValue> _archiveSurprise(SyncRecord original) {
+  final packed = canonicalJsonOf({
+    for (final field in original.fields.entries)
+      field.key: [field.value.value, field.value.stamp.pack()],
+  });
+  final digest = const DartSha256().hashSync(utf8.encode(packed));
+  final stamp = original.fields.values.fold(
+    const Hlc(millis: 0, counter: 0, node: '0'),
+    (latest, field) => field.stamp > latest ? field.stamp : latest,
+  );
+  return MapEntry(
+    base64UrlEncode(digest.bytes),
+    FieldValue(value: packed, stamp: stamp),
+  );
+}
+
+bool _surpriseRecipientConflict(
+  String collection,
+  SyncRecord left,
+  SyncRecord right,
+) =>
+    collection == Collections.surprises &&
+    !left.isDeleted &&
+    !right.isDeleted &&
+    left['recipientId'] != right['recipientId'];
+
 /// Orders two fields of the same name: newer stamp first, and when the
 /// stamps are the same the bigger canonical value wins.
 ///
@@ -505,6 +661,36 @@ int _compareField(String name, FieldValue a, FieldValue b) {
     return byStamp;
   }
   return canonicalJsonOf(a.value).compareTo(canonicalJsonOf(b.value));
+}
+
+bool _sameEntries<T extends Object?>(
+  Map<Object?, T> a,
+  Map<Object?, T> b,
+  bool Function(T, T) same,
+) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (final entry in a.entries) {
+    final other = b[entry.key];
+    if (other == null && !b.containsKey(entry.key)) return false;
+    if (!same(entry.value, other as T)) return false;
+  }
+  return true;
+}
+
+bool _sameJsonValue(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is String) return a == b;
+  // Canonical JSON distinguishes 1 from 1.0 and -0.0 from 0.0 on native.
+  if (a is num && b is num) return a == b && jsonEncode(a) == jsonEncode(b);
+  if (a is Map && b is Map) return _sameEntries(a, b, _sameJsonValue);
+  if (a is List && b is List && a.length == b.length) {
+    for (var i = 0; i < a.length; i++) {
+      if (!_sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 /// Whether [value] is something JSON can hold.

@@ -117,6 +117,10 @@ class FakeSessionClock implements SessionClock {
 
 class FakeLockHub {
   Completer<void>? releaseGate;
+  final List<void Function()> delayedTakeovers = [];
+  bool freezeTakeovers = false;
+  int abortedTakeovers = 0;
+  int queuedTakeovers = 0;
   FakeSessionPlatform? owner;
   final platforms = <FakeSessionPlatform>[];
   Completer<void> changed = Completer<void>();
@@ -147,26 +151,34 @@ class FakeSessionPlatform implements SessionPlatform {
   @override
   bool hidden = false;
   final life = StreamController<SessionLifecycle>.broadcast(sync: true);
-  final takeover = StreamController<void>.broadcast(sync: true);
+  final takeover = StreamController<Future<bool> Function()>.broadcast(
+    sync: true,
+  );
   @override
   Stream<SessionLifecycle> get lifecycle => life.stream;
   @override
-  Stream<void> get takeoverRequests => takeover.stream;
+  Stream<Future<bool> Function()> get takeoverRequests => takeover.stream;
   @override
-  Future<SessionLease?> acquire({required bool wait}) async {
-    while (hub.owner != null) {
-      if (!wait) return null;
-      await hub.changed.future;
-    }
+  Future<SessionLease?> acquire() async {
+    if (hub.owner != null) return null;
     hub.owner = this;
     return _FakeLease(this);
   }
 
   @override
-  void requestTakeover() {
+  SessionTakeover requestTakeover(Duration limit) {
+    hub.queuedTakeovers++;
+    final request = _FakeTakeover(this);
     for (final platform in hub.platforms) {
-      if (!identical(platform, this)) platform.takeover.add(null);
+      if (identical(platform, this)) continue;
+      void notify() => platform.takeover.add(() async => request.pending);
+      if (hub.freezeTakeovers) {
+        hub.delayedTakeovers.add(notify);
+      } else {
+        notify();
+      }
     }
+    return request;
   }
 
   @override
@@ -175,5 +187,35 @@ class FakeSessionPlatform implements SessionPlatform {
     hub.platforms.remove(this);
     await life.close();
     await takeover.close();
+  }
+}
+
+class _FakeTakeover implements SessionTakeover {
+  _FakeTakeover(this.platform) {
+    granted = _acquire();
+  }
+
+  final FakeSessionPlatform platform;
+  final _abort = Completer<void>();
+  bool pending = true;
+  @override
+  late final Future<SessionLease?> granted;
+
+  Future<SessionLease?> _acquire() async {
+    final hub = platform.hub;
+    while (pending && hub.owner != null) {
+      await Future.any([hub.changed.future, _abort.future]);
+    }
+    if (!pending) return null;
+    pending = false;
+    return platform.acquire();
+  }
+
+  @override
+  void abort() {
+    if (!pending) return;
+    pending = false;
+    platform.hub.abortedTakeovers++;
+    _abort.complete();
   }
 }

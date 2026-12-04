@@ -10,6 +10,7 @@ import 'package:regalos/core/widgets/settings_row.dart';
 import 'package:regalos/features/settings/presentation/manage_screens.dart';
 import 'package:regalos/features/settings/presentation/settings_screen.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
 import '../helpers/screens.dart';
@@ -148,6 +149,8 @@ void main() {
   tabletScreenTest(
     'las filas que abren una hoja o un diálogo se siguen pudiendo pulsar',
     (tester, phone, size) async {
+      // «Este móvil es de» abre su hoja solo en el formato anterior.
+      useLegacyFamilyFormat();
       await _seed(tester, phone);
       await pumpRegalos(tester, phone);
       await openSettingsTab(tester);

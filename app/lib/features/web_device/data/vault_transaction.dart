@@ -13,6 +13,24 @@ abstract interface class VaultStorageTransaction {
   void abort();
 }
 
+VaultState _decodeState(String? raw) {
+  if (raw == null) return VaultState();
+  try {
+    final json = jsonDecode(raw);
+    if (json is Map &&
+        json.length == 2 &&
+        json.containsKey('current') &&
+        json.containsKey('pending')) {
+      return VaultState.fromJson(json);
+    }
+  } on FormatException {
+    throw const VaultStoreFormatException();
+  } on TypeError {
+    throw const VaultStoreFormatException();
+  }
+  throw const VaultStoreFormatException();
+}
+
 Future<VaultState> runVaultTransaction(
   VaultStorageTransaction tx,
   VaultState Function(VaultState)? update,
@@ -30,9 +48,7 @@ Future<VaultState> runVaultTransaction(
   };
   tx.read((raw) {
     try {
-      final state = raw == null
-          ? VaultState()
-          : VaultState.fromJson(jsonDecode(raw) as Map);
+      final state = _decodeState(raw);
       result = update == null ? state : update(state);
       if (update != null) tx.put(jsonEncode(result!.toJson()));
     } catch (e) {

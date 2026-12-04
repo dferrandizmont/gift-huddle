@@ -16,6 +16,7 @@ library;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/device_keys.dart' show constantTimeEquals;
+import '../../../core/sync/envelope.dart' show kCommonEnvelopeV4Version;
 import '../../family/application/family_controller.dart';
 import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
@@ -49,13 +50,23 @@ Future<bool> rotateServiceCredential(Ref ref, {List<int>? used}) async {
 
 /// Estrena una generación v2 en este móvil: `syncId`, clave de la familia y
 /// registro nuevos, sin otros móviles. No hace nada si la familia no está en
-/// v2.
-Future<void> startNewGenerationV2(Ref ref) async {
+/// v2. [continueFamily] conserva la identidad RG 4 al retirar solo la copia
+/// remota.
+Future<void> startNewGenerationV2(
+  Ref ref, {
+  bool continueFamily = false,
+}) async {
   final store = ref.read(familyStoreProvider);
   final current = await store.readSyncV2();
   if (current == null) return;
   final generations = ref.read(generationStoreProvider);
   final family = ref.read(familyControllerProvider.notifier);
+  if (await store.readCommonFormatFloor() == kCommonEnvelopeV4Version) {
+    await family.switchStoredGenerationWithinLock(
+      () => generations.startLocalGeneration(continueFamily: continueFamily),
+    );
+    return;
+  }
   // QA 1.0.6, M1 (B1 y B2): quién podrá volver se decide con la generación
   // que se deja, antes de tirar su llavero, su registro y `formerSelf`. Vale
   // para los dos caminos: `startLocalGeneration` y el reinicio de

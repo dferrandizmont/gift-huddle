@@ -11,6 +11,7 @@ import 'package:regalos/features/family/presentation/reparto_person_sheet.dart';
 import 'package:regalos/features/family/presentation/reparto_sheet.dart';
 import 'package:regalos/features/family/presentation/self_tag.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
 import '../helpers/tablet.dart';
@@ -461,6 +462,7 @@ void main() {
   tabletScreenTest(
     'con la letra al 130 % nada se desborda',
     (tester, phone, size) async {
+      useLegacyFamilyFormat();
       await seedSample(tester, phone);
       await chooseSelf(tester, phone, 'nora');
       await pumpRegalos(tester, phone);
@@ -554,6 +556,7 @@ void main() {
 
     tabletScreenTest('la ficha de una persona también mide 560 y va '
         'centrada', (tester, phone, size) async {
+      useLegacyFamilyFormat();
       await seedSample(tester, phone);
       await chooseSelf(tester, phone, 'nora');
       await pumpRegalos(tester, phone);
@@ -668,6 +671,7 @@ void main() {
 
   tabletScreenTest('«Yo» sale junto al nombre de la persona de este móvil, sin '
       'mover las filas', (tester, phone, size) async {
+    useLegacyFamilyFormat();
     await seedSample(tester, phone);
     await pumpRegalos(tester, phone);
     await openFamily(tester);

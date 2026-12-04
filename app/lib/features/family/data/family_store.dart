@@ -3,6 +3,7 @@ import 'dart:developer' show Timeline, TimelineTask;
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:flutter/foundation.dart' show listEquals;
@@ -12,6 +13,7 @@ import '../../../core/platform/task_runner.dart';
 import '../../../core/sync/device_keys.dart' show DeviceKeys, kSyncIdPattern;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/access_policy.dart';
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
@@ -22,6 +24,7 @@ import 'device_keys_store.dart';
 import 'generation_storage.dart';
 import 'storage.dart';
 import 'storage_providers.dart';
+import 'surprise_migration_journal.dart';
 
 const _identityKey = 'family.identity';
 const _familyKeyKey = 'family.key';
@@ -31,6 +34,8 @@ const _registryFile = 'family.registry';
 const _slotsFile = 'family.slots';
 const _commonKeysFile = 'family.commonkeys';
 const _retainedCommonsFile = 'family.retainedcommons';
+const _surpriseMigrationFile = 'family.surpriseMigration';
+const _surpriseMigrationFilesKey = 'family.surpriseMigrationFiles';
 const _scopePeopleKey = 'family.scopePeople';
 const _syncV2Key = 'family.syncV2';
 const _syncV2StateKey = 'family.syncV2State';
@@ -42,7 +47,11 @@ const _selfPersonChangeKey = 'family.selfPersonChange';
 const _pairingPendingGuestKey = 'family.pairingPendingGuest';
 const _commonKeysMarkerKey = 'family.commonKeysMarker';
 const _commonFormatFloorKey = 'family.commonFormatFloor';
+const _commonKeyModeKey = 'family.commonKeyMode';
 const _retainedPendingKey = 'family.retainedPending';
+const _recoverySlotManifest = 'family.recoverySlotManifest';
+const _legacyRecoverySlotCache = 'family.recoverySlotCache';
+const _recoveryBootstrapFile = 'family.recoveryBootstrap';
 const _magic = [0x52, 0x47, 0x44, 0x01]; // "RGD" + versión 1
 
 /// Lo que vale una marca de formato mínimo que no se entiende: el formato 2
@@ -57,7 +66,7 @@ typedef _SlotsCache = ({
   String namespace,
   String? identity,
   Hash keyFingerprint,
-  Uint8List bytes,
+  Object revision,
   Future<SlotSet> slots,
 });
 
@@ -84,6 +93,7 @@ class FamilyIdentity {
     this.paired = false,
     this.selfRecipientId,
     this.formerSelf = const <String>{},
+    this.inheritedSharedList = false,
   });
 
   /// Lee la identidad. Lanza [FormatException] si no es válida.
@@ -107,6 +117,7 @@ class FamilyIdentity {
       deviceName: deviceName,
       peerName: peer is String ? peer : null,
       paired: json['paired'] == true,
+      inheritedSharedList: json['inheritedSharedList'] == true,
       selfRecipientId: self is String && self.isNotEmpty ? self : null,
       formerSelf: {
         if (former is List)
@@ -136,11 +147,14 @@ class FamilyIdentity {
   /// el nombre ni el texto «Yo» (ADR 0004). Elegirla no da permisos.
   final String? selfRecipientId;
 
-  /// Personas de las que fue este móvil antes de cambiar «Yo» estando
-  /// acompañado (1.0.6): siguen ocultas en la pantalla mientras el cambio no
-  /// está aprobado (en v1, hasta estrenar generación) y se purgan al
-  /// quedarse solo. Es local.
+  /// Personas de las que fue este móvil. En RG 4 se conservan al heredar
+  /// un común compartido y se guardan en la cápsula personal de recuperación.
+  /// En los formatos anteriores se ocultan hasta aprobar el cambio y se
+  /// purgan al estrenar una generación local.
   final Set<String> formerSelf;
+
+  /// La generación local conserva datos de un común RG 4 compartido.
+  final bool inheritedSharedList;
 
   /// Copia con cambios.
   FamilyIdentity copyWith({
@@ -155,6 +169,7 @@ class FamilyIdentity {
     paired: paired ?? this.paired,
     selfRecipientId: selfRecipientId,
     formerSelf: formerSelf,
+    inheritedSharedList: inheritedSharedList,
   );
 
   /// Copia con otra persona de «Yo» (null la quita).
@@ -166,6 +181,7 @@ class FamilyIdentity {
     paired: paired,
     selfRecipientId: recipientId,
     formerSelf: formerSelf,
+    inheritedSharedList: inheritedSharedList,
   );
 
   /// Copia con otras personas anteriores ([formerSelf]).
@@ -177,6 +193,7 @@ class FamilyIdentity {
     paired: paired,
     selfRecipientId: selfRecipientId,
     formerSelf: Set.unmodifiable(people),
+    inheritedSharedList: inheritedSharedList,
   );
 
   /// A JSON.
@@ -188,6 +205,7 @@ class FamilyIdentity {
     'paired': paired,
     if (selfRecipientId != null) 'selfRecipientId': selfRecipientId,
     if (formerSelf.isNotEmpty) 'formerSelf': formerSelf.toList()..sort(),
+    if (inheritedSharedList) 'inheritedSharedList': true,
   };
 }
 
@@ -248,13 +266,16 @@ class FamilyStore {
   final Future<T> Function<T>(Future<T> Function()) _runDocumentTask;
   static final _aes = AesGcm.with256bits();
   _SlotsCache? _slotsCache;
-  int? _loadedActivation;
+  (int, String)? _loadedActivation;
   Hlc? _recoveryHlc;
 
-  Future<int> _activation() async =>
-      (await GenerationDirectory.read((_secrets as GenerationSecretStore).root))
-          ?.activation ??
-      0;
+  Future<(int, String)> _activation() async {
+    final root = (_secrets as GenerationSecretStore).root;
+    final directory = await GenerationDirectory.read(root);
+    return directory == null
+        ? (0, await legacyFamilyPrefix(root))
+        : (directory.activation, directory.prefixFor(directory.active));
+  }
 
   Future<T> _inGeneration<T>(Future<T> Function() task) =>
       (_secrets as GenerationSecretStore).inGeneration(task);
@@ -407,14 +428,18 @@ class FamilyStore {
   }
 
   /// Lo guardado en [file] ya descifrado (JSON), o null si no existe.
-  Future<Object?> _readEncrypted(String file, List<int> aad) async {
+  Future<Object?> _readEncrypted(
+    String file,
+    List<int> aad, {
+    bool allowDifferentAad = false,
+  }) async {
     final bytes = await _files.read(file);
     if (bytes == null) return null;
     final localKey = await _secrets.read(_localKeyKey);
     if (localKey == null) {
       throw const FamilyStoreException('falta la clave local');
     }
-    return _decrypt(bytes, localKey, aad);
+    return _decrypt(bytes, localKey, aad, allowDifferentAad: allowDifferentAad);
   }
 
   // ------------------------------------------- sorpresas y registro (ADR 0004)
@@ -433,7 +458,11 @@ class FamilyStore {
     final raw = await _secrets.read(_scopePeopleKey);
     if (raw == null) return <String>{};
     try {
-      return {for (final p in jsonDecode(raw) as List) p as String};
+      // Older writes could register an invalid ID before rejecting its path.
+      return (jsonDecode(raw) as List)
+          .cast<String>()
+          .where(kSyncIdPattern.hasMatch)
+          .toSet();
     } catch (_) {
       throw const FamilyStoreException('índice de ámbitos dañado');
     }
@@ -450,34 +479,54 @@ class FamilyStore {
   }
 
   Future<FamilyDoc?> _readScopeFile(String kind, String personId) async {
-    final json = await _readEncrypted(
-      _scopeFile(kind, personId),
-      _scopeAad(kind, personId),
-    );
-    if (json == null) return null;
-    try {
-      return FamilyDoc.fromJson(Map<String, Object?>.from(json as Map));
-    } catch (_) {
-      throw const FamilyStoreException('copia de sorpresas dañada');
+    final bytes = await _files.read(_scopeFile(kind, personId));
+    if (bytes == null) return null;
+    final localKey = await _secrets.read(_localKeyKey);
+    if (localKey == null) {
+      throw const FamilyStoreException('falta la clave local');
     }
+    return _runDocumentTask(
+      _readDocTask(bytes, localKey, aad: _scopeAad(kind, personId)),
+    );
+  }
+
+  Future<void> _writeScopeFile(
+    String kind,
+    String personId,
+    FamilyDoc doc,
+  ) async {
+    final file = _scopeFile(kind, personId);
+    await assertWritable();
+    await _rememberScopePerson(personId);
+    final key = decodeBase64Url(await _localKey());
+    await _files.writeAtomic(
+      file,
+      await _runDocumentTask(
+        _encodeDocTask(doc, key, aad: _scopeAad(kind, personId)),
+      ),
+    );
   }
 
   /// Guarda la copia local, cifrada, del ámbito de sorpresas de [personId]
   /// (la instantánea acumulativa de este móvil).
   Future<void> saveScope(String personId, FamilyDoc scope) =>
-      _inGeneration(() async {
-        final file = _scopeFile('scope', personId);
-        await _rememberScopePerson(personId);
-        await _writeEncrypted(
-          file,
-          _scopeAad('scope', personId),
-          utf8.encode(scope.canonicalJson()),
-        );
-      });
+      _inGeneration(() => _writeScopeFile('scope', personId, scope));
 
   /// La copia local del ámbito de sorpresas de [personId], o null.
   Future<FamilyDoc?> readScope(String personId) =>
       _inGeneration(() async => _readScopeFile('scope', personId));
+
+  /// The original stores stay distinct because overflow proves a transfer.
+  Future<Map<String, ({FamilyDoc? scope, FamilyDoc? overflow})>>
+  readLegacyMigrationScopes() => _inGeneration(
+    () async => {
+      for (final person in await _scopePeople())
+        person: (
+          scope: await _readScopeFile('scope', person),
+          overflow: await _readScopeFile('overflow', person),
+        ),
+    },
+  );
 
   /// Complete local scopes for recovery union, including locally queued bytes.
   Future<Map<String, FamilyDoc>> readRecoveryScopes() =>
@@ -499,7 +548,6 @@ class FamilyStore {
   Future<void> saveOverflow(String personId, List<SyncRecord> records) =>
       _inGeneration(() async {
         if (records.isEmpty) return;
-        final file = _scopeFile('overflow', personId);
         final previous =
             await _readScopeFile('overflow', personId) ??
             FamilyDoc.empty(await _listId());
@@ -511,12 +559,7 @@ class FamilyStore {
             },
           ),
         );
-        await _rememberScopePerson(personId);
-        await _writeEncrypted(
-          file,
-          _scopeAad('overflow', personId),
-          utf8.encode(merged.canonicalJson()),
-        );
+        await _writeScopeFile('overflow', personId, merged);
       });
 
   /// Los regalos guardados con [saveOverflow] para [personId].
@@ -527,24 +570,48 @@ class FamilyStore {
         return [for (final id in gifts.keys.toList()..sort()) gifts[id]!];
       });
 
+  /// Reads the entire local overflow from one family generation.
+  Future<Map<String, List<SyncRecord>>> readPendingOverflow() => _inGeneration(
+    () async => {
+      for (final person in (await _scopePeople()).toList()..sort())
+        person: await readOverflow(person),
+    },
+  );
+
   /// Replaces the local pending set after a successful retry, without leaving
   /// tombstones that would prevent another capacity retry of the same id.
   Future<void> replaceOverflow(String personId, List<SyncRecord> records) =>
       _inGeneration(() async {
-        await _rememberScopePerson(personId);
-        await _writeEncrypted(
-          _scopeFile('overflow', personId),
-          _scopeAad('overflow', personId),
-          utf8.encode(
-            FamilyDoc(
-              listId: await _listId(),
-              collections: {
-                Collections.gifts: {for (final r in records) r.id: r},
-              },
-            ).canonicalJson(),
+        await _writeScopeFile(
+          'overflow',
+          personId,
+          FamilyDoc(
+            listId: await _listId(),
+            collections: {
+              Collections.gifts: {for (final r in records) r.id: r},
+            },
           ),
         );
       });
+
+  /// Called under the family v2 lock, after verifying the exact original
+  /// against a confirmed RG 4 common. An intervening change stays queued.
+  Future<void> clearConfirmedMigrationOverflow(
+    String person,
+    FamilyDoc original,
+  ) => _inGeneration(() async {
+    final current = await _readScopeFile('overflow', person);
+    if (current != null &&
+        await _runDocumentTask(
+          taskWith((
+            current,
+            original,
+          ), (docs) => docs.$1.sameContents(docs.$2)),
+        )) {
+      await assertWritable();
+      await _files.delete(_scopeFile('overflow', person));
+    }
+  });
 
   /// One encrypted write-ahead record. Callers hold the family v2 lock and
   /// controller queue until recovery has finished; no intermediate common is
@@ -741,6 +808,22 @@ class FamilyStore {
         }
       });
 
+  /// Captures the persisted registry for revalidation across an unlocked PUT.
+  /// Each atomic write reencrypts it, so a change requires reconciliation.
+  Future<Future<bool> Function()> captureRegistryRevision() =>
+      _inGeneration(() async {
+        final scope = _secrets as GenerationSecretStore;
+        final prefix = await scope.prefix();
+        final key = await _secrets.read(_localKeyKey);
+        final bytes = await _files.read(_registryFile);
+        final original = bytes == null ? null : Uint8List.fromList(bytes);
+        return () => _inGeneration(() async {
+          return await scope.prefix() == prefix &&
+              await _secrets.read(_localKeyKey) == key &&
+              listEquals(await _files.read(_registryFile), original);
+        });
+      });
+
   /// Loads the signed registry and its view anchored to this device and list.
   Future<VerifiedRegistry?> readVerifiedRegistry(FamilyDoc doc) async =>
       (await readLocalRegistry(doc)).snapshot;
@@ -777,6 +860,7 @@ class FamilyStore {
     }
     if (registry.listId != doc.listId) return unavailable;
     final view = await registry.viewFor(
+      rules: identityRulesForCommonFormat(await readCommonFormatFloor()),
       me: v2.deviceId,
       mySigningKey: signing,
       livePeople: livePeopleOf(doc),
@@ -792,10 +876,11 @@ class FamilyStore {
   Future<void> saveSlots(SlotSet slots) => _inGeneration(() async {
     _slotsCache = null;
     try {
-      await _writeEncrypted(
+      await assertWritable();
+      final localKey = await _localKey();
+      await _files.writeAtomic(
         _slotsFile,
-        _slotsAad,
-        utf8.encode(jsonEncode(slots.toJson())),
+        await _runDocumentTask(taskWith((slots, localKey), _encodeSlots)),
       );
     } finally {
       _slotsCache = null;
@@ -804,14 +889,22 @@ class FamilyStore {
 
   /// Los slots guardados con [saveSlots] (vacío si no hay).
   Future<SlotSet> readSlots() => _inGeneration(() async {
-    final bytes = await _files.read(_slotsFile);
-    if (bytes == null) {
+    final selector = _secrets as GenerationSecretStore;
+    final root = (_files as GenerationFileStore).root;
+    final readRevision = root is FileRevisionStore
+        ? () async => root.readRevision(
+            '${await selector.prefix()}$_slotsFile',
+            headerLength: _magic.length + _nonceLength,
+          )
+        : null;
+    final bytes = readRevision == null ? await _files.read(_slotsFile) : null;
+    final fileRevision = readRevision == null ? null : await readRevision();
+    if (bytes == null && fileRevision == null) {
       _slotsCache = null;
       return SlotSet.empty;
     }
-    // Un segundo almacén puede escribir en el mismo fichero. Se comprueban
-    // sus bytes y la identidad/clave del espacio fijado antes de reutilizarlo.
-    final selector = _secrets as GenerationSecretStore;
+    // El nonce nuevo de cada escritura identifica el fichero incluso si lo
+    // sustituyó otra instancia con el mismo tamaño y fecha de modificación.
     final namespace = await selector.prefix();
     final identity = await _secrets.read(_identityKey);
     final localKey = await _secrets.read(_localKeyKey);
@@ -820,33 +913,69 @@ class FamilyStore {
       throw const FamilyStoreException('falta la clave local');
     }
     final keyFingerprint = const DartSha256().hashSync(utf8.encode(localKey));
+    // Los almacenes sin metadatos de fichero usan una huella del contenido.
+    final Object revision =
+        fileRevision ??
+        (bytes!.length <= 64 * 1024
+            ? const DartSha256().hashSync(bytes)
+            : await _runDocumentTask(taskWith(bytes, _slotFingerprint)));
     final cached = _slotsCache;
     if (cached != null &&
         cached.namespace == namespace &&
         cached.identity == identity &&
         cached.keyFingerprint == keyFingerprint &&
-        listEquals(cached.bytes, bytes)) {
+        cached.revision == revision) {
       return cached.slots;
     }
-    final snapshot = Uint8List.fromList(bytes);
+    late final Future<SlotSet> slots;
+    void invalidate() {
+      if (identical(_slotsCache?.slots, slots)) _slotsCache = null;
+    }
+
+    Future<SlotSet> load() async {
+      final snapshot = await _files.read(_slotsFile);
+      // Una escritura entre la consulta y la lectura invalida esta
+      // entrada, aunque la lectura sí devuelva un fichero completo.
+      if (await readRevision!() != revision) invalidate();
+      if (snapshot == null) return SlotSet.empty;
+      return _runDocumentTask(taskWith((snapshot, localKey), _decodeSlots));
+    }
+
+    slots = bytes == null
+        ? load()
+        : _runDocumentTask(taskWith((bytes, localKey), _decodeSlots));
     final entry = (
       namespace: namespace,
       identity: identity,
       keyFingerprint: keyFingerprint,
-      bytes: snapshot,
-      slots: _decodeSlots(snapshot, localKey),
+      revision: revision,
+      slots: slots,
     );
     _slotsCache = entry;
     try {
       return await entry.slots;
     } on Object {
-      if (identical(_slotsCache?.slots, entry.slots)) _slotsCache = null;
+      invalidate();
       rethrow;
     }
   });
 
-  static Future<SlotSet> _decodeSlots(Uint8List bytes, String localKey) async {
-    final json = await _decrypt(bytes, localKey, _slotsAad);
+  static Hash _slotFingerprint(Uint8List bytes) =>
+      const DartSha256().hashSync(bytes);
+
+  static Future<Uint8List> _encodeSlots((SlotSet, String) input) => _encrypt(
+    JsonUtf8Encoder().convert(input.$1.toJson()),
+    decodeBase64Url(input.$2),
+    _slotsAad,
+  );
+
+  static Future<SlotSet> _decodeSlots((Uint8List, String) input) async {
+    final json = await _decrypt(
+      input.$1,
+      input.$2,
+      _slotsAad,
+      decodeUtf8Json: true,
+    );
     if (json == null) return SlotSet.empty;
     try {
       return SlotSet.fromLocalStoreJson(json);
@@ -955,29 +1084,26 @@ class FamilyStore {
   );
 
   /// Capture before load(), which can finish a person-change journal.
-  Future<({bool person, bool protection, bool resources})>
-  recoveryBlockers() => _inGeneration(() async {
-    final pendingRetained = await _pendingRetained();
-    var resources =
-        (await readOrphans()).isNotEmpty || pendingRetained.isNotEmpty;
-    if (pendingRetained.isEmpty) {
-      final retained = await readRetainedCommons();
-      resources |=
-          retained is List && retained.any((r) => r is Map && r['b'] == true);
-    }
-    for (final person in await _scopePeople()) {
-      // Keep the await out of bool |=: dart2wasm emits an invalid stack type.
-      final overflow = await readOverflow(person);
-      resources = resources | overflow.isNotEmpty;
-    }
-    return (
-      person:
-          await _secrets.read(_selfPersonChangeKey) != null ||
-          await _secrets.read('family.recoveryPersonInvalidation') == 'true',
-      protection: await _files.read('family.protection') != null,
-      resources: resources,
-    );
-  });
+  Future<({bool person, bool protection, bool resources})> recoveryBlockers() =>
+      _inGeneration(() async {
+        final pendingRetained = await _pendingRetained();
+        var resources =
+            (await readOrphans()).isNotEmpty || pendingRetained.isNotEmpty;
+        if (pendingRetained.isEmpty) {
+          final retained = await readRetainedCommons();
+          resources |=
+              retained is List &&
+              retained.any((r) => r is Map && r['b'] == true);
+        }
+        return (
+          person:
+              await _secrets.read(_selfPersonChangeKey) != null ||
+              await _secrets.read('family.recoveryPersonInvalidation') ==
+                  'true',
+          protection: await _files.read('family.protection') != null,
+          resources: resources,
+        );
+      });
 
   Future<void> configureRecovery() =>
       _inGeneration(() => _secrets.write('family.recoveryConfigured', 'true'));
@@ -1014,34 +1140,109 @@ class FamilyStore {
   });
   Future<void> clearRecoverySetup() =>
       _inGeneration(() => _secrets.delete('family.recoverySetup'));
-  Future<Object?> readRecoverySlotCache() => _inGeneration(
+  Future<Object?> readLegacyRecoverySlotCache() => _inGeneration(
     () => _readEncrypted(
-      'family.recoverySlotCache',
+      _legacyRecoverySlotCache,
       utf8.encode('recovery-slot-cache-v1'),
     ),
   );
-  Future<void> saveRecoverySlotCache(Map<String, Object?> cache) =>
-      _inGeneration(
-        () => _writeEncrypted(
-          'family.recoverySlotCache',
-          utf8.encode('recovery-slot-cache-v1'),
-          utf8.encode(jsonEncode(cache)),
+
+  Future<void> clearLegacyRecoverySlotCache() =>
+      _inGeneration(() => _files.delete(_legacyRecoverySlotCache));
+
+  static String _recoverySlotFile(String ref) {
+    final hash = const DartSha256().hashSync(utf8.encode(ref));
+    return 'family.recoverySlot.${encodeBase64Url(hash.bytes)}';
+  }
+
+  Future<Set<String>> _recoverySlotFiles() async {
+    final raw = await _readEncrypted(
+      _recoverySlotManifest,
+      utf8.encode('recovery-slot-manifest-v1'),
+    );
+    return raw == null ? {} : (raw as List).cast<String>().toSet();
+  }
+
+  Future<bool> hasRecoverySlotProgress() => _inGeneration(
+    () async =>
+        (await _recoverySlotFiles()).isNotEmpty ||
+        await _files.read(_legacyRecoverySlotCache) != null,
+  );
+
+  Future<Uint8List?> readRecoverySlotBlock(String ref, int version) =>
+      _inGeneration(() async {
+        final file = _recoverySlotFile(ref);
+        try {
+          final raw = await _readEncrypted(
+            file,
+            utf8.encode('recovery-slot-v1:$ref'),
+          );
+          if (raw == null) return null;
+          if (raw is Map && raw['version'] == version) {
+            final bytes = raw['bytes'];
+            if (bytes is String) return decodeBase64Url(bytes);
+          }
+        } on FamilyStoreException {
+          // A damaged cache entry can be downloaded again.
+        } on FormatException {
+          // The encoded cache bytes are invalid.
+        }
+        await _files.delete(file);
+        return null;
+      });
+
+  Future<void> saveRecoverySlotBlock(
+    String ref,
+    int version,
+    Uint8List bytes,
+  ) => GenerationStorageQueue.on(_secrets, 'recoverySlotCache').run(
+    () => _inGeneration(() async {
+      final file = _recoverySlotFile(ref);
+      final files = await _recoverySlotFiles();
+      if (files.add(file)) {
+        // Record the filename first so cleanup can always locate it. A
+        // block counts as downloaded only when its atomic file exists.
+        await _writeEncrypted(
+          _recoverySlotManifest,
+          utf8.encode('recovery-slot-manifest-v1'),
+          utf8.encode(jsonEncode(files.toList())),
+        );
+      }
+      await _writeEncrypted(
+        file,
+        utf8.encode('recovery-slot-v1:$ref'),
+        utf8.encode(
+          jsonEncode({'version': version, 'bytes': encodeBase64Url(bytes)}),
         ),
       );
-  Future<Object?> readRecoveryBootstrap() => _inGeneration(
-    () => _readEncrypted(
-      'family.recoveryBootstrap',
+    }),
+  );
+
+  Future<Object?> readRecoveryBootstrap(String syncId) =>
+      _inGeneration(() async {
+        final raw = await _readEncrypted(
+          _recoveryBootstrapFile,
+          utf8.encode('recovery-bootstrap-v1'),
+        );
+        if (raw is! Map) return raw;
+        final owner = raw['syncId'];
+        if (owner == null && await recoveryActivationPending()) return raw;
+        return owner == syncId ? raw : null;
+      });
+
+  Future<void> saveRecoveryBootstrap(
+    String syncId,
+    Map<String, Object?> upload,
+  ) => _inGeneration(
+    () => _writeEncrypted(
+      _recoveryBootstrapFile,
       utf8.encode('recovery-bootstrap-v1'),
+      utf8.encode(jsonEncode({...upload, 'syncId': syncId})),
     ),
   );
-  Future<void> saveRecoveryBootstrap(Map<String, Object?> upload) =>
-      _inGeneration(
-        () => _writeEncrypted(
-          'family.recoveryBootstrap',
-          utf8.encode('recovery-bootstrap-v1'),
-          utf8.encode(jsonEncode(upload)),
-        ),
-      );
+
+  Future<void> clearRecoveryBootstrap() =>
+      _inGeneration(() => _files.delete(_recoveryBootstrapFile));
 
   Future<void> enableRemoteSync() => _inGeneration(() async {
     await assertWritable();
@@ -1227,6 +1428,40 @@ class FamilyStore {
     await _secrets.write(_commonFormatFloorKey, '$format');
   });
 
+  /// Modo de clave autenticado y persistido para esta generación en RG 4
+  /// (ADR 0011), o null si todavía no se conoce o no se reconoce.
+  Future<CommonKeyMode?> readCommonKeyMode({
+    bool persistFallback = true,
+  }) => _inGeneration(() async {
+    final raw = await _secrets.read(_commonKeyModeKey);
+    if (raw == '${CommonKeyMode.simple.wireValue}') return CommonKeyMode.simple;
+    if (raw == '${CommonKeyMode.epoch.wireValue}') return CommonKeyMode.epoch;
+    if (raw != null ||
+        await readCommonFormatFloor() != kCommonEnvelopeV4Version) {
+      return null;
+    }
+    final sync = await readSyncV2();
+    if (sync == null) return null;
+    final mode = (await readSurpriseMigrationJournal(sync)).previousMode;
+    if (mode != null && persistFallback) {
+      await _secrets.write(_commonKeyModeKey, '${mode.wireValue}');
+    }
+    return mode;
+  });
+
+  /// Persiste el modo de clave autenticado de esta generación en RG 4
+  /// (ADR 0011). Nunca rebaja del modo por época al modo simple.
+  Future<void> saveCommonKeyMode(CommonKeyMode mode) => _inGeneration(() async {
+    final current = await readCommonKeyMode();
+    if (current == mode) return;
+    if (current == CommonKeyMode.epoch && mode == CommonKeyMode.simple) {
+      throw const FamilyStoreException(
+        'no se puede rebajar el modo de clave de la generación',
+      );
+    }
+    await _secrets.write(_commonKeyModeKey, '${mode.wireValue}');
+  });
+
   static String _retainedBytesFile(String hash) {
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(hash)) {
       throw const FamilyStoreException('común retenido no válido');
@@ -1250,23 +1485,51 @@ class FamilyStore {
             jsonEncode(pending.toList()..sort()),
           );
         }
-        await _writeEncrypted(file, _retainedAad(hash), [
-          ...utf8.encode(jsonEncode(encodeBase64Url(bytes))),
-        ]);
+        await assertWritable();
+        final localKey = await _localKey();
+        await _files.writeAtomic(
+          file,
+          await _runDocumentTask(
+            taskWith((bytes, localKey, _retainedAad(hash)), _encodeRetained),
+          ),
+        );
       });
 
   /// Los bytes de un común retenido, o null.
   Future<Uint8List?> readRetainedBytes(String hash) => _inGeneration(() async {
-    final raw = await _readEncrypted(
-      _retainedBytesFile(hash),
-      _retainedAad(hash),
+    final bytes = await _files.read(_retainedBytesFile(hash));
+    if (bytes == null) return null;
+    final localKey = await _secrets.read(_localKeyKey);
+    if (localKey == null) {
+      throw const FamilyStoreException('falta la clave local');
+    }
+    return _runDocumentTask(
+      taskWith((bytes, localKey, _retainedAad(hash)), _decodeRetained),
     );
-    if (raw == null) return null;
+  });
+
+  static Future<Uint8List> _encodeRetained(
+    (Uint8List, String, List<int>) input,
+  ) => _encrypt(
+    JsonUtf8Encoder().convert(encodeBase64Url(input.$1)),
+    decodeBase64Url(input.$2),
+    input.$3,
+  );
+
+  static Future<Uint8List> _decodeRetained(
+    (Uint8List, String, List<int>) input,
+  ) async {
+    final raw = await _decrypt(
+      input.$1,
+      input.$2,
+      input.$3,
+      decodeUtf8Json: true,
+    );
     if (raw is! String) {
       throw const FamilyStoreException('común retenido dañado');
     }
     return decodeBase64Url(raw);
-  });
+  }
 
   /// Borra los bytes de un común retenido.
   Future<void> deleteRetainedBytes(String hash) =>
@@ -1325,13 +1588,9 @@ class FamilyStore {
 
   /// Guarda la persona de «Yo» (null la quita) en la identidad guardada.
   ///
-  /// Antes quita del llavero las claves de sorpresa de esa persona y borra la
-  /// copia local de su ámbito: el móvil de alguien nunca guarda las de sus
-  /// propias sorpresas (revisión de seguridad, M7 y requisito 4). Quien llama
-  /// debe además soltar lo que tenga en memoria y publicar el cambio en el
-  /// registro de móviles (`changePerson`), que exige la aprobación de otro
-  /// móvil y abre una época. Lanza [FamilyStoreException] si todavía no hay
-  /// familia.
+  /// En RG 1/2 purga también las claves, la copia del ámbito y sus acuses.
+  /// En RG 4 la proyección aplica la privacidad y la migración todavía puede
+  /// necesitar ese material. Lanza [FamilyStoreException] si no hay familia.
   Future<void> saveSelfRecipient(String? recipientId) =>
       _inGeneration(() async {
         final raw = await _secrets.read(_identityKey);
@@ -1346,6 +1605,27 @@ class FamilyStore {
         } catch (_) {
           throw const FamilyStoreException('identidad dañada');
         }
+        if (await readCommonFormatFloor() >= kCommonEnvelopeV4Version) {
+          await saveIdentity(identity.withSelfRecipient(recipientId));
+          return;
+        }
+        if (recipientId != null) {
+          final state = await readSyncV2State();
+          if (state is Map && state['ps'] is Map) {
+            final prefix = '$recipientId/';
+            final preserved = Map<String, Object?>.from(state['ps'] as Map);
+            final before = preserved.length;
+            preserved.removeWhere((id, _) => id.startsWith(prefix));
+            if (preserved.length != before) {
+              // Invalida primero la marca: un cierre durante la purga no
+              // puede dejar un slot marcado sin la copia que acreditaba.
+              await saveSyncV2State({
+                ...Map<String, Object?>.from(state),
+                'ps': preserved,
+              });
+            }
+          }
+        }
         // El almacén de claves recuerda la persona de «Yo»: desde ahora no
         // guarda claves suyas, tampoco de un llavero leído antes (hallazgo 11).
         await _deviceKeys.purgePerson(recipientId);
@@ -1353,8 +1633,9 @@ class FamilyStore {
         await saveIdentity(identity.withSelfRecipient(recipientId));
       });
 
-  /// Intención en el almacén seguro, antes de purgar ni cambiar identidad o
-  /// registro. El controlador mantiene el cerrojo v2 durante todo el cambio.
+  /// Intención en el almacén seguro antes de cambiar documento, identidad o
+  /// registro. [commonChange] lleva la persona nueva y su política, con sus
+  /// marcas definitivas. Una familia local aún no tiene [registry].
   ///
   /// Con [replaceRegistry] (móvil solo cuya ficha nunca ha salido de aquí,
   /// 1.0.6) el registro guardado se sustituye por [registry] en vez de
@@ -1362,10 +1643,12 @@ class FamilyStore {
   /// aprobación.
   Future<void> prepareSelfPersonChange({
     required String? personId,
-    required DeviceRegistry registry,
+    required DeviceRegistry? registry,
     required List<Map<String, Object?>> orphans,
     bool replaceRegistry = false,
     String? formerSelf,
+    Set<String> formerPeople = const {},
+    FamilyDoc? commonChange,
   }) => _inGeneration(() async {
     if (await _secrets.read('family.recoveryConfigured') == 'true') {
       await _secrets.write('family.recoveryPersonInvalidation', 'true');
@@ -1392,76 +1675,130 @@ class FamilyStore {
       jsonEncode({
         'scope': await orphanScope(),
         'person': personId,
-        'registry': registry.toJson(),
+        if (identity == null) 'local': await _localSelfPersonScope(),
+        if (registry != null) 'registry': registry.toJson(),
+        if (commonChange != null) 'commonChange': commonChange.toJson(),
         'orphans': orphans,
         if (replaceRegistry) 'replace': true,
         'former': ?formerSelf,
+        if (formerPeople.isNotEmpty) 'history': formerPeople.toList()..sort(),
       }),
     );
   });
 
   /// Recuperación idempotente al arrancar, antes de exponer la familia.
-  /// Orden: intención → purgar claves/ámbito y guardar identidad local →
-  /// recordar huérfanos → registro → borrar intención. Un cierre nunca deja
-  /// la ficha nueva junto a claves de sus propias sorpresas. La exclusión
-  /// persistente del llavero impide reintroducirlas desde una copia anterior.
+  /// La persona y su política se fusionan antes de guardar la identidad y
+  /// publicar la ficha. RG 1/2 conserva el orden de purga y de publicación.
   /// Devuelve false si no había intención, para no invalidar vistas en carga
   /// durante una vuelta ordinaria sin recuperación.
-  Future<bool> finishSelfPersonChange() => _inGeneration(() async {
+  Future<bool> finishSelfPersonChange({
+    void Function(FamilyDoc)? onCommonChange,
+  }) => GenerationStorageQueue.on(
+    _secrets,
+    _selfPersonChangeKey,
+  ).run(() => _inGeneration(() => _finishSelfPersonChange(onCommonChange)));
+
+  Future<bool> _finishSelfPersonChange(
+    void Function(FamilyDoc)? onCommonChange,
+  ) async {
     final raw = await _secrets.read(_selfPersonChangeKey);
     if (raw == null) return false;
     final pending = jsonDecode(raw) as Map;
     final scope = await orphanScope();
-    if (scope == null || pending['scope'] != scope) {
+    final matches = scope != null
+        ? pending['scope'] == scope
+        : pending['local'] != null &&
+              pending['local'] == await _localSelfPersonScope();
+    if (!matches) {
       await _secrets.delete(_selfPersonChangeKey);
       return true;
     }
-    final identity = (await readSyncV2())!;
-    final keys = await _deviceKeys.read();
-    if (keys == null) {
-      throw const FamilyStoreException('faltan claves del móvil');
+    final identity = await readSyncV2();
+    RegistryAnchor? anchor;
+    DeviceRegistry? operation;
+    if (identity != null) {
+      final keys = await _deviceKeys.read();
+      if (keys == null) {
+        throw const FamilyStoreException('faltan claves del móvil');
+      }
+      anchor = RegistryAnchor(
+        deviceId: identity.deviceId,
+        signingKey: keys.publicKeys.signing,
+      );
+      operation = await DeviceRegistry.fromJsonVerified(
+        pending['registry'],
+        anchor: anchor,
+      );
     }
-    final anchor = RegistryAnchor(
-      deviceId: identity.deviceId,
-      signingKey: keys.publicKeys.signing,
-    );
-    final operation = await DeviceRegistry.fromJsonVerified(
-      pending['registry'],
-      anchor: anchor,
-    );
+    final common = switch (pending['commonChange']) {
+      final Map change => await _mergeSelfPersonDocument(
+        FamilyDoc.fromJson(Map<String, Object?>.from(change)),
+      ),
+      _ => null,
+    };
     await saveSelfRecipient(pending['person'] as String?);
-    // 1.0.6: la persona de antes sigue oculta mientras no se apruebe.
-    final former = pending['former'];
-    if (former is String && former.isNotEmpty) {
+    final history = {
+      if (pending['former'] case final String former when former.isNotEmpty)
+        former,
+      if (pending['history'] case final List people)
+        ...people.whereType<String>(),
+    };
+    if (history.isNotEmpty) {
       final raw = await _secrets.read(_identityKey);
       if (raw != null) {
         final identity = FamilyIdentity.fromJson(
           Map<String, Object?>.from(jsonDecode(raw) as Map),
         );
-        if (!identity.formerSelf.contains(former)) {
+        if (!identity.formerSelf.containsAll(history)) {
           await saveIdentity(
-            identity.withFormerSelf({...identity.formerSelf, former}),
+            identity.withFormerSelf({...identity.formerSelf, ...history}),
           );
         }
       }
     }
-    final remembered = {
-      for (final o in await readOrphans()) o['d']: o,
-      for (final o in pending['orphans'] as List)
-        (o as Map)['d']: Map<String, Object?>.from(o),
-    };
-    await saveOrphans(remembered.values.toList());
-    final registry = pending['replace'] == true
-        ? null
-        : await readRegistry(anchor: anchor);
-    await saveRegistry(
-      registry == null
-          ? operation
-          : await registry.merge(operation, anchor: anchor),
-    );
+    if (operation != null) {
+      final remembered = {
+        for (final o in await readOrphans()) o['d']: o,
+        for (final o in pending['orphans'] as List)
+          (o as Map)['d']: Map<String, Object?>.from(o),
+      };
+      await saveOrphans(remembered.values.toList());
+      final registry = pending['replace'] == true
+          ? null
+          : await readRegistry(anchor: anchor!);
+      await saveRegistry(
+        registry == null
+            ? operation
+            : await registry.merge(operation, anchor: anchor!),
+      );
+    }
     await _secrets.delete(_selfPersonChangeKey);
+    if (common != null) onCommonChange?.call(common);
     return true;
-  });
+  }
+
+  Future<String?> _localSelfPersonScope() async {
+    final raw = await _secrets.read(_identityKey);
+    if (raw == null) return null;
+    final identity = jsonDecode(raw) as Map;
+    return '${identity['listId']}/${identity['node']}';
+  }
+
+  Future<FamilyDoc> _mergeSelfPersonDocument(FamilyDoc change) =>
+      GenerationStorageQueue.on(_secrets, _docFile).run(() async {
+        final bytes = await _files.read(_docFile);
+        final key = await _secrets.read(_localKeyKey);
+        if (bytes == null || key == null) {
+          throw const FamilyStoreException('falta el documento de la familia');
+        }
+        final doc = await _runDocumentTask(_readDocTask(bytes, key));
+        if (doc.listId != change.listId) {
+          throw const FamilyStoreException('documento de otra generación');
+        }
+        final next = doc.merge(change);
+        if (!doc.sameContents(next)) await _saveDoc(next);
+        return next;
+      });
 
   /// La identidad v2 de este móvil (ADR 0004), o null si sigue en v1. Una
   /// identidad guardada que no se entiende es un error: nunca se vuelve a v1
@@ -1512,6 +1849,160 @@ class FamilyStore {
   Future<void> saveSyncV2State(Map<String, Object?> json) => _inGeneration(
     () async => _secrets.write(_syncV2StateKey, jsonEncode(json)),
   );
+
+  Future<SurpriseMigrationJournal> readSurpriseMigrationJournal(
+    SyncIdentityV2 identity,
+  ) => _inGeneration(
+    () async => (await _readSurpriseMigrationJournal(identity)).journal,
+  );
+
+  /// Performs a serialized read-modify-write with a single atomic replacement.
+  /// Await this before sending a contribution or attempting the cut.
+  Future<void> updateSurpriseMigrationJournal(
+    SyncIdentityV2 identity,
+    void Function(SurpriseMigrationJournal) edit, {
+    SurpriseMigrationJournal? recovered,
+  }) => _inGeneration(
+    () => GenerationStorageQueue.on(_secrets, _surpriseMigrationFile).run(
+      () async {
+        final (journal: current, legacy: legacy) =
+            await _readSurpriseMigrationJournal(identity);
+        final journal = recovered?.copyFor(identity) ?? current;
+        if (journal.previousMode case final mode?) {
+          await saveCommonKeyMode(mode);
+        }
+        edit(journal);
+        final file = _surpriseMigrationDeviceFile(identity);
+        final files = await _surpriseMigrationDeviceFiles();
+        if (files.add(file)) {
+          await _secrets.write(
+            _surpriseMigrationFilesKey,
+            jsonEncode(files.toList()),
+          );
+        }
+        await assertWritable();
+        final localKey = await _localKey();
+        await _files.writeAtomic(
+          file,
+          await _runDocumentTask(
+            _encodeMigrationJournalTask(
+              journal,
+              localKey,
+              _surpriseMigrationAad(identity),
+            ),
+          ),
+        );
+        if (legacy) await _files.delete(_surpriseMigrationFile);
+      },
+    ),
+  );
+
+  Future<({SurpriseMigrationJournal journal, bool legacy})>
+  _readSurpriseMigrationJournal(SyncIdentityV2 identity) async {
+    final stored = await readSyncV2();
+    if (stored?.syncId != identity.syncId ||
+        stored?.listId != identity.listId ||
+        stored?.deviceId != identity.deviceId) {
+      throw const FamilyStoreException(
+        'diario de otra generación o dispositivo',
+      );
+    }
+    final aad = _surpriseMigrationAad(identity);
+    final journal = await _readMigrationJournalFile(
+      _surpriseMigrationDeviceFile(identity),
+      aad,
+      identity,
+    );
+    if (journal != null) return (journal: journal, legacy: false);
+    // The old filename is shared. Only its authenticated owner can adopt it.
+    final legacy = await _readMigrationJournalFile(
+      _surpriseMigrationFile,
+      aad,
+      identity,
+      allowDifferentAad: true,
+    );
+    return legacy == null
+        ? (journal: SurpriseMigrationJournal(identity), legacy: false)
+        : (journal: legacy, legacy: true);
+  }
+
+  Future<SurpriseMigrationJournal?> _readMigrationJournalFile(
+    String file,
+    List<int> aad,
+    SyncIdentityV2 identity, {
+    bool allowDifferentAad = false,
+  }) async {
+    final bytes = await _files.read(file);
+    if (bytes == null) return null;
+    if (bytes.length > kMaxMigrationJournalBytes) {
+      throw const EnvelopeTooLargeException('Migration journal is full');
+    }
+    final localKey = await _secrets.read(_localKeyKey);
+    if (localKey == null) {
+      throw const FamilyStoreException('falta la clave local');
+    }
+    return _runDocumentTask(
+      _decodeMigrationJournalTask(
+        bytes,
+        localKey,
+        aad,
+        identity,
+        allowDifferentAad,
+      ),
+    );
+  }
+
+  static Future<SurpriseMigrationJournal?> Function()
+  _decodeMigrationJournalTask(
+    Uint8List bytes,
+    String localKey,
+    List<int> aad,
+    SyncIdentityV2 identity,
+    bool allowDifferentAad,
+  ) => () async {
+    final json = await _decrypt(
+      bytes,
+      localKey,
+      aad,
+      allowDifferentAad: allowDifferentAad,
+      decodeUtf8Json: true,
+    );
+    return json == null
+        ? null
+        : SurpriseMigrationJournal.fromJson(json, identity);
+  };
+
+  static Future<Uint8List> Function() _encodeMigrationJournalTask(
+    SurpriseMigrationJournal journal,
+    String localKey,
+    List<int> aad,
+  ) => () async {
+    final bytes = journal.encode(
+      maxBytes:
+          kMaxMigrationJournalBytes - _magic.length - _nonceLength - _macLength,
+    );
+    return _encrypt(bytes, decodeBase64Url(localKey), aad);
+  };
+
+  static String _surpriseMigrationDeviceFile(SyncIdentityV2 identity) {
+    final hash = const DartSha256().hashSync(_surpriseMigrationAad(identity));
+    return '$_surpriseMigrationFile.${encodeBase64Url(hash.bytes)}';
+  }
+
+  Future<Set<String>> _surpriseMigrationDeviceFiles() async {
+    final raw = await _secrets.read(_surpriseMigrationFilesKey);
+    return raw == null ? <String>{} : Set<String>.from(jsonDecode(raw) as List);
+  }
+
+  static List<int> _surpriseMigrationAad(SyncIdentityV2 identity) =>
+      utf8.encode(
+        jsonEncode([
+          'regalos-surprise-migration:v1',
+          identity.listId,
+          identity.syncId,
+          identity.deviceId,
+        ]),
+      );
 
   /// A qué lista y generación v2 pertenecen los móviles sueltos guardados:
   /// `listId/syncId` de la identidad v2 de ahora, o null si no hay. Salir de
@@ -1683,6 +2174,34 @@ class FamilyStore {
     await saveIdentity(family.identity);
   });
 
+  /// Stages a legacy join in a fresh namespace. A single pointer selects the
+  /// new identity, its document and the destination's implicit format floor 1.
+  Future<void> installLegacyFamily(StoredFamily family) async {
+    requireMobileOperation('replaceFamily');
+    final selector = _secrets as GenerationSecretStore;
+    await selector.assertWritable();
+    if (selector.fixedNamespace ||
+        selector.syncId != null ||
+        await GenerationDirectory.read(selector.root) != null) {
+      throw const FamilyStoreException(
+        'instala la identidad en otra generación',
+      );
+    }
+    final id = SyncIdentityV2.newSyncId();
+    final prefix = 'generation.$id.';
+    final secrets = GenerationSecretStore.pinned(selector.root, prefix);
+    final destination = FamilyStore(
+      secrets: secrets,
+      files: GenerationFileStore((_files as GenerationFileStore).root, secrets),
+      deviceKeys: DeviceKeysStore(secrets),
+      runDocumentTask: _runDocumentTask,
+    );
+    await destination.saveFamily(family);
+    await selector.root.write(legacyFamilyNamespaceKey, id);
+    _loadedActivation = (0, prefix);
+    _slotsCache = null;
+  }
+
   /// Borra todo lo guardado, incluida la clave local y las claves del
   /// móvil y de sorpresas (son de esta familia). Primero los secretos y la
   /// identidad al final: si se corta a medias no quedan secretos huérfanos.
@@ -1715,8 +2234,12 @@ class FamilyStore {
     ]) {
       await _secrets.delete(key);
     }
-    await _files.delete('family.recoveryBootstrap');
-    await _files.delete('family.recoverySlotCache');
+    await clearRecoveryBootstrap();
+    for (final file in await _recoverySlotFiles()) {
+      await _files.delete(file);
+    }
+    await _files.delete(_recoverySlotManifest);
+    await _files.delete(_legacyRecoverySlotCache);
     await _files.delete('family.recoveryFloors');
     await _deviceKeys.clear();
     await _secrets.delete(_familyKeyKey);
@@ -1728,6 +2251,7 @@ class FamilyStore {
     await _secrets.delete(_selfPersonChangeKey);
     await _secrets.delete(_commonKeysMarkerKey);
     await _secrets.delete(_commonFormatFloorKey);
+    await _secrets.delete(_commonKeyModeKey);
     await _secrets.delete(_syncV2Key);
     await _secrets.delete(_localKeyKey);
     for (final person in await _scopePeople()) {
@@ -1737,6 +2261,11 @@ class FamilyStore {
     await _files.delete(_slotsFile);
     await _files.delete(_commonKeysFile);
     await _files.delete(_retainedCommonsFile);
+    await _files.delete(_surpriseMigrationFile);
+    for (final file in await _surpriseMigrationDeviceFiles()) {
+      await _files.delete(file);
+    }
+    await _secrets.delete(_surpriseMigrationFilesKey);
     await _files.delete(_registryFile);
     await _files.delete(_docFile);
     await _secrets.delete(_identityKey);
@@ -1746,10 +2275,20 @@ class FamilyStore {
   /// deleting anything, so an interrupted wipe can replay the saved inventory
   /// even after the platform secure store has been swept.
   Future<({Set<String> secrets, Set<String> files})>
-  confirmedEraseInventory() => _inGeneration(() async {
+  confirmedEraseInventory() => _eraseInventory(readIndexes: true);
+
+  Future<({Set<String> secrets, Set<String> files})> _eraseInventory({
+    required bool readIndexes,
+  }) => _inGeneration(() async {
     final prefix = await (_secrets as GenerationSecretStore).prefix();
-    final people = await _scopePeople();
-    final hashes = await _retainedHashes();
+    final people = readIndexes ? await _scopePeople() : const <String>{};
+    final hashes = readIndexes ? await _retainedHashes() : const <String>{};
+    final recoverySlots = readIndexes
+        ? await _recoverySlotFiles()
+        : const <String>{};
+    final migrationFiles = readIndexes
+        ? await _surpriseMigrationDeviceFiles()
+        : const <String>{};
     return (
       secrets: {
         for (final key in [
@@ -1767,7 +2306,9 @@ class FamilyStore {
           _pairingPendingGuestKey,
           _commonKeysMarkerKey,
           _commonFormatFloorKey,
+          _commonKeyModeKey,
           _retainedPendingKey,
+          _surpriseMigrationFilesKey,
           'family.remoteSyncEnabled',
           'family.recoveryRemovalPending',
           'family.pendingInviteAcknowledgement',
@@ -1789,9 +2330,13 @@ class FamilyStore {
           _slotsFile,
           _commonKeysFile,
           _retainedCommonsFile,
+          _surpriseMigrationFile,
+          ...migrationFiles,
           'family.recoveryFloors',
-          'family.recoveryBootstrap',
-          'family.recoverySlotCache',
+          _recoveryBootstrapFile,
+          _legacyRecoverySlotCache,
+          ...recoverySlots,
+          _recoverySlotManifest,
           'family.protection',
           for (final person in people) ...[
             _scopeFile('scope', person),
@@ -1806,6 +2351,15 @@ class FamilyStore {
 
   Future<bool> _generationManaged() =>
       (_secrets as GenerationSecretStore).managed;
+
+  Future<void> touchRecoveryWorkspace() => _inGeneration(() async {
+    final scoped = _secrets as GenerationSecretStore;
+    if (!scoped.recoveryStaging) throw StateError('not recovery staging');
+    await _files.writeAtomic(
+      recoveryWorkspaceAgeFile,
+      Uint8List.fromList(utf8.encode('${clock.now().millisecondsSinceEpoch}')),
+    );
+  });
 
   /// Erase an isolated reader/staging namespace, never an installed family.
   /// Root writes bypass gates intentionally: cleanup must work after a claim.
@@ -1823,20 +2377,27 @@ class FamilyStore {
         )) {
       return;
     }
-    final inventory = await confirmedEraseInventory();
     final rootFiles = (_files as GenerationFileStore).root;
-    for (final key in inventory.secrets) {
-      await scoped.root.delete(key);
-    }
+    // In a listable store the prefix identifies every temporary file, even
+    // if the local encryption key or an inventory is corrupt.
+    final inventory = await _eraseInventory(
+      readIndexes: rootFiles is! ListableFileStore,
+    );
     final files = {...inventory.files};
     if (rootFiles is ListableFileStore) {
       files.addAll(
         (await rootFiles.listNames()).where((n) => n.startsWith(prefix)),
       );
     }
+    final ageFile = '$prefix$recoveryWorkspaceAgeFile';
+    files.remove(ageFile);
     for (final file in files) {
       await rootFiles.delete(file);
     }
+    for (final key in inventory.secrets) {
+      await scoped.root.delete(key);
+    }
+    await rootFiles.delete(ageFile);
   });
 
   Future<bool> recoveryPersonInvalidationPending() => _inGeneration(
@@ -1861,6 +2422,8 @@ class FamilyStore {
           _slotsFile,
           _commonKeysFile,
           _retainedCommonsFile,
+          _surpriseMigrationFile,
+          ...await _surpriseMigrationDeviceFiles(),
           'family.protection',
           for (final person in await _scopePeople()) ...[
             _scopeFile('scope', person),
@@ -1887,16 +2450,23 @@ class FamilyStore {
   // que fija la generación. El documento contiene campos JSON y relojes lógicos.
   static Future<Uint8List> Function() _encodeDocTask(
     FamilyDoc doc,
-    Uint8List keyBytes,
-  ) =>
-      () => _encrypt(utf8.encode(doc.canonicalJson()), keyBytes, _aad);
+    Uint8List keyBytes, {
+    List<int>? aad,
+  }) =>
+      () => _encrypt(utf8.encode(doc.canonicalJson()), keyBytes, aad ?? _aad);
 
   static Future<FamilyDoc> Function() _readDocTask(
     Uint8List bytes,
-    String localKey,
-  ) => () async {
+    String localKey, {
+    List<int>? aad,
+  }) => () async {
     try {
-      final json = await _decrypt(bytes, localKey, _aad);
+      final json = await _decrypt(
+        bytes,
+        localKey,
+        aad ?? _aad,
+        decodeUtf8Json: true,
+      );
       return FamilyDoc.fromJson(Map<String, Object?>.from(json as Map));
     } on FormatException catch (e) {
       throw FamilyStoreException('documento dañado: ${e.message}');
@@ -1918,14 +2488,16 @@ class FamilyStore {
       ..add(box.nonce)
       ..add(box.cipherText)
       ..add(box.mac.bytes);
-    return out.toBytes();
+    return out.takeBytes();
   }
 
   static Future<Object?> _decrypt(
     Uint8List bytes,
     String localKey,
-    List<int> aad,
-  ) async {
+    List<int> aad, {
+    bool allowDifferentAad = false,
+    bool decodeUtf8Json = false,
+  }) async {
     if (bytes.length < _magic.length + _nonceLength + _macLength) {
       throw const FamilyStoreException('documento truncado');
     }
@@ -1958,11 +2530,14 @@ class FamilyStore {
       }
       Timeline.startSync('FamilyStore._decrypt JSON');
       try {
-        return jsonDecode(utf8.decode(plain));
+        return decodeUtf8Json
+            ? utf8.decoder.fuse(json.decoder).convert(plain)
+            : jsonDecode(utf8.decode(plain));
       } finally {
         Timeline.finishSync();
       }
     } on SecretBoxAuthenticationError {
+      if (allowDifferentAad) return null;
       throw const FamilyStoreException(
         'no se puede descifrar el documento (clave local perdida)',
       );

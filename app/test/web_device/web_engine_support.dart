@@ -21,7 +21,8 @@ class WebHarness {
     this.webPerson = 'leo',
     this.onChanged,
     this.now,
-  });
+    MemoryVaultStore? store,
+  }) : store = store ?? MemoryVaultStore();
 
   /// What the real session does when the engine's candidate changes (the
   /// screen tests reload the family controller from it).
@@ -39,7 +40,7 @@ class WebHarness {
   late MemoryV2Phone phone;
   late WebPairingGuest guest;
   late PairingV2Host host;
-  final store = MemoryVaultStore();
+  final MemoryVaultStore store;
   late final vault = VaultService(
     store: store,
     guard: GuardClient(base: Uri.parse('https://sync.test'), send: worker.send),

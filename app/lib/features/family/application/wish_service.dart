@@ -196,7 +196,8 @@ WishResult wishResultFromPlanWrite(
   );
 }
 
-/// El móvil: el controlador de la familia.
+/// El móvil delega en el controlador para validar la vista y guardar bajo
+/// el mismo cerrojo, también cuando el plan vive en el común RG 4.
 final class MobileWishService implements WishService {
   /// Crea el servicio.
   const MobileWishService(this._controller);

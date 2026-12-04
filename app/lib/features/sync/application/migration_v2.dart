@@ -20,6 +20,7 @@ library;
 
 import 'package:clock/clock.dart';
 
+import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
@@ -183,7 +184,9 @@ class PendingV2 {
     this.fromV1 = false,
     this.reset = false,
     this.commonFormat = 1,
+    this.commonMode,
     this.pairing = false,
+    this.inviteId,
   });
 
   /// Si es la instalación de un invitado (B7): si se descarta, se deshace lo
@@ -196,6 +199,8 @@ class PendingV2 {
   /// [finishPendingV2] pone la marca irreversible antes de la identidad si
   /// la instalación se cortó.
   final int commonFormat;
+  final CommonKeyMode? commonMode;
+  final String? inviteId;
 
   /// La clave de la familia de la generación nueva.
   final FamilyKey key;
@@ -228,7 +233,9 @@ class PendingV2 {
     if (fromV1) 'from': 1,
     if (reset) 'reset': true,
     if (commonFormat > 1) 'cf': commonFormat,
+    if (commonMode != null) 'cm': commonMode!.wireValue,
     if (pairing) 'pair': true,
+    if (inviteId != null) 'i': inviteId,
   };
 
   /// Lee [toJson], o null si no vale.
@@ -242,6 +249,20 @@ class PendingV2 {
     // marca nunca se rebaja por un pendiente dañado.
     final cf = json['cf'];
     final commonFormat = cf == null ? 1 : (cf is int && cf >= 1 ? cf : 2);
+    final mode = switch (json['cm']) {
+      0 => CommonKeyMode.simple,
+      1 => CommonKeyMode.epoch,
+      _ => null,
+    };
+    final inviteId = json['i'];
+    if ((json['pair'] == true &&
+            commonFormat == kCommonEnvelopeV4Version &&
+            mode == null) ||
+        (inviteId != null &&
+            (inviteId is! String ||
+                !RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(inviteId)))) {
+      return null;
+    }
     try {
       return PendingV2(
         key: FamilyKey.fromBase64Url(json['k'] as String),
@@ -249,7 +270,9 @@ class PendingV2 {
         fromV1: json['from'] == 1,
         reset: json['reset'] == true,
         commonFormat: commonFormat,
+        commonMode: mode,
         pairing: json['pair'] == true,
+        inviteId: inviteId as String?,
       );
     } on Object {
       return null;

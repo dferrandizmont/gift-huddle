@@ -50,7 +50,9 @@ import 'sync_v2_engine.dart' show SyncV2Local, V2SyncState;
 /// formato 2, el formato 1 no se puede subir.
 const bool kCommonV2Ready = false;
 
-/// El formato del común más nuevo que conoce esta versión.
+/// Formato heredado con clave común por época (ADR 0005).
+///
+/// El formato 4 usa otro corte y conserva este suelo mientras se prepara.
 const int kCommonFormatLatest = 2;
 
 /// Referencia de la candidata histórica que viene de la `familyKey`: nunca

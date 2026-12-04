@@ -1,5 +1,6 @@
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/model.dart';
 import '../data/vault_store.dart';
 import 'vault_service.dart';
 
@@ -29,11 +30,28 @@ class PendingEntry {
     this.inboxPerson,
     this.newPlans = const {},
     this.kind = PendingKind.publicChange,
+    this.commonV4 = false,
+    this.queueRevision,
+    this.legacyInboxPerson,
+    this.migrationSource,
   });
   final String id;
 
   /// Public change or private scope change (see [PendingKind]).
   final PendingKind kind;
+
+  /// Whether [delta] is already in the RG 4 common schema (ADR 0011):
+  /// surprises in [Collections.surprises], wish plans in
+  /// [Collections.wishPlans], public gifts in [Collections.gifts].
+  final bool commonV4;
+
+  /// Durable monotonic revision assigned when queued, used by pre-cutover
+  /// migration inventories for [LegacyLocalKind.webQueue].
+  final int? queueRevision;
+
+  /// Original protected person when a legacy inbox entry was converted to RG 4.
+  final String? legacyInboxPerson;
+  final Map<String, Object?>? migrationSource;
 
   /// Wish plans the action created (a wish was claimed), for the inbox.
   final Set<String> newPlans;
@@ -59,6 +77,47 @@ class PendingEntry {
   final Map<String, List<String>> giftPeople;
   final String? undoGiftId;
   final DateTime? publishAfter;
+
+  /// Whether this entry represents a legacy private/inbox change (either
+  /// [PendingKind.privateScope] or carrying a legacy [inboxPerson]).
+  bool get isLegacyPrivate =>
+      !commonV4 && (kind == PendingKind.privateScope || inboxPerson != null);
+
+  PendingEntry copyWith({
+    FamilyDoc? delta,
+    bool? setAside,
+    List<String>? blockingDevicePersonNames,
+    Map<String, List<String>>? giftPeople,
+    String? undoGiftId,
+    bool clearUndo = false,
+    DateTime? publishAfter,
+    Set<String>? newGifts,
+    String? inboxPerson,
+    bool clearInboxPerson = false,
+    Set<String>? newPlans,
+    PendingKind? kind,
+    bool? commonV4,
+    int? queueRevision,
+    String? legacyInboxPerson,
+    Map<String, Object?>? migrationSource,
+  }) => PendingEntry(
+    id,
+    delta ?? this.delta,
+    setAside: setAside ?? this.setAside,
+    blockingDevicePersonNames:
+        blockingDevicePersonNames ?? this.blockingDevicePersonNames,
+    giftPeople: giftPeople ?? this.giftPeople,
+    undoGiftId: clearUndo ? null : (undoGiftId ?? this.undoGiftId),
+    publishAfter: clearUndo ? null : (publishAfter ?? this.publishAfter),
+    newGifts: newGifts ?? this.newGifts,
+    inboxPerson: clearInboxPerson ? null : (inboxPerson ?? this.inboxPerson),
+    newPlans: newPlans ?? this.newPlans,
+    kind: kind ?? this.kind,
+    commonV4: commonV4 ?? this.commonV4,
+    queueRevision: queueRevision ?? this.queueRevision,
+    legacyInboxPerson: legacyInboxPerson ?? this.legacyInboxPerson,
+    migrationSource: migrationSource ?? this.migrationSource,
+  );
 }
 
 /// Storage only. Lot 4 must provide deltas with precisely the records/fields
@@ -79,38 +138,131 @@ class PendingQueue {
     String? inboxPerson,
     Set<String> newPlans = const {},
     PendingKind kind = PendingKind.publicChange,
+    bool commonV4 = false,
+    bool setAside = false,
+    String? legacyInboxPerson,
   }) => vault.serial(() async {
     final current = await _current();
     final open = vault.opened;
+    final marks = await _marks(current);
+    final nextRevision = ((marks['queueRevision'] as int?) ?? 0) + 1;
+    marks['queueRevision'] = nextRevision;
     final id = encodeBase64Url(vault.crypto.randomBytes(16));
+    final entry = PendingEntry(
+      id,
+      delta,
+      setAside: setAside,
+      giftPeople: giftPeople,
+      undoGiftId: undoGiftId,
+      publishAfter: publishAfter,
+      newGifts: newGifts,
+      inboxPerson: inboxPerson,
+      newPlans: newPlans,
+      kind: kind,
+      commonV4: commonV4,
+      queueRevision: nextRevision,
+      legacyInboxPerson: legacyInboxPerson,
+    );
     final sealed = await vault.crypto.seal(
-      {
-        'delta': delta.toJson(),
-        // A private change is stored as set aside so that the 1.0.6 web code,
-        // which does not know it, parks it («hazlo desde el móvil») instead
-        // of reading its delta; this version routes by `kind` first and
-        // ignores the flag for it (security review, M1).
-        'aside': kind == PendingKind.privateScope,
-        'giftPeople': giftPeople,
-        'undoGiftId': ?undoGiftId,
-        if (newGifts.isNotEmpty) 'newGifts': (newGifts.toList()..sort()),
-        'inbox': ?inboxPerson,
-        if (newPlans.isNotEmpty) 'newPlans': (newPlans.toList()..sort()),
-        if (kind == PendingKind.privateScope) 'kind': 'private',
-        if (publishAfter != null)
-          'publishAfter': publishAfter.millisecondsSinceEpoch,
-      },
+      _encodeEntry(entry),
       open.key,
       open.header,
       'queue',
       id,
     );
+    final sealedMarks = await vault.crypto.seal(
+      marks,
+      open.key,
+      open.header,
+      'blocked',
+    );
     await _write(
       current,
-      current.copy(entries: {...current.entries, id: sealed}),
+      current.copy(entries: {...current.entries, id: sealed}, marks: sealedMarks),
     );
     return id;
   });
+
+  static VaultJson _encodeEntry(PendingEntry entry) {
+    final hasRg4Private =
+        (entry.delta.collections[Collections.surprises] ?? const {})
+            .isNotEmpty ||
+        (entry.delta.collections[Collections.wishPlans] ?? const {}).isNotEmpty;
+    // A private change or RG 4 entry with surprises/plans is stored with
+    // `aside: true` so older 1.0.6–1.0.10 code would never publish it in the
+    // clear (security review, M1). `explicitAside` records real set-aside
+    // state for private/RG 4 entries.
+    final asideFlag = entry.commonV4
+        ? (entry.setAside || hasRg4Private)
+        : (entry.kind == PendingKind.privateScope || entry.setAside);
+    return {
+      'delta': entry.delta.toJson(),
+      'aside': asideFlag,
+      if (entry.commonV4 || entry.setAside && entry.kind == PendingKind.privateScope)
+        'explicitAside': entry.setAside,
+      if (entry.blockingDevicePersonNames != null)
+        'blockingDevicePersonNames': entry.blockingDevicePersonNames,
+      'giftPeople': entry.giftPeople,
+      'undoGiftId': ?entry.undoGiftId,
+      if (entry.newGifts.isNotEmpty)
+        'newGifts': (entry.newGifts.toList()..sort()),
+      'inbox': ?entry.inboxPerson,
+      if (entry.newPlans.isNotEmpty)
+        'newPlans': (entry.newPlans.toList()..sort()),
+      if (entry.kind == PendingKind.privateScope) 'kind': 'private',
+      if (entry.commonV4) 'commonV4': true,
+      if (entry.queueRevision != null) 'queueRev': entry.queueRevision,
+      'legacyInbox': ?entry.legacyInboxPerson,
+      'migrationSource': ?entry.migrationSource,
+      if (entry.publishAfter != null)
+        'publishAfter': entry.publishAfter!.millisecondsSinceEpoch,
+    };
+  }
+
+  static PendingEntry _decodeEntry(String id, VaultJson value) {
+    final commonV4 = value['commonV4'] == true;
+    final kind = value['kind'] == 'private'
+        ? PendingKind.privateScope
+        : PendingKind.publicChange;
+    final setAside = commonV4
+        ? value['explicitAside'] == true
+        : (value['explicitAside'] == true ||
+              (kind != PendingKind.privateScope &&
+                  (value['aside'] as bool? ?? false)));
+    return PendingEntry(
+      id,
+      FamilyDoc.fromJson(Map<String, Object?>.from(value['delta'] as Map)),
+      setAside: setAside,
+      blockingDevicePersonNames: (value['blockingDevicePersonNames'] as List?)
+          ?.cast<String>(),
+      undoGiftId: value['undoGiftId'] as String?,
+      publishAfter: value['publishAfter'] == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(
+              value['publishAfter'] as int,
+              isUtc: true,
+            ),
+      giftPeople: {
+        for (final e in ((value['giftPeople'] as Map?) ?? {}).entries)
+          e.key as String: (e.value as List).cast<String>(),
+      },
+      newGifts: {
+        for (final id in (value['newGifts'] as List?) ?? const [])
+          if (id is String) id,
+      },
+      inboxPerson: value['inbox'] as String?,
+      newPlans: {
+        for (final id in (value['newPlans'] as List?) ?? const [])
+          if (id is String) id,
+      },
+      kind: kind,
+      commonV4: commonV4,
+      queueRevision: value['queueRev'] as int?,
+      legacyInboxPerson: value['legacyInbox'] as String?,
+      migrationSource: (value['migrationSource'] as Map?)
+          ?.cast<String, Object?>(),
+    );
+  }
 
   /// Expiry and the returned snapshot share the vault lock with cancellation.
   /// Resolve intents before a publication candidate can admit their deltas.
@@ -146,45 +298,79 @@ class PendingQueue {
             );
             changed = true;
           }
-          result.add(
-            PendingEntry(
-              entry.key,
-              FamilyDoc.fromJson(
-                Map<String, Object?>.from(value['delta'] as Map),
-              ),
-              setAside:
-                  value['kind'] != 'private' && (value['aside'] as bool),
-              blockingDevicePersonNames:
-                  (value['blockingDevicePersonNames'] as List?)?.cast<String>(),
-              undoGiftId: value['undoGiftId'] as String?,
-              publishAfter: value['publishAfter'] == null
-                  ? null
-                  : DateTime.fromMillisecondsSinceEpoch(
-                      value['publishAfter'] as int,
-                      isUtc: true,
-                    ),
-              giftPeople: {
-                for (final e in ((value['giftPeople'] as Map?) ?? {}).entries)
-                  e.key as String: (e.value as List).cast<String>(),
-              },
-              newGifts: {
-                for (final id in (value['newGifts'] as List?) ?? const [])
-                  if (id is String) id,
-              },
-              inboxPerson: value['inbox'] as String?,
-              newPlans: {
-                for (final id in (value['newPlans'] as List?) ?? const [])
-                  if (id is String) id,
-              },
-              kind: value['kind'] == 'private'
-                  ? PendingKind.privateScope
-                  : PendingKind.publicChange,
-            ),
-          );
+          result.add(_decodeEntry(entry.key, value));
         }
         if (changed) await _write(current, current.copy(entries: updated));
         return result;
       });
+
+  /// Monotonic durable revision counter for the web queue (0 before any add).
+  Future<int> currentRevision() => vault.serial(() async {
+    final current = await _current();
+    final marks = await _marks(current);
+    return (marks['queueRevision'] as int?) ?? 0;
+  });
+
+  /// Atomically rewrites queue entries, records optional acknowledgements, and
+  /// optionally updates encrypted vault [OpenVault.data] in a single IndexedDB
+  /// transaction.
+  Future<void> rewriteAtomic({
+    required ({
+      Map<String, PendingEntry?> entries,
+      Map<String, Object> acknowledgements,
+      VaultJson? data,
+    })
+    Function(List<PendingEntry> entries, VaultJson data)
+    plan,
+  }) => vault.atomicUpdate((current, open) async {
+    final decoded = <PendingEntry>[];
+    for (final raw in current.entries.entries) {
+      final value = Map<String, Object?>.from(
+        await vault.crypto.open(
+          raw.value,
+          open.key,
+          open.header,
+          'queue',
+          raw.key,
+        ) as Map,
+      );
+      decoded.add(_decodeEntry(raw.key, value));
+    }
+    final nextEntries = Map<String, VaultJson>.of(current.entries);
+    final rewrite = plan(decoded, open.data);
+    for (final change in rewrite.entries.entries) {
+      final replacement = change.value;
+      if (replacement == null) {
+        nextEntries.remove(change.key);
+      } else {
+        nextEntries[change.key] = await vault.crypto.seal(
+          _encodeEntry(replacement),
+          open.key,
+          open.header,
+          'queue',
+          change.key,
+        );
+      }
+    }
+    VaultJson? nextMarks = current.marks;
+    if (rewrite.acknowledgements.isNotEmpty) {
+      final marks = await _marks(current);
+      (marks['acks'] as Map).addAll(rewrite.acknowledgements);
+      _compactAcks(marks);
+      nextMarks = await vault.crypto.seal(
+        marks,
+        open.key,
+        open.header,
+        'blocked',
+      );
+    }
+    return (
+      next: rewrite.entries.isEmpty && identical(nextMarks, current.marks)
+          ? current
+          : current.copy(entries: nextEntries, marks: nextMarks),
+      data: rewrite.data,
+    );
+  });
 
   /// Durable cancellation of an undoable action; no server receipt is created.
   Future<bool> undoGiftDelete(String giftId, DateTime at) =>
@@ -224,23 +410,48 @@ class PendingQueue {
           );
   }
 
+  // Receipt IDs are diagnostic. The authenticated queue is the source of
+  // truth for work still pending, and blocked people are kept indefinitely.
+  static const _recentReceipts = 128;
+
+  bool _compactAcks(VaultJson marks) {
+    final acks = marks['acks'] as Map;
+    final excess = acks.length - _recentReceipts;
+    if (excess <= 0) return false;
+    for (final id in acks.keys.take(excess).toList()) {
+      acks.remove(id);
+    }
+    return true;
+  }
+
   /// Receipt and removal commit together. A failed transaction retains the delta.
   Future<void> ack(String id, {required Object confirmation}) =>
-      vault.serial(() async {
-        final current = await _current();
-        if (!current.entries.containsKey(id)) return;
-        final marks = await _marks(current);
-        (marks['acks'] as Map)[id] = confirmation;
-        final open = vault.opened;
-        final sealed = await vault.crypto.seal(
-          marks,
-          open.key,
-          open.header,
-          'blocked',
-        );
-        final entries = Map.of(current.entries)..remove(id);
-        await _write(current, current.copy(entries: entries, marks: sealed));
-      });
+      ackAll({id: confirmation});
+
+  Future<void> ackAll(Map<String, Object> confirmations) async {
+    if (confirmations.isEmpty) return;
+    await vault.serial(() async {
+      final current = await _current();
+      final entries = Map.of(current.entries);
+      final confirmed = {
+        for (final receipt in confirmations.entries)
+          if (entries.remove(receipt.key) != null) receipt.key: receipt.value,
+      };
+      if (confirmed.isEmpty) return;
+      final marks = await _marks(current);
+      (marks['acks'] as Map).addAll(confirmed);
+      _compactAcks(marks);
+      final open = vault.opened;
+      final sealed = await vault.crypto.seal(
+        marks,
+        open.key,
+        open.header,
+        'blocked',
+      );
+      await _write(current, current.copy(entries: entries, marks: sealed));
+    });
+  }
+
   Future<void> setAside(
     String id, {
     List<String>? blockingDevicePersonNames,
@@ -256,7 +467,9 @@ class PendingQueue {
         'queue',
         id,
       ) as Map,
-    )..['aside'] = true;
+    )
+      ..['aside'] = true
+      ..['explicitAside'] = true;
     if (blockingDevicePersonNames != null) {
       value['blockingDevicePersonNames'] = blockingDevicePersonNames;
     }
@@ -278,9 +491,11 @@ class PendingQueue {
       vault.serial(() async {
         final current = await _current();
         final marks = await _marks(current);
-        final people = (marks['blocked'] as List).cast<String>().toSet()
-          ..addAll(remember);
-        if (remember.isNotEmpty) {
+        final people = (marks['blocked'] as List).cast<String>().toSet();
+        final known = people.length;
+        people.addAll(remember);
+        final compacted = _compactAcks(marks);
+        if (people.length != known || compacted) {
           marks['blocked'] = people.toList()..sort();
           final open = vault.opened;
           await _write(

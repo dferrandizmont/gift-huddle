@@ -6,6 +6,8 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/pane_list_row.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/common_v4_notices.dart'
+    show webForgetPendingChangesProvider;
 import '../../settings/presentation/about_screen.dart';
 import '../../settings/presentation/appearance_screen.dart';
 import '../../settings/presentation/archive_screen.dart';
@@ -312,11 +314,7 @@ class _ComputerSection extends ConsumerWidget {
           persistenceDenied: ref
               .watch(webDeviceStateProvider)
               .persistenceDenied,
-          pendingSecretChanges: ref.watch(
-            webDeviceStateProvider.select(
-              (s) => s.pendingSecretGifts + s.heldSecretChanges,
-            ),
-          ),
+          pendingSecretChanges: ref.watch(webForgetPendingChangesProvider),
           leading: const [LanguageRow()],
         ),
       ],

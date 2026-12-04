@@ -12,6 +12,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import 'gift_editor_screen.dart';
 
@@ -139,8 +140,13 @@ class AddGiftButton extends ConsumerWidget {
     if (id == null || !context.mounted) {
       return;
     }
+    final personView = await ref
+        .read(familyControllerProvider.notifier)
+        .currentPersonView();
+    if (!context.mounted) return;
     final l10n = AppLocalizations.of(context);
-    final view = ref.read(familyFullViewProvider);
+    final view = personView?.toFamilyView() ?? ref.read(familyFullViewProvider);
+    if (view == null) return;
     final gift = view.gifts.where((g) => g.id == id).firstOrNull;
     final person = gift == null ? null : view.recipientsById[gift.recipientId];
     if (person == null) {

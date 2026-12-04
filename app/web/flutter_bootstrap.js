@@ -8,7 +8,8 @@ _flutter.loader.load({
     entrypointBaseUrl: '/',
     assetBase: '/',
     canvasKitBaseUrl: '/canvaskit/',
-    // Flutter 3.47.7 selects these WOFF2 paths from its engine fallback table.
+    // Flutter 3.47.7 selects pinned family/vN/file.woff2 paths from its
+    // fallback table. Keep the revision in the URL for immutable caching.
     fontFallbackBaseUrl: '/fallback-fonts/',
   },
 });

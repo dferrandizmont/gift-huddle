@@ -7,9 +7,14 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/self_person_gate.dart';
+import 'package:regalos/features/family/application/self_recipient_provider.dart'
+    show selfPersonSelectionProvider;
 import 'package:regalos/features/sharing/presentation/join_qr_screen.dart'
     show scannerBuilderProvider;
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
+import 'package:regalos/features/sync/application/sync_controller.dart';
+import 'package:regalos/features/sync/domain/sync_status.dart';
+import 'package:regalos/features/sync/presentation/sync_texts.dart';
 import 'package:regalos/features/web_device/presentation/connect_web_flow.dart';
 
 import '../../helpers/fake_self_gate.dart';
@@ -20,6 +25,24 @@ import 'mobile_web_support.dart';
 /// Lo que lee el lector falso: la prueba lo llama para «escanear».
 ValueChanged<String>? _scan;
 
+class _NoticeHost extends FakeHost {
+  @override
+  Future<void> retryAfterNotice() async {
+    calls.add('retryAfterNotice');
+    push(const PairingV2HostState(PairingV2HostPhase.waiting));
+  }
+}
+
+class _NoticeSync extends SyncController {
+  int accepted = 0;
+
+  @override
+  SyncStatus build() => const SyncStatus(SyncPhase.idle);
+
+  @override
+  Future<void> acceptSurpriseMigrationNotice() async => accepted++;
+}
+
 Future<FakeHost> _open(
   WidgetTester tester, {
   Locale locale = const Locale('es'),
@@ -27,9 +50,10 @@ Future<FakeHost> _open(
   Map<String, bool>? people,
   String? self = 'nora',
   FakeGate? gate,
+  FakeHost? host,
   List<Override> extra = const <Override>[],
 }) async {
-  final host = FakeHost();
+  final controller = host ?? FakeHost();
   _scan = null;
   await pumpMobileWeb(
     tester,
@@ -39,7 +63,11 @@ Future<FakeHost> _open(
     overrides: [
       ...extra,
       familyControllerProvider.overrideWith(() => FakeFamily(people, self)),
-      pairingV2HostProvider.overrideWith(() => host),
+      // La elección de persona de este móvil no depende de un registro real.
+      selfPersonSelectionProvider.overrideWith(
+        (ref) async => (canChoose: false, fixed: false),
+      ),
+      pairingV2HostProvider.overrideWith(() => controller),
       if (gate != null) selfPersonGateActionsProvider.overrideWithValue(gate),
       scannerBuilderProvider.overrideWithValue((context, onCode) {
         _scan = onCode;
@@ -47,7 +75,7 @@ Future<FakeHost> _open(
       }),
     ],
   );
-  return host;
+  return controller;
 }
 
 Future<void> _scanCode(WidgetTester tester, String text) async {
@@ -77,6 +105,52 @@ void _clipboard(WidgetTester tester, String text) {
 
 void main() {
   setUpAll(loadInter);
+
+  testWidgets('el aviso de sorpresas se abre y reintenta con el mismo QR', (
+    tester,
+  ) async {
+    final sync = _NoticeSync();
+    final host = await _open(
+      tester,
+      host: _NoticeHost(),
+      extra: [syncControllerProvider.overrideWith(() => sync)],
+    );
+    final l10n = l10nOf(tester);
+    await _scanCode(tester, validWebQr);
+    host.push(
+      const PairingV2HostState(
+        PairingV2HostPhase.failed,
+        needsPrivacyNotice: true,
+      ),
+    );
+    await settleMobile(tester);
+    expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
+    expect(find.text(l10n.connectWebFailed), findsNothing);
+    await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
+    await settleMobile(tester);
+    expect(sync.accepted, 1);
+    expect(host.calls, contains('retryAfterNotice'));
+    expect(host.lastQr, validWebQr);
+    expect(find.text(l10n.connectWebWaiting), findsOneWidget);
+  });
+
+  testWidgets('un 429 al aprobar muestra el tiempo de espera', (tester) async {
+    final host = await _open(tester);
+    final l10n = l10nOf(tester);
+    await _scanCode(tester, validWebQr);
+    const retryAfter = Duration(seconds: 61);
+    host.push(
+      const PairingV2HostState(
+        PairingV2HostPhase.failed,
+        approveFailed: true,
+        rateLimited: true,
+        retryAfter: retryAfter,
+      ),
+    );
+    await settleMobile(tester);
+    expect(find.text(pairingRateLimitText(l10n, retryAfter)), findsOneWidget);
+    expect(find.text(l10n.pairingV2ApproveFailed), findsNothing);
+  });
 
   group('pegar el código del QR (solo fuera de la tienda)', () {
     testWidgets('con el botón, el texto pasa por la misma validación y '

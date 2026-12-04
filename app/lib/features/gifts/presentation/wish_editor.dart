@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -39,6 +40,8 @@ import 'gift_editor_screen.dart'
     show giftEditorAsDialogProvider, kPickerNone, occasionPickerOptions;
 import 'gift_link_actions.dart';
 import 'wish_claim_problem.dart';
+
+const _editorAutofillHints = kIsWeb ? null : <String>[];
 
 /// El texto corto de por qué una acción sobre un deseo no se hizo. [name] es
 /// la persona del deseo (para los avisos que la nombran).
@@ -563,6 +566,7 @@ class _WishEditorState extends ConsumerState<WishEditor> {
       ),
       children: [
         TextField(
+          autofillHints: _editorAutofillHints,
           controller: _title,
           autofocus: _isNew,
           textCapitalization: TextCapitalization.sentences,
@@ -589,11 +593,13 @@ class _WishEditorState extends ConsumerState<WishEditor> {
         ),
         _gap,
         TextField(
+          autofillHints: _editorAutofillHints,
           controller: _size,
           decoration: InputDecoration(labelText: l10n.giftFieldSize),
         ),
         _gap,
         TextField(
+          autofillHints: _editorAutofillHints,
           controller: _url,
           keyboardType: TextInputType.url,
           autocorrect: false,
@@ -605,6 +611,7 @@ class _WishEditorState extends ConsumerState<WishEditor> {
         ),
         _gap,
         TextField(
+          autofillHints: _editorAutofillHints,
           controller: _description,
           minLines: 2,
           maxLines: 4,
@@ -1402,6 +1409,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                 children: [
                   Expanded(
                     child: TextField(
+                      autofillHints: _editorAutofillHints,
                       controller: _planned,
                       keyboardType: moneyKeyboard,
                       inputFormatters: moneyInputFormatters,
@@ -1418,6 +1426,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: TextField(
+                      autofillHints: _editorAutofillHints,
                       controller: _actual,
                       keyboardType: moneyKeyboard,
                       inputFormatters: moneyInputFormatters,
@@ -1435,12 +1444,14 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
               ),
               _gap,
               TextField(
+                autofillHints: _editorAutofillHints,
                 controller: _store,
                 textCapitalization: TextCapitalization.sentences,
                 decoration: InputDecoration(labelText: l10n.giftFieldStore),
               ),
               _gap,
               TextField(
+                autofillHints: _editorAutofillHints,
                 controller: _purchaseUrl,
                 keyboardType: TextInputType.url,
                 autocorrect: false,
@@ -1459,6 +1470,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
               ),
               _gap,
               TextField(
+                autofillHints: _editorAutofillHints,
                 controller: _note,
                 minLines: 2,
                 maxLines: 4,

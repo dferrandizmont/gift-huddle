@@ -6,30 +6,50 @@ import 'package:web/web.dart' as web;
 import 'vault_store.dart';
 import 'vault_transaction.dart';
 
-Future<VaultStore> openVaultStore(String name) async {
+Future<VaultStore> openVaultStore(String name, {int? version}) async {
   final factory = web.window.indexedDB;
-  final request = factory.open(name, 1);
+  final request = version == null
+      ? factory.open(name)
+      : factory.open(name, version);
   final ready = Completer<VaultStore>();
   request.onupgradeneeded = ((web.Event _) {
-    (request.result as web.IDBDatabase).createObjectStore('vault');
+    final db = request.result as web.IDBDatabase;
+    if (!db.objectStoreNames.contains('vault')) {
+      db.createObjectStore('vault');
+    }
   }).toJS;
   request.onsuccess = ((web.Event _) {
     final db = request.result as web.IDBDatabase;
-    db.onversionchange = ((web.Event _) => db.close()).toJS;
-    if (ready.isCompleted) {
+    final store = _IndexedVaultStore(db);
+    db.onversionchange = ((web.Event _) {
+      store._markClosed();
+      store.onVersionChange?.call();
       db.close();
+    }).toJS;
+    if (ready.isCompleted) {
+      store.close();
       return;
     }
-    ready.complete(_IndexedVaultStore(db));
+    ready.complete(store);
   }).toJS;
-  void fail() {
-    if (!ready.isCompleted) {
+  void failError() {
+    if (ready.isCompleted) return;
+    final errorName = request.error?.name;
+    if (errorName == 'VersionError') {
+      ready.completeError(const VaultStoreVersionException());
+    } else {
       ready.completeError(StateError('IndexedDB unavailable'));
     }
   }
 
-  request.onerror = ((web.Event _) => fail()).toJS;
-  request.onblocked = ((web.Event _) => fail()).toJS;
+  void failBlocked() {
+    if (!ready.isCompleted) {
+      ready.completeError(StateError('IndexedDB blocked'));
+    }
+  }
+
+  request.onerror = ((web.Event _) => failError()).toJS;
+  request.onblocked = ((web.Event _) => failBlocked()).toJS;
   return ready.future;
 }
 
@@ -39,7 +59,28 @@ Future<bool> requestVaultPersistence() async =>
 class _IndexedVaultStore extends VaultStore {
   _IndexedVaultStore(this.db);
   final web.IDBDatabase db;
+  bool _closed = false;
+
+  @override
+  int get schemaVersion => db.version;
+
+  @override
+  bool get isClosed => _closed;
+
+  void _markClosed() {
+    _closed = true;
+  }
+
+  @override
+  void close() {
+    _closed = true;
+    db.close();
+  }
+
   Future<VaultState> _run(VaultState Function(VaultState)? update) {
+    if (_closed) {
+      return Future<VaultState>.error(const VaultStoreClosedException());
+    }
     final tx = db.transaction(
       'vault'.toJS,
       update == null ? 'readonly' : 'readwrite',
@@ -76,7 +117,11 @@ class _BrowserTransaction implements VaultStorageTransaction {
     request.onsuccess = ((web.Event _) {
       final raw = request.result;
       loaded(
-        raw == null || raw.isUndefinedOrNull ? null : (raw as JSString).toDart,
+        raw == null || raw.isUndefinedOrNull
+            ? null
+            : raw.isA<JSString>()
+            ? (raw as JSString).toDart
+            : '',
       );
     }).toJS;
   }

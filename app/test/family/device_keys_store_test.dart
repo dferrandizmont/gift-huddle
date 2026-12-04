@@ -71,6 +71,54 @@ void main() {
     ),
   );
 
+  test(
+    'device key revision detects a replacement or damaged stored keys',
+    () async {
+      final keys = await keysStore.create();
+      final read = (await keysStore.readWithRevision())!;
+      final otherStore = DeviceKeysStore(secrets, enabled: true);
+      expect(await otherStore.matchesRevision(read), isTrue);
+      await otherStore.restore(await keys.withNewServiceCredential());
+      expect(await keysStore.matchesRevision(read), isFalse);
+      final replacement = (await otherStore.readWithRevision())!;
+      expect(await keysStore.matchesRevision(replacement), isTrue);
+      await secrets.write(kDeviceKeysSecret, 'invalid');
+      expect(await keysStore.matchesRevision(replacement), isFalse);
+    },
+  );
+
+  test(
+    'registry revision detects other writers and file changes during a PUT',
+    () async {
+      await saveFamily();
+      final keys = await keysStore.create();
+      final registry = DeviceRegistry.empty('list-1');
+      await store.saveRegistry(registry);
+      final unchanged = await store.captureRegistryRevision();
+      expect(await unchanged(), isTrue);
+
+      final otherStore = FamilyStore(
+        secrets: secrets,
+        files: files,
+        deviceKeys: DeviceKeysStore(secrets, enabled: true),
+      );
+      final updated = await registry.withRecord(
+        await DeviceRecord.create(
+          listId: 'list-1',
+          deviceId: 'abcdefghij',
+          keys: keys,
+          personId: null,
+        ),
+      );
+      await otherStore.saveRegistry(updated);
+      expect(await unchanged(), isFalse);
+      final written = await store.captureRegistryRevision();
+      expect(await written(), isTrue);
+      files.files['family.registry']!.last ^= 1;
+      expect(await written(), isFalse);
+    },
+  );
+
   group('«Yo»', () {
     test('se guarda, se lee y se quita, solo con el id', () async {
       await saveFamily();
@@ -243,8 +291,16 @@ void main() {
         store.saveScope('../fuera', scopeOf('leo')),
         throwsA(isA<FamilyStoreException>()),
       );
-      // Borrar la familia se lleva todo.
+      await expectLater(
+        store.replaceOverflow('../fuera', []),
+        throwsA(isA<FamilyStoreException>()),
+      );
+      expect(await secrets.read('family.scopePeople'), '["leo","nora"]');
+      // Borrar la familia también funciona con un índice de una versión anterior.
+      await secrets.write('family.scopePeople', '["../fuera","leo","nora"]');
       await store.clear();
+      expect(await secrets.read('family.scopePeople'), isNull);
+      expect(await files.read('family.scope.nora'), isNull);
       expect(await files.read('family.scope.leo'), isNull);
       expect(await files.read('family.overflow.leo'), isNull);
     });

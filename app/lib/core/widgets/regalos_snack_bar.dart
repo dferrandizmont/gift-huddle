@@ -62,9 +62,19 @@ SnackBar regalosSnackBar(
   BuildContext context,
   SnackBar snackBar, {
   bool? besideRail,
+  double? clearance,
 }) {
   // Como las columnas y las hojas, va por ancho: por debajo de 600 dp no
-  // cambia nada.
+  // cambia nada, salvo que la pantalla lleve un botón flotante abajo: el aviso
+  // se sube sobre él ([SnackBarClearance]) y no queda encima de su «+».
+  final lift = clearance ?? SnackBarClearance.of(context);
+  if (lift > 0 &&
+      MediaQuery.sizeOf(context).width < RegalosBreakpoints.medium &&
+      snackBar.width == null &&
+      snackBar.margin == null &&
+      snackBar.behavior != SnackBarBehavior.fixed) {
+    return _resized(snackBar, margin: EdgeInsets.fromLTRB(15, 5, 15, lift));
+  }
   if (MediaQuery.sizeOf(context).width < RegalosBreakpoints.medium ||
       snackBar.width != null ||
       snackBar.margin != null ||
@@ -99,7 +109,8 @@ SnackBar regalosSnackBar(
 /// contenido y otra manera de recibir toques.
 SnackBar _resized(
   SnackBar snackBar, {
-  required double width,
+  double? width,
+  EdgeInsetsGeometry? margin,
   ShapeBorder? shape,
   Widget? content,
   HitTestBehavior? hitTestBehavior,
@@ -110,6 +121,7 @@ SnackBar _resized(
   elevation: snackBar.elevation,
   padding: snackBar.padding,
   width: width,
+  margin: margin ?? snackBar.margin,
   shape: shape ?? snackBar.shape,
   hitTestBehavior: hitTestBehavior ?? snackBar.hitTestBehavior,
   behavior: snackBar.behavior,
@@ -124,6 +136,61 @@ SnackBar _resized(
   dismissDirection: snackBar.dismissDirection,
   clipBehavior: snackBar.clipBehavior,
 );
+
+/// El hueco que los avisos de la pantalla de [child] dejan abajo para no
+/// quedar encima de su botón flotante (el «+» de la página de una persona):
+/// sin él, el área de «Deshacer» se solapa con el botón y un toque que llega
+/// justo cuando el aviso se va abre «Nuevo regalo».
+///
+/// Solo cuenta por debajo de 600 dp, donde el aviso va de lado a lado.
+class SnackBarClearance extends InheritedWidget {
+  /// Crea el hueco de [bottom] puntos sobre el borde de abajo del aviso.
+  const SnackBarClearance({
+    super.key,
+    required this.bottom,
+    required super.child,
+  });
+
+  /// Lo que se sube el aviso: botón flotante (56) + su margen (16) + aire.
+  static const double overFab = 80;
+
+  /// Los puntos que se sube el aviso.
+  final double bottom;
+
+  /// El hueco que rige para [context]; 0 si ninguna pantalla lo pide.
+  static double of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<SnackBarClearance>()?.bottom ??
+      0;
+
+  @override
+  bool updateShouldNotify(SnackBarClearance old) => old.bottom != bottom;
+}
+
+/// El hueco de la pantalla desde la que se abrió una ruta (el editor de un
+/// regalo), para los avisos que la ruta enseña cuando ya se ha ido: caen sobre
+/// esa pantalla, no sobre la ruta, así que llevan su hueco ([SnackBarClearance])
+/// y no el de la ruta, que no tiene botón flotante.
+class SnackBarOriginClearance extends InheritedWidget {
+  /// Guarda el hueco [bottom] de la pantalla de origen para [child].
+  const SnackBarOriginClearance({
+    super.key,
+    required this.bottom,
+    required super.child,
+  });
+
+  /// Los puntos que se sube el aviso sobre la pantalla de origen.
+  final double bottom;
+
+  /// El hueco de la pantalla de origen de la ruta de [context]; 0 si no lo hay.
+  static double of(BuildContext context) =>
+      context
+          .getInheritedWidgetOfExactType<SnackBarOriginClearance>()
+          ?.bottom ??
+      0;
+
+  @override
+  bool updateShouldNotify(SnackBarOriginClearance old) => old.bottom != bottom;
+}
 
 /// La forma [shape] metida [inset] hacia dentro de su rectángulo: lo que queda
 /// fuera no se pinta, no hace sombra y deja pasar los toques.

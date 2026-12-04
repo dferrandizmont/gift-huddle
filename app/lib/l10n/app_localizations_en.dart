@@ -503,7 +503,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get obWelcomePrivacy =>
-      'No accounts. When you sync two phones, your list is encrypted so only your phones can read it.';
+      'No accounts. When you sync two phones or connect the web app, the list travels encrypted. The server can\'t read it.';
 
   @override
   String get obDeviceNameLabel => 'Name of this phone';
@@ -1219,7 +1219,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get showQrLabel => 'QR code to connect another phone';
 
   @override
-  String get joinIntro => 'Point the camera at the other phone\'s QR code.';
+  String get joinIntro =>
+      'Point the camera at the other phone\'s QR code. The person inviting you chooses who you are on this phone.';
 
   @override
   String get scannerWaitingPermission => 'Waiting for camera permission…';
@@ -1339,7 +1340,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get syncPrivacyNote =>
-      'The server keeps the list encrypted with a key only your phones have. It cannot see names, gifts or prices, but it does see when and from which IP each phone connects.';
+      'The list is encrypted with a key held only by your family\'s devices. The server can\'t see names, gifts or prices. It can see when each device connects and its IP address.';
 
   @override
   String get syncStatusNotConfigured =>
@@ -1409,8 +1410,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'The server is not responding properly. The app will try again.';
 
   @override
+  String get syncIssueProtocol => 'The server response is incompatible.';
+
+  @override
+  String get syncIssueUpdateRequired => 'Update Gift Huddle to sync this list.';
+
+  @override
   String get syncIssueRateLimited =>
-      'Too many sync attempts. The app will try again in a moment.';
+      'Too many sync attempts. The app will try again automatically.';
 
   @override
   String get syncIssueUnreadable =>
@@ -1780,6 +1787,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String repartoSheetAllAssigned(String person) {
+    return 'No gifts for $person are left unassigned here';
+  }
+
+  @override
   String get repartoSheetStartHint => 'Add a new gift to start.';
 
   @override
@@ -2021,6 +2033,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String giftDeletedNotice(String name) {
     return '\"$name\" deleted';
   }
+
+  @override
+  String giftDeletePendingNotice(String name) {
+    return '\"$name\" will be deleted';
+  }
+
+  @override
+  String get giftUndoUnavailable => 'This deletion can no longer be undone.';
 
   @override
   String get settingsSectionFamily => 'Family';
@@ -2277,7 +2297,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesFarTitle => 'It is far away';
 
   @override
-  String get devicesFarHint => 'Send a link. You approve who joins.';
+  String get devicesFarHint => 'Send a link, then check the code together.';
 
   @override
   String get devicesSendNow => 'Send the list now';
@@ -2322,7 +2342,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get backupSubtitle =>
-      'An encrypted .gifthuddle file with the whole list.';
+      'An encrypted .gifthuddle file that leaves out secret gifts and purchase plans.';
 
   @override
   String get backupSaveTitle => 'Save a copy';
@@ -2409,6 +2429,20 @@ class AppLocalizationsEn extends AppLocalizations {
       'The other phone could not be connected. Try again.';
 
   @override
+  String get pairingRateLimitWait => 'Too many attempts. Please wait a while.';
+
+  @override
+  String pairingRateLimitMinutes(int minutes) {
+    String _temp0 = intl.Intl.pluralLogic(
+      minutes,
+      locale: localeName,
+      other: 'Too many attempts. Wait $minutes minutes.',
+      one: 'Too many attempts. Wait 1 minute.',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get pairingV2NotReady =>
       'To continue, you need an internet connection and sync must be on.';
 
@@ -2450,7 +2484,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pairingV2ClaimBody =>
-      'Confirm only if it really is their phone: on it they will see the surprises for everyone else, never their own.';
+      'Only confirm if this is their phone. The app will show them surprises for others and hide their own.';
 
   @override
   String pairingV2ClaimYes(String name) {
@@ -2788,6 +2822,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get webGateRetry => 'Try again';
 
   @override
+  String get webGateStorageUnavailable =>
+      'This browser’s storage couldn’t be opened.';
+
+  @override
+  String get webGateStorageUnavailableBody =>
+      'Changes that haven’t been uploaded yet are still saved. Close other Gift Huddle tabs, check that your browser lets this site save data (private windows can block it), and try again.';
+
+  @override
+  String get webGateStartupDamagedBody =>
+      'Nothing has been deleted. Try again; if it keeps happening, reload the page.';
+
+  @override
   String get webGateDisconnectedTitle => 'This computer is no longer connected';
 
   @override
@@ -2844,6 +2890,33 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateUseHere => 'Use it here';
+
+  @override
+  String get webGateOtherTabLoseNote =>
+      'Using the web here closes the other tab. Anything you have not saved there, like a gift half written, is lost.';
+
+  @override
+  String get webGateOtherTabTimedOut =>
+      'The other tab did not close and may be frozen. Close or reload it, then try again.';
+
+  @override
+  String get webGateUnlockTakeoverNote =>
+      'Unlocking closes the other tab. Anything you have not saved there is lost.';
+
+  @override
+  String get webGateTakeoverTitle => 'Waiting for the other tab';
+
+  @override
+  String get webGateTakeoverBody =>
+      'It is closing so you can use Gift Huddle here.';
+
+  @override
+  String webGateTakeoverCountdown(int seconds) {
+    return 'If it does not close, we stop waiting in $seconds s.';
+  }
+
+  @override
+  String get webGateTakeoverCancel => 'Cancel';
 
   @override
   String get webGateLockedLabel => 'Gift Huddle locked';
@@ -2958,6 +3031,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get devicesWebHint => 'Computer connected to this family';
+
+  @override
+  String get devicesWebUnconfirmedHint =>
+      'This computer needs approval to see secret gifts';
+
+  @override
+  String get devicesWebInactiveHint =>
+      'This computer no longer has a phone to vouch for it. Remove it if you don’t recognize it.';
 
   @override
   String get devicesConnectWeb => 'Connect the web';
@@ -3141,7 +3222,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get healthRevokedBody =>
-      'Your data is still on this phone. To sync again, reconnect it to another phone in the family in person.';
+      'Your data is still on this phone, and changes that weren\'t uploaded are only here. To sync again, reconnect it to another phone in the family in person.';
 
   @override
   String get healthRevokedAction => 'Connect again';
@@ -3156,7 +3237,30 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get healthFrozenBody =>
-      'Nothing has been lost. The surprises will show again once you have chosen who this phone belongs to and another phone in the family has approved it.';
+      'Nothing has been lost. To see surprises, this phone needs a family member assigned to it and approval from another family phone.';
+
+  @override
+  String get healthPausedTitle => 'Sync paused';
+
+  @override
+  String healthPausedBody(String current, String requested) {
+    return 'Syncing the family list is paused. $current\'s phone is asking to switch to $requested. Review the request to resume it.';
+  }
+
+  @override
+  String get healthPausedBodyGeneric =>
+      'Syncing the family list is paused. A phone is waiting for your approval. Review the request to resume it.';
+
+  @override
+  String get healthPausedUnshared =>
+      'Your changes are saved on this phone and have not been shared yet.';
+
+  @override
+  String get healthPausedAction => 'Review phone';
+
+  @override
+  String get deviceRemoveConfirmBodyPending =>
+      'It stops receiving new changes right away. What it already has cannot be erased from it. What that phone did while waiting for approval may not arrive. What only that phone had may be lost. This cannot be undone.';
 
   @override
   String healthNamesAnd(String head, String last) {
@@ -3251,7 +3355,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionIntro(String name) {
-    return 'With protection on, $name\'s phone shows no gifts for $name, not even how many there are.';
+    return 'With protection on, $name can\'t see which gifts are for them on their phone or how many there are. On the phone and in the web app, Gift Huddle also hides the purchase plans for their wishes.';
   }
 
   @override
@@ -3260,7 +3364,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionEffectKept(String name) {
-    return 'Protection cannot take back gifts that had already reached $name\'s phone.';
+    return 'The app also hides gifts that had already reached the phone used by $name. In the new format, someone who modifies the app or reads its internal data could see the surprises.';
   }
 
   @override
@@ -3304,7 +3408,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionDeactivateBody(String name) {
-    return 'Gifts for $name that are available on this phone will no longer be secret. This includes gifts from any year and those still pending on this phone. Once the changes sync, $name will be able to see them on their phone.';
+    return 'Secret gifts for $name that are available on this phone will move to the shared gift list. This includes gifts from any year and those still pending on this phone. Purchase plans will stay hidden from $name.';
   }
 
   @override
@@ -3312,12 +3416,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionCannotDeactivate(String name) {
-    return 'This phone cannot turn it off right now: it needs permission and the current key for $name.';
+    return 'This phone can\'t turn protection off right now. You need a phone with access to secret gifts for $name.';
   }
 
   @override
   String get protectionOnlyOthersChange =>
       'Only another person in the family can change this, from their own phone.';
+
+  @override
+  String get protectionWaitForGiftDeletion =>
+      'Wait for the pending deletion to finish or tap Undo before removing protection.';
 
   @override
   String get protectionChangeFailed =>
@@ -3382,7 +3490,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionReason_missingEpochKey(String name) {
-    return 'The current key for $name\'s gifts is missing. Another phone with permission has to give you access.';
+    return 'This phone can\'t open secret gifts for $name yet. Sync with another phone that has access.';
   }
 
   @override
@@ -3402,7 +3510,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionReason_giftTooLarge(String name) {
-    return 'Shorten the notes so you can save this as a secret gift.';
+    return 'This gift exceeds the old format’s size limit. It’s saved on this phone.';
   }
 
   @override
@@ -3456,10 +3564,33 @@ class AppLocalizationsEn extends AppLocalizations {
       'The retry failed. The gifts are still saved on this phone.';
 
   @override
+  String get pendingGiftsAwaitingShare =>
+      'Saved on this phone, waiting to be shared.';
+
+  @override
+  String pendingGiftsShareNotice(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count gifts waiting to be shared',
+      one: '$count gift waiting to be shared',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get pendingGiftsDoneTitle => 'All saved';
 
   @override
   String get pendingGiftsDoneBody => 'No gifts are pending any more.';
+
+  @override
+  String get pendingGiftsRemovedTitle =>
+      'This phone is no longer in the family';
+
+  @override
+  String get pendingGiftsRemovedBody =>
+      'Changes that weren\'t uploaded are still only on this phone.';
 
   @override
   String pendingGiftsNotice(int count) {
@@ -3721,7 +3852,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryAbsentBody =>
-      'When you create the code, the app saves an encrypted sync copy even if this is your only phone. You can use the 24 words on another phone to recover the parts of the list you can see that have been synced.';
+      'Creating a code saves an encrypted copy for syncing, even if this is your only phone. The 24 words let you recover the synced list on another phone with the same permissions.';
 
   @override
   String get recoveryAbsentWarn =>
@@ -3788,7 +3919,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryIntroBody =>
-      'You will see 24 words. You can use them to recover the list on another phone, including everything you can see on this one.';
+      'You\'ll see 24 words. You can use them to recover the synced list on another phone with the same permissions.';
 
   @override
   String get recoveryRotateBody =>
@@ -4696,11 +4827,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pairingV2GuestAssigned =>
-      'The person inviting you has chosen whose phone this is. You will see it once you are in.';
+      'The person inviting you has chosen who you are on this phone. You will see it once you are in.';
 
   @override
   String pairingV2GuestDoneFor(String name) {
-    return 'You are in the family. This phone belongs to $name: gifts for $name are not shown here.';
+    return 'You are in the family. You joined as $name: gifts for $name are not shown on this phone.';
   }
 
   @override
@@ -4715,12 +4846,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionDeactivateHasDevice(String name) {
-    return '$name has a phone connected: their gifts will still not show on it. If you turn this off, they will show on devices that do not have the key, such as the web.';
+    return '$name has a connected phone. The app will keep hiding their gifts on that phone and its paired web app.';
   }
 
   @override
   String ownGiftsAloneNotice(String name) {
-    return 'This phone is no longer connected to any other. The gifts for $name that were secret are not on this phone.';
+    return 'This phone is no longer connected to another device. The app still hides surprises for $name.';
   }
 
   @override
@@ -4802,7 +4933,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webForgetPendingSecrets =>
-      'There are changes to secret gifts that your phone hasn\'t picked up yet. If you forget this computer, they will be lost.';
+      'Your changes haven\'t been confirmed in the family list yet. If you forget this computer, you could lose them.';
 
   @override
   String webSecretsDropped(int count) {
@@ -4824,7 +4955,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webApproveSecretsNotice =>
-      'That computer will be able to see and change everyone else\'s secret gifts. Confirm it only if you connected it yourself.';
+      'That computer will open the whole list, like your phone: it will be able to see and change everyone else\'s secret gifts, and the app will hide yours from it. Confirm it only if you connected it yourself.';
 
   @override
   String webSecretsHeld(String names) {
@@ -4855,7 +4986,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String ownGiftsAloneNoticeWeb(String name) {
-    return 'This computer is no longer connected to any phone in the family. The gifts for $name that were secret are not on this computer.';
+    return 'This computer is no longer connected to a family phone. The app still hides surprises for $name.';
   }
 
   @override
@@ -5142,6 +5273,37 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get surprisesV4NoticeTitle => 'How surprises are stored';
+
+  @override
+  String get surprisesV4NoticeBody =>
+      'Your family\'s devices will receive the whole list, encrypted with the family key. On your phone and in the web app, Gift Huddle will hide your surprises and the purchase plans for your wishes. Someone who modifies the app or reads its internal data on a family device could see them. The server can\'t read the list.';
+
+  @override
+  String get surprisesV4NoticeAccept => 'Accept and continue';
+
+  @override
+  String get surprisesV4NoticeLearnMore => 'Learn more';
+
+  @override
+  String get surprisesV4NoticeFailed => 'Couldn\'t save that. Try again.';
+
+  @override
+  String get pairingV2NoticeNeeded =>
+      'Before connecting another device, you need to read the notice about how surprises are stored.';
+
+  @override
+  String get pairingV2NoticeRead => 'Read the notice';
+
+  @override
+  String get surprisesV4Capacity =>
+      'The family list is full. Shorten pending notes or free up space.';
+
+  @override
+  String get surprisesV4ChangesUnconfirmed =>
+      'Your changes haven\'t been confirmed in the family list yet.';
+
+  @override
   String get webUpdateAvailable => 'A new version of Gift Huddle is available.';
 
   @override
@@ -5158,4 +5320,75 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get webUpdateBlocked =>
       'Close what you are editing, then tap Update again.';
+
+  @override
+  String get identityWhoTitle => 'Who are you?';
+
+  @override
+  String get identityWhoBody =>
+      'Pick your name or type it. Gifts for you stay hidden on this phone. You will not be able to change it later.';
+
+  @override
+  String get identityWhoWrite => 'Type my name';
+
+  @override
+  String get identityWhoError => 'Could not save. Try again.';
+
+  @override
+  String get identityInviteBody =>
+      'Choose who will use that phone. It will not show gifts for that person, and it cannot be changed later.';
+
+  @override
+  String get identityInviteNew => 'New person';
+
+  @override
+  String devicesPhoneOf(String name) {
+    return '$name\'s phone';
+  }
+
+  @override
+  String get identityPeerNoPerson => 'Has not chosen who they are yet';
+
+  @override
+  String get identitySelfFixedHint =>
+      'To change it, leave the family and join again.';
+
+  @override
+  String get identityWebChecking => 'Checking this computer\'s access…';
+
+  @override
+  String identityWebOpenAs(String name) {
+    return 'Open as $name';
+  }
+
+  @override
+  String get identityWebNoPersonTitle =>
+      'The phone has not chosen who it is yet';
+
+  @override
+  String get identityWebNoPersonBody =>
+      'Open Gift Huddle on the phone that paired this computer and choose your name. This web page will open by itself.';
+
+  @override
+  String get identityWebRevokedTitle => 'This access was removed';
+
+  @override
+  String get identityWebRevokedBody =>
+      'This computer or the phone that paired it is no longer in the family. Anything not uploaded stays saved and encrypted here.';
+
+  @override
+  String get identityWebRePairTitle => 'Pair this computer again';
+
+  @override
+  String get identityWebRePairBody =>
+      'It has to be paired again from the phone. Anything not uploaded stays saved and encrypted here.';
+
+  @override
+  String get identityWebInactiveHint =>
+      'The phone for this computer is no longer in the family. Remove it if you do not recognise it.';
+
+  @override
+  String identityWebConnectNotice(String name) {
+    return 'That computer will open as $name, just like this phone: it will not show gifts for $name. Confirm only if you connected it yourself.';
+  }
 }

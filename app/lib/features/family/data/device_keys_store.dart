@@ -27,6 +27,13 @@ class DeviceKeysStoreException implements Exception {
   String toString() => 'DeviceKeysStoreException: $message';
 }
 
+class StoredDeviceKeys {
+  const StoredDeviceKeys._(this.keys, this._raw);
+
+  final DeviceKeys keys;
+  final String _raw;
+}
+
 /// Guarda en el almacén seguro del sistema las claves propias de este móvil
 /// y su llavero de sorpresas (ADR 0004).
 ///
@@ -70,18 +77,28 @@ class DeviceKeysStore {
 
   /// Las claves guardadas, o null si este móvil aún no las tiene. Lanza
   /// [DeviceKeysStoreException] si están dañadas.
-  Future<DeviceKeys?> read() => _inGeneration(() async {
+  Future<DeviceKeys?> read() async => (await readWithRevision())?.keys;
+
+  /// Keeps the exact stored value for later checks without rebuilding key pairs.
+  Future<StoredDeviceKeys?> readWithRevision() => _inGeneration(() async {
     _guard();
     final raw = await _secrets.read(kDeviceKeysSecret);
     if (raw == null) return null;
     try {
-      return await DeviceKeys.fromJson(
+      final keys = await DeviceKeys.fromJson(
         Map<String, Object?>.from(jsonDecode(raw) as Map),
       );
+      return StoredDeviceKeys._(keys, raw);
     } catch (_) {
       throw const DeviceKeysStoreException('claves del móvil dañadas');
     }
   });
+
+  Future<bool> matchesRevision(StoredDeviceKeys stored) =>
+      _inGeneration(() async {
+        _guard();
+        return await _secrets.read(kDeviceKeysSecret) == stored._raw;
+      });
 
   /// Crea y guarda las claves de este móvil. Nunca las regenera en
   /// silencio: si ya hay unas, lanza [DeviceKeysStoreException] (perderlas

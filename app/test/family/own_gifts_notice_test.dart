@@ -30,6 +30,20 @@ final _sit = NotifierProvider<_Sit, OwnGiftsSituation?>(_Sit.new);
 const _hidden = OwnGiftsSituation(hidden: true, settled: true, name: 'Aritz');
 const _alone = OwnGiftsSituation(hidden: false, settled: true, name: 'Aritz');
 
+// RG 4 (ADR 0011): sin buzón protegido ni claves por persona.
+const _hiddenV4 = OwnGiftsSituation(
+  hidden: true,
+  settled: true,
+  name: 'Aritz',
+  commonV4: true,
+);
+const _aloneV4 = OwnGiftsSituation(
+  hidden: false,
+  settled: true,
+  name: 'Aritz',
+  commonV4: true,
+);
+
 AppLocalizations _l10n(WidgetTester tester) =>
     AppLocalizations.of(tester.element(find.byType(Scaffold)));
 
@@ -88,6 +102,103 @@ void main() {
         // Pero si luego se queda solo, sí.
         expect(nextOwnGiftsNotice(p, _alone)?.kind, OwnGiftsNoticeKind.alone);
       });
+    });
+  });
+
+  group('en RG 4', () {
+    Future<SharedPreferences> prefs([Map<String, Object> v = const {}]) =>
+        mockPrefs(v);
+
+    test('el aviso de «no se ven tus regalos» es el mismo para toda persona '
+        'y no depende de lo que haya dentro', () async {
+      // Nora (con protección) y Leo (sin ella): la situación solo lleva
+      // quién mira, si sus regalos se pintan y el formato; el aviso sale igual.
+      for (final name in const ['Nora', 'Leo']) {
+        final p = await prefs();
+        final notice = nextOwnGiftsNotice(
+          p,
+          OwnGiftsSituation(
+            hidden: true,
+            settled: true,
+            name: name,
+            commonV4: true,
+          ),
+        );
+        expect(notice?.kind, OwnGiftsNoticeKind.hidden);
+        expect(notice?.personName, name);
+        expect(nextOwnGiftsNotice(p, _hiddenV4), isNull);
+      }
+    });
+
+    test('«se ha quedado solo» no se dice, y se apunta que ya no está oculto',
+        () async {
+      final p = await prefs({
+        kOwnGiftsHiddenSeenKey: true,
+        kOwnGiftsWasHiddenKey: true,
+      });
+      expect(nextOwnGiftsNotice(p, _aloneV4), isNull);
+      expect(p.getBool(kOwnGiftsWasHiddenKey), isFalse);
+      // Con el formato anterior, sigue igual.
+      final q = await prefs({
+        kOwnGiftsHiddenSeenKey: true,
+        kOwnGiftsWasHiddenKey: true,
+      });
+      expect(nextOwnGiftsNotice(q, _alone)?.kind, OwnGiftsNoticeKind.alone);
+    });
+
+    test('el formato forma parte de la situación', () {
+      expect(_hidden == _hiddenV4, isFalse);
+      expect(_hiddenV4 == _hiddenV4, isTrue);
+    });
+
+    testWidgets('el escuchador enseña «no se ven tus regalos» y calla el de '
+        '«solo»', (tester) async {
+      final prefs = await mockPrefs();
+      final key = GlobalKey<NavigatorState>();
+      final container = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          ownGiftsSituationProvider.overrideWith((ref) => ref.watch(_sit)),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            navigatorKey: key,
+            locale: const Locale('es'),
+            localizationsDelegates: const [
+              AppLocalizations.delegate,
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            supportedLocales: AppLocalizations.supportedLocales,
+            theme: buildTheme(AccentId.lavender.palette, Brightness.light),
+            builder: (context, child) =>
+                OwnGiftsNoticeListener(navigatorKey: key, child: child!),
+            home: const Scaffold(body: Text('Personas')),
+          ),
+        ),
+      );
+      await tester.pump();
+      container.read(_sit.notifier).set(_hiddenV4);
+      await tester.pump();
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.byType(OwnGiftsNoticeDialog), findsOneWidget);
+      expect(find.textContaining('no se ven los regalos para Aritz'),
+          findsOneWidget);
+      await tester.tap(find.text('Entendido'));
+      await tester.pumpAndSettle();
+
+      container.read(_sit.notifier).set(_aloneV4);
+      await tester.pump();
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.byType(OwnGiftsNoticeDialog), findsNothing);
+      expect(find.textContaining('ya no está conectado'), findsNothing);
     });
   });
 

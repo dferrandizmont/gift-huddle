@@ -32,6 +32,7 @@ import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/presentation/code_card.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/pump_app.dart' show pumpThemed;
@@ -62,6 +63,7 @@ void main() {
   setUpAll(loadInter);
 
   group('m5: al recalcular la proyección se conserva lo último pintado', () {
+    setUp(useLegacyFamilyFormat);
     screenTest(
       'mientras recarga, lo que se pinta sigue siendo la última proyección',
       (tester, phone) async {

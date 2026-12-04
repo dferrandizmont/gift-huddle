@@ -17,6 +17,7 @@
 //   la lista se cierra con 4404.
 
 import 'dart:convert';
+import 'dart:math' show max, min;
 import 'dart:typed_data';
 
 import '../../../core/sync/envelope.dart';
@@ -26,6 +27,52 @@ import 'sync_transport.dart';
 import 'sync_transport_v2.dart';
 
 const maxSyncResponseBytes = 4 * 1024 * 1024;
+// V2_MAX_MIGRATION_MANIFEST_BYTES in the Worker includes signed inventories,
+// request metadata and the common and slot descriptors.
+const _maxMigrationManifestBytes = 8 * 1024 * 1024;
+
+int syncResponseByteLimit(String method, Uri uri) =>
+    method == 'GET' &&
+        uri.pathSegments.length == 4 &&
+        uri.pathSegments[0] == 'v2' &&
+        uri.pathSegments[1] == 'lists' &&
+        uri.pathSegments[3] == 'migration'
+    ? _maxMigrationManifestBytes
+    : maxSyncResponseBytes;
+const syncLargeUploadBytes = 64 * 1024;
+final _responseJson = utf8.decoder.fuse(json.decoder);
+const _workerBodyDeadlineMs = 60000; // V2_BODY_READ_DEADLINE_MS in limits.ts.
+
+/// Allow about 768 kbit/s of upload time plus the ordinary response timeout.
+/// The Worker stops reading after 60 seconds, regardless of body size.
+Duration syncUploadTimeout(
+  int bytes,
+  Duration responseTimeout, {
+  Duration? override,
+}) {
+  if (bytes <= syncLargeUploadBytes) return responseTimeout;
+  final transferMs = (bytes * 8 / 768).ceil();
+  return override ??
+      Duration(
+        milliseconds: max(
+          30000,
+          responseTimeout.inMilliseconds +
+              min(_workerBodyDeadlineMs, transferMs),
+        ),
+      );
+}
+
+/// An HTTP error whose body does not match the Worker's response.
+class UnconfirmedWorkerError extends SyncTransportException {
+  UnconfirmedWorkerError(int status, {super.retryAfter})
+    : super(
+        SyncFailure.server,
+        'HTTP $status: respuesta del Worker sin confirmar',
+      );
+}
+
+/// Long delays from a relay are retained for at most a day.
+const kMaxStoredRetryAfter = Duration(hours: 24);
 
 class SyncResponse {
   SyncResponse(this.status, this.headers, this.body);
@@ -34,17 +81,32 @@ class SyncResponse {
   final Map<String, String> headers;
   final Uint8List body;
 
+  Duration? get retryAfter {
+    final seconds = int.tryParse(headers['retry-after']?.trim() ?? '');
+    return seconds == null || seconds < 0
+        ? null
+        : Duration(seconds: min(seconds, kMaxStoredRetryAfter.inSeconds));
+  }
+
   Map<String, Object?> json() {
     if (body.isEmpty) {
       return const {};
     }
     try {
-      final decoded = jsonDecode(utf8.decode(body));
+      final decoded = _responseJson.convert(body);
       if (decoded is Map) {
         return Map<String, Object?>.from(decoded);
       }
     } on FormatException {
       // Cae al error de protocolo.
+    }
+    if (headers['content-type']?.toLowerCase().startsWith('text/html') ??
+        false) {
+      throw SyncTransportException(
+        SyncFailure.server,
+        'HTTP $status: HTML',
+        retryAfter: retryAfter,
+      );
     }
     throw const SyncTransportException(
       SyncFailure.protocol,
@@ -59,7 +121,7 @@ class SyncResponse {
     } on SyncTransportException {
       // Un proxy puede devolver HTML u otra respuesta que no sea JSON.
     }
-    throw SyncTransportException(SyncFailure.server, 'HTTP $status');
+    throw UnconfirmedWorkerError(status, retryAfter: retryAfter);
   }
 }
 
@@ -112,16 +174,18 @@ abstract class BaseSyncTransport implements SyncTransport {
       throw SyncTransportException(SyncFailure.tooLarge, 'HTTP $status');
     }
     if (status == 429) {
-      final raw = r.headers['retry-after'];
-      final seconds = raw == null ? null : int.tryParse(raw);
       throw SyncTransportException(
         SyncFailure.rateLimited,
         'HTTP 429',
-        retryAfter: seconds == null ? null : Duration(seconds: seconds),
+        retryAfter: r.retryAfter,
       );
     }
-    if (status >= 500) {
-      throw SyncTransportException(SyncFailure.server, 'HTTP $status');
+    if (status == 408 || status >= 500) {
+      throw SyncTransportException(
+        SyncFailure.server,
+        'HTTP $status',
+        retryAfter: r.retryAfter,
+      );
     }
     throw SyncTransportException(SyncFailure.protocol, 'HTTP $status');
   }
@@ -213,6 +277,7 @@ abstract class BaseSyncTransport implements SyncTransport {
           envelope: _bytes(json['envelope'], 'envelope'),
         );
       case 404:
+        _checkListMissing(r);
         return const SyncPutNotFound();
       default:
         _fail(r);

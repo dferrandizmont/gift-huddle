@@ -4,14 +4,17 @@ import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/envelope.dart' show FamilyKey;
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
+import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 
 import 'fixtures/protected_envelope_v105.dart' as v105;
 import 'protected_harness.dart';
+import 'v2_harness.dart';
 
 /// Regalos como los de verdad: título, nota, enlace de tienda con su
 /// identificador y su consulta, tienda, precio, ids aleatorios y marcas de
@@ -548,6 +551,51 @@ void main() {
       final published = await publish(SlotSet.empty, simple(100));
       expect(liveSurpriseGifts(published.sealed), kLegacySlotGifts);
       expect(published.leftOut, hasLength(100 - kLegacySlotGifts));
+    });
+
+    test('D1: regalos y planes adoptados conservan juntos lo que no cabe en el slot', () async {
+      final gifts = simple(130);
+      final clock = clockOf(family.leo.id, 1000);
+      var plans = FamilyDoc.empty(kListId);
+      for (var i = 0; i < 130; i++) {
+        plans = plans.set(clock, ScopeCollections.wishPlans, 'plan-$i', {
+          'recipientId': 'nora',
+          'sourceWishId': 'wish-$i',
+          'claimantPersonId': 'leo',
+          'title': 'Plan $i',
+          'status': 'decided',
+        });
+      }
+      final slots = await family.setOf([
+        await seal(family.aritz, gifts),
+        await seal(family.leo, plans),
+      ]);
+      var phone =
+          await MemoryV2Phone.create(
+              family.aritz.id,
+              family.aritz.self,
+              1,
+              familyKey: await FamilyKey.generate(),
+              listId: kListId,
+            )
+            ..reg = family.registry
+            ..keyring = family.authorizedKeyring;
+      await preserveAcceptedSurprises(
+        local: phone,
+        view: family.view,
+        slots: slots,
+      );
+      final local = (await phone.readScope('nora'))!;
+      final publication = await publish(slots, local);
+      final sent = (await open(publication.slot, family.aritz)).doc;
+      phone = await phone.reopen();
+      final reopened = (await phone.readScope('nora'))!;
+      expect(liveSurpriseGifts(reopened), 260);
+      expect(reopened.collections[ScopeCollections.wishPlans], hasLength(130));
+      expect(publication.scope.sameContents(reopened), isTrue);
+      expect(sent.sameContents(publication.sealed), isTrue);
+      expect(liveSurpriseGifts(sent), 232);
+      expect(publication.leftOut, hasLength(28));
     });
   });
 }

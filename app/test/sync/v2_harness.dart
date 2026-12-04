@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -35,6 +36,17 @@ class MemoryV2Phone implements SyncV2Local {
     this.person,
   );
 
+  /// Uses the original fixture identity, stamps and service credentials.
+  MemoryV2Phone.fromFixture({
+    required this.identity,
+    required this.keys,
+    required this.familyKey,
+    required this.doc,
+    required this.reg,
+    required this.person,
+  }) : node = identity.deviceId,
+       clock = HlcClock(node: identity.deviceId);
+
   /// Crea un móvil con semillas fijas.
   static Future<MemoryV2Phone> create(
     String deviceId,
@@ -44,6 +56,7 @@ class MemoryV2Phone implements SyncV2Local {
     FamilyDoc? doc,
     String syncId = kV2Sync,
     bool migrated = false,
+    String listId = kV2List,
   }) async {
     final keys = await DeviceKeys.fromSeedsForTesting(
       agreementSeed: List<int>.filled(32, seed),
@@ -52,26 +65,26 @@ class MemoryV2Phone implements SyncV2Local {
     );
     final record = await DeviceRecord.create(
       keys: keys,
-      listId: kV2List,
+      listId: listId,
       deviceId: deviceId,
       personId: person,
     );
     return MemoryV2Phone._(
-      SyncIdentityV2(listId: kV2List, deviceId: deviceId, syncId: syncId),
+      SyncIdentityV2(listId: listId, deviceId: deviceId, syncId: syncId),
       keys,
       'node-$deviceId',
       familyKey,
       // Con [migrated], como tras `migrateToV2`: el documento lleva la marca
       // del protocolo (los demás la reciben al fusionar).
       migrated
-          ? (doc ?? FamilyDoc.empty(kV2List)).set(
+          ? (doc ?? FamilyDoc.empty(listId)).set(
               HlcClock(node: 'node-$deviceId'),
               Collections.meta,
               kProtocolRecordId,
               {kProtocolVersionField: kSyncProtocolV2},
             )
-          : doc ?? FamilyDoc.empty(kV2List),
-      await DeviceRegistry.empty(kV2List).withRecord(record),
+          : doc ?? FamilyDoc.empty(listId),
+      await DeviceRegistry.empty(listId).withRecord(record),
       HlcClock(node: 'node-$deviceId'),
       person,
     );
@@ -110,6 +123,11 @@ class MemoryV2Phone implements SyncV2Local {
   /// Ámbitos secretos.
   final Map<String, FamilyDoc> scopes = {};
 
+  int scopeWrites = 0;
+  int scopeReads = 0;
+  bool failReadScope = false;
+  bool failSaveScope = false;
+
   /// Estado de la sincronización.
   V2SyncState state = const V2SyncState();
 
@@ -133,6 +151,40 @@ class MemoryV2Phone implements SyncV2Local {
     mySigningKey: keys.publicKeys.signing,
     livePeople: livePeopleOf(doc),
   );
+
+  /// Abre de nuevo el almacén, pasando las copias guardadas por su formato.
+  Future<MemoryV2Phone> reopen() async {
+    final reopened =
+        MemoryV2Phone._(
+            identity,
+            keys,
+            node,
+            familyKey,
+            FamilyDoc.fromJson(doc.toJson()),
+            await DeviceRegistry.fromLocalStoreJson(
+              reg.toLocalStoreJson(),
+              anchor: (await view()).anchor,
+            ),
+            HlcClock(node: node, last: clock.last),
+            person,
+          )
+          ..state = V2SyncState.fromJson(state.toJson())
+          ..slotSet = SlotSet.fromLocalStoreJson(slotSet.toJson())
+          ..keyring = SurpriseKeyring.fromJson(keyring.toJson())
+          ..commonV2Ready = commonV2Ready
+          ..commonKeysJson = commonKeysJson
+          ..commonKeysMarker = commonKeysMarker
+          ..formatFloor = formatFloor
+          ..keyMode = keyMode
+          ..retainedJson = retainedJson;
+    for (final entry in scopes.entries) {
+      reopened.scopes[entry.key] = FamilyDoc.fromJson(entry.value.toJson());
+    }
+    for (final entry in retainedFiles.entries) {
+      reopened.retainedFiles[entry.key] = Uint8List.fromList(entry.value);
+    }
+    return reopened;
+  }
 
   /// Si esta versión puede empezar el corte al formato 2 (B4).
   bool commonV2Ready = false;
@@ -198,6 +250,9 @@ class MemoryV2Phone implements SyncV2Local {
   }) async => slotSet = slots;
 
   @override
+  Future<SurpriseKeyring> readKeyring() async => keyring;
+
+  @override
   Future<SurpriseKeyring> updateKeyring(
     SurpriseKeyring Function(SurpriseKeyring current) update,
   ) async {
@@ -207,14 +262,22 @@ class MemoryV2Phone implements SyncV2Local {
   }
 
   @override
-  Future<FamilyDoc?> readScope(String personId) async => scopes[personId];
+  Future<FamilyDoc?> readScope(String personId) async {
+    scopeReads++;
+    if (failReadScope) throw StateError('no se puede leer el ámbito');
+    return scopes[personId];
+  }
 
   @override
   Future<void> saveScope(
     String personId,
     FamilyDoc scope, {
     bool preservesProjection = false,
-  }) async => scopes[personId] = scope;
+  }) async {
+    if (failSaveScope) throw StateError('no se puede guardar el ámbito');
+    scopes[personId] = scope;
+    scopeWrites++;
+  }
 
   @override
   Future<void> deleteScope(String personId) async => scopes.remove(personId);
@@ -310,6 +373,13 @@ class MemoryV2Phone implements SyncV2Local {
     if (failRaiseFloor) throw StateError('no se puede guardar la marca');
     if (format > formatFloor) formatFloor = format;
   }
+
+  /// Modo de clave autenticado y persistido en RG 4 (ADR 0011), o null si no
+  /// está verificado.
+  CommonKeyMode? keyMode;
+
+  @override
+  Future<CommonKeyMode?> commonKeyMode() async => keyMode;
 
   @override
   Future<List<RetainedCommon>> readRetainedCommons() async => [

@@ -8,6 +8,7 @@ import 'package:regalos/features/family/presentation/reparto_outside.dart';
 import 'package:regalos/features/family/presentation/reparto_view_toggle.dart';
 import 'package:regalos/features/family/presentation/self_tag.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/screens.dart';
 import '../helpers/tablet.dart';
 import 'family_grid_tablet_test.dart' show anchorOf, cellOf, chooseSelf, kRail;
@@ -289,6 +290,7 @@ void main() {
   tabletScreenTest('girar con la lista abierta conserva la pestaña, la fila '
       'desplegada y las tarjetas (no se montan de nuevo), y el vuelo de vuelta '
       'sigue saliendo', (tester, phone, size) async {
+    useLegacyFamilyFormat();
     await seedSample(tester, phone);
     await chooseSelf(tester, phone, 'aritz');
     await pumpRegalos(tester, phone);
@@ -358,6 +360,7 @@ void main() {
 
   tabletScreenTest('«Yo» espera oculta a su nombre durante el vuelo y se '
       'funde al llegar, a la ida y a la vuelta', (tester, phone, size) async {
+    useLegacyFamilyFormat();
     await seedSample(tester, phone);
     await chooseSelf(tester, phone, 'aritz');
     await pumpRegalos(tester, phone);
@@ -451,6 +454,7 @@ void main() {
   tabletScreenTest(
     'con la letra al 130 % nada se desborda en la lista por ocasión',
     (tester, phone, size) async {
+      useLegacyFamilyFormat();
       await seedSample(tester, phone);
       await chooseSelf(tester, phone, 'nora');
       await pumpRegalos(tester, phone);

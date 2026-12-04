@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/device_keys.dart';
@@ -15,12 +16,17 @@ import '../../../core/sync/protected_doc.dart'
 import 'device_keys_store.dart';
 import 'family_store.dart';
 import 'generation_storage.dart';
+import 'gift_delete_store.dart';
 import 'renewal_journal_store.dart';
 import 'recovery_store.dart';
 import 'storage.dart';
 import 'storage_providers.dart';
 
 const _confirmedEraseFile = 'family.confirmedErase';
+const _recoveryWorkspaceMaxAge = Duration(days: 30);
+final _recoveryWorkspacePrefix = RegExp(
+  r'^(generation|recovery\.read)\.([A-Za-z0-9_-]{22})\.',
+);
 
 class RecoverySourceException implements Exception {
   const RecoverySourceException(this.code);
@@ -34,11 +40,13 @@ class GenerationContext {
     required this.syncId,
     required this.family,
     required this.deviceKeys,
+    required this.giftDeletes,
   });
 
   final String syncId;
   final FamilyStore family;
   final DeviceKeysStore deviceKeys;
+  final GiftDeleteStore giftDeletes;
 }
 
 /// Exact durable preparation. Ed25519, X25519, service credential, deviceId,
@@ -82,7 +90,7 @@ class PreparedGeneration {
       if (family.identity.listId != identity.listId ||
           family.identity.node != identity.deviceId ||
           family.doc.listId != identity.listId ||
-          floor < 2) {
+          (floor != 2 && floor != kCommonEnvelopeV4Version)) {
         throw const FormatException();
       }
       return PreparedGeneration._(
@@ -133,6 +141,7 @@ class GenerationStore {
     return GenerationContext._(
       syncId: syncId,
       deviceKeys: keys,
+      giftDeletes: GiftDeleteStore(secrets, _files),
       family: FamilyStore(
         secrets: secrets,
         files: GenerationFileStore(_files, secrets),
@@ -148,6 +157,7 @@ class GenerationStore {
   Future<String> _adoptCurrent() async {
     final existing = await GenerationDirectory.read(_secrets);
     if (existing != null) return existing.active;
+    final prefix = await legacyFamilyPrefix(_secrets);
     final keys = DeviceKeysStore(_secrets);
     final store = FamilyStore(
       secrets: _secrets,
@@ -163,14 +173,17 @@ class GenerationStore {
     if (identity == null ||
         family == null ||
         await keys.read() == null ||
-        await _files.read('family.doc') == null ||
+        await _files.read('${prefix}family.doc') == null ||
         identity.listId != family.identity.listId ||
         identity.deviceId != family.identity.node) {
       throw StateError('no complete installed v2 generation');
     }
     await GenerationDirectory(
       active: identity.syncId,
-      entries: {identity.syncId: (listId: identity.listId, legacy: true)},
+      entries: {
+        identity.syncId: (listId: identity.listId, legacy: prefix.isEmpty),
+      },
+      storagePrefixes: {if (prefix.isNotEmpty) identity.syncId: prefix},
     ).save(_secrets);
     return identity.syncId;
   }
@@ -215,11 +228,72 @@ class GenerationStore {
     );
   }
 
-  /// Isolated read workspace. The reader erases it in finally, on every path.
+  /// Isolated read workspace, retained across interrupted downloads.
   GenerationContext recoveryReader(String syncId) {
     checkGenerationId(syncId);
     return _context(syncId, prefix: 'recovery.read.$syncId.', staging: true);
   }
+
+  /// Sweep temporary namespaces at startup. Legacy workspaces without a
+  /// timestamp start aging when first seen. A live restore keeps its buffers.
+  Future<void> pruneRecoveryWorkspaces(RecoveryJournal? restore) => _queue.run(
+    () async {
+      final files = _files;
+      final secrets = _secrets;
+      if (restore?.phase == RecoveryPhase.active) restore = null;
+      final payload = restore?.data['payload'];
+      final identity = payload is Map ? payload['identity'] : null;
+      final readerId = identity is Map ? identity['sid'] : null;
+      final now = clock.now().millisecondsSinceEpoch;
+      try {
+        final directory = await GenerationDirectory.read(_secrets);
+        final installed = {
+          if (directory != null)
+            for (final entry in directory.entries.entries)
+              directory.storagePrefixes[entry.key] ??
+                  (entry.value.legacy ? '' : 'generation.${entry.key}.'),
+        };
+        final names = {
+          if (files is ListableFileStore) ...await files.listNames(),
+        };
+        if (secrets is ListableSecretStore) {
+          try {
+            names.addAll(await secrets.listKeys());
+          } on Object {
+            // Still sweep workspaces found in the files if enumeration fails.
+          }
+        }
+        final workspaces = {
+          for (final name in names)
+            if (_recoveryWorkspacePrefix.firstMatch(name) case final match?)
+              match[0]!: (isReader: match[1] == 'recovery.read', id: match[2]!),
+        };
+        for (final entry in workspaces.entries) {
+          final prefix = entry.key;
+          final (isReader: isReader, id: id) = entry.value;
+          if (installed.contains(prefix) ||
+              (isReader &&
+                  restore != null &&
+                  (readerId == null || readerId == id)) ||
+              (!isReader && id == restore?.operationId)) {
+            continue;
+          }
+          final workspace = isReader ? recoveryReader(id) : recoveryStaging(id);
+          final ageBytes = await files.read('$prefix$recoveryWorkspaceAgeFile');
+          final age = ageBytes == null
+              ? null
+              : int.tryParse(utf8.decode(ageBytes, allowMalformed: true));
+          if (age == null || age > now) {
+            await workspace.family.touchRecoveryWorkspace();
+          } else if (now - age >= _recoveryWorkspaceMaxAge.inMilliseconds) {
+            await workspace.family.clearRecoveryWorkspace();
+          }
+        }
+      } on Object {
+        // Startup can continue if temporary storage could not be swept.
+      }
+    },
+  );
 
   /// Capture under the family lock before discovery/claim. Existing v2 data is
   /// retained; a v1 family needs the explicit replacement flow, not an overwrite.
@@ -341,7 +415,10 @@ class GenerationStore {
   /// Local reset after confirmed server retirement. Uses the same durable
   /// preparation as renewal, but never publishes or attests a remote transfer.
   /// The caller holds the controller write queue through activation and reload.
-  Future<void> startLocalGeneration() => _queue.run(() async {
+  /// [continueFamily] carries the RG 4 identity and privacy acknowledgement.
+  Future<void> startLocalGeneration({
+    bool continueFamily = false,
+  }) => _queue.run(() async {
     var existing = await journal.read();
     if (existing != null && existing.data['localReset'] != true) {
       // The caller has confirmed remote retirement. That source can no longer
@@ -351,7 +428,11 @@ class GenerationStore {
       existing = null;
     }
     final sourceId = existing?.sourceSyncId ?? await _adoptCurrent();
-    await _prepare(operationId: sourceId, localOnly: true);
+    await _prepare(
+      operationId: sourceId,
+      localOnly: true,
+      continueFamily: continueFamily,
+    );
     await _finishLocalGeneration(
       (await journal.read())!,
       refreshPreparation: existing != null,
@@ -367,22 +448,38 @@ class GenerationStore {
       final target = await open(pending.destinationSyncId);
       // After an interrupted preparation, edits may have resumed on the
       // source. Keep the prepared credentials and refresh the editable data.
-      final family = refreshPreparation ? (await source.family.load())! : null;
-      final scopes = await source.family.readRecoveryScopes();
-      if (family != null) {
-        final targetId = (await target.family.readSyncV2())!.deviceId;
-        final identity = FamilyIdentity(
-          listId: family.identity.listId,
-          node: targetId,
-          deviceName: family.identity.deviceName,
-          selfRecipientId: family.identity.selfRecipientId,
-        );
-        final doc = await _localGenerationDoc(
-          source,
-          family,
-          sourceDeviceId: family.identity.node,
-          destinationDeviceId: targetId,
-        );
+      final family = (await source.family.load())!;
+      final full =
+          await source.family.readCommonFormatFloor() ==
+          kCommonEnvelopeV4Version;
+      final continueFamily = pending.data['continueFamily'] == true;
+      final scopes = full
+          ? <String, FamilyDoc>{}
+          : await source.family.readRecoveryScopes();
+      final targetSync = (await target.family.readSyncV2())!;
+      final targetId = targetSync.deviceId;
+      final identity = full
+          ? await _localCommon4Identity(
+              source,
+              family,
+              targetId,
+              continueFamily: continueFamily,
+            )
+          : FamilyIdentity(
+              listId: family.identity.listId,
+              node: targetId,
+              deviceName: family.identity.deviceName,
+              selfRecipientId: family.identity.selfRecipientId,
+            );
+      if (refreshPreparation) {
+        final doc = full
+            ? family.doc
+            : await _localGenerationDoc(
+                source,
+                family,
+                sourceDeviceId: family.identity.node,
+                destinationDeviceId: targetId,
+              );
         await target.family.saveDoc(doc);
         await target.family.saveIdentity(identity);
         await target.deviceKeys.purgePerson(identity.selfRecipientId);
@@ -400,11 +497,99 @@ class GenerationStore {
       for (final entry in scopes.entries) {
         await target.family.saveScope(entry.key, entry.value);
       }
+      if (full) {
+        final mode = await source.family.readCommonKeyMode();
+        if (mode != null) await target.family.saveCommonKeyMode(mode);
+        await target.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+        if (continueFamily) {
+          final sourceSync = (await source.family.readSyncV2())!;
+          final sourceKeys = (await source.deviceKeys.read())!;
+          final notice = await source.family.readSurpriseMigrationJournal(
+            sourceSync,
+          );
+          if (notice.privacyAccepted(sha256Hex(sourceKeys.serviceCredential))) {
+            final targetKeys = (await target.deviceKeys.read())!;
+            await target.family.updateSurpriseMigrationJournal(
+              targetSync,
+              (journal) => journal.acceptPrivacy(
+                sha256Hex(targetKeys.serviceCredential),
+              ),
+            );
+          }
+        }
+      }
       await target.family.disableRemoteSync();
       await target.family.setRecoveryRemovalPending(false);
+      // Copy before switching the pointer. A retry rereads the source in
+      // case an edit or Undo succeeded after an interrupted preparation.
+      final deletes = await source.giftDeletes.read(family.identity);
+      if (deletes.isNotEmpty) {
+        await target.giftDeletes.save(identity, deletes);
+      } else if ((await target.giftDeletes.read(identity)).isNotEmpty) {
+        await target.giftDeletes.clear(identity);
+      }
       await _switch(pending);
     }
     await journal.archive(pending.operationId);
+  }
+
+  Future<FamilyIdentity> _localCommon4Identity(
+    GenerationContext source,
+    StoredFamily family,
+    String node, {
+    required bool continueFamily,
+  }) async {
+    final identity = family.identity;
+    DeviceRegistry? registry;
+    RegistryView? previous;
+    try {
+      if (continueFamily) {
+        final verified = await source.family.readVerifiedRegistry(family.doc);
+        registry = verified?.registry;
+        previous = verified?.view;
+      } else {
+        registry = await source.family.readRegistry();
+      }
+    } on FamilyStoreException {
+      // Keep the durable local anchors if the source registry is unreadable.
+    }
+    final continuingPerson =
+        previous != null && previous.selfApproved && !previous.revokedByOthers
+        ? previous.self.personId
+        : null;
+    final stayedLocal =
+        !identity.paired &&
+        !identity.inheritedSharedList &&
+        identity.formerSelf.isEmpty &&
+        registry != null &&
+        registry.revocations.isEmpty &&
+        registry.records.isNotEmpty &&
+        registry.records.every(
+          (record) =>
+              record.deviceId == identity.node &&
+              record.kind == DeviceKind.mobile &&
+              record.personId == identity.selfRecipientId,
+        );
+    // Cancelar una primera invitación conserva la elección del anfitrión.
+    // Al salir de la familia compartida, la identidad pasa al historial.
+    return FamilyIdentity(
+      listId: identity.listId,
+      node: node,
+      deviceName: identity.deviceName,
+      selfRecipientId: stayedLocal
+          ? identity.selfRecipientId
+          : continuingPerson,
+      inheritedSharedList: !stayedLocal && continuingPerson == null,
+      formerSelf: stayedLocal
+          ? const <String>{}
+          : {
+              ...identity.formerSelf,
+              ?identity.selfRecipientId,
+              ?continuingPerson,
+              for (final record in registry?.records ?? const <DeviceRecord>[])
+                if (record.deviceId == identity.node) ?record.personId,
+            },
+    );
   }
 
   Future<FamilyDoc> _localGenerationDoc(
@@ -478,12 +663,18 @@ class GenerationStore {
     String? destinationSyncId,
     bool replace = false,
     bool localOnly = false,
+    bool continueFamily = false,
   }) async {
     final adopted = await _adoptCurrent();
     var pending = await journal.read();
     final sourceId = pending?.sourceSyncId ?? adopted;
+    final source = _context(sourceId);
+    final floor = await source.family.readCommonFormatFloor();
+    final fullLocal = localOnly && floor == kCommonEnvelopeV4Version;
+    if (floor > 2 && !fullLocal) throw StateError('unsupported common format');
     if (pending != null) {
-      if (pending.operationId != operationId) {
+      if (pending.operationId != operationId ||
+          (pending.data['localReset'] == true) != localOnly) {
         throw StateError('another renewal is pending');
       }
       if (destinationSyncId == null ||
@@ -498,11 +689,8 @@ class GenerationStore {
     } else if (replace) {
       throw StateError('no renewal to replace');
     }
-    final source = _context(sourceId);
     final family = (await source.family.load())!;
     final sourceIdentity = (await source.family.readSyncV2())!;
-    final floor = await source.family.readCommonFormatFloor();
-    if (floor > 2) throw StateError('unsupported common format');
     final destination = destinationSyncId ?? SyncIdentityV2.newSyncId();
     checkGenerationId(destination);
     final directory = (await GenerationDirectory.read(_secrets))!;
@@ -510,7 +698,7 @@ class GenerationStore {
       throw StateError('destination already exists');
     }
     final deviceId = encodeBase64Url(secureRandomBytes(16));
-    final doc = localOnly
+    final doc = localOnly && !fullLocal
         ? await _localGenerationDoc(
             source,
             family,
@@ -526,23 +714,30 @@ class GenerationStore {
     final prepared = PreparedGeneration._(
       identity: identity,
       family: StoredFamily(
-        identity: FamilyIdentity(
-          listId: identity.listId,
-          node: deviceId,
-          deviceName: family.identity.deviceName,
-          selfRecipientId: family.identity.selfRecipientId,
-          // Una renovación con los demás sigue acompañada: sin estas marcas
-          // la generación nueva nacería «sola» y levantaría la capa con el
-          // común sin purgar hasta que entrara el primero (revisión final de
-          // la revisión, B3). La local sin nadie sí empieza de cero.
-          paired: !localOnly && family.identity.paired,
-          formerSelf: localOnly ? const <String>{} : family.identity.formerSelf,
-        ),
+        identity: fullLocal
+            ? await _localCommon4Identity(
+                source,
+                family,
+                deviceId,
+                continueFamily: continueFamily,
+              )
+            : FamilyIdentity(
+                listId: identity.listId,
+                node: deviceId,
+                deviceName: family.identity.deviceName,
+                selfRecipientId: family.identity.selfRecipientId,
+                // Una renovación con los demás conserva la capa de protección.
+                paired: !localOnly && family.identity.paired,
+                inheritedSharedList: family.identity.inheritedSharedList,
+                formerSelf: localOnly
+                    ? const <String>{}
+                    : family.identity.formerSelf,
+              ),
         key: await FamilyKey.generate(),
         doc: doc,
       ),
       deviceKeys: await DeviceKeys.generate(),
-      commonFormatFloor: 2,
+      commonFormatFloor: fullLocal ? kCommonEnvelopeV4Version : 2,
     );
     final previous = pending;
     pending = RenewalJournal(
@@ -553,6 +748,7 @@ class GenerationStore {
       revision: previous == null ? 0 : previous.revision + 1,
       data: {
         if (localOnly) 'localReset': true,
+        if (fullLocal && continueFamily) 'continueFamily': true,
         'preparedGeneration': prepared.toJson(),
         'preparationInstalled': false,
         if (previous != null) ...{
@@ -594,6 +790,11 @@ class GenerationStore {
       throw StateError('destination substitution');
     }
     final source = _context(pending.sourceSyncId);
+    if (pending.data['localReset'] != true &&
+        (prepared.commonFormatFloor != 2 ||
+            await source.family.readCommonFormatFloor() > 2)) {
+      throw StateError('unsupported common format');
+    }
     final sourceKeys = await source.deviceKeys.read();
     final sourceIdentity = await source.family.readSyncV2();
     final sourceFamily = await source.family.load();
@@ -654,6 +855,11 @@ class GenerationStore {
       prepared.deviceKeys,
     );
     await target.family.saveFamily(prepared.family);
+    if (prepared.commonFormatFloor == kCommonEnvelopeV4Version) {
+      final source = _context(pending.sourceSyncId);
+      final mode = await source.family.readCommonKeyMode();
+      if (mode != null) await target.family.saveCommonKeyMode(mode);
+    }
     await target.family.raiseCommonFormatFloor(prepared.commonFormatFloor);
     await target.family.saveSyncV2(prepared.identity);
     await journal.save(
@@ -715,6 +921,7 @@ class GenerationStore {
       );
     }
     final view = await registry.viewFor(
+      rules: identityRulesForCommonFormat(prepared.commonFormatFloor),
       me: identity.deviceId,
       mySigningKey: keys.publicKeys.signing,
       livePeople: {

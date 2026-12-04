@@ -21,8 +21,8 @@ import '../../sync/application/v2_resolution_actions.dart';
 import 'device_sheets.dart' show deviceTitle;
 
 // Avisos persistentes de Móviles de la familia que salen del estado v2 (fase 3,
-// lote 3b): otro móvil quitó este, sorpresas en pausa y renovación sugerida
-// (arriba), y las filas por resolver: accesos sin respaldo y bajas a medias.
+// lote 3b): otro móvil quitó este, sorpresas en pausa, la sincronización en
+// pausa por un móvil pendiente (RG 4) y renovación sugerida (arriba), y las filas por resolver: accesos sin respaldo y bajas a medias.
 // No son fallos de conexión: reintentar no los arregla, y cada uno explica qué
 // hacer y lleva a ello.
 
@@ -53,6 +53,8 @@ class V2HealthNotices extends StatelessWidget {
     required this.people,
     required this.onReconnect,
     required this.onReview,
+    this.onReviewPhone,
+    this.common4 = false,
   });
 
   /// Lo observado del servicio.
@@ -67,12 +69,20 @@ class V2HealthNotices extends StatelessWidget {
   /// «Revisar móviles».
   final VoidCallback onReview;
 
+  /// Con las reglas nuevas (RG 4) no hay aprobaciones: ni «Sorpresas en
+  /// pausa», ni «Sincronización en pausa», ni «Revisar móvil».
+  final bool common4;
+
+  /// «Revisar móvil» del aviso de pausa: abre la petición del móvil con ese
+  /// id. Sin ella, abre la bandeja entera.
+  final void Function(String deviceId)? onReviewPhone;
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     // Un móvil que espera la aprobación de otro nombra a su propia persona
     // (1.0.6, QA m4), no a la de quien lo invitó.
-    final pendingSelf = health.pendingSelfPerson;
+    final pendingSelf = common4 ? null : health.pendingSelfPerson;
     final names = [
       for (final id
           in pendingSelf != null ? <String>[pendingSelf] : health.frozenPeople)
@@ -80,6 +90,13 @@ class V2HealthNotices extends StatelessWidget {
     ]..sort();
     Widget gap(Widget child) =>
         Padding(padding: const EdgeInsets.only(top: 12), child: child);
+    // Sincronización en pausa: el último escritor del común es un móvil que
+    // espera aprobación. Solo nombra personas, nunca regalos ni recuentos.
+    final pausedBy = health.revokedByOthers || common4
+        ? null
+        : health.commonPendingWriter;
+    final pausedFrom = (people[health.pausedFromPerson] ?? '').trim();
+    final pausedTo = (people[health.pausedToPerson] ?? '').trim();
     return AnimatedRows(
       rows: [
         if (health.revokedByOthers)
@@ -95,7 +112,7 @@ class V2HealthNotices extends StatelessWidget {
               ),
             ),
           )
-        else if (health.frozenPeople.isNotEmpty)
+        else if (!common4 && health.frozenPeople.isNotEmpty)
           AnimatedRowItem(
             id: 'frozen',
             child: gap(
@@ -107,6 +124,24 @@ class V2HealthNotices extends StatelessWidget {
                 body: l10n.healthFrozenBody,
                 actionLabel: l10n.deviceReviewOpen,
                 onAction: onReview,
+              ),
+            ),
+          ),
+        if (pausedBy != null)
+          AnimatedRowItem(
+            id: 'paused',
+            child: gap(
+              _NoticeCard(
+                icon: SettingsIcons.phone,
+                title: l10n.healthPausedTitle,
+                body: pausedFrom.isNotEmpty && pausedTo.isNotEmpty
+                    ? l10n.healthPausedBody(pausedFrom, pausedTo)
+                    : l10n.healthPausedBodyGeneric,
+                extra: health.commonUnshared ? l10n.healthPausedUnshared : null,
+                actionLabel: l10n.healthPausedAction,
+                onAction: () => onReviewPhone != null
+                    ? onReviewPhone!(pausedBy)
+                    : onReview(),
               ),
             ),
           ),
@@ -126,6 +161,7 @@ class _NoticeCard extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.body,
+    this.extra,
     required this.actionLabel,
     required this.onAction,
   });
@@ -133,6 +169,9 @@ class _NoticeCard extends StatelessWidget {
   final StrokeIconBuilder icon;
   final String title;
   final String body;
+
+  /// Una segunda frase, aparte del cuerpo.
+  final String? extra;
   final String actionLabel;
   final VoidCallback onAction;
 
@@ -173,6 +212,10 @@ class _NoticeCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(body, style: t.styles.meta),
+                      if (extra != null) ...[
+                        const SizedBox(height: 6),
+                        Text(extra!, style: t.styles.meta),
+                      ],
                     ],
                   ),
                 ),

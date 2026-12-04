@@ -12,6 +12,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/sharing/presentation/share_screen.dart';
+import 'package:regalos/features/sync/application/family_device_review.dart';
 import 'package:regalos/features/sync/application/family_device_rows.dart';
 import 'package:regalos/features/sync/application/family_devices.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
@@ -41,6 +42,11 @@ Widget v2AppWith(
 class _StillWaiting extends SyncController {
   @override
   SyncStatus build() => const SyncStatus(SyncPhase.waitingForPeer);
+}
+
+class _IdleSync extends SyncController {
+  @override
+  SyncStatus build() => const SyncStatus(SyncPhase.idle);
 }
 
 /// Como [v2App], con la sincronización a la espera del segundo móvil.
@@ -106,7 +112,7 @@ void main() {
         }
         final view = await aritz.viewOf(registry);
 
-        final rows = familyDeviceRows(view, selfName: ' Pixel de Aritz ');
+        final rows = await familyDeviceRows(view, selfName: ' Pixel de Aritz ');
         expect(rows.map((r) => r.deviceId), [
           'aritz-phone',
           'leo-phone',
@@ -121,6 +127,59 @@ void main() {
   });
 
   group('Móviles de la familia, lista de conectados', () {
+    testWidgets('el revisor ve el aviso hasta confirmar sus cambios', (
+      tester,
+    ) async {
+      phoneSize(tester);
+      late SyncPhone aritz;
+      await tester.runAsync(() async {
+        aritz = await SyncPhone.create(FakeSyncServer());
+        await aritz.createFamily('Móvil de Aritz');
+        await markV2(aritz);
+      });
+      addTearDown(aritz.dispose);
+      final unconfirmed = aritz.c.read(changesUnconfirmedProvider.notifier);
+      unconfirmed.set(true);
+      await tester.pumpWidget(
+        screenApp(
+          aritz.c,
+          ProviderScope(
+            overrides: [
+              syncControllerProvider.overrideWith(_IdleSync.new),
+              familyDeviceRowsProvider.overrideWith((ref) async => const [
+                FamilyDeviceRow(deviceId: 'aritz', isSelf: true),
+              ]),
+              deviceReviewProvider.overrideWith(
+                (ref) async => const DeviceReview([
+                  DeviceReviewItem(
+                    deviceId: 'nora',
+                    personId: 'nora',
+                    reason: DeviceReviewReason.personChanged,
+                  ),
+                ]),
+              ),
+            ],
+            child: const ShareScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 700));
+      final pending = find.text('Conectando otro móvil');
+      final warning = find.text(
+        'Tus cambios aún no se han confirmado en la lista familiar.',
+      );
+      expect(pending, findsOneWidget);
+      expect(warning, findsOneWidget);
+
+      unconfirmed.set(false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(pending, findsOneWidget);
+      expect(warning, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('v2 con dos móviles: sale el nombre de la persona del otro', (
       tester,
     ) async {
@@ -346,6 +405,37 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       });
     }
+
+    testWidgets('una web inactiva queda fuera del contador y de la tarjeta', (
+      tester,
+    ) async {
+      phoneSize(tester);
+      late SyncPhone a;
+      await tester.runAsync(() async {
+        a = await SyncPhone.create(FakeSyncServer());
+        await a.createFamily('Pixel de Aritz');
+        await markV2(a);
+      });
+      addTearDown(a.dispose);
+      await tester.pumpWidget(
+        v2AppWaiting(a.c, const [
+          FamilyDeviceRow(deviceId: 'a', isSelf: true, personId: 'aritz'),
+          FamilyDeviceRow(
+            deviceId: 'w',
+            isSelf: false,
+            isWeb: true,
+            isInactiveWeb: true,
+          ),
+        ]),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('Web'), findsOneWidget);
+      expect(find.text('Solo en este móvil'), findsOneWidget);
+      expect(find.text('Pendiente de sincronizar'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
 
     // Retirar al último compañero no llama a `markUnpaired`: la marca vieja de
     // la identidad puede seguir en `true` con un solo móvil en el registro.

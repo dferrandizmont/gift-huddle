@@ -17,6 +17,7 @@ import 'package:regalos/features/family/domain/family_errors.dart';
 import 'package:regalos/features/family/presentation/reparto_sheet.dart';
 import 'package:regalos/features/settings/presentation/manage_screens.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/other_phone.dart';
 import '../helpers/screens.dart';
 import 'family_grid_test.dart' show openFamily;
@@ -312,6 +313,7 @@ void main() {
       'si el regalo deja de estar autorizado, el editor se cierra solo sin '
       'guardar y avisa',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await _openEditor(tester);
@@ -800,6 +802,7 @@ void main() {
       'el aviso de borrar el regalo se cierra con el editor si se pierde la '
       'autorización',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await _openEditor(tester);
@@ -827,6 +830,7 @@ void main() {
       'el aviso de eliminar a quien regala se reabre sin los regalos que ya no '
       'se ven',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await tester.tap(find.text('Ajustes').last);
@@ -1121,6 +1125,7 @@ void main() {
     screenTest(
       'si borrar falla, el editor vuelve a comprobar la autorización',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await _openEditor(tester);
@@ -1175,6 +1180,7 @@ void main() {
       'si el recálculo del impacto falla, el aviso de eliminar se cierra con un '
       'aviso neutro',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await tester.tap(find.text('Ajustes').last);

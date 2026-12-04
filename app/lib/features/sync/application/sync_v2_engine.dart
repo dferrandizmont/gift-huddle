@@ -8,18 +8,21 @@
 library;
 
 import 'dart:convert';
-import 'dart:math' show min;
+import 'dart:math' show Random, max, min;
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:meta/meta.dart' show visibleForTesting;
 
+import '../../../core/platform/task_runner.dart';
 import '../../../core/sync/access_policy.dart';
+import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
-import '../../../core/sync/family_envelope.dart' show isFamilyEnvelope;
+import '../../../core/sync/family_envelope.dart'
+    show EnvelopeMissingKeyException, isFamilyEnvelope, kFamilyEnvelopeVersion;
 import '../../../core/sync/family_key_bundle.dart' show FamilyKeyBundle;
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/key_bundle.dart';
@@ -27,11 +30,16 @@ import '../../../core/sync/model.dart' show Collections;
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
+import '../../family/data/surprise_migration_journal.dart'
+    show MigrationAttemptKind, MigrationAttemptResult;
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
 import 'common_v2.dart';
 import 'common_v2_cutover.dart';
+import 'surprise_migration.dart';
 import 'v2_health.dart';
+
+export '../../../core/sync/envelope.dart' show V2CommonUpdateRequired;
 
 /// Por qué un slot del servidor no se baja ni se guarda (B2).
 enum IgnoredSlotReason {
@@ -92,6 +100,12 @@ class V2SyncState {
     this.pendingUnbackedRevocations = const <String>{},
     this.knownMembers = const <String>{},
     this.revocationOperations = const <String, Map<String, Object?>>{},
+    this.retiredWebCommon,
+    this.webRecoveryKeys,
+    this.revokedWebCredentials = const {},
+    this.webRecoveriesAwaitingUpload,
+    this._webRecoveriesOnInstall = const {},
+    this.preservedDiskSlots,
     this.keyPackageOutbox = const <Map<String, Object?>>[],
     this.health,
     this.commonFormatV2 = false,
@@ -119,6 +133,11 @@ class V2SyncState {
   /// ilegible...): `persona/web` -> [versión de la lista, momento]. No se
   /// vuelven a bajar hasta que cambien o pase [kWebInboxRetry] (B2).
   final Map<String, List<int>> webInboxWait;
+
+  bool hasDueWebInboxRetry(DateTime now) => webInboxWait.values.any(
+    (waited) =>
+        now.millisecondsSinceEpoch - waited[1] >= kWebInboxRetry.inMilliseconds,
+  );
 
   /// La creación de la lista se ha enviado al menos una vez (1.0.6): se
   /// guarda **antes** de enviarla, así que aunque se pierda la respuesta se
@@ -183,6 +202,23 @@ class V2SyncState {
   /// Revocaciones pendientes de cortar en el servidor, antes de publicar.
   final Set<String> pendingRevocations;
 
+  /// Fingerprint written by earlier builds, for an interrupted retirement.
+  final ({String hash, String signingKey})? retiredWebCommon;
+
+  /// Verified signing keys by web ID. A null value permanently closes the
+  /// recovery for that web. A null map predates this history.
+  final Map<String, String?>? webRecoveryKeys;
+
+  /// Web credentials revoked in the last observed RG 4 snapshot.
+  final Set<String> revokedWebCredentials;
+
+  /// Retirements present in the installed snapshot used for the next PUT.
+  final ({int version, Set<String> webs})? webRecoveriesAwaitingUpload;
+
+  // Applied by the full-common install's state write, after the document is
+  // durable. An active writer closes these IDs in that same write.
+  final Set<String> _webRecoveriesOnInstall;
+
   /// Resoluciones condicionales: cada intento debe volver a leer y verificar
   /// el registro remoto. Un respaldo sobrevenido cancela la intención.
   final Set<String> pendingUnbackedRevocations;
@@ -195,6 +231,10 @@ class V2SyncState {
   /// Registro con la declaración firmada de cada operación. Se conserva
   /// hasta publicar: permite recuperar un cierre antes de guardarlo.
   final Map<String, Map<String, Object?>> revocationOperations;
+
+  /// Slots legibles ya procesados, por persona y escritor. Null indica que
+  /// falta la pasada de actualización por los slots que ya estaban en disco.
+  final Map<String, String>? preservedDiskSlots;
 
   /// Paquetes cifrados aún no aceptados por un PUT. Se guardan antes de
   /// actualizar la audiencia del llavero, en el mismo almacén seguro v2.
@@ -236,6 +276,13 @@ class V2SyncState {
     Set<String>? pendingUnbackedRevocations,
     Set<String>? knownMembers,
     Map<String, Map<String, Object?>>? revocationOperations,
+    ({String hash, String signingKey})? retiredWebCommon,
+    bool clearRetiredWebCommon = false,
+    Map<String, String?>? webRecoveryKeys,
+    Set<String>? revokedWebCredentials,
+    bool clearWebRecoveriesAwaitingUpload = false,
+    Set<String> webRecoveriesOnInstall = const {},
+    Map<String, String>? preservedDiskSlots,
     List<Map<String, Object?>>? keyPackageOutbox,
     V2Health? health,
     bool? commonFormatV2,
@@ -262,6 +309,25 @@ class V2SyncState {
         pendingUnbackedRevocations ?? this.pendingUnbackedRevocations,
     knownMembers: knownMembers ?? this.knownMembers,
     revocationOperations: revocationOperations ?? this.revocationOperations,
+    retiredWebCommon: clearRetiredWebCommon
+        ? null
+        : retiredWebCommon ?? this.retiredWebCommon,
+    webRecoveryKeys: clearRetiredWebCommon && _webRecoveriesOnInstall.isNotEmpty
+        ? {
+            ...?this.webRecoveryKeys,
+            for (final id in _webRecoveriesOnInstall) id: null,
+          }
+        : webRecoveryKeys ?? this.webRecoveryKeys,
+    revokedWebCredentials: revokedWebCredentials ?? this.revokedWebCredentials,
+    webRecoveriesAwaitingUpload: _webRecoveriesOnInstall.isNotEmpty
+        ? clearRetiredWebCommon || version == null
+              ? null
+              : (version: version, webs: _webRecoveriesOnInstall)
+        : clearWebRecoveriesAwaitingUpload
+        ? null
+        : webRecoveriesAwaitingUpload,
+    webRecoveriesOnInstall: webRecoveriesOnInstall,
+    preservedDiskSlots: preservedDiskSlots ?? this.preservedDiskSlots,
     keyPackageOutbox: keyPackageOutbox ?? this.keyPackageOutbox,
     health: health ?? this.health,
     commonFormatV2: commonFormatV2 ?? this.commonFormatV2,
@@ -297,6 +363,14 @@ class V2SyncState {
     if (knownMembers.isNotEmpty) 'km': (knownMembers.toList()..sort()),
     if (keyPackageOutbox.isNotEmpty) 'o': keyPackageOutbox,
     if (revocationOperations.isNotEmpty) 'ro': revocationOperations,
+    if (retiredWebCommon case final pinned?)
+      'rw': [pinned.hash, pinned.signingKey],
+    'wrk': ?webRecoveryKeys,
+    if (revokedWebCredentials.isNotEmpty)
+      'revokedWebs': (revokedWebCredentials.toList()..sort()),
+    if (webRecoveriesAwaitingUpload case final awaiting?)
+      'wru': [awaiting.version, (awaiting.webs.toList()..sort())],
+    'ps': ?preservedDiskSlots,
     if (health != null) 'health': health!.toJson(),
     if (commonFormatV2) 'cf': true,
     if (commonMigration) 'cm': true,
@@ -341,7 +415,15 @@ class V2SyncState {
     final v = json['v'];
     final p = json['p'];
     final wt = json['wt'];
+    final preserved = json['ps'];
     return V2SyncState(
+      preservedDiskSlots: preserved is Map
+          ? {
+              for (final e in preserved.entries)
+                if (e.key is String && e.value is String)
+                  e.key as String: e.value as String,
+            }
+          : null,
       webInboxRejected: inboxVersions(json['wx']),
       webInboxFloors: inboxVersions(json['wf']),
       webPlanInboxSeen: inboxVersions(json['wpf']),
@@ -375,6 +457,29 @@ class V2SyncState {
       commonMigrationPut: json['cmp'] == true,
       createSent: json['cs'] == true,
       version: v is int && v >= 0 ? v : null,
+      retiredWebCommon: switch (json['rw']) {
+        [final String hash, final String key] => (hash: hash, signingKey: key),
+        _ => null,
+      },
+      webRecoveryKeys: switch (json['wrk']) {
+        final Map keys => {
+          for (final e in keys.entries)
+            if (e.key is String && (e.value == null || e.value is String))
+              e.key as String: e.value as String?,
+        },
+        _ => null,
+      },
+      revokedWebCredentials: switch (json['revokedWebs']) {
+        final List ids => ids.whereType<String>().toSet(),
+        _ => const {},
+      },
+      webRecoveriesAwaitingUpload: switch (json['wru']) {
+        [final int version, final List webs] => (
+          version: version,
+          webs: webs.whereType<String>().toSet(),
+        ),
+        _ => null,
+      },
       slotVersions: ints(json['s']),
       ignoredSlots: {
         if (json['ig'] is Map)
@@ -453,6 +558,7 @@ abstract interface class RecoverySlotCacheLocal {
 abstract interface class RecoveryBootstrapLocal {
   Future<V2SnapshotUpload?> readRecoveryBootstrap();
   Future<void> saveRecoveryBootstrap(V2SnapshotUpload body);
+  Future<void> clearRecoveryBootstrap();
 }
 
 Map<String, Object?> recoveryBootstrapJson(V2SnapshotUpload body) => {
@@ -486,6 +592,11 @@ class V2RecoveryIncompleteException implements Exception {
   final String code;
 }
 
+/// A durable registry that can be compared without verifying its signatures.
+abstract interface class RegistryRevisionLocal {
+  Future<Future<bool> Function()> captureRegistryRevision();
+}
+
 /// Lo local que necesita el ciclo.
 abstract interface class SyncV2Local {
   /// Identidad v2 de este móvil.
@@ -517,6 +628,9 @@ abstract interface class SyncV2Local {
 
   /// Guarda los slots.
   Future<void> saveSlots(SlotSet slots, {bool preservesProjection = false});
+
+  /// Lee el llavero sin modificar el almacén.
+  Future<SurpriseKeyring> readKeyring();
 
   /// Cambia el llavero dentro de su cola.
   Future<SurpriseKeyring> updateKeyring(
@@ -564,6 +678,10 @@ abstract interface class SyncV2Local {
 
   /// Sube esa marca (nunca la baja).
   Future<void> raiseCommonFormatFloor(int format);
+
+  /// Modo de clave autenticado y persistido para esta generación en RG 4
+  /// (ADR 0011), o null si aún no se ha verificado.
+  Future<CommonKeyMode?> commonKeyMode();
 
   /// El índice de los comunes remotos guardados aparte (sin fusionar). Lanza
   /// [CommonStateException] si no se puede leer.
@@ -628,6 +746,10 @@ class V2ListGoneException implements Exception {
   String toString() => 'V2ListGoneException';
 }
 
+class V2EpochCreationUnsupported implements Exception {
+  const V2EpochCreationUnsupported();
+}
+
 /// Alguien de la familia ha revocado a este móvil (o usa su id con otras
 /// claves): deja de publicar.
 class V2RevokedException implements Exception {
@@ -682,7 +804,16 @@ class V2SyncOutcome {
     this.commonPackagesFull = false,
     this.commonCutover = CommonCutover.none,
     this.published,
+    this.migrationStatus = SurpriseMigrationStatus.idle,
+    this.remoteConfirmed = true,
   });
+
+  final SurpriseMigrationStatus migrationStatus;
+
+  /// Whether the current RG 4 projection has no visible edits by this device
+  /// still awaiting confirmation from an authenticated GET. Null defers the
+  /// check and preserves the previous confirmation state.
+  final bool? remoteConfirmed;
 
   /// Lo que queda en el servidor en [version] (B7).
   final V2Published? published;
@@ -760,21 +891,107 @@ class _Restart implements Exception {
   const _Restart();
 }
 
+typedef _SlotSelection = ({
+  List<V2SlotRef> missing,
+  Map<String, int> versions,
+  Map<String, IgnoredSlot> ignored,
+  Map<String, int> webDone,
+  Map<String, List<int>> webWait,
+});
+
+/// Conserva lo que este móvil puede abrir con la vista vigente. El llamante
+/// mantiene el cerrojo de familia hasta guardar los slots o la revocación.
+Future<void> preserveAcceptedSurprises({
+  required SyncV2Local local,
+  required RegistryView view,
+  required SlotSet slots,
+  SurpriseKeyring? keyring,
+  Iterable<String>? people,
+}) async {
+  final entitled = (people ?? slots.people).where(view.selfEntitled).toList();
+  if (entitled.isEmpty) return;
+  final ring = keyring ?? await local.readKeyring();
+  for (final person in entitled) {
+    final opened = await openScope(
+      personId: person,
+      slots: slots,
+      keyring: ring,
+      view: view,
+    );
+    if (opened == null ||
+        opened.doc.collections.values.every((r) => r.isEmpty)) {
+      continue;
+    }
+    final saved = await local.readScope(person) ?? FamilyDoc.empty(view.listId);
+    final merged = saved.merge(opened.doc);
+    if (!saved.sameContents(merged)) await local.saveScope(person, merged);
+  }
+}
+
+// La firma identifica la revisión concreta, incluso si hay dos slots con
+// la misma revisión. La clave pública detecta cambios de ficha del escritor.
+String? _preservationStamp(
+  SealedSlot slot,
+  RegistryView view,
+  SurpriseKeyring keyring,
+) {
+  final h = slot.header;
+  if (!view.selfEntitled(h.personId) ||
+      h.epoch > view.epoch ||
+      keyring.keyFor(h.personId, h.epoch, h.kid) == null) {
+    return null;
+  }
+  final writer = view.entitled(h.writer, h.personId);
+  if (writer == null) return null;
+  return '${base64Encode(slot.signature)}${base64Encode(writer.signingKey)}';
+}
+
+Map<String, String?> _rememberVerifiedWebs(
+  Map<String, String?> history,
+  RegistryView view,
+) => {
+  for (final id in view.members)
+    if (view.member(id) case final web? when web.kind == DeviceKind.web)
+      id: encodeBase64Url(web.signingKey),
+  ...history,
+};
+
+Future<Map<String, String?>> _snapshotWebHistory(
+  Map<String, String?> history,
+  RegistryView view,
+  V2Snapshot snapshot,
+) async {
+  if (!snapshot.devices.any(
+    (d) => d.role == 'web' && !history.containsKey(d.deviceId),
+  )) {
+    return history;
+  }
+  final eligibility = view.registry.withoutVouchesByDevices({
+    for (final d in snapshot.devices)
+      if (d.revoked && d.role == 'device') d.deviceId,
+  });
+  final trusted = identical(eligibility, view.registry)
+      ? view
+      : await eligibility.viewFor(
+          me: view.me,
+          mySigningKey: view.self.signingKey,
+          livePeople: view.livePeople,
+          rules: view.rules,
+        );
+  return _rememberVerifiedWebs(history, trusted);
+}
+
 /// Corta primero el acceso. Una caída deja la intención persistida y evita
 /// publicar el registro hasta que otra vuelta pueda completar el corte.
 Future<void> _retryPendingRevocations({
   required SyncV2Transport transport,
   required SyncV2Local local,
-  void Function()? onRegistryChange,
 }) async {
   var state = await local.readState();
-  final anchor = RegistryAnchor(
-    deviceId: local.identity.deviceId,
-    signingKey: local.keys.publicKeys.signing,
-  );
   // Antes de fusionar operaciones recuperadas: esa fusión también puede
   // podar la última ficha o aval de un huérfano conocido.
   final before = await (await local.registry()).viewFor(
+    rules: identityRulesForCommonFormat(await local.commonFormatFloor()),
     me: local.identity.deviceId,
     mySigningKey: local.keys.publicKeys.signing,
     livePeople: livePeopleOf(await local.common()),
@@ -789,6 +1006,10 @@ Future<void> _retryPendingRevocations({
         id,
   };
   state = state.copyWith(
+    webRecoveryKeys:
+        before.rules == IdentityRules.common4 && state.webRecoveryKeys == null
+        ? _rememberVerifiedWebs(const {}, before)
+        : null,
     knownMembers: {...state.knownMembers, ...before.everMembers},
     pendingRevocations: {...state.pendingRevocations}
       ..removeAll(legacyUnbacked),
@@ -798,57 +1019,135 @@ Future<void> _retryPendingRevocations({
     },
   );
   await local.saveState(state);
-  // Recuperar la declaración antes de cortar, incluso si nunca llegó a
-  // escribirse el registro. La fusión idempotente conserva otros cambios.
-  for (final raw in state.revocationOperations.values) {
-    final operation = await DeviceRegistry.fromJsonVerified(
-      raw,
-      anchor: anchor,
-    );
-    final current = await local.registry();
-    final merged = await current.merge(operation, anchor: anchor);
-    if (!current.sameAs(merged)) onRegistryChange?.call();
-    await local.saveRegistry(merged);
-  }
-  final restoredView = state.revocationOperations.isEmpty
-      ? before
-      : await (await local.registry()).viewFor(
-          me: local.identity.deviceId,
-          mySigningKey: local.keys.publicKeys.signing,
-          livePeople: livePeopleOf(await local.common()),
-        );
-  await retireDeviceNames(local, {
-    ...restoredView.explicitlyRevoked,
-    if (restoredView.selfRevoked) local.identity.deviceId,
-  });
   final auth = V2Auth(
     syncId: local.identity.syncId,
     deviceId: local.identity.deviceId,
     credential: local.keys.serviceCredential,
   );
-  for (final id in state.pendingRevocations.toList()..sort()) {
+  int? expectedVersion;
+  final webs = <String>{};
+  if (before.rules == IdentityRules.common4 &&
+      state.pendingRevocations.isNotEmpty) {
+    final got = await transport.getList(auth);
+    if (got is V2GetNotFound) throw const V2ListGoneException();
+    if (got is! V2GetOk) {
+      throw const SyncTransportException(SyncFailure.protocol, '304');
+    }
+    final snap = got.snapshot;
+    expectedVersion = snap.version;
+    if (state.version case final known? when snap.version < known) {
+      throw V2RollbackException(known: known, served: snap.version);
+    }
+    if (snap.minCommonFormat != kCommonEnvelopeV4Version) {
+      throw const EnvelopeAuthException('Common format floor moved backwards');
+    }
+    final remote = await DeviceRegistry.fromJsonVerified(
+      snap.registry,
+      anchor: before.anchor,
+    );
+    final registry = await (await local.registry()).merge(
+      remote,
+      anchor: before.anchor,
+    );
+    var retired = registry;
+    for (final raw in state.revocationOperations.values) {
+      retired = await retired.merge(
+        await DeviceRegistry.fromJsonVerified(raw, anchor: before.anchor),
+        anchor: before.anchor,
+      );
+    }
+    Future<RegistryView> viewOf(DeviceRegistry registry) => registry.viewFor(
+      me: auth.deviceId,
+      mySigningKey: local.keys.publicKeys.signing,
+      livePeople: before.livePeople,
+      rules: before.rules,
+    );
+    final after = await viewOf(retired);
+    for (final d in snap.devices) {
+      if (d.role == 'web' &&
+          (state.pendingRevocations.contains(d.deviceId) ||
+              (!d.revoked &&
+                  (state.pendingRevocations.contains(d.approvedBy) ||
+                      after.explicitlyRevoked.contains(d.approvedBy))))) {
+        webs.add(d.deviceId);
+      }
+    }
+    // The local removal can already be installed after an offline attempt.
+    // The verified remote registry still records the admission before the cut.
+    final admission =
+        before.explicitlyRevoked.any(state.pendingRevocations.contains)
+        ? await viewOf(remote)
+        : await viewOf(registry);
+    final history = await _snapshotWebHistory(
+      state.webRecoveryKeys!,
+      admission,
+      snap,
+    );
+    state = state.copyWith(
+      pendingRevocations: {...state.pendingRevocations, ...webs},
+      webRecoveryKeys: history,
+    );
+    await local.saveState(state);
+    if (webs.isNotEmpty && snap.commonMode == CommonKeyMode.epoch.wireValue) {
+      // The retiring mobile may be the only sender of this epoch key.
+      // Import it while its package is verifiable. The normal RG 4 round
+      // merges the common after the credential is cut.
+      try {
+        final header = peekCommonEnvelopeV4(
+          snap.common,
+          expectedMode: CommonKeyMode.epoch,
+        );
+        final signingKey = history[header.writer];
+        if (webs.contains(header.writer) &&
+            signingKey != null &&
+            (await local.readCommonKeys())?.keyring.entry(header.epoch!.kid) ==
+                null) {
+          await CommonV2Cycle(local).openFull(
+            snap.common,
+            mode: CommonKeyMode.epoch,
+            packages: snap.keyPackages,
+            registry: admission.registry,
+            view: admission,
+            retiredWebSigningKey: decodeBase64Url(signingKey),
+          );
+        }
+      } on EnvelopeException {
+        // Other members can still provide the key after the withdrawal.
+      }
+    }
+  }
+  for (final id in [
+    ...webs.toList()..sort(),
+    ...state.pendingRevocations.difference(webs).toList()..sort(),
+  ]) {
     int? version;
     for (var attempt = 0; ; attempt++) {
       try {
-        version = await transport.revoke(auth, id);
+        version = await transport.revoke(auth, id, ifVersion: expectedVersion);
         if (state.version != null && version < state.version!) {
           throw V2RollbackException(known: state.version!, served: version);
         }
         break;
+      } on V2RevokeStaleException {
+        throw const _Restart();
       } on SyncTransportException catch (e) {
-        // 404: nunca llegó a tener credencial. Los demás errores conservan
-        // el pendiente; no se interpretan como una revocación aceptada.
+        // Solo una credencial desconocida confirmada por el Worker resuelve
+        // el pendiente sin una revocación aceptada.
         if (e.failure == SyncFailure.protocol &&
             e.message == 'móvil desconocido') {
           break;
         }
-        if (attempt >= 2 ||
+        if (e.retryAfter != null ||
+            attempt >= 2 ||
             (e.failure != SyncFailure.network &&
                 e.failure != SyncFailure.server)) {
           rethrow;
         }
       }
     }
+    expectedVersion = expectedVersion == null
+        ? null
+        : version ?? expectedVersion;
     state = state.copyWith(
       version: version,
       pendingRevocations: {...state.pendingRevocations}..remove(id),
@@ -882,7 +1181,7 @@ enum UnbackedRevocation {
 /// credencial): la vuelta siguiente no los vuelve a pedir. Son los bytes tal
 /// como llegaron, sin verificar, por (lista, recurso, versión del recurso),
 /// y pasan las mismas comprobaciones que uno recién bajado. Se vacía al
-/// terminar la descarga de esa lista. En memoria del proceso: comparte los
+/// aplicar la instantánea de esa lista. En memoria del proceso: comparte los
 /// motores que se crean y se cierran.
 final _pendingSlotDownloads = <String, Uint8List>{};
 
@@ -900,7 +1199,12 @@ class SyncV2Engine {
     this.readOnly = false,
     this.onRegistryChange,
     this.onRevoked,
-  });
+    this.withinLock,
+    this.withinRoundLock,
+    this._slotBatchLimit = kV2MaxSlotsPerPut,
+    this.onSlotBatchReduced,
+    this.delayMigration = Future<void>.delayed,
+  }) : assert(withinLock == null || withinRoundLock == null);
 
   /// La API v2.
   final SyncV2Transport transport;
@@ -925,6 +1229,27 @@ class SyncV2Engine {
 
   /// Signals loss of access before any writes or waits following detection.
   final void Function()? onRevoked;
+
+  /// The app validates its current generation whenever it enters this lock.
+  /// Isolated callers (such as recovery) already own their local stores.
+  final Future<T> Function<T>(Future<T> Function())? withinLock;
+
+  /// Pairing and removal serialize each full attempt with the family.
+  final Future<T> Function<T>(Future<T> Function())? withinRoundLock;
+
+  /// Remembers the smaller batch for the next round in the same session.
+  final void Function(int)? onSlotBatchReduced;
+  int _slotBatchLimit;
+
+  /// Wait between legacy migration rounds, outside the family lock.
+  final Future<void> Function(Duration) delayMigration;
+  static final _migrationJitter = Random();
+
+  Future<T> _runLocked<T>(Future<T> Function() action) =>
+      withinLock?.call(action) ?? action();
+
+  Future<T> _betweenRounds<T>(Future<T> Function() action) =>
+      withinRoundLock?.call(action) ?? _runLocked(action);
 
   /// Cómo acabó cada intención de retirar un acceso sin respaldo en la
   /// última vuelta que la procesó.
@@ -966,127 +1291,422 @@ class SyncV2Engine {
       await recovery.assertSyncWritable();
     }
     var state = await local.readState();
-    if (state.created) return;
-    if (local case final ProtectionSyncLocal protection) {
+    final durable = local is RecoveryBootstrapLocal
+        ? local as RecoveryBootstrapLocal
+        : null;
+    if (state.created && state.version != null) {
+      await _clearCreationIntent(durable);
+      return;
+    }
+    if (local case final ProtectionSyncLocal protection when !state.created) {
       await protection.reconcileProtectionBeforePublish();
       state = await local.readState();
     }
+    // Older versions set created on a 412 without confirming a version.
+    // Replay the saved request if that creation is still pending.
+    final previous = state.createSent || state.created
+        ? await durable?.readRecoveryBootstrap()
+        : null;
+    if (state.created && previous == null) return;
     final floor = await local.commonFormatFloor();
-    if (floor > kCommonFormatLatest) throw _laterFloor;
-    if (!state.commonFormatV2 && floor >= kCommonFormatLatest) {
+    if (floor > kCommonEnvelopeV4Version) throw _laterFloor;
+    if (!state.commonFormatV2 && floor == kCommonFormatLatest) {
       state = state.copyWith(commonFormatV2: true);
       await local.saveState(state);
     }
-    final registry = await local.registry();
-    final localCommon = await local.common();
-    final createView = await registry.viewFor(
-      me: local.identity.deviceId,
-      mySigningKey: local.keys.publicKeys.signing,
-      livePeople: livePeopleOf(localCommon),
-    );
-    // Solo el común publicable sale: sin los regalos públicos tardíos de una
-    // persona protegida que este móvil aún no ha podido pasar al bloque
-    // secreto (revisión de seguridad del lote 6, 1).
-    final common = publishableCommon(
-      common: localCommon,
-      slots: await local.slots(),
-      keyring: await local.updateKeyring((k) => k),
-      view: createView,
-    );
-    // Con la clave común por época, el común nace sellado con una candidata
-    // guardada antes (y repartida a quien ya esté en el registro).
-    final cycle = state.commonFormatV2 ? CommonV2Cycle(local) : null;
-    final plan = cycle == null
-        ? null
-        : await cycle.prepare(
-            const CommonReceived(status: RemoteCommonStatus.empty),
-            serverCommon: Uint8List(0),
-            serverPackages: const [],
-            common: common,
-            view: createView,
-            registry: registry,
-          );
-    final format2 =
-        state.commonFormatV2 && plan != null && isFamilyEnvelope(plan.common);
-    var bootstrap = V2SnapshotUpload(
-      common: plan?.common ?? await _seal(common),
-      registry: registry.toJson(),
-      keyPackages: plan?.mandatory ?? const [],
-      minCommonFormat: format2 ? kCommonFormatLatest : null,
-      inviteCopy: inviteCopy,
-    );
-    if (local case final RecoveryBootstrapLocal durable) {
-      final previous = await durable.readRecoveryBootstrap();
-      if (previous != null) {
-        bootstrap = previous;
-      } else {
-        await durable.saveRecoveryBootstrap(bootstrap);
+    // Until createSent is durable, the signed registry, invite and format
+    // may all have changed. Once sent, replay the exact saved body.
+    final full =
+        floor == kCommonEnvelopeV4Version ||
+        previous?.minCommonFormat == kCommonEnvelopeV4Version;
+    if (full) {
+      if (await local.commonKeyMode() == CommonKeyMode.epoch) {
+        throw const V2EpochCreationUnsupported();
       }
+      final migration = local;
+      if (migration is! SurpriseMigrationLocal ||
+          !SurpriseMigration.accepted(
+            migration,
+            await migration.readMigrationJournal(),
+          )) {
+        throw const SurpriseMigrationNoticeRequired();
+      }
+    }
+    final cycle = !full && state.commonFormatV2 ? CommonV2Cycle(local) : null;
+    CommonPlan? plan;
+    var bootstrap = previous;
+    if (bootstrap == null) {
+      (bootstrap, plan) = await _prepareCreate(
+        cycle,
+        inviteCopy: inviteCopy,
+        full: full,
+      );
+      await durable?.saveRecoveryBootstrap(bootstrap);
     }
     // 1.0.6: la intención de publicar, antes de enviar (ver createSent).
     if (!state.createSent) {
       state = state.copyWith(createSent: true);
       await local.saveState(state);
     }
-    final result = await transport.createList(_auth, bootstrap);
+    V2WriteResult result;
+    try {
+      result = await transport.createList(_auth, bootstrap);
+    } on SyncTransportException catch (e) {
+      // Older versions journaled the full upload before checking its size.
+      // Replace it only after the Worker definitively rejected those bytes.
+      if (full ||
+          previous == null ||
+          e.failure != SyncFailure.tooLarge ||
+          e.message != 'too_large' ||
+          previous.createBytes(_auth.deviceId) <= kV2MaxCreateBytes) {
+        rethrow;
+      }
+      (bootstrap, plan) = await _prepareCreate(
+        cycle,
+        inviteCopy: previous.inviteCopy,
+        empty: true,
+      );
+      await durable!.saveRecoveryBootstrap(bootstrap);
+      result = await transport.createList(_auth, bootstrap);
+    }
+    await _finishCreate(result, state, bootstrap, cycle, plan, durable);
+  }
+
+  Future<(V2SnapshotUpload, CommonPlan?)> _prepareCreate(
+    CommonV2Cycle? cycle, {
+    required bool inviteCopy,
+    bool empty = false,
+    bool full = false,
+  }) async {
+    final registry = await local.registry();
+    final localCommon = await local.common();
+    if (full) {
+      final bootstrap = V2SnapshotUpload(
+        common: await SurpriseMigration.sealSimple(
+          local,
+          localCommon,
+          revision: 1,
+        ),
+        registry: registry.toJson(),
+        keyPackages: const [],
+        minCommonFormat: kCommonEnvelopeV4Version,
+        inviteCopy: inviteCopy,
+      );
+      checkFullCreateSize(
+        migrationWireBytes(bootstrap, deviceId: _auth.deviceId),
+      );
+      return (bootstrap, null);
+    }
+    final createView = await registry.viewFor(
+      rules: IdentityRules.legacy,
+      me: local.identity.deviceId,
+      mySigningKey: local.keys.publicKeys.signing,
+      livePeople: livePeopleOf(localCommon),
+    );
+    // Con la clave común por época, el común nace sellado con una candidata
+    // guardada antes (y repartida a quien ya esté en el registro).
+    final registryJson = registry.toJson();
+    Future<(V2SnapshotUpload, CommonPlan?)> sealCreate(FamilyDoc doc) async {
+      final plan = await cycle?.prepare(
+        const CommonReceived(status: RemoteCommonStatus.empty),
+        serverCommon: Uint8List(0),
+        serverPackages: const [],
+        common: doc,
+        view: createView,
+        registry: registry,
+      );
+      final bytes = plan?.common ?? await _seal(doc);
+      return (
+        V2SnapshotUpload(
+          common: bytes,
+          registry: registryJson,
+          keyPackages: plan?.mandatory ?? const [],
+          minCommonFormat: isFamilyEnvelope(bytes) ? kCommonFormatLatest : null,
+          inviteCopy: inviteCopy,
+        ),
+        plan,
+      );
+    }
+
+    if (!empty) {
+      // Solo el común publicable sale: sin los regalos públicos tardíos de una
+      // persona protegida que este móvil aún no ha podido pasar al bloque
+      // secreto (revisión de seguridad del lote 6, 1).
+      final common = publishableCommon(
+        common: localCommon,
+        slots: await local.slots(),
+        keyring: await local.readKeyring(),
+        view: createView,
+      );
+      final full = await sealCreate(common);
+      if (full.$1.createBytes(_auth.deviceId) <= kV2MaxCreateBytes) return full;
+    }
+    // The usual conditional sync publishes the local document and slots
+    // after creation. The seed retains the registry and common format.
+    final seed = await sealCreate(FamilyDoc.empty(local.identity.listId));
+    if (seed.$1.createBytes(_auth.deviceId) > kV2MaxCreateBytes) {
+      throw const SyncTransportException(SyncFailure.tooLarge, 'too_large');
+    }
+    return seed;
+  }
+
+  Future<void> _finishCreate(
+    V2WriteResult result,
+    V2SyncState state,
+    V2SnapshotUpload bootstrap,
+    CommonV2Cycle? cycle,
+    CommonPlan? plan,
+    RecoveryBootstrapLocal? durable,
+  ) async {
     switch (result) {
       case V2WriteOk():
-        if (plan != null) await cycle!.accepted(plan, plan.mandatory);
-        await local.saveState(
-          state.copyWith(created: true, version: result.version),
-        );
-        if (format2) await CommonV2Bootstrap.finish(local);
+        if (bootstrap.minCommonFormat == kCommonEnvelopeV4Version) {
+          state = await _confirmExistingCreation(state, bootstrap);
+          break;
+        }
+        if (bootstrap.minCommonFormat == kCommonFormatLatest) {
+          await cycle?.accepted(plan, bootstrap.keyPackages);
+          state = await CommonV2Bootstrap.finish(local);
+        }
+        state = state.copyWith(created: true, version: result.version);
       case V2WriteStale():
-        // Ya existía y este móvil está en ella: se sigue con una vuelta.
-        await local.saveState(state.copyWith(created: true));
-        // En formato 2 (la respuesta de la creación pudo perderse), la marca
-        // también: no se vuelve nunca al formato 1 (revisión de seguridad, M2).
-        if (format2) await CommonV2Bootstrap.finish(local);
+        state = await _confirmExistingCreation(state, bootstrap);
       case V2WriteNotFound():
         throw const V2ListGoneException();
     }
+    await local.saveState(state);
+    await _clearCreationIntent(durable);
   }
 
-  static const _laterFloor = EnvelopeFormatException(
+  Future<V2SyncState> _confirmExistingCreation(
+    V2SyncState state,
+    V2SnapshotUpload bootstrap,
+  ) async {
+    final got = await transport.getList(_auth);
+    if (got is! V2GetOk) {
+      // The 412 may have come from an intermediary. Keep retrying this
+      // creation even if the subsequent authenticated GET finds no list.
+      throw const SyncTransportException(
+        SyncFailure.server,
+        'creación sin confirmar',
+      );
+    }
+    final snap = got.snapshot;
+    final known = state.version;
+    if (known != null && snap.version < known) {
+      throw V2RollbackException(known: known, served: snap.version);
+    }
+    _requireSnapshotFormat(snap.minCommonFormat);
+    const invalid = SyncTransportException(
+      SyncFailure.protocol,
+      'creación sin confirmar',
+    );
+    final floor = await local.commonFormatFloor();
+    final full = snap.minCommonFormat == kCommonEnvelopeV4Version;
+    final format2 = snap.minCommonFormat == kCommonFormatLatest;
+    if (snap.version < 1 ||
+        activeCredential(snap.devices, _auth.deviceId)?.role != 'device' ||
+        snap.minCommonFormat < (bootstrap.minCommonFormat ?? 1) ||
+        snap.minCommonFormat < floor ||
+        (!full && isFamilyEnvelope(snap.common) != format2)) {
+      throw invalid;
+    }
+
+    final previous = await local.registry();
+    final DeviceRegistry registry;
+    final RegistryView view;
+    try {
+      final remote = await DeviceRegistry.fromJsonVerified(
+        snap.registry,
+        anchor: _anchor,
+      );
+      if (remote.listId != local.identity.listId) throw invalid;
+      final livePeople = livePeopleOf(await local.common());
+      final rules = identityRulesForCommonFormat(floor);
+      final remoteView = await remote.viewFor(
+        rules: rules,
+        me: _auth.deviceId,
+        mySigningKey: _anchor.signingKey,
+        livePeople: livePeople,
+      );
+      if (remoteView.revokedByOthers) throw const V2RevokedException();
+      registry = await previous.merge(remote, anchor: _anchor);
+      view = await registry.viewFor(
+        rules: rules,
+        me: _auth.deviceId,
+        mySigningKey: _anchor.signingKey,
+        livePeople: livePeople,
+      );
+      if (view.revokedByOthers) throw const V2RevokedException();
+    } on RegistryException {
+      throw invalid;
+    }
+
+    if (full) {
+      final migrationLocal = local;
+      if (migrationLocal is! SurpriseMigrationLocal) {
+        throw invalid;
+      }
+      final migration = SurpriseMigration(
+        local: migrationLocal,
+        transport: transport,
+        auth: _auth,
+        snapshot: snap,
+        registry: registry,
+        view: view,
+      );
+      final opened = await migration.openConfirmed(
+        expected: bootstrap.minCommonFormat == kCommonEnvelopeV4Version
+            ? CommonKeyMode.simple
+            : null,
+      );
+      final verifiedView = floor == kCommonEnvelopeV4Version
+          ? view
+          : await registry.viewFor(
+              rules: identityRulesForCommonFormat(
+                max(floor, opened.header.version),
+              ),
+              me: _auth.deviceId,
+              mySigningKey: _anchor.signingKey,
+              livePeople: livePeopleOf(opened.doc),
+            );
+      if (!verifiedView.selfApproved || verifiedView.revokedByOthers) {
+        throw invalid;
+      }
+      await migrationLocal.saveCommonKeyMode(opened.header.mode);
+      await local.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+      await local.mergeCommon(opened.doc, fromNode: opened.header.writer);
+    } else if (format2) {
+      final cycle = CommonV2Cycle(local);
+      final now = clock.now().millisecondsSinceEpoch;
+      final received = await cycle.receive(
+        remote: snap.common,
+        packages: snap.keyPackages,
+        registry: registry,
+        view: view,
+        round: encodeBase64Url(secureRandomBytes(12)),
+        nowMillis: now,
+      );
+      if (received.status != RemoteCommonStatus.opened) throw invalid;
+      if (bootstrap.minCommonFormat == null &&
+          !await cycle.importLegacyKey(view, local.familyKey)) {
+        throw invalid;
+      }
+      await cycle.accepted(null, snap.keyPackages);
+      state = await CommonV2Bootstrap.finish(local);
+    } else {
+      try {
+        final opened = await open(
+          snap.common,
+          key: local.familyKey,
+          expectedListId: local.identity.listId,
+        );
+        final doc = FamilyDoc.fromJson(opened.doc);
+        if (syncProtocolOf(doc) == null) throw invalid;
+        await local.mergeCommon(doc, fromNode: opened.header.fromNode);
+      } on FormatException {
+        throw invalid;
+      }
+    }
+    if (!previous.sameAs(registry)) onRegistryChange?.call();
+    await local.saveRegistry(registry);
+    return state.copyWith(
+      created: true,
+      version: snap.version,
+      knownMembers: {...state.knownMembers, ...view.everMembers},
+    );
+  }
+
+  Future<void> _clearCreationIntent(RecoveryBootstrapLocal? durable) async {
+    try {
+      await durable?.clearRecoveryBootstrap();
+    } on Object {
+      // The confirmed state is durable. Try deleting again on the next call.
+    }
+  }
+
+  static const _laterFloor = V2CommonUpdateRequired(
     'este móvil ya usa un formato posterior del común: hay que actualizar la '
     'app',
   );
 
+  static void _requireSnapshotFormat(int format) {
+    if (!const {
+      kSimpleEnvelopeVersion,
+      kCommonFormatLatest,
+      kCommonEnvelopeV4Version,
+    }.contains(format)) {
+      throw const V2CommonUpdateRequired(
+        'la familia usa un formato posterior del común: hay que actualizar '
+        'la app',
+      );
+    }
+  }
+
   /// Una vuelta: lee la instantánea entera, reconcilia y, si hay algo que
   /// subir, sube con `If-Match`. Con `412` empieza otra vez (como mucho
   /// [maxRestarts]).
-  Future<V2SyncOutcome> sync() async {
-    if (local case final RecoverySyncLocal recovery when !readOnly) {
-      await recovery.assertSyncWritable();
-    }
+  Future<V2SyncOutcome>? _syncInFlight;
+
+  Future<V2SyncOutcome> sync() =>
+      _syncInFlight ??= _sync().whenComplete(() => _syncInFlight = null);
+
+  Future<V2SyncOutcome> _sync() async {
     // Una vuelta para el bloqueo del común (B3): los reintentos tras `412`
     // no cuentan como vueltas nuevas.
     final round = encodeBase64Url(secureRandomBytes(12));
-    for (var attempt = 0; ; attempt++) {
+    var attempt = 0;
+    var migrationProgress = 0;
+    for (;;) {
       try {
-        return await _once(round);
+        return await (withinRoundLock?.call(() => _once(round)) ??
+            _once(round));
       } on V2RevokedException {
-        onRevoked?.call();
-        await _rememberServiceFailure(revoked: true);
+        await _betweenRounds(() async {
+          onRevoked?.call();
+          await _rememberServiceFailure(revoked: true);
+        });
         rethrow;
       } on V2GenerationFullException {
-        await _rememberServiceFailure(renew: true);
+        await _betweenRounds(() => _rememberServiceFailure(renew: true));
         rethrow;
       } on V2ForbiddenException catch (e) {
         if (e.code == 'revoked') {
-          onRevoked?.call();
-          await _rememberServiceFailure(revoked: true);
+          await _betweenRounds(() async {
+            onRevoked?.call();
+            await _rememberServiceFailure(revoked: true);
+          });
           throw const V2RevokedException();
         }
         if (e.code == 'credential_replaced' && !readOnly) {
           if (local case final RecoverySyncLocal recovery) {
-            await recovery.markSyncTransferred();
+            await _betweenRounds(recovery.markSyncTransferred);
           }
           throw const V2TransferredException();
         }
         rethrow;
-      } on _Restart {
-        if (attempt >= maxRestarts) {
+      } on Exception catch (error) {
+        if (error is! SurpriseMigrationRetry && error is! _Restart) rethrow;
+        if (!readOnly &&
+            await _betweenRounds(
+              () async =>
+                  await local.commonFormatFloor() < kCommonEnvelopeV4Version &&
+                  (error is SurpriseMigrationRetry ||
+                      await _migrationAccepted()),
+            )) {
+          // A legacy round may write once. Leave headroom under the shared
+          // list budget when three phones are preparing the same cut.
+          await delayMigration(
+            Duration(milliseconds: 4000 + _migrationJitter.nextInt(501)),
+          );
+        }
+        if (error is SurpriseMigrationRetry &&
+            error.progress &&
+            migrationProgress++ < 128) {
+          attempt = 0;
+          continue;
+        }
+        if (attempt++ >= maxRestarts) {
           throw const SyncTransportException(
             SyncFailure.server,
             'la lista cambia demasiado deprisa',
@@ -1094,6 +1714,15 @@ class SyncV2Engine {
         }
       }
     }
+  }
+
+  Future<bool> _migrationAccepted() async {
+    final workspace = local;
+    return workspace is SurpriseMigrationLocal &&
+        SurpriseMigration.accepted(
+          workspace,
+          await workspace.readMigrationJournal(),
+        );
   }
 
   Future<void> _rememberServiceFailure({
@@ -1107,10 +1736,15 @@ class SyncV2Engine {
         health: V2Health(
           unbackedCredentials: previous?.unbackedCredentials ?? const [],
           departedDevices: previous?.departedDevices ?? const [],
+          activePhones: previous?.activePhones ?? const [],
           revokedByOthers: revoked || (previous?.revokedByOthers ?? false),
           renewSuggested: renew || (previous?.renewSuggested ?? false),
+          writerSlotsFull: previous?.writerSlotsFull ?? false,
           commonBlocked: previous?.commonBlocked ?? false,
           commonBlockedWriter: previous?.commonBlockedWriter,
+          commonPendingWriter: previous?.commonPendingWriter,
+          commonUnshared: previous?.commonUnshared ?? false,
+          sharedOwnStamp: previous?.sharedOwnStamp,
           commonPackagesFull: previous?.commonPackagesFull ?? false,
           commonKeyringFull: previous?.commonKeyringFull ?? false,
           retainedCommons: previous?.retainedCommons ?? 0,
@@ -1119,12 +1753,17 @@ class SyncV2Engine {
     );
   }
 
-  Future<Uint8List> _seal(FamilyDoc doc) => seal(
-    doc: doc.toJson(),
-    listId: local.identity.listId,
-    fromNode: local.node,
-    at: doc.maxStamp?.pack() ?? '',
-    key: local.familyKey,
+  Future<Uint8List> _seal(FamilyDoc doc) => runTask(
+    taskWith(
+      (doc, local.identity.listId, local.node, local.familyKey),
+      (input) => sealFamilyDoc(
+        doc: input.$1,
+        listId: input.$2,
+        fromNode: input.$3,
+        at: input.$1.maxStamp?.pack() ?? '',
+        key: input.$4,
+      ),
+    ),
   );
 
   Future<void> _retryPendingUnbackedRevocations() async {
@@ -1147,11 +1786,28 @@ class SyncV2Engine {
               served: snap.version,
             );
           }
+          _requireSnapshotFormat(snap.minCommonFormat);
+          final floor = await local.commonFormatFloor();
+          if (floor > kCommonEnvelopeV4Version) throw _laterFloor;
+          if (floor == kCommonEnvelopeV4Version &&
+              snap.minCommonFormat < floor) {
+            throw const EnvelopeAuthException(
+              'Common format floor moved backwards',
+            );
+          }
+          // Defer this irreversible decision until the first RG 4 common
+          // has been authenticated and its floor persisted by the sync round.
+          if (snap.minCommonFormat == kCommonEnvelopeV4Version &&
+              floor < snap.minCommonFormat) {
+            return;
+          }
+          final livePeople = livePeopleOf(await local.common());
           final before = await local.registry();
           final beforeView = await before.viewFor(
+            rules: identityRulesForCommonFormat(floor),
             me: _auth.deviceId,
             mySigningKey: local.keys.publicKeys.signing,
-            livePeople: livePeopleOf(await local.common()),
+            livePeople: livePeople,
           );
           final DeviceRegistry remote;
           try {
@@ -1167,9 +1823,10 @@ class SyncV2Engine {
           }
           final registry = await before.merge(remote, anchor: _anchor);
           final view = await registry.viewFor(
+            rules: identityRulesForCommonFormat(floor),
             me: _auth.deviceId,
             mySigningKey: local.keys.publicKeys.signing,
-            livePeople: livePeopleOf(await local.common()),
+            livePeople: livePeople,
           );
           if (view.revokedByOthers) onRevoked?.call();
           if (!before.sameAs(registry)) onRegistryChange?.call();
@@ -1224,7 +1881,8 @@ class SyncV2Engine {
           // respaldada. No hay escape incondicional.
           if (++stale > maxRestarts) break;
         } on SyncTransportException catch (e) {
-          if (failures++ >= 2 ||
+          if (e.retryAfter != null ||
+              failures++ >= 2 ||
               (e.failure != SyncFailure.network &&
                   e.failure != SyncFailure.server)) {
             rethrow;
@@ -1235,111 +1893,244 @@ class SyncV2Engine {
     }
   }
 
+  Future<Map<String, String>> _preserveChangedSlots({
+    required SlotSet slots,
+    required RegistryView view,
+    required SurpriseKeyring keyring,
+    required Map<String, String> previous,
+    SlotSet? onlyDisplacedBy,
+  }) async {
+    final inspected = <String, String>{};
+    final people = <String>{};
+    for (final slot in slots.all) {
+      final h = slot.header;
+      if (onlyDisplacedBy != null &&
+          identical(slot, onlyDisplacedBy.slotOf(h.personId, h.writer))) {
+        continue;
+      }
+      final stamp = _preservationStamp(slot, view, keyring);
+      if (stamp == null) continue;
+      final id = '${h.personId}/${h.writer}';
+      inspected[id] = stamp;
+      if (stamp != previous[id]) people.add(h.personId);
+    }
+    await preserveAcceptedSurprises(
+      local: local,
+      view: view,
+      slots: slots,
+      keyring: keyring,
+      people: people,
+    );
+    return inspected;
+  }
+
+  Future<void> _finishLocalRevocations() async {
+    final state = await local.readState();
+    // Conserva también los slots de 1.0.9 antes de aplicar la declaración
+    // local. Si falla, la intención sigue guardada y la vista aún permite
+    // reintentar la copia del slot que se aceptó antes de quitar al escritor.
+    await _preserveSlotsBeforeRegistryChange(state);
+    for (final raw in state.revocationOperations.values) {
+      final operation = await DeviceRegistry.fromJsonVerified(
+        raw,
+        anchor: _anchor,
+      );
+      final current = await local.registry();
+      final merged = await current.merge(operation, anchor: _anchor);
+      if (!current.sameAs(merged)) onRegistryChange?.call();
+      await local.saveRegistry(merged);
+    }
+  }
+
+  Future<void> _preserveSlotsBeforeRegistryChange(V2SyncState state) async {
+    if (state.preservedDiskSlots != null &&
+        state.pendingRevocations.isEmpty &&
+        state.revocationOperations.isEmpty) {
+      return;
+    }
+    final slots = await local.slots();
+    var preserved = const <String, String>{};
+    if (slots.people.isNotEmpty) {
+      final view = await (await local.registry()).viewFor(
+        rules: IdentityRules.legacy,
+        me: local.identity.deviceId,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: livePeopleOf(await local.common()),
+      );
+      preserved = await _preserveChangedSlots(
+        slots: slots,
+        view: view,
+        keyring: await local.readKeyring(),
+        previous: state.preservedDiskSlots ?? const {},
+      );
+    }
+    await local.saveState(state.copyWith(preservedDiskSlots: preserved));
+  }
+
   Future<V2SyncOutcome> _once(String round) async {
     final auth = _auth;
-    final me = auth.deviceId;
-    if (!readOnly) {
-      await _retryPendingRevocations(
-        transport: transport,
-        local: local,
-        onRegistryChange: onRegistryChange,
-      );
-      await _retryPendingUnbackedRevocations();
-    }
-    var state = await local.readState();
-    // B4 (revisión de seguridad, B2): si el `PUT` del corte entró y se apuntó (`lastKid`),
-    // la marca va antes de abrir nada, aunque el servidor diga otra cosa.
-    if (state.commonMigration &&
-        (await local.readCommonKeys())?.lastKid != null) {
-      state = await CommonV2Bootstrap.finish(local);
-    }
+    final initial = await _runLocked(() async {
+      if (local case final RecoverySyncLocal recovery when !readOnly) {
+        await recovery.assertSyncWritable();
+      }
+      var state = await local.readState();
+      _checkSavedRevocation(state);
+      if (!readOnly) {
+        try {
+          await _retryPendingRevocations(transport: transport, local: local);
+          await _retryPendingUnbackedRevocations();
+        } on _Restart {
+          rethrow;
+        } catch (_) {
+          if (state.revocationOperations.isNotEmpty) {
+            try {
+              await _finishLocalRevocations();
+            } catch (_) {
+              // Mantiene el error del corte. La operación se puede repetir.
+            }
+          }
+          rethrow;
+        }
+        await _finishLocalRevocations();
+        final view = await (await local.registry()).viewFor(
+          rules: identityRulesForCommonFormat(await local.commonFormatFloor()),
+          me: auth.deviceId,
+          mySigningKey: local.keys.publicKeys.signing,
+          livePeople: livePeopleOf(await local.common()),
+        );
+        await retireDeviceNames(local, {
+          ...view.explicitlyRevoked,
+          if (view.selfRevoked) auth.deviceId,
+        });
+        state = await local.readState();
+      }
+      // Finish a durable format cutover before opening any remote data.
+      if (state.commonMigration &&
+          (await local.readCommonKeys())?.lastKid != null) {
+        state = await CommonV2Bootstrap.finish(local);
+      }
+      return (state, await local.common(), await local.slots());
+    });
     final got = await transport.getList(auth);
-    final V2Snapshot snap;
-    switch (got) {
-      case V2GetOk():
-        snap = got.snapshot;
-      case V2GetNotModified():
-        // Sin If-None-Match no puede pasar.
-        throw const SyncTransportException(SyncFailure.protocol, '304');
-      case V2GetNotFound():
-        throw const V2ListGoneException();
+    // Expresión, no `final snap;` asignado en un switch: Dart 3.14.0 se
+    // cae al compilar en AOT si una clausura captura esa variable
+    // (dart-lang/sdk#64917).
+    final V2Snapshot snap = switch (got) {
+      V2GetOk(:final snapshot) => snapshot,
+      // Sin If-None-Match no puede pasar.
+      V2GetNotModified() => throw const SyncTransportException(
+        SyncFailure.protocol,
+        '304',
+      ),
+      V2GetNotFound() => throw const V2ListGoneException(),
+    };
+    _checkSnapshotVersion(initial.$1, snap);
+    _requireSnapshotFormat(snap.minCommonFormat);
+
+    final wanted = _selectSlots(snap, initial.$1, initial.$2, initial.$3);
+    final downloads = <String, SealedSlot?>{};
+    for (final ref in wanted.missing) {
+      downloads[ref.key] = await _downloadSlot(snap, ref);
     }
+
+    final finish = await _runLocked(() async {
+      if (local case final RecoverySyncLocal recovery
+          when withinLock != null && !readOnly) {
+        await recovery.assertSyncWritable();
+      }
+      final (state, common, slots) = withinLock == null
+          ? initial
+          : (
+              await local.readState(),
+              await local.common(),
+              await local.slots(),
+            );
+      _checkSavedRevocation(state);
+      if (!readOnly &&
+          withinLock != null &&
+          canonicalJsonOf(state.revocationOperations) !=
+              canonicalJsonOf(initial.$1.revocationOperations)) {
+        // Otra operación pudo guardar una declaración mientras se bajaban
+        // los slots. Debe pasar por el corte y la conservación locales.
+        throw const _Restart();
+      }
+      final floor = await local.commonFormatFloor();
+      if (floor > kCommonEnvelopeV4Version) throw _laterFloor;
+      final registry = await local.registry();
+      final currentView = await registry.viewFor(
+        rules: identityRulesForCommonFormat(floor),
+        me: auth.deviceId,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: livePeopleOf(common),
+      );
+      if (currentView.revokedByOthers) throw const V2RevokedException();
+      // Another local operation may have advanced the version during the
+      // download. A fresh manifest distinguishes that from a rollback.
+      final known = state.version;
+      if (known != null && known > snap.version) throw const _Restart();
+      final selection = withinLock == null
+          ? wanted
+          : _selectSlots(snap, state, common, slots);
+      if (selection.missing.any((ref) => !downloads.containsKey(ref.key))) {
+        throw const _Restart();
+      }
+      if (withinLock != null && downloads.isNotEmpty) {
+        final current = await transport.getList(
+          auth,
+          ifNoneMatch: snap.version,
+        );
+        if (current is V2GetNotFound) throw const V2ListGoneException();
+        if (current is V2GetOk && current.snapshot.version != snap.version) {
+          throw const _Restart();
+        }
+      }
+      final finish = await _applySnapshot(
+        round,
+        snap,
+        floor,
+        state,
+        common,
+        slots,
+        registry,
+        currentView,
+        selection,
+        downloads,
+      );
+      _pendingSlotDownloads.removeWhere(
+        (key, _) => key.startsWith('${auth.syncId}|'),
+      );
+      return finish;
+    });
+    return finish();
+  }
+
+  void _checkSavedRevocation(V2SyncState state) {
+    if (state.health?.revokedByOthers ?? false) {
+      throw const V2RevokedException();
+    }
+  }
+
+  void _checkSnapshotVersion(V2SyncState state, V2Snapshot snap) {
     final known = state.version;
     if (known != null && snap.version < known) {
       throw V2RollbackException(known: known, served: snap.version);
     }
+  }
 
-    // B4: el corte al formato 2. Un mínimo posterior al que conoce esta
-    // versión pide actualizar; la marca irreversible vuelve a encender el
-    // interruptor si el estado se perdió; con [commonV2Ready] este móvil
-    // anuncia la capacidad (una vez: cambia la versión) y, si el servidor ya
-    // exige el formato 2, lo sigue sin abrir nunca un formato 1.
-    if (snap.minCommonFormat > kCommonFormatLatest) {
-      throw const EnvelopeFormatException(
-        'la familia usa un formato posterior del común: hay que actualizar '
-        'la app',
-      );
-    }
-    final floor = await local.commonFormatFloor();
-    if (floor > kCommonFormatLatest) throw _laterFloor;
-    if (!state.commonFormatV2 && floor >= kCommonFormatLatest) {
-      state = state.copyWith(commonFormatV2: true);
-      await local.saveState(state);
-    }
-    final myCredential = activeCredential(snap.devices, me);
-    if (!readOnly &&
-        commonV2Ready &&
-        myCredential != null &&
-        myCredential.role == 'device' &&
-        myCredential.commonFormat < kCommonFormatLatest) {
-      await transport.announceCommonFormat(auth, kCommonFormatLatest);
-      throw const _Restart();
-    }
-    // 1.0.6: este móvil lee listas de hasta kMaxSlotsPerList slots. El Worker
-    // no deja pasar de 64 (lo que admite un 1.0.5) mientras falte un móvil
-    // activo por anunciarlo. Una vez. Solo mueve la versión si con él cambia
-    // el tope (es el último): entonces se vuelve a empezar con la instantánea
-    // nueva; si no, la vuelta sigue. Si falla, se intenta en la siguiente.
-    if (!readOnly &&
-        snap.slotCapacitySupported &&
-        myCredential != null &&
-        myCredential.role == 'device' &&
-        myCredential.slotCapacity < kV2SlotCapacity) {
-      int? moved;
-      try {
-        moved = await transport.announceSlotCapacity(auth);
-      } on SyncTransportException {
-        // Se repite en la vuelta siguiente.
-      }
-      if (moved != null && moved != snap.version) throw const _Restart();
-    }
-    // Se sigue por la marca, no por el interruptor (revisión de seguridad, M2): un móvil con
-    // el interruptor encendido y sin la marca también la pone.
-    final follow =
-        floor < kCommonFormatLatest &&
-        snap.minCommonFormat >= kCommonFormatLatest;
-    // Un mínimo 2 con un común que no es del formato 2 no es un corte: el
-    // Worker no lo permite, así que es un servidor que miente (revisión de seguridad, B1).
-    if (follow && !isFamilyEnvelope(snap.common)) {
-      throw const SyncTransportException(
-        SyncFailure.protocol,
-        'el servidor pide el formato 2 con un común que no lo es',
-      );
-    }
-
-    // 1. Los slots de esta misma versión: solo los que han cambiado. Con
-    // `412` la instantánea se ha movido y se descarta lo leído.
-    var common = await local.common();
-    var savedSlots = await local.slots();
-    var localSlots = savedSlots;
-    final fetched = <SealedSlot>[];
-    final slotVersions = <String, int>{};
+  _SlotSelection _selectSlots(
+    V2Snapshot snap,
+    V2SyncState state,
+    FamilyDoc common,
+    SlotSet localSlots,
+  ) {
+    final missing = <V2SlotRef>[];
+    final versions = <String, int>{};
     final ignored = <String, IgnoredSlot>{};
-    var unreadable = 0;
     final webDone = <String, int>{};
     final webWait = <String, List<int>>{};
-    final fetchMillis = clock.now().millisecondsSinceEpoch;
+    final now = clock.now().millisecondsSinceEpoch;
     for (final ref in snap.slots) {
+      if (snap.minCommonFormat == kCommonEnvelopeV4Version) break;
       if (common.record(Collections.recipients, ref.personId)?.isDeleted ==
           true) {
         continue;
@@ -1356,107 +2147,192 @@ class SyncV2Engine {
       final waited = state.webInboxWait[ref.key];
       if (waited != null &&
           waited[0] == ref.version &&
-          fetchMillis - waited[1] < kWebInboxRetry.inMilliseconds) {
+          now - waited[1] < kWebInboxRetry.inMilliseconds) {
         webWait[ref.key] = waited;
         continue;
       }
-      final have = localSlots.slotOf(ref.personId, ref.deviceId);
-      if (have != null && state.slotVersions[ref.key] == ref.version) {
-        slotVersions[ref.key] = ref.version;
+      if (localSlots.slotOf(ref.personId, ref.deviceId) != null &&
+          state.slotVersions[ref.key] == ref.version) {
+        versions[ref.key] = ref.version;
         continue;
       }
-      final pendingKey = '${auth.syncId}|${ref.key}|${ref.version}';
-      final cached = readOnly && local is RecoverySlotCacheLocal
-          ? await (local as RecoverySlotCacheLocal).readRecoverySlot(
-              snap.version,
-              ref,
-            )
-          : (readOnly ? null : _pendingSlotDownloads[pendingKey]);
-      final slot = cached == null
-          ? await transport.getSlot(
-              auth,
-              version: snap.version,
-              personId: ref.personId,
-              deviceId: ref.deviceId,
-            )
-          : V2SlotOk(
-              version: snap.version,
-              slotVersion: ref.version,
-              data: cached,
-            );
-      switch (slot) {
-        case V2SlotStale():
-        case V2SlotMissing():
-          throw const _Restart();
-        case V2SlotOk():
-          if (slot.slotVersion != ref.version) {
-            throw const SyncTransportException(
-              SyncFailure.protocol,
-              'el slot no es el del manifiesto',
-            );
-          }
-          if (readOnly && cached == null && local is RecoverySlotCacheLocal) {
-            await (local as RecoverySlotCacheLocal).saveRecoverySlot(
-              snap.version,
-              ref,
-              slot.data,
-            );
-          }
-          final SealedSlot parsed;
-          try {
-            parsed = SealedSlot.parse(slot.data);
-          } on ProtectedEnvelopeException {
-            _pendingSlotDownloads.remove(pendingKey);
-            // Un slot que nadie puede leer no tumba la vuelta de la familia
-            // (revisión de seguridad, M1): se rechaza, se apunta con su versión y no se
-            // vuelve a bajar hasta que cambie.
-            unreadable++;
-            ignored[ref.key] = IgnoredSlot(
-              ref.version,
-              IgnoredSlotReason.unreadable,
-            );
-            continue;
-          }
-          // Una respuesta sustituida: el slot dice ser de otro recurso.
-          if (parsed.header.personId != ref.personId ||
-              parsed.header.writer != ref.deviceId) {
-            _pendingSlotDownloads.remove(pendingKey);
-            throw const SyncTransportException(
-              SyncFailure.protocol,
-              'el slot no es del recurso pedido',
-            );
-          }
-          // Solo se guarda para la vuelta siguiente lo que tiene estructura de
-          // slot y es del recurso pedido (firma, derechos y revisión se
-          // comprueban después, igual que con uno recién bajado).
-          if (!readOnly && cached == null) {
-            if (_pendingSlotDownloads.length >= kMaxSlotsPerList) {
-              _pendingSlotDownloads.clear();
-            }
-            _pendingSlotDownloads[pendingKey] = slot.data;
-          }
-          fetched.add(parsed);
-          slotVersions[ref.key] = ref.version;
+      missing.add(ref);
+    }
+    return (
+      missing: missing,
+      versions: versions,
+      ignored: ignored,
+      webDone: webDone,
+      webWait: webWait,
+    );
+  }
+
+  Future<SealedSlot?> _downloadSlot(V2Snapshot snap, V2SlotRef ref) async {
+    final auth = _auth;
+    final pendingKey = '${auth.syncId}|${ref.key}|${ref.version}';
+    final cache = readOnly && local is RecoverySlotCacheLocal
+        ? local as RecoverySlotCacheLocal
+        : null;
+    final cached = readOnly
+        ? await cache?.readRecoverySlot(snap.version, ref)
+        : _pendingSlotDownloads[pendingKey];
+    final slot = cached == null
+        ? await transport.getSlot(
+            auth,
+            version: snap.version,
+            personId: ref.personId,
+            deviceId: ref.deviceId,
+          )
+        : V2SlotOk(
+            version: snap.version,
+            slotVersion: ref.version,
+            data: cached,
+          );
+    if (slot is! V2SlotOk) throw const _Restart();
+    if (slot.version != snap.version || slot.slotVersion != ref.version) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el slot no es el del manifiesto',
+      );
+    }
+    final SealedSlot parsed;
+    try {
+      parsed = await runTask(taskWith(slot.data, SealedSlot.parse));
+    } on ProtectedEnvelopeException {
+      _pendingSlotDownloads.remove(pendingKey);
+      return null;
+    }
+    if (parsed.header.personId != ref.personId ||
+        parsed.header.writer != ref.deviceId) {
+      _pendingSlotDownloads.remove(pendingKey);
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el slot no es del recurso pedido',
+      );
+    }
+    if (cached == null && cache != null) {
+      await cache.saveRecoverySlot(snap.version, ref, slot.data);
+    } else if (cached == null && !readOnly) {
+      if (_pendingSlotDownloads.length >= kMaxSlotsPerList) {
+        _pendingSlotDownloads.clear();
+      }
+      _pendingSlotDownloads[pendingKey] = slot.data;
+    }
+    return parsed;
+  }
+
+  Future<Future<V2SyncOutcome> Function()> _applySnapshot(
+    String round,
+    V2Snapshot snap,
+    int floor,
+    V2SyncState state,
+    FamilyDoc common,
+    SlotSet savedSlots,
+    DeviceRegistry previousRegistry,
+    RegistryView previousView,
+    _SlotSelection selection,
+    Map<String, SealedSlot?> downloads,
+  ) async {
+    final auth = _auth;
+    final me = auth.deviceId;
+    if (!state.commonFormatV2 && floor == kCommonFormatLatest) {
+      state = state.copyWith(commonFormatV2: true);
+      await local.saveState(state);
+    }
+    final full = snap.minCommonFormat == kCommonEnvelopeV4Version;
+    if ((readOnly || floor == kCommonEnvelopeV4Version) &&
+        snap.minCommonFormat < floor) {
+      throw const EnvelopeAuthException('Common format floor moved backwards');
+    }
+    final migrationLocal = local;
+    final myCredential = activeCredential(snap.devices, me);
+    if (!full &&
+        !readOnly &&
+        commonV2Ready &&
+        myCredential != null &&
+        myCredential.role == 'device' &&
+        myCredential.commonFormat < kCommonFormatLatest) {
+      await transport.announceCommonFormat(auth, kCommonFormatLatest);
+      throw const _Restart();
+    }
+    // 1.0.6: este móvil lee listas de hasta kMaxSlotsPerList slots. El Worker
+    // no deja pasar de 64 (lo que admite un 1.0.5) mientras falte un móvil
+    // activo por anunciarlo. Una vez. Solo mueve la versión si con él cambia
+    // el tope (es el último): entonces se vuelve a empezar con la instantánea
+    // nueva; si no, la vuelta sigue. Si falla, se intenta en la siguiente.
+    if (!full &&
+        !readOnly &&
+        snap.slotCapacitySupported &&
+        myCredential != null &&
+        myCredential.role == 'device' &&
+        myCredential.slotCapacity < kV2SlotCapacity) {
+      int? moved;
+      try {
+        moved = await transport.announceSlotCapacity(auth);
+      } on SyncTransportException catch (error) {
+        if (error.failure == SyncFailure.rateLimited &&
+            error.retryAfter != null) {
+          rethrow;
+        }
+        // Se repite en la vuelta siguiente.
+      }
+      if (moved != null && moved != snap.version) throw const _Restart();
+    }
+    // Se sigue por la marca, no por el interruptor (revisión de seguridad, M2): un móvil con
+    // el interruptor encendido y sin la marca también la pone.
+    final follow =
+        !full &&
+        floor < kCommonFormatLatest &&
+        snap.minCommonFormat >= kCommonFormatLatest;
+    // Un mínimo 2 con un común que no es del formato 2 no es un corte: el
+    // Worker no lo permite, así que es un servidor que miente (revisión de seguridad, B1).
+    if (follow && !isFamilyEnvelope(snap.common)) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el servidor pide el formato 2 con un común que no lo es',
+      );
+    }
+
+    var localSlots = savedSlots;
+    final fetched = <SealedSlot>[];
+    final slotVersions = selection.versions;
+    final ignored = selection.ignored;
+    final webDone = selection.webDone;
+    final webWait = selection.webWait;
+    var unreadable = 0;
+    for (final ref in selection.missing) {
+      final slot = downloads[ref.key];
+      if (slot == null) {
+        unreadable++;
+        ignored[ref.key] = IgnoredSlot(
+          ref.version,
+          IgnoredSlotReason.unreadable,
+        );
+      } else {
+        fetched.add(slot);
+        slotVersions[ref.key] = ref.version;
       }
     }
-    // La descarga de esta lista terminó: lo bajado a medias ya está en
-    // [fetched].
-    _pendingSlotDownloads.removeWhere(
-      (k, _) => k.startsWith('${auth.syncId}|'),
-    );
 
     // 2. El documento común. Con la clave común por época va después del
     // registro (ADR 0005, sección 4): primero los permisos y los paquetes.
     var v2 = state.commonFormatV2 || follow || state.commonMigrationPut;
     FamilyDoc? remoteCommon;
-    if (!v2) {
+    if (!full && !v2) {
       try {
-        final opened = await open(
-          snap.common,
-          key: local.familyKey,
-          expectedListId: local.identity.listId,
+        final (fromNode, doc) = await runTask(
+          taskWith((snap.common, local.familyKey, local.identity.listId), (
+            input,
+          ) async {
+            final opened = await open(
+              input.$1,
+              key: input.$2,
+              expectedListId: input.$3,
+            );
+            return (opened.header.fromNode, FamilyDoc.fromJson(opened.doc));
+          }),
         );
-        remoteCommon = FamilyDoc.fromJson(opened.doc);
+        remoteCommon = doc;
         // Una versión desconocida no entra nunca. Un común que dice 1 (alguien
         // bajó la marca) sí: lo decide la identidad v2 de este móvil, la
         // fusión vuelve a marcar 2 (`keepProtocolV2`) y esta misma vuelta
@@ -1465,7 +2341,7 @@ class SyncV2Engine {
         if (syncProtocolOf(remoteCommon) == null) {
           throw const EnvelopeFormatException('documento de otro protocolo');
         }
-        await local.mergeCommon(remoteCommon, fromNode: opened.header.fromNode);
+        await local.mergeCommon(remoteCommon, fromNode: fromNode);
         common = await local.common();
       } on FormatException {
         throw const EnvelopeFormatException('documento no válido');
@@ -1485,8 +2361,7 @@ class SyncV2Engine {
         'registro no válido',
       );
     }
-    final previousRegistry = await local.registry();
-    final registry = await previousRegistry.merge(
+    var registry = await previousRegistry.merge(
       remoteRegistry,
       anchor: _anchor,
     );
@@ -1514,11 +2389,110 @@ class SyncV2Engine {
         }
       }
     }
+    var rules = identityRulesForCommonFormat(floor);
     var view = await registry.viewFor(
+      rules: rules,
       me: me,
       mySigningKey: local.keys.publicKeys.signing,
       livePeople: livePeopleOf(common),
     );
+    final retiredWebs = {
+      if (full)
+        for (final d in snap.devices)
+          if (d.role == 'web' && d.revoked) d.deviceId,
+    };
+    if (full && migrationLocal is SurpriseMigrationLocal) {
+      final saved = state.webRecoveryKeys;
+      var history = saved ?? _rememberVerifiedWebs(const {}, previousView);
+      var closedUpload = false;
+      if (state.webRecoveriesAwaitingUpload case final awaiting?) {
+        final journal = await migrationLocal.readMigrationJournal();
+        if (journal.attempts.values.any(
+          (a) =>
+              a.kind == MigrationAttemptKind.fullWrite &&
+              a.version == awaiting.version &&
+              a.result == MigrationAttemptResult.uploaded,
+        )) {
+          history = {...history, for (final id in awaiting.webs) id: null};
+          closedUpload = true;
+        }
+      }
+      final verified = await _snapshotWebHistory(history, view, snap);
+      final previousRevoked = state.revokedWebCredentials;
+      if (closedUpload ||
+          verified.length != saved?.length ||
+          previousRevoked.length != retiredWebs.length ||
+          !previousRevoked.containsAll(retiredWebs)) {
+        state = state.copyWith(
+          webRecoveryKeys: verified,
+          revokedWebCredentials: retiredWebs,
+          clearWebRecoveriesAwaitingUpload: closedUpload,
+        );
+        await local.saveState(state);
+      }
+    }
+    OpenedCommonEnvelopeV4? verifiedFull;
+    if (full && floor < kCommonEnvelopeV4Version) {
+      if (migrationLocal is! SurpriseMigrationLocal) throw _laterFloor;
+      // The server minimum only selects which envelope to try to open. Use
+      // the previous trust rules until the common itself proves the cut.
+      try {
+        verifiedFull = await _FullSyncMigration(
+          verified: null,
+          webRecoveryKeys: state.webRecoveryKeys,
+          local: migrationLocal,
+          transport: transport,
+          auth: auth,
+          snapshot: snap,
+          registry: registry,
+          view: view,
+        ).openConfirmed();
+      } on EnvelopeMissingKeyException {
+        // The usual retry/retention path still uses the local identity rules.
+      }
+      if (verifiedFull != null) {
+        rules = identityRulesForCommonFormat(
+          max(floor, verifiedFull.header.version),
+        );
+        view = await registry.viewFor(
+          rules: rules,
+          me: me,
+          mySigningKey: local.keys.publicKeys.signing,
+          livePeople: livePeopleOf(verifiedFull.doc),
+        );
+      }
+    }
+    if (rules == IdentityRules.legacy &&
+        !readOnly &&
+        (!previousView.selfApproved || !view.selfApproved)) {
+      // La aprobación recibida en esta vuelta no da validez retroactiva
+      // a los avales locales que quedaron guardados durante la espera.
+      var filtered = previousRegistry;
+      if (!previousView.selfApproved) {
+        filtered = filtered.withoutVouchesBy(previousView.self.recordDigest);
+      }
+      if (!view.selfApproved) {
+        filtered = filtered.withoutVouchesBy(view.self.recordDigest);
+      }
+      if (!identical(filtered, previousRegistry)) {
+        registry = await filtered.merge(remoteRegistry, anchor: _anchor);
+        view = await registry.viewFor(
+          rules: rules,
+          me: me,
+          mySigningKey: local.keys.publicKeys.signing,
+          livePeople: livePeopleOf(common),
+        );
+      }
+    }
+    if (rules == IdentityRules.common4 && retiredWebs.isNotEmpty) {
+      view = await registry.viewFor(
+        rules: rules,
+        me: me,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: view.livePeople,
+        retiredWebCredentials: retiredWebs,
+      );
+    }
     if (view.revokedByOthers) onRevoked?.call();
     if (!previousRegistry.sameAs(registry)) onRegistryChange?.call();
     await local.saveRegistry(registry);
@@ -1533,16 +2507,28 @@ class SyncV2Engine {
       version: snap.version,
       knownMembers: {...state.knownMembers, ...view.everMembers},
     );
-    await local.saveState(state);
+    if (!full) await local.saveState(state);
 
     // El servidor no decide confianza. Solo una revocación verificada (o
     // una aprobación por una credencial así revocada, sin ficha respaldada)
     // autoriza este corte automático; `devices` por sí solo no basta.
-    final backed = {...view.members, for (final p in view.pending) p.deviceId};
+    final backed = {
+      ...view.members,
+      for (final p in view.pending) p.deviceId,
+      for (final web in view.inactiveWebs) web.deviceId,
+    };
     // Los huérfanos conocidos conservan su credencial para confirmarlos
     // individualmente. Solo las credenciales ocultas heredan el corte.
     final knownDevices = state.knownMembers;
     final tainted = {...view.revoked};
+    if (rules == IdentityRules.common4) {
+      for (final d in snap.devices) {
+        if (d.role == 'web' && view.explicitlyRevoked.contains(d.approvedBy)) {
+          backed.remove(d.deviceId);
+          tainted.add(d.deviceId);
+        }
+      }
+    }
     var more = true;
     while (more) {
       more = false;
@@ -1565,14 +2551,41 @@ class SyncV2Engine {
           pendingRevocations: {...state.pendingRevocations, ...revoke},
         ),
       );
-      await _retryPendingRevocations(
-        transport: transport,
-        local: local,
-        onRegistryChange: onRegistryChange,
-      );
+      await _retryPendingRevocations(transport: transport, local: local);
       // POST /revoke cambia la versión de la instantánea.
       throw const _Restart();
     }
+
+    final migration = migrationLocal is SurpriseMigrationLocal
+        ? _FullSyncMigration(
+            verified: verifiedFull,
+            webRecoveryKeys: state.webRecoveryKeys,
+            local: migrationLocal,
+            transport: transport,
+            auth: auth,
+            snapshot: snap,
+            registry: registry,
+            view: view,
+          )
+        : null;
+    if (full) {
+      if (migration == null) throw _laterFloor;
+      final outcome = await migration.synchronizeFull(
+        state.copyWith(
+          webRecoveriesOnInstall: {
+            for (final id in retiredWebs)
+              if (!state.webRecoveryKeys!.containsKey(id) ||
+                  state.webRecoveryKeys![id] != null)
+                id,
+          },
+        ),
+        common,
+        remoteRegistry: remoteRegistry,
+        readOnly: readOnly,
+      );
+      return () async => outcome;
+    }
+    var migrationStatus = SurpriseMigrationStatus.idle;
 
     // B4: con los permisos ya resueltos, seguir el corte o activarlo.
     var cutover = CommonCutover.none;
@@ -1660,6 +2673,7 @@ class SyncV2Engine {
       }
       common = await local.common();
       view = await registry.viewFor(
+        rules: IdentityRules.legacy,
         me: me,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: livePeopleOf(common),
@@ -1736,13 +2750,14 @@ class SyncV2Engine {
         throw const V2RecoveryIncompleteException('invalid_slot');
       }
       if (!savedSlots.sameAs(merged)) await local.saveSlots(merged);
-      final ring = await local.updateKeyring((k) => k);
+      final ring = await local.readKeyring();
       final people = {
         ...ring.people,
         for (final ref in snap.slots) ref.personId,
         for (final e in publishedPolicies(common).entries)
           if (e.value.hideOwnGifts) e.key,
       };
+      var missingPackage = false;
       for (final person in people) {
         if (!view.selfEntitled(person)) continue;
         final scope = await openScope(
@@ -1751,17 +2766,24 @@ class SyncV2Engine {
           keyring: ring,
           view: view,
         );
+        if (scope != null && scope.invalidWriters.isNotEmpty) {
+          throw const V2RecoveryIncompleteException('invalid_slot');
+        }
         if (scope == null || scope.unreadableWriters.isNotEmpty) {
-          throw const V2RecoveryIncompleteException('missing_scope_package');
+          missingPackage = true;
+          continue;
         }
         await local.saveScope(person, scope.doc);
+      }
+      if (missingPackage) {
+        throw const V2RecoveryIncompleteException('missing_scope_package');
       }
       // Confirm the manifest stayed coherent during the slot download.
       final check = await transport.getList(auth);
       if (check is! V2GetOk || check.snapshot.version != snap.version) {
         throw const _Restart();
       }
-      return V2SyncOutcome(
+      return () async => V2SyncOutcome(
         version: snap.version,
         view: view,
         hasOtherActiveCredential: snap.devices.any(
@@ -1781,7 +2803,19 @@ class SyncV2Engine {
     }
 
     // 5. Rotación en cada vuelta (es idempotente; 7 resto).
-    final keyring = await local.updateKeyring((current) => current);
+    if (migration != null &&
+        !state.commonMigration &&
+        !state.commonMigrationPut) {
+      if (snap.minCommonFormat == kSimpleEnvelopeVersion ||
+          snap.minCommonFormat == kCommonFormatLatest) {
+        migrationStatus = await migration.prepare(
+          common,
+          legacySlots: (fetched, localSlots),
+        );
+      }
+    }
+
+    final keyring = await local.readKeyring();
     final rotation = await rotateSurpriseKeys(
       keyring: keyring,
       view: view,
@@ -1826,7 +2860,7 @@ class SyncV2Engine {
     final frozen = rotation.frozenPeople;
     // Un móvil que ha pasado a tener derecho después (se emparejó o lo han
     // aprobado) recibe la clave de la época actual de quien ya la tiene.
-    final shared = await local.updateKeyring((k) => k);
+    final shared = await local.readKeyring();
     final newcomers = <String>{
       for (final p in obsolete)
         if (p['to'] is String) p['to'] as String,
@@ -1845,7 +2879,7 @@ class SyncV2Engine {
       }
     }
     for (final device in newcomers.toList()..sort()) {
-      final current = await local.updateKeyring((k) => k);
+      final current = await local.readKeyring();
       final share = await shareSurpriseKeysWith(
         deviceId: device,
         keyring: current,
@@ -1878,7 +2912,7 @@ class SyncV2Engine {
     // añadir la web a la audiencia. Una por (web, candidata) y ficha.
     final ownWebs = view.ownWebs();
     {
-      final ring = await local.updateKeyring((k) => k);
+      final ring = await local.readKeyring();
       final present = {
         for (final p in [...snap.keyPackages, ...state.keyPackageOutbox])
           if (p['from'] == me) jsonEncode(p),
@@ -1960,6 +2994,16 @@ class SyncV2Engine {
     }
     final (merged, refused) = await localSlots.merge(fresh, view: view);
     rejected += refused;
+    final previous = state.preservedDiskSlots ?? const {};
+    // Una clave recién recibida puede abrir la única copia de un regalo en
+    // un slot desplazado por esta instantánea. Rige el registro fusionado.
+    final displaced = await _preserveChangedSlots(
+      slots: localSlots,
+      view: view,
+      keyring: keyring,
+      previous: previous,
+      onlyDisplacedBy: merged,
+    );
     localSlots = merged.pruned(view);
     // El slot de un escritor revocado de verdad (revocación firmada, sin
     // ambigüedad: `linkedSigningKey` es null para un id ambiguo) no cuenta,
@@ -1999,6 +3043,14 @@ class SyncV2Engine {
 
     // Application migrations must see this snapshot before a policy is
     // signed or the common is sealed. Repeat this on every 412 restart.
+    // Guarda también los slots cacheados que acaban de recibir una clave o
+    // permiso. Si falla, siguen en disco los slots y las marcas anteriores.
+    final preserved = await _preserveChangedSlots(
+      slots: localSlots,
+      view: view,
+      keyring: keyring,
+      previous: {...previous, ...displaced},
+    );
     if (!savedSlots.sameAs(localSlots)) {
       await local.saveSlots(localSlots);
     }
@@ -2012,7 +3064,7 @@ class SyncV2Engine {
     }
 
     // 7. Un solo punto decide qué slots se vuelven a sellar (pendiente 15).
-    final currentKeyring = await local.updateKeyring((k) => k);
+    final currentKeyring = await local.readKeyring();
     final changes = <V2SlotChange>[];
     final published = <String>[];
     // Con el común bloqueado no cuenta como cambio: si no, los slots se
@@ -2030,8 +3082,8 @@ class SyncV2Engine {
     final commonChanged = received != null
         ? received.doc == null
               ? !commonWaits(received.status)
-              : outgoing.canonicalJson() != received.doc!.canonicalJson()
-        : outgoing.canonicalJson() != remoteCommon!.canonicalJson();
+              : !outgoing.sameContents(received.doc!)
+        : !outgoing.sameContents(remoteCommon!);
     final nowMillis = clock.now().millisecondsSinceEpoch;
     // Los que no cupieron la vez anterior van primero: ninguno espera más
     // de una vuelta por culpa de los demás.
@@ -2095,13 +3147,13 @@ class SyncV2Engine {
           );
       // Un buzón por recoger no obliga a publicar: solo si se recoge (B2).
       if (!due && !inboxes.containsKey(person)) continue;
-      if (published.length >= kV2MaxSlotsPerPut) {
+      if (published.length >= _slotBatchLimit) {
         // El Worker lee como mucho 5 MiB (hallazgo 10): el resto, en la
         // vuelta siguiente.
         deferred.add(person);
         continue;
       }
-      // Un alta que no cabe (revisión de seguridad, M2) no se sella ni se guarda: el `PUT`
+      // Un alta que no cabe (revisión de seguridad, M2) no se sella: el `PUT`
       // sube igualmente el común, el registro y los paquetes, y se avisa.
       final adding = !onServer.contains('$person/$me');
       if (adding && (room <= 0 || ownRoom <= 0)) {
@@ -2199,13 +3251,15 @@ class SyncV2Engine {
         final preservesProjection =
             opened.unreadableWriters.isEmpty &&
             result.slot.header.policy == opened.authenticatedPolicy &&
-            result.scope.canonicalJson() == scope.canonicalJson();
+            result.scope.sameContents(scope);
         republishedSlotsPreserveProjection &= preservesProjection;
         await local.saveScope(
           person,
           result.scope,
           preservesProjection: preservesProjection,
         );
+        final stamp = _preservationStamp(result.slot, view, currentKeyring);
+        if (stamp != null) preserved['$person/$me'] = stamp;
         changes.add(
           V2SlotChange(personId: person, deviceId: me, data: result.slot.bytes),
         );
@@ -2358,8 +3412,9 @@ class SyncV2Engine {
       created: true,
       version: snap.version,
       slotVersions: slotVersions,
+      preservedDiskSlots: preserved,
       ignoredSlots: ignored,
-      deferred: {...deferred, ...collectedPeople},
+      deferred: {...deferred, ...collectedPeople, ...published},
       webInboxDone: {
         for (final ref in snap.slots)
           if (webDone[ref.key] == ref.version) ref.key: ref.version,
@@ -2392,6 +3447,10 @@ class SyncV2Engine {
       health: V2Health(
         unbackedCredentials: unbacked,
         departedDevices: departed,
+        activePhones: [
+          for (final device in snap.devices)
+            if (!device.revoked && device.role == 'device') device.deviceId,
+        ],
         renewSuggested: renew,
         writerSlotsFull: writerSlotsFull,
         commonBlocked: commonBlocked,
@@ -2408,7 +3467,7 @@ class SyncV2Engine {
         !registryChanged &&
         !packagesChanged &&
         changes.isEmpty) {
-      return V2SyncOutcome(
+      return () async => V2SyncOutcome(
         version: snap.version,
         view: view,
         hasOtherActiveCredential: snap.devices.any(
@@ -2428,6 +3487,7 @@ class SyncV2Engine {
         commonKid: received?.kid,
         commonPackagesFull: commonPackagesFull,
         commonCutover: cutover,
+        migrationStatus: migrationStatus,
         published: V2Published(
           common: snap.common,
           registry: snap.registry,
@@ -2458,81 +3518,121 @@ class SyncV2Engine {
       slots: changes,
       minCommonFormat: raise ? kCommonFormatLatest : null,
     );
-    final put = await transport.putList(
-      auth,
-      version: snap.version,
-      body: upload,
+    final registryStillCurrent = switch (local) {
+      RegistryRevisionLocal revision =>
+        await revision.captureRegistryRevision(),
+      _ => () async => (await local.registry()).sameAs(registry),
+    };
+    final preparedState = canonicalJsonOf(state.toJson());
+    final preparedCommonKeys = canonicalJsonOf(
+      (await local.readCommonKeys())?.toJson(),
     );
-    switch (put) {
-      case V2WriteOk():
-        if (plan != null) await cycle!.accepted(plan, familyPackages);
-        final versions = {...slotVersions};
-        for (final c in changes) {
-          final key = '${c.personId}/${c.deviceId}';
-          if (c.data == null) {
-            versions.remove(key);
-          } else {
-            versions[key] = put.version;
-          }
-        }
-        final remainingPackages = state.keyPackageOutbox
-            .where(
-              (p) =>
-                  _packageAllowed(p, view) &&
-                  !packages.any((sent) => jsonEncode(sent) == jsonEncode(p)),
-            )
-            .toList();
-        await local.saveState(
-          state.copyWith(
-            version: put.version,
-            slotVersions: versions,
-            keyPackageOutbox: remainingPackages,
-            revocationOperations: const {},
-            // El slot con lo recogido ya entró (B5).
-            deferred: deferred,
-          ),
+    return () async {
+      final V2WriteResult put;
+      try {
+        put = await transport.putList(
+          auth,
+          version: snap.version,
+          body: upload,
         );
-        // La marca irreversible, al terminar: un cierre antes deja el
-        // servidor en el mínimo 2 y la vuelta siguiente sigue el corte.
-        if (raise && cutover == CommonCutover.activating) {
-          await CommonV2Bootstrap.finish(local);
-          cutover = CommonCutover.activated;
-        }
-        return V2SyncOutcome(
-          version: put.version,
-          view: view,
-          hasOtherActiveCredential: snap.devices.any(
-            (d) => !d.revoked && d.deviceId != me,
-          ),
-          uploaded: true,
-          unbackedCredentials: unbacked,
-          departedDevices: departed,
-          frozenPeople: frozen,
-          publishedPeople: published,
-          rejectedSlots: rejected,
-          renewSuggested: renew,
-          slotsFull: slotsFull,
-          writerSlotsFull: writerSlotsFull,
-          morePending: deferred.isNotEmpty || remainingPackages.isNotEmpty,
-          commonStatus: received?.status,
-          commonKid: plan == null ? null : plan.uploadedKid ?? received?.kid,
-          commonReplaced: plan?.replaced ?? false,
-          commonPackagesFull: commonPackagesFull,
-          commonCutover: cutover,
-          published: V2Published(
-            common: upload.common,
-            registry: upload.registry,
-            keyPackages: upload.keyPackages,
-          ),
-        );
-      case V2WriteStale():
-        // Lo fusionado ya está guardado; la siguiente vuelta lo vuelve a subir
-        // sobre la instantánea nueva.
-        await local.saveState(state);
+      } on V2UploadReadTimeout catch (e) {
+        if (e.retryAfter != null || published.length < 2) rethrow;
+        _slotBatchLimit = published.length ~/ 2;
+        onSlotBatchReduced?.call(_slotBatchLimit);
         throw const _Restart();
-      case V2WriteNotFound():
-        throw const V2ListGoneException();
-    }
+      }
+      return _runLocked(() async {
+        if (local case final RecoverySyncLocal recovery) {
+          await recovery.assertSyncWritable();
+        }
+        final current = await local.readState();
+        _checkSavedRevocation(current);
+        switch (put) {
+          case V2WriteOk(:final version):
+            if (canonicalJsonOf(current.toJson()) != preparedState ||
+                !await registryStillCurrent() ||
+                !(await local.slots()).sameAs(localSlots) ||
+                !(await local.common()).sameContents(common) ||
+                canonicalJsonOf((await local.readCommonKeys())?.toJson()) !=
+                    preparedCommonKeys) {
+              // The remote write may have succeeded. Reconcile it with the local
+              // edits on a new round before acknowledging any queued work.
+              throw const _Restart();
+            }
+            if (plan != null) await cycle!.accepted(plan, familyPackages);
+            final versions = {...slotVersions};
+            for (final c in changes) {
+              final key = '${c.personId}/${c.deviceId}';
+              if (c.data == null) {
+                versions.remove(key);
+              } else {
+                versions[key] = version;
+              }
+            }
+            final remainingPackages = state.keyPackageOutbox
+                .where(
+                  (p) =>
+                      _packageAllowed(p, view) &&
+                      !packages.any(
+                        (sent) => jsonEncode(sent) == jsonEncode(p),
+                      ),
+                )
+                .toList();
+            await local.saveState(
+              state.copyWith(
+                version: version,
+                slotVersions: versions,
+                keyPackageOutbox: remainingPackages,
+                revocationOperations: const {},
+                // El slot con lo recogido ya entró (B5).
+                deferred: deferred,
+              ),
+            );
+            // La marca irreversible, al terminar: un cierre antes deja el
+            // servidor en el mínimo 2 y la vuelta siguiente sigue el corte.
+            if (raise && cutover == CommonCutover.activating) {
+              await CommonV2Bootstrap.finish(local);
+              cutover = CommonCutover.activated;
+            }
+            return V2SyncOutcome(
+              version: version,
+              view: view,
+              hasOtherActiveCredential: snap.devices.any(
+                (d) => !d.revoked && d.deviceId != me,
+              ),
+              uploaded: true,
+              unbackedCredentials: unbacked,
+              departedDevices: departed,
+              frozenPeople: frozen,
+              publishedPeople: published,
+              rejectedSlots: rejected,
+              renewSuggested: renew,
+              slotsFull: slotsFull,
+              writerSlotsFull: writerSlotsFull,
+              morePending: deferred.isNotEmpty || remainingPackages.isNotEmpty,
+              commonStatus: received?.status,
+              commonKid: plan == null
+                  ? null
+                  : plan.uploadedKid ?? received?.kid,
+              commonReplaced: plan?.replaced ?? false,
+              commonPackagesFull: commonPackagesFull,
+              migrationStatus: migrationStatus,
+              commonCutover: cutover,
+              published: V2Published(
+                common: upload.common,
+                registry: upload.registry,
+                keyPackages: upload.keyPackages,
+              ),
+            );
+          case V2WriteStale():
+            // Lo fusionado ya está guardado; la siguiente vuelta lo vuelve a subir
+            // sobre la instantánea nueva.
+            throw const _Restart();
+          case V2WriteNotFound():
+            throw const V2ListGoneException();
+        }
+      });
+    };
   }
 
   Future<void> _openPackages(
@@ -2817,5 +3917,91 @@ class SyncV2Engine {
     } on KeyBundleException {
       return false;
     }
+  }
+}
+
+// Reuse the authenticated envelope from the first RG 4 round.
+class _FullSyncMigration extends SurpriseMigration {
+  _FullSyncMigration({
+    required this.verified,
+    required this.webRecoveryKeys,
+    required super.local,
+    required super.transport,
+    required super.auth,
+    required super.snapshot,
+    required super.registry,
+    required super.view,
+  });
+
+  final OpenedCommonEnvelopeV4? verified;
+  final Map<String, String?>? webRecoveryKeys;
+
+  @override
+  Future<OpenedCommonEnvelopeV4> openConfirmed({
+    CommonKeyMode? expected,
+  }) async {
+    final opened = verified;
+    if (opened != null &&
+        (expected == null || opened.header.mode == expected)) {
+      return opened;
+    }
+    var resolvedMode = expected;
+    final history = webRecoveryKeys;
+    if (history != null &&
+        (history.isNotEmpty || snapshot.devices.any((d) => d.role == 'web'))) {
+      final declared = snapshot.commonMode;
+      if (declared != null && declared != 0 && declared != 1) {
+        return super.openConfirmed(expected: expected);
+      }
+      final mode =
+          expected ??
+          await local.commonKeyMode() ??
+          (await local.commonFormatFloor() == kFamilyEnvelopeVersion ||
+                  (await local.readState()).commonFormatV2 ||
+                  declared == CommonKeyMode.epoch.wireValue
+              ? CommonKeyMode.epoch
+              : CommonKeyMode.simple);
+      resolvedMode = mode;
+      if (declared != null && declared != mode.wireValue) {
+        throw const EnvelopeAuthException(
+          'Common mode conflicts with the generation',
+        );
+      }
+      final header = peekCommonEnvelopeV4(snapshot.common, expectedMode: mode);
+      final knownWeb = history.containsKey(header.writer);
+      final key = history[header.writer];
+      if (knownWeb &&
+          (key == null ||
+              !snapshot.devices.any(
+                (d) => d.deviceId == header.writer && d.role == 'web',
+              ))) {
+        throw const EnvelopeAuthException('Common writer has no live approval');
+      }
+      for (final d in snapshot.devices) {
+        if (d.role != 'web' || d.deviceId != header.writer) continue;
+        if (d.revoked && key != null) {
+          return CommonV2Cycle(local).openFull(
+            snapshot.common,
+            mode: mode,
+            packages: snapshot.keyPackages,
+            registry: registry,
+            view: view,
+            retiredWebSigningKey: decodeBase64Url(key),
+          );
+        }
+        // A pre-upgrade fingerprint can finish an interrupted retirement.
+        if (d.revoked && !knownWeb) break;
+        final member = view.member(d.deviceId);
+        if (key == null ||
+            member?.kind != DeviceKind.web ||
+            !constantTimeEquals(member!.signingKey, decodeBase64Url(key))) {
+          throw const EnvelopeAuthException(
+            'Common writer has no live approval',
+          );
+        }
+        break;
+      }
+    }
+    return super.openConfirmed(expected: resolvedMode);
   }
 }

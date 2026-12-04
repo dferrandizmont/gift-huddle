@@ -1,19 +1,26 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
+import 'package:regalos/features/family/application/person_view_provider.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
+import 'package:regalos/features/family/data/storage_native.dart';
+import 'package:regalos/features/family/data/storage_providers.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 
 class _FailGenerationReload extends MemoryFileStore {
@@ -82,9 +89,68 @@ FamilyController ctl(ProviderContainer c) =>
     c.read(familyControllerProvider.notifier);
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late FakePhone phone;
   setUp(() => phone = FakePhone());
   tearDown(() => phone.dispose());
+
+  test(
+    'un fallo de exclusión de copias tras el renombrado conserva la edición '
+    'confirmada en disco y en el siguiente guardado',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('gifthuddle_post_rename');
+      addTearDown(() => dir.delete(recursive: true));
+      var failAfterRename = false;
+      var failedAfterRename = false;
+      final files = DirectoryFileStore(
+        () async => dir,
+        excludeFromBackupHook: (path) async {
+          if (failAfterRename && path.endsWith('family.doc')) {
+            failAfterRename = false;
+            failedAfterRename = true;
+            throw const FileSystemException('exclusión de copias interrumpida');
+          }
+        },
+      );
+      final device = FakePhone(
+        extraOverrides: [
+          familyStoreProvider.overrideWith(
+            (ref) => FamilyStore(
+              files: files,
+              secrets: ref.watch(secretStoreProvider),
+              deviceKeys: ref.watch(deviceKeysStoreProvider),
+            ),
+          ),
+        ],
+      );
+      addTearDown(device.dispose);
+      final container = device.container;
+      final family = ctl(container);
+      await family.createFamily(deviceName: 'Aritz');
+      await family.upsertRecipient(aritz);
+      await family.upsertGift(gift('g1'));
+
+      failAfterRename = true;
+      await family.setGiftStatus('g1', GiftStatus.bought);
+      expect(
+        (await ready(container)).doc.record(Collections.gifts, 'g1')!['status'],
+        'bought',
+      );
+      final store = container.read(familyStoreProvider);
+      expect(failedAfterRename, isTrue);
+      final committed = (await store.load())!.doc;
+      expect(committed.record(Collections.gifts, 'g1')!['status'], 'bought');
+
+      await family.upsertGift(gift('g2'));
+      final next = (await store.load())!.doc;
+      expect(next.record(Collections.gifts, 'g1')!['status'], 'bought');
+      expect(next.record(Collections.gifts, 'g2'), isNotNull);
+      expect(
+        (await ready(container)).doc.record(Collections.gifts, 'g1')!['status'],
+        'bought',
+      );
+    },
+  );
 
   testWidgets('sin generación gestionada, marcar un regalo desde la app '
       'se guarda y actualiza el estado sin otra acción', (tester) async {
@@ -128,6 +194,7 @@ void main() {
   test(
     'the next queued edit reloads the active generation after a read failure',
     () async {
+      useLegacyFamilyFormat();
       final secrets = MemorySecretStore();
       final files = _FailGenerationReload(secrets);
       final local = FakePhone(secrets: secrets, files: files);
@@ -320,7 +387,7 @@ void main() {
 
         // No esperar la fusión: el guardado debe usar el documento que quede
         // cuando le toque su turno, con un sello posterior al remoto.
-        final merge = c.mergeRemote(remote, fromNode: 'remote');
+        final merge = c.mergeRemote(remote, fromNode: opened.identity!.node);
         final save = c.upsertGift(
           gift('g1', title: 'Bloques grandes', note: 'azul'),
           original: original,
@@ -339,6 +406,40 @@ void main() {
           (await ready(phone.container)).doc.canonicalJson(),
           saved.doc.canonicalJson(),
         );
+      },
+    );
+
+    test(
+      'la fusión automática espera el candado y guarda la misma lista',
+      () async {
+        final c = ctl(phone.container);
+        await c.upsertGift(gift('g1', note: 'azul'));
+        final before = await ready(phone.container);
+        final remote = FamilyDoc.empty(before.doc.listId).set(
+          HlcClock(node: 'nora', last: before.doc.maxStamp),
+          Collections.gifts,
+          'g1',
+          {'note': 'verde'},
+        );
+        final expected = before.doc.merge(remote).toJson();
+        final release = Completer<void>();
+        final held = phone.container
+            .read(v2FamilyLockProvider)
+            .run(() => release.future);
+        final merging = c.mergeCommon(remote, fromNode: 'nora');
+        try {
+          await Future<void>.delayed(Duration.zero);
+          expect((await ready(phone.container)).doc, same(before.doc));
+        } finally {
+          release.complete();
+        }
+        await held;
+        await merging;
+
+        phone.restart();
+        final saved = await ready(phone.container);
+        expect(saved.doc.toJson(), expected);
+        expect(saved.paired, isTrue);
       },
     );
 
@@ -469,6 +570,8 @@ void main() {
 
   group('providers derivados', () {
     setUp(() async {
+      final projection = phone.container.listen(personViewProvider, (_, _) {});
+      addTearDown(projection.close);
       final c = ctl(phone.container);
       await c.createFamily(deviceName: 'A');
       await c.upsertRecipient(aritz);
@@ -490,6 +593,7 @@ void main() {
       );
       await c.upsertGift(paid('a', 'Tren de madera', 2000));
       await c.upsertGift(paid('b', 'Tren de madera', 1000));
+      await phone.container.read(personViewProvider.future);
       expect(phone.container.read(giftsForProvider('aritz')), hasLength(2));
       expect(phone.container.read(giftsForProvider('nadie')), isEmpty);
       expect(phone.container.read(budgetProvider).total.plannedCents, 3000);
@@ -499,6 +603,7 @@ void main() {
       expect(grid.cell('aritz', 'us').status, GridStatus.allBought);
 
       await c.archiveRecipient('aritz');
+      await phone.container.read(personViewProvider.future);
       expect(phone.container.read(budgetProvider).total.plannedCents, 0);
       expect(phone.container.read(duplicatesProvider), isEmpty);
     });
@@ -507,6 +612,7 @@ void main() {
       final c = ctl(phone.container);
       await c.upsertGift(gift('old', title: 'Tren').copyYear(2025));
       await c.upsertGift(gift('new', title: 'Coche'));
+      await phone.container.read(personViewProvider.future);
       expect(phone.container.read(giftsForProvider('aritz')), hasLength(2));
       phone.container.read(yearFilterProvider.notifier).set(2026);
       expect(phone.container.read(giftsForProvider('aritz')).single.id, 'new');
@@ -514,6 +620,7 @@ void main() {
 
     test('la próxima ocasión usa el reloj', () async {
       await ctl(phone.container).seedDefaultOccasions('ES-CT');
+      await phone.container.read(personViewProvider.future);
       (String, int) at(DateTime day) => withClock(Clock.fixed(day), () {
         final next = phone.container.refresh(nextOccasionProvider)!;
         return (next.occasion.id, next.days);

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/motion/avatar_hero.dart';
+import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/person_avatar.dart';
 import 'package:regalos/core/widgets/status_checkbox.dart';
 
@@ -55,9 +56,7 @@ void main() {
     // Vibra cuando el sector termina de barrer, no con el toque.
     expect(fake.log, ['light+160']);
     // El dato se guarda al tocar; la casilla barre sin esperar a nada.
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
+    await waitForGiftStatus(tester, phone, title, GiftStatus.arrived);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     final mid = glyphOf(tester, title).sweep!;

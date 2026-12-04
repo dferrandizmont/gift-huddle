@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +12,7 @@ import 'package:regalos/core/widgets/more_details.dart';
 import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart'
     show GiftEditorScreen;
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/storage_providers.dart';
@@ -37,6 +40,7 @@ void screenTest(
   List<Override> overrides = const <Override>[],
   String? syncHost = '',
   Map<String, Object> prefs = const <String, Object>{},
+  bool asksSelfPerson = false,
 }) {
   // Por defecto la guía «Cómo funciona» ya está vista: si no, al terminar la
   // bienvenida se abriría sola y su demostración en bucle impediría que
@@ -68,6 +72,7 @@ void screenTest(
       prefs: await mockPrefs(initialPrefs),
       writeDelay: writeDelay,
       syncHost: syncHost,
+      asksSelfPerson: asksSelfPerson,
       extraOverrides: [
         if (inlineDocumentTasks)
           familyStoreProvider.overrideWith(
@@ -136,6 +141,27 @@ Future<T> driveAsync<T>(
   await run;
   if (error != null) Error.throwWithStackTrace(error!, trace!);
   return value as T;
+}
+
+/// Wait for the projected edit before advancing the animation clock.
+Future<void> waitForGiftStatus(
+  WidgetTester tester,
+  FakePhone phone,
+  String title,
+  GiftStatus status,
+) async {
+  final painted = Completer<void>();
+  final subscription = phone.container.listen(familyFullViewProvider, (_, view) {
+    if (!painted.isCompleted &&
+        view.allGifts.any((gift) => gift.title == title && gift.status == status)) {
+      painted.complete();
+    }
+  }, fireImmediately: true);
+  try {
+    await driveAsync(tester, () => painted.future);
+  } finally {
+    subscription.close();
+  }
 }
 
 /// Escribe ya las lápidas de los regalos que esperan el final del aviso con
@@ -486,6 +512,14 @@ Future<void> bareFamily(WidgetTester tester, FakePhone phone) =>
 Future<void> tapText(WidgetTester tester, String text) async {
   await tester.tap(find.text(text).first);
   await settle(tester);
+}
+
+/// En el primer uso de una familia nueva, «¿Quién eres tú?»: elige a [name] de
+/// la lista que se acaba de escribir y sigue (su botón es «Siguiente»).
+Future<void> chooseSelfInFirstRun(WidgetTester tester, String name) async {
+  await tester.tap(find.text(name).first);
+  await settle(tester);
+  await tapText(tester, 'Siguiente');
 }
 
 /// Los textos que abren una hoja de la bienvenida: cada opción vive tras

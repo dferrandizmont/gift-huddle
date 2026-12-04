@@ -22,6 +22,7 @@ import 'package:regalos/features/web_device/application/web_pairing_guest.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
+import '../helpers/host_person.dart' show acceptRg4PrivacyNotice;
 import '../helpers/pump_app.dart';
 import '../sync/invite_approval_view_test.dart' show screenApp, phoneSize;
 import '../sync/sync_harness.dart';
@@ -71,13 +72,14 @@ void main() {
         );
       }
       await fam.setSelfRecipient('aritz');
+      await acceptRg4PrivacyNotice(a);
 
-      // Pair a web for Nora with the real host controller.
+      // RG 4 binds the web to the person of the approving phone.
       final web = await WebPairingGuest.create(transport: worker.client());
       final host = a.container.read(pairingV2HostProvider.notifier);
       await host.startWeb(
         web.qr.url(origin: kWebPairingOrigin),
-        guestPerson: 'nora',
+        guestPerson: 'aritz',
       );
       await web.poll(); // offer + answer
       await eventually(

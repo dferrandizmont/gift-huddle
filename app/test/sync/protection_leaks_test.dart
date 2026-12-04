@@ -20,6 +20,8 @@ import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
+import 'package:regalos/features/family/application/person_view_provider.dart';
+import 'package:regalos/features/family/application/remote_change.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
@@ -33,6 +35,7 @@ import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
 import 'protected_harness.dart';
+import 'v4_phone_harness.dart';
 
 final _localProvider = FutureProvider<AppSyncV2Local?>(
   (ref) => AppSyncV2Local.load(ref),
@@ -773,5 +776,150 @@ void main() {
       expect((await n.controller.claimWish(wishId, planId: 'pH')).ok, isFalse);
       expect((await n.projection()).plansByWish, isEmpty);
     });
+  });
+
+  group('RG 4: lo que pinta la interfaz sale de la vista de la identidad', () {
+    Future<V4Phone> v4(Phone member, {int surprises = 0}) => installV4Phone(
+      family,
+      member,
+      v4SampleDoc(v4BaseDoc(), surprisesForNora: surprises),
+      familyKey,
+      addTearDown,
+    );
+
+    List<String> paintedIds(V4Phone p) => [
+      for (final g in p.container.read(familyFullViewProvider).allGifts) g.id,
+    ]..sort();
+
+    test('Nora no ve nada que sea para ella y lo demás es igual con 0 o con '
+        '20 sorpresas', () async {
+      final zero = await v4(family.nora);
+      final twenty = await v4(family.nora, surprises: 20);
+      for (final n in [zero, twenty]) {
+        // Ni sorpresas ni regalos ordinarios para ella; sí lo de los demás.
+        expect(paintedIds(n), ['book', 'leo-secret']);
+        expect(n.container.read(secretBlocksProvider), [
+          const SecretBlock('nora'),
+        ]);
+        expect(n.container.read(surprisesBlockPeopleProvider), {'nora'});
+        final raw = n.container.read(projectedFamilyDocProvider);
+        expect(raw.recordsIn(Collections.gifts).map((r) => r.id).toSet(), {
+          'book',
+          'leo-secret',
+        });
+        final projection = await n.container.read(
+          authorizedProjectionProvider.future,
+        );
+        expect(projection!.secretGiftIds, {'leo-secret'});
+        expect(
+          projection.doc.record(Collections.gifts, 'nora-secret0'),
+          isNull,
+        );
+      }
+      // Lo observable es idéntico, incluida la cuenta de la persona.
+      expect(paintedIds(twenty), paintedIds(zero));
+      expect(
+        twenty.container.read(budgetProvider).total,
+        zero.container.read(budgetProvider).total,
+      );
+      expect(
+        twenty.container.read(personGiftCountsProvider('nora')),
+        zero.container.read(personGiftCountsProvider('nora')),
+      );
+      expect(
+        twenty.container.read(secretBlocksProvider),
+        zero.container.read(secretBlocksProvider),
+      );
+      // Control: quien puede verlas, las ve.
+      final aritz = await v4(family.aritz, surprises: 20);
+      expect(paintedIds(aritz), hasLength(22));
+    });
+
+    test('un cambio ajeno que no toca lo visible no emite nada', () async {
+      final n = await v4(family.nora);
+      final c = n.container;
+      // Primero se pinta y se lee el registro, para que cuenten solo los
+      // cambios que vienen.
+      await c.read(localRegistryViewProvider.future);
+      c.read(familyStateProvider);
+      await Future<void>.delayed(Duration.zero);
+      c.read(familyStateProvider);
+      var emitted = 0;
+      c.listen(familyStateProvider, (_, _) => emitted++);
+      var snapshots = 0;
+      c.listen(personViewProvider, (_, _) => snapshots++);
+      Future<void> receive(FamilyDoc Function(FamilyDoc, HlcClock) change) =>
+          c.read(v2FamilyLockProvider).run(() {
+            final clock = HlcClock(
+              node: family.aritz.id,
+              last: n.common.maxStamp,
+            );
+            return n.controller.mergeCommonWithinLock(
+              change(n.common, clock),
+              fromNode: family.aritz.id,
+            );
+          });
+      await receive(
+        (doc, clock) => doc.set(
+          clock,
+          Collections.surprises,
+          'nora-new',
+          giftFields('nora', 'Para Nora'),
+        ),
+      );
+      await c.read(personViewProvider.future);
+      await Future<void>.delayed(Duration.zero);
+      expect(emitted, 0);
+      expect(snapshots, 0);
+      expect(c.read(remoteChangeProvider), 0);
+      expect(paintedIds(n), ['book', 'leo-secret']);
+      // Un cambio que sí se ve avisa una vez.
+      await receive(
+        (doc, clock) => doc.set(
+          clock,
+          Collections.surprises,
+          'leo-new',
+          giftFields('leo', 'Para Leo'),
+        ),
+      );
+      await c.read(personViewProvider.future);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.read(remoteChangeProvider), 1);
+      expect(emitted, greaterThan(0));
+      expect(paintedIds(n), ['book', 'leo-new', 'leo-secret']);
+    });
+
+    test(
+      'una ficha nueva mantiene ocultas las sorpresas de ambas personas',
+      () async {
+        final n = await v4(family.nora, surprises: 3);
+        final c = n.container;
+        expect(await c.read(authorizedProjectionProvider.future), isNotNull);
+        final snapshot = (await n.store.readVerifiedRegistry(n.common))!;
+        // Una ficha de un build anterior puede llegar al mismo dispositivo.
+        final updated = await changePerson(
+          registry: snapshot.registry,
+          view: snapshot.view,
+          myKeys: snapshot.keys,
+          personId: 'leo',
+        );
+        await n.store.saveRegistry(updated.registry);
+        c.invalidate(localRegistryReadProvider);
+        final read = await c.read(personViewProvider.future);
+        expect(read.snapshot!.view.canWrite, isTrue);
+        expect(read.snapshot!.view.personId, 'leo');
+        final projection = (await c.read(authorizedProjectionProvider.future))!;
+        expect(projection.secretGiftIds, isEmpty);
+        expect(
+          projection.doc.recordsIn(Collections.gifts).map((r) => r.id),
+          isNot(contains('nora-secret0')),
+        );
+        // La persona anterior sigue sin verse y la nueva tampoco.
+        expect(c.read(secretBlocksProvider).map((b) => b.personId).toSet(), {
+          'nora',
+          'leo',
+        });
+      },
+    );
   });
 }

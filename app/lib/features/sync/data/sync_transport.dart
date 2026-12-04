@@ -230,7 +230,7 @@ enum SyncFailure {
   /// `413`: el sobre pasa del límite.
   tooLarge,
 
-  /// `5xx`.
+  /// `5xx` o respuesta de infraestructura que no confirma un error del Worker.
   server,
 
   /// El servidor contestó algo que no se entiende.
@@ -248,7 +248,7 @@ class SyncTransportException implements Exception {
   /// Detalle para el registro (nunca lleva claves).
   final String message;
 
-  /// Espera que pide el servidor con `429`, si la dio.
+  /// Espera que pide el servidor con `Retry-After`, si la dio.
   final Duration? retryAfter;
 
   @override

@@ -7,6 +7,7 @@ import 'package:regalos/features/family/presentation/reparto_occasion_view.dart'
 import 'package:regalos/features/family/presentation/reparto_person_sheet.dart';
 import 'package:regalos/features/family/presentation/self_tag.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
 import 'family_grid_test.dart' show expectNoRoundShapes, openFamily;
@@ -15,6 +16,9 @@ import 'family_grid_test.dart' show expectNoRoundShapes, openFamily;
 /// rejilla, en la lista por ocasión y en su ficha, sin cambiar el orden ni el
 /// vuelo entre vistas.
 void main() {
+  // La etiqueta se prueba con las mismas filas antes y después de elegir.
+  setUp(useLegacyFamilyFormat);
+
   const tall = Size(390, 1500);
   const names = ['Aritz', 'Nora', 'Leo'];
 

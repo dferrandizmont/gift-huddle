@@ -1,3 +1,6 @@
+import 'dart:typed_data';
+
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
@@ -5,9 +8,41 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/gift_delete_store.dart';
 import 'package:regalos/features/family/domain/delete_impact.dart';
 
 import '../helpers/memory_stores.dart';
+
+class _DeleteFileStore extends MemoryFileStore {
+  String? failWriting;
+  String? failReading;
+  String? failDeleting;
+  void Function()? beforeFailedWrite;
+
+  @override
+  Future<Uint8List?> read(String name) async {
+    if (failReading case final prefix? when name.startsWith(prefix)) {
+      throw StateError('diario inaccesible');
+    }
+    return super.read(name);
+  }
+
+  @override
+  Future<void> writeAtomic(String name, Uint8List bytes) async {
+    final target = failWriting;
+    if (target != null && name.startsWith(target)) {
+      beforeFailedWrite?.call();
+      throw StateError('disco lleno');
+    }
+    await super.writeAtomic(name, bytes);
+  }
+
+  @override
+  Future<void> delete(String name) async {
+    if (name == failDeleting) throw StateError('no se puede purgar el ámbito');
+    await super.delete(name);
+  }
+}
 
 const _aritz = Recipient(
   id: 'aritz',
@@ -68,12 +103,20 @@ Gift _gift(
 void main() {
   late FakePhone phone;
   late FamilyController controller;
+  late _DeleteFileStore files;
 
   Future<FamilyState> state() =>
       phone.container.read(familyControllerProvider.future);
 
+  Future<FamilyState> reopen() async {
+    phone.restart();
+    controller = phone.container.read(familyControllerProvider.notifier);
+    return state();
+  }
+
   setUp(() async {
-    phone = FakePhone();
+    files = _DeleteFileStore();
+    phone = FakePhone(files: files);
     controller = phone.container.read(familyControllerProvider.notifier);
     await controller.createFamily(deviceName: 'Móvil');
     await controller.upsertRecipient(_aritz);
@@ -434,26 +477,138 @@ void main() {
   });
 
   group('borrar un regalo con Deshacer', () {
-    test('se oculta sin escribir la lápida y Deshacer lo devuelve', () async {
+    test('las ediciones de un regalo común esperan a Deshacer', () async {
+      final gift = (await state()).fullView.allGifts.firstWhere(
+        (g) => g.id == 'g1',
+      );
+      expect(await controller.deleteGiftWithUndo(gift.id), isTrue);
+      expect(
+        await controller.setGiftStatus(gift.id, GiftStatus.bought),
+        isFalse,
+      );
+      expect(
+        await controller.setGiftGiver(gift.id, null),
+        GiftWriteResult.giftUnavailable,
+      );
+      expect(await controller.upsertGift(gift, original: gift), isFalse);
+      expect(await controller.undoDeleteGift(gift.id), isTrue);
+      expect(
+        await controller.setGiftStatus(gift.id, GiftStatus.bought),
+        isTrue,
+      );
+      await controller.flushPendingDeletes();
+      expect(
+        (await reopen()).doc.record(Collections.gifts, gift.id)!['status'],
+        'bought',
+      );
+    });
+
+    test('la familia abre y descarta un diario dañado', () async {
+      expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+      final journal = files.files.keys.singleWhere(
+        (name) => name.startsWith('family.giftDeletes.'),
+      );
+      files.files[journal] = Uint8List.fromList([0]);
+      expect(
+        (await reopen()).doc.record(Collections.gifts, 'g1')!.isDeleted,
+        isFalse,
+      );
+      expect(files.files, isNot(contains(journal)));
+      expect(await controller.undoDeleteGift('g1'), isFalse);
+      expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+    });
+
+    test('la familia abre y conserva un diario inaccesible', () async {
+      var now = clock.now();
+      await withClock(Clock(() => now), () async {
+        expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+        final journal = files.files.keys.singleWhere(
+          (name) => name.startsWith('family.giftDeletes.'),
+        );
+        final bytes = Uint8List.fromList(files.files[journal]!);
+        files.failReading = journal;
+        expect(
+          (await reopen()).doc.record(Collections.gifts, 'g1')!.isDeleted,
+          isFalse,
+        );
+        await expectLater(
+          controller.deleteGiftWithUndo('g2'),
+          throwsA(isA<GiftDeleteJournalUnavailable>()),
+        );
+        expect(
+          await controller.setGiftStatus('g1', GiftStatus.bought),
+          isFalse,
+        );
+        expect(files.files[journal], bytes);
+
+        files.failReading = null;
+        now = now.add(FamilyController.undoWindow);
+        await controller.flushPendingDeletes(expiredOnly: true);
+        final saved = (await reopen()).doc;
+        expect(saved.record(Collections.gifts, 'g1')!.isDeleted, isTrue);
+        expect(saved.record(Collections.gifts, 'g2')!.isDeleted, isFalse);
+      });
+    });
+
+    test('al reabrir se acota el plazo si se atrasó el reloj', () async {
+      var now = DateTime(2026, 11, 9);
+      await withClock(Clock(() => now), () async {
+        expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+        now = now.subtract(const Duration(hours: 1));
+        await reopen();
+        final shortened = now.add(FamilyController.undoWindow);
+        expect(
+          (await controller.visiblePendingGiftDeletes(reopenedOnly: true))['g1'],
+          shortened,
+        );
+        now = now.add(const Duration(seconds: 3));
+        await reopen();
+        expect((await controller.visiblePendingGiftDeletes(reopenedOnly: true))['g1'], shortened);
+        now = shortened;
+        expect(await controller.undoDeleteGift('g1'), isFalse);
+        await controller.flushPendingDeletes(expiredOnly: true);
+        expect(
+          (await state()).doc.record(Collections.gifts, 'g1')!.isDeleted,
+          isTrue,
+        );
+      });
+    });
+
+    test(
+      'un guardado de intención fallido y lento intenta escribir la lápida',
+      () async {
+        var now = DateTime(2026, 11, 9);
+        await withClock(Clock(() => now), () async {
+          files.failWriting = 'family.giftDeletes.';
+          files.beforeFailedWrite = () =>
+              now = now.add(FamilyController.undoWindow);
+          expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+          expect(await controller.visibleGiftDeleteDeadline('g1'), isNull);
+          expect(
+            (await reopen()).doc.record(Collections.gifts, 'g1')!.isDeleted,
+            isTrue,
+          );
+        });
+      },
+    );
+
+    test('sigue visible y se puede deshacer al reabrir', () async {
       final before = (await state()).doc.canonicalJson();
       expect(await controller.deleteGiftWithUndo('g1'), isTrue);
       final s = await state();
-      expect(s.view.gifts.map((g) => g.id), isNot(contains('g1')));
-      expect(s.fullView.allGifts.map((g) => g.id), isNot(contains('g1')));
-      // El contenido sigue en memoria y nada se ha escrito.
+      expect(s.view.gifts.map((g) => g.id), contains('g1'));
+      expect(s.fullView.allGifts.map((g) => g.id), contains('g1'));
       expect(s.doc.canonicalJson(), before);
-      phone.restart();
-      expect((await state()).doc.canonicalJson(), before);
-      controller = phone.container.read(familyControllerProvider.notifier);
-      expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+      expect((await reopen()).doc.canonicalJson(), before);
+      expect(await controller.deleteGiftWithUndo('g1'), isFalse);
       expect(await controller.undoDeleteGift('g1'), isTrue);
-      final back = await state();
+      final back = await reopen();
       expect(back.view.gifts.map((g) => g.id), contains('g1'));
       expect(back.doc.canonicalJson(), before);
       expect(await controller.undoDeleteGift('g1'), isFalse);
     });
 
-    test('al pasar a segundo plano se escribe la lápida vacía', () async {
+    test('al confirmar se escribe la lápida vacía', () async {
       await controller.deleteGiftWithUndo('g1');
       await controller.flushPendingDeletes();
       final s = await state();
@@ -468,6 +623,21 @@ void main() {
         (await state()).doc.record(Collections.gifts, 'g1')!.isDeleted,
         isTrue,
       );
+    });
+
+    test('Deshacer conserva una lápida recibida mientras esperaba', () async {
+      expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+      final before = (await state()).doc;
+      final remote = before.delete(
+        HlcClock(node: 'remoto', last: before.maxStamp),
+        Collections.gifts,
+        'g1',
+      );
+      await controller.mergeRemote(remote, fromNode: 'remoto');
+      expect(await controller.undoDeleteGift('g1'), isFalse);
+      final saved = (await reopen()).doc;
+      expect(saved.record(Collections.gifts, 'g1')!.isDeleted, isTrue);
+      expect(await controller.visibleGiftDeleteDeadline('g1'), isNull);
     });
 
     test('un regalo que no existe o ya está borrado no se aplaza', () async {
@@ -488,12 +658,153 @@ void main() {
         );
         await controller.mergeRemote(remote, fromNode: 'remoto');
         var s = await state();
-        expect(s.view.gifts.map((g) => g.id), isNot(contains('g1')));
+        expect(s.view.gifts.map((g) => g.id), contains('g1'));
         await controller.flushPendingDeletes();
         s = await state();
         expect(s.doc.record(Collections.gifts, 'g1')!.isDeleted, isTrue);
         expect(s.doc.record(Collections.gifts, 'g2')!['note'], 'Nueva nota');
       },
     );
+
+    test(
+      'un fallo del registro conserva la última intención confirmada',
+      () async {
+        files.failWriting = 'family.giftDeletes.';
+        await expectLater(
+          controller.deleteGiftWithUndo('g1'),
+          throwsStateError,
+        );
+        expect((await reopen()).view.gifts.map((g) => g.id), contains('g1'));
+        expect(await controller.undoDeleteGift('g1'), isFalse);
+
+        files.failWriting = null;
+        expect(await controller.deleteGiftWithUndo('g2'), isTrue);
+        expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+        files.failWriting = 'family.giftDeletes.';
+        await expectLater(controller.undoDeleteGift('g1'), throwsStateError);
+        expect(await controller.visibleGiftDeleteDeadline('g1'), isNotNull);
+        // The failed save is reported, but the live timer may no longer delete.
+        await expectLater(
+          controller.flushPendingDeletes(expiredOnly: true),
+          throwsStateError,
+        );
+        expect((await state()).view.gifts.map((g) => g.id), contains('g1'));
+        files.failWriting = null;
+        await controller.flushPendingDeletes();
+        final saved = (await reopen()).doc;
+        expect(saved.record(Collections.gifts, 'g1')!.isDeleted, isFalse);
+        expect(saved.record(Collections.gifts, 'g2')!.isDeleted, isTrue);
+        expect(await controller.undoDeleteGift('g1'), isFalse);
+      },
+    );
+
+    test(
+      'una edición no se confirma si Deshacer falla y la app se cierra',
+      () async {
+        var now = clock.now();
+        await withClock(Clock(() => now), () async {
+          final original = (await state()).fullView.allGifts.singleWhere(
+            (gift) => gift.id == 'g1',
+          );
+          expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+          files.failWriting = 'family.giftDeletes.';
+          await expectLater(controller.undoDeleteGift('g1'), throwsStateError);
+          final edited = _gift('g1', 'aritz', 'Patinete', giver: 'us');
+          expect(
+            await controller.upsertGift(edited, original: original),
+            isFalse,
+          );
+          expect(
+            await controller.setGiftGiver('g1', null),
+            GiftWriteResult.giftUnavailable,
+          );
+          expect(
+            (await state()).doc.record(Collections.gifts, 'g1')!['title'],
+            original.title,
+          );
+
+          files.failWriting = null;
+          now = now.add(FamilyController.undoWindow);
+          await reopen();
+          await controller.flushPendingDeletes(expiredOnly: true);
+          expect(
+            (await state()).doc.record(Collections.gifts, 'g1')!.isDeleted,
+            isTrue,
+          );
+        });
+      },
+    );
+
+    test(
+      'Deshacer se guarda aunque una purga pendiente siga fallando',
+      () async {
+        var now = clock.now();
+        await withClock(Clock(() => now), () async {
+          expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+          final store = phone.container.read(familyStoreProvider);
+          final before = (await state()).doc;
+          await store.saveScope('nora', FamilyDoc.empty(before.listId));
+          files.failDeleting = 'family.scope.nora';
+          final remote = before.delete(
+            HlcClock(node: 'remote', last: before.maxStamp),
+            Collections.recipients,
+            'nora',
+          );
+          await expectLater(
+            controller.mergeRemote(remote, fromNode: 'remote'),
+            throwsStateError,
+          );
+          expect(
+            (await state()).doc
+                .record(Collections.recipients, 'nora')!
+                .isDeleted,
+            isTrue,
+          );
+          expect(await controller.undoDeleteGift('g1'), isTrue);
+          expect(files.files, contains('family.scope.nora'));
+
+          files.failDeleting = null;
+          now = now.add(FamilyController.undoWindow);
+          await reopen();
+          await controller.flushPendingDeletes(expiredOnly: true);
+          expect(
+            (await state()).doc.record(Collections.gifts, 'g1')!.isDeleted,
+            isFalse,
+          );
+          expect(files.files, isNot(contains('family.scope.nora')));
+        });
+      },
+    );
+
+    test('un guardado fallido se reintenta al reabrir pasado el plazo', () async {
+      var now = clock.now();
+      await withClock(Clock(() => now), () async {
+        expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+        files.failWriting = 'family.doc';
+        await expectLater(controller.flushPendingDeletes(), throwsStateError);
+        expect((await state()).view.gifts.map((g) => g.id), contains('g1'));
+        now = now.add(FamilyController.undoWindow);
+        files.failWriting = null;
+
+        await reopen();
+        expect(await controller.undoDeleteGift('g1'), isFalse);
+        await controller.flushPendingDeletes(expiredOnly: true);
+        final saved = (await reopen()).doc.record(Collections.gifts, 'g1')!;
+        expect(saved.isDeleted, isTrue);
+        expect(saved.hasTombstoneContent, isFalse);
+      });
+    });
+
+    test('reabrir tras fallar la limpieza no vuelve a escribir la lápida', () async {
+      expect(await controller.deleteGiftWithUndo('g1'), isTrue);
+      files.failWriting = 'family.giftDeletes.';
+      await expectLater(controller.flushPendingDeletes(), throwsStateError);
+      final before = (await state()).doc.canonicalJson();
+      expect((await reopen()).view.gifts.map((g) => g.id), isNot(contains('g1')));
+      files.failWriting = null;
+      expect(await controller.undoDeleteGift('g1'), isFalse);
+      await controller.flushPendingDeletes();
+      expect((await reopen()).doc.canonicalJson(), before);
+    });
   });
 }

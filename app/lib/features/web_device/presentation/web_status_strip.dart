@@ -7,10 +7,15 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../l10n/app_localizations.dart';
 import '../application/web_app_provider.dart';
 import '../application/web_device_providers.dart';
+import '../application/web_secrets.dart' show WebSecretsState;
+import '../../family/application/family_providers.dart'
+    show familyFullViewProvider;
 import '../application/web_sync_engine.dart'
-    show WebSyncActivity, WebSyncStatus;
+    show WebFamilyAccess, WebSyncActivity, WebSyncStatus;
 import 'failed_attempts_notice.dart';
 import 'set_aside_notice.dart';
+import 'web_identity_guard.dart';
+import 'web_privacy_notice.dart';
 import 'web_secrets_notice.dart';
 import 'web_version_label.dart';
 
@@ -39,12 +44,26 @@ enum WebSyncIndicator {
 /// «guardado». `saving` fuerza «guardando» si quien llama lo sabe. Una web
 /// desconectada (revocada o lista borrada) no se pinta como «sin conexión»:
 /// la puerta ya lo explica, así que la línea se oculta.
+///
+/// En las reglas nuevas (RG 4) no hay confirmación de ningún móvil: la web es de
+/// la persona del móvil que la emparejó, así que nunca se pide «confirmar».
 WebSyncIndicator webSyncIndicatorOf(
   WebDeviceState state, {
   bool saving = false,
 }) => switch (state.status) {
-  WebSyncStatus.pending => WebSyncIndicator.awaitingConfirm,
+  WebSyncStatus.pending when state.commonV4 => switch (state.activity) {
+    WebSyncActivity.offline => WebSyncIndicator.offline,
+    WebSyncActivity.uploading => WebSyncIndicator.saving,
+    WebSyncActivity.idle =>
+      saving ? WebSyncIndicator.saving : WebSyncIndicator.saved,
+  },
+  WebSyncStatus.pending =>
+    state.secrets == WebSecretsState.reconnect
+        ? WebSyncIndicator.hidden
+        : WebSyncIndicator.awaitingConfirm,
   WebSyncStatus.disconnected => WebSyncIndicator.hidden,
+  WebSyncStatus.confirmed when state.needsVoucher =>
+    WebSyncIndicator.awaitingConfirm,
   WebSyncStatus.confirmed => switch (state.activity) {
     WebSyncActivity.offline => WebSyncIndicator.offline,
     WebSyncActivity.uploading => WebSyncIndicator.saving,
@@ -90,25 +109,73 @@ class WebStatusStrip extends ConsumerWidget {
     final state = ref.watch(webDeviceStateProvider);
     final l10n = AppLocalizations.of(context);
     final indicator = webSyncIndicatorOf(state, saving: saving);
+    // Con las reglas nuevas, de quién es esta web: la persona del móvil que la
+    // emparejó.
+    final personId = state.identity.personId;
+    final personName =
+        state.commonV4 &&
+            state.familyAccess == WebFamilyAccess.open &&
+            personId != null
+        ? ref
+              .watch(familyFullViewProvider)
+              .recipients
+              .where((r) => r.id == personId)
+              .map((r) => r.name.trim())
+              .where((name) => name.isNotEmpty)
+              .firstOrNull
+        : null;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const FailedAttemptsNotice(),
+        const WebIdentityGuard(),
+        if (personName != null) _WebOpenAsLine(name: personName),
+        if (!state.needsVoucher) ...[
+          const WebPrivacyNoticeHost(),
+          const FailedAttemptsNotice(),
+        ],
         const WebSecretsNotice(),
-        SetAsideNotice(count: state.setAsideChanges),
-        SetAsideNotice(
-          count: state.rejectedSecretRecipientDeletes,
-          message: l10n.webRecipientDeleteRejected,
-        ),
-        for (final name in state.rejectedDevicePersonNames)
+        if (!state.needsVoucher) ...[
+          SetAsideNotice(count: state.setAsideChanges),
           SetAsideNotice(
-            count: 1,
-            message: l10n.devicePersonBlockedOtherBody(name),
+            count: state.rejectedSecretRecipientDeletes,
+            message: l10n.webRecipientDeleteRejected,
           ),
+          for (final name in state.rejectedDevicePersonNames)
+            SetAsideNotice(
+              count: 1,
+              message: l10n.devicePersonBlockedOtherBody(name),
+            ),
+        ],
         if (!syncInRail || !webSyncInRail(indicator))
           WebSyncLine(indicator: indicator),
       ],
+    );
+  }
+}
+
+/// «Abierta como Nora»: de quién es esta web. Una línea discreta, a la
+/// izquierda.
+class _WebOpenAsLine extends StatelessWidget {
+  const _WebOpenAsLine({required this.name});
+
+  final String name;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    return Semantics(
+      container: true,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+        child: Text(
+          l10n.identityWebOpenAs(name),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: t.styles.meta.copyWith(color: t.textSecondary),
+        ),
+      ),
     );
   }
 }

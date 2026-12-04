@@ -12,13 +12,16 @@
 // todo en base64url sin relleno. Las claves públicas se recalculan al leer.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:meta/meta.dart';
 
+import '../platform/task_runner.dart';
 import 'envelope.dart' show decodeBase64Url, encodeBase64Url;
 
 /// Versión del formato guardado de [DeviceKeys].
@@ -44,6 +47,15 @@ class DeviceKeyException implements Exception {
 
   @override
   String toString() => 'DeviceKeyException: $message';
+}
+
+/// La comprobación de firmas no está disponible. Conserva los datos y
+/// reintenta la operación cuando se recupere el verificador.
+class SignatureVerifierUnavailable implements Exception {
+  const SignatureVerifierUnavailable();
+
+  @override
+  String toString() => 'SignatureVerifierUnavailable';
 }
 
 /// `n` bytes aleatorios de un generador criptográfico.
@@ -120,7 +132,6 @@ class DeviceKeys {
   });
 
   static final X25519 _x25519 = X25519();
-  static final Ed25519 _ed25519 = Ed25519();
 
   final SimpleKeyPairData _agreementPair;
   final Uint8List _agreementSeed;
@@ -182,7 +193,7 @@ class DeviceKeys {
     }
     final agreement = await (await _x25519.newKeyPairFromSeed(agreementSeed))
         .extract();
-    final signing = await (await _ed25519.newKeyPairFromSeed(signingSeed))
+    final signing = await (await Ed25519().newKeyPairFromSeed(signingSeed))
         .extract();
     return DeviceKeys._(
       agreementPair: agreement,
@@ -225,7 +236,7 @@ class DeviceKeys {
 
   /// Firma [message] con la clave Ed25519 de este móvil (64 bytes).
   Future<Uint8List> sign(List<int> message) async {
-    final signature = await _ed25519.sign(message, keyPair: _signingPair);
+    final signature = await Ed25519().sign(message, keyPair: _signingPair);
     return Uint8List.fromList(signature.bytes);
   }
 
@@ -269,7 +280,8 @@ Future<SecretKey> x25519Agree(
 }
 
 /// Comprueba una firma Ed25519 de [message] con la clave pública
-/// [signingPublicKey]. Devuelve false si no vale (nunca lanza).
+/// [signingPublicKey]. Devuelve false si el formato o la firma no valen.
+/// Lanza [SignatureVerifierUnavailable] si no se pudo comprobar.
 Future<bool> verifyDeviceSignature({
   required List<int> message,
   required List<int> signature,
@@ -279,17 +291,175 @@ Future<bool> verifyDeviceSignature({
       signingPublicKey.length != _publicLength) {
     return false;
   }
+  final (Uint8List, Uint8List, Uint8List) inputs;
   try {
-    return await Ed25519().verify(
+    // Take one snapshot for both the digest and verification. Reject bytes
+    // outside 0–255 before converting to Uint8List.
+    inputs = (
+      _signatureBytes(signingPublicKey),
+      _signatureBytes(signature),
+      _signatureBytes(message),
+    );
+  } on DeviceKeyException {
+    return false;
+  }
+  try {
+    return await (hasConfiguredTaskWorker
+        ? runTask(taskWith(inputs, _verifySignature))
+        : _verifySignature(inputs));
+  } on SignatureVerifierUnavailable {
+    rethrow;
+  } catch (error, stack) {
+    if (error is TimeoutException || isTaskWorkerFailure(error)) {
+      Error.throwWithStackTrace(const SignatureVerifierUnavailable(), stack);
+    }
+    return false;
+  }
+}
+
+Uint8List _signatureBytes(List<int> bytes) {
+  if (bytes is! Uint8List && bytes.any((b) => b < 0 || b > 255)) {
+    throw const DeviceKeyException('bytes no válidos');
+  }
+  return Uint8List.fromList(bytes);
+}
+
+final _verificationCaches = Expando<_VerificationCache>();
+
+Future<bool> _verifySignature((Uint8List, Uint8List, Uint8List) inputs) async {
+  try {
+    final provider = Cryptography.instance;
+    final cache = _verificationCaches[provider] ??= _VerificationCache();
+    return await cache.verify(provider, inputs);
+  } on SignatureVerifierUnavailable {
+    rethrow;
+  } on TimeoutException {
+    rethrow;
+  } catch (error) {
+    if (isTaskWorkerFailure(error)) rethrow;
+    return false;
+  }
+}
+
+class _VerificationCache {
+  static const _capacity = 2048;
+  final _verified = <Hash>{};
+  final _inFlight = <Hash, Future<bool>>{};
+
+  Future<bool> verify(
+    Cryptography provider,
+    (Uint8List, Uint8List, Uint8List) inputs,
+  ) async {
+    final (publicKey, signature, message) = inputs;
+    // The first two fields have already been checked to be exactly 32 and
+    // 64 bytes. Only the digest is retained, even for large envelopes.
+    final hash =
+        (const DartSha256().newHashSink()
+              ..add(publicKey)
+              ..add(signature)
+              ..add(message)
+              ..close())
+            .hashSync();
+    if (_verified.remove(hash)) {
+      _verified.add(hash);
+      return true;
+    }
+    if (_inFlight[hash] case final running?) return running;
+    if (!_canonicalPoint(publicKey) ||
+        !_canonicalPoint(signature) ||
+        !_lessThan(signature, 32, _order)) {
+      return false;
+    }
+
+    final checking = provider.ed25519().verify(
       message,
       signature: Signature(
         signature,
-        publicKey: SimplePublicKey(signingPublicKey, type: KeyPairType.ed25519),
+        publicKey: SimplePublicKey(publicKey, type: KeyPairType.ed25519),
       ),
     );
-  } catch (_) {
-    return false;
+    if (_inFlight.length < _capacity) _inFlight[hash] = checking;
+    try {
+      final valid = await checking;
+      if (valid) {
+        if (_verified.length == _capacity) _verified.remove(_verified.first);
+        _verified.add(hash);
+      }
+      return valid;
+    } finally {
+      if (identical(_inFlight[hash], checking)) _inFlight.remove(hash);
+    }
   }
+}
+
+// RFC 8032 §5.1.3 and §5.1.7. Both bounds are little-endian.
+final _field = Uint8List(32)
+  ..fillRange(0, 31, 0xff)
+  ..[0] = 0xed
+  ..[31] = 0x7f;
+final _minusOne = Uint8List.fromList(_field)..[0] = 0xec;
+final _one = Uint8List(32)..[0] = 1;
+const _order = [
+  0xed,
+  0xd3,
+  0xf5,
+  0x5c,
+  0x1a,
+  0x63,
+  0x12,
+  0x58,
+  0xd6,
+  0x9c,
+  0xf7,
+  0xa2,
+  0xde,
+  0xf9,
+  0xde,
+  0x14,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0x10,
+];
+
+bool _canonicalPoint(List<int> bytes) {
+  if (!_lessThan(bytes, 0, _field, point: true)) return false;
+  if (bytes[31] & 0x80 == 0) return true;
+  // The two points with x=0 have y=1 and y=p-1. Neither has a sign bit.
+  return !_equalPoint(bytes, _one) && !_equalPoint(bytes, _minusOne);
+}
+
+bool _equalPoint(List<int> bytes, List<int> y) {
+  if ((bytes[31] & 0x7f) != y[31]) return false;
+  for (var i = 0; i < 31; i++) {
+    if (bytes[i] != y[i]) return false;
+  }
+  return true;
+}
+
+bool _lessThan(
+  List<int> bytes,
+  int start,
+  List<int> bound, {
+  bool point = false,
+}) {
+  for (var i = 31; i >= 0; i--) {
+    final byte = bytes[start + i] & (point && i == 31 ? 0x7f : 0xff);
+    if (byte != bound[i]) return byte < bound[i];
+  }
+  return false;
 }
 
 /// Texto JSON compacto con las claves ordenadas, para AAD y firmas.

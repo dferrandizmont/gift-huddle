@@ -196,14 +196,22 @@ class _WebChangePinSheetState extends State<WebChangePinSheet> {
   final TextEditingController _next = TextEditingController();
   final TextEditingController _repeat = TextEditingController();
   _SheetProblem _problem = _SheetProblem.none;
+  int _fieldEpoch = 0;
   bool _busy = false;
 
   @override
   void dispose() {
+    _clearPinFields();
     _current.dispose();
     _next.dispose();
     _repeat.dispose();
     super.dispose();
+  }
+
+  void _clearPinFields() {
+    _current.clear();
+    _next.clear();
+    _repeat.clear();
   }
 
   void _clearProblem() {
@@ -228,13 +236,18 @@ class _WebChangePinSheetState extends State<WebChangePinSheet> {
       setState(() => _problem = _SheetProblem.mismatch);
       return;
     }
+    final current = _current.text;
+    final next = _next.text;
     setState(() {
+      _clearPinFields();
+      FocusScope.of(context).unfocus();
+      _fieldEpoch++;
       _problem = _SheetProblem.none;
       _busy = true;
     });
     var result = WebPinChangeResult.failed;
     try {
-      result = await widget.actions.changePin(_current.text, _next.text);
+      result = await widget.actions.changePin(current, next);
     } on Object {
       result = WebPinChangeResult.failed;
     }
@@ -275,9 +288,10 @@ class _WebChangePinSheetState extends State<WebChangePinSheet> {
       onSave: _busy ? null : _submit,
       children: [
         WebPinField(
+          key: ValueKey(('current', _fieldEpoch)),
           controller: _current,
           label: l10n.webSettingsCurrentPin,
-          autofocus: true,
+          autofocus: _fieldEpoch == 0,
           enabled: !_busy,
           error:
               _problem == _SheetProblem.currentEmpty ||
@@ -287,6 +301,7 @@ class _WebChangePinSheetState extends State<WebChangePinSheet> {
         ),
         const SizedBox(height: 16),
         WebPinField(
+          key: ValueKey(('next', _fieldEpoch)),
           controller: _next,
           label: l10n.webSettingsNewPin,
           enabled: !_busy,
@@ -298,6 +313,7 @@ class _WebChangePinSheetState extends State<WebChangePinSheet> {
         Text(l10n.webGatePinRule, style: t.styles.meta),
         const SizedBox(height: 16),
         WebPinField(
+          key: ValueKey(('repeat', _fieldEpoch)),
           controller: _repeat,
           label: l10n.webSettingsNewPinRepeat,
           enabled: !_busy,

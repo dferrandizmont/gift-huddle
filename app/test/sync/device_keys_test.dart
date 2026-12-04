@@ -1,8 +1,30 @@
+import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart';
+import 'package:cryptography/dart.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/envelope.dart';
+
+class _CountingVerifier extends DartEd25519 {
+  int calls = 0;
+  Object? error;
+
+  @override
+  Future<bool> verify(List<int> message, {required Signature signature}) {
+    calls++;
+    if (error case final failure?) return Future.error(failure);
+    return super.verify(message, signature: signature);
+  }
+}
+
+class _CountingCryptography extends DartCryptography {
+  final verifier = _CountingVerifier();
+
+  @override
+  Ed25519 ed25519() => verifier;
+}
 
 /// Claves por móvil (ADR 0004, fase 1). Los paquetes: key_bundle_test.dart.
 void main() {
@@ -17,6 +39,100 @@ void main() {
   ];
 
   group('claves del móvil', () {
+    test(
+      'common verification rejects encodings and ordinary verifier errors',
+      () async {
+        final previous = Cryptography.instance;
+        final provider = _CountingCryptography();
+        Cryptography.instance = provider;
+        addTearDown(() => Cryptography.instance = previous);
+        final keys = await DeviceKeys.generate();
+        final signature = await keys.sign([1]);
+        Future<bool> verify(List<int> key, List<int> bytes) =>
+            verifyDeviceSignature(
+              message: [1],
+              signature: bytes,
+              signingPublicKey: key,
+            );
+
+        final nonCanonicalPoint = [0xed, ...List.filled(30, 0xff), 0x7f];
+        final nonCanonicalScalar = Uint8List.fromList(signature)..[63] = 0xff;
+        final publicKey = keys.publicKeys.signing;
+        expect(await verify(nonCanonicalPoint, signature), isFalse);
+        expect(
+          await verify(publicKey, [
+            ...nonCanonicalPoint,
+            ...signature.skip(32),
+          ]),
+          isFalse,
+        );
+        expect(await verify(publicKey, nonCanonicalScalar), isFalse);
+        expect(provider.verifier.calls, 0);
+
+        for (final error in [
+          const FormatException('invalid point'),
+          StateError('invalid signature'),
+          UnsupportedError('browser verifier error'),
+        ]) {
+          provider.verifier.error = error;
+          expect(await verify(publicKey, signature), isFalse);
+        }
+        provider.verifier.error = TimeoutException(
+          'verification channel timed out',
+        );
+        await expectLater(
+          verify(publicKey, signature),
+          throwsA(isA<SignatureVerifierUnavailable>()),
+        );
+        provider.verifier.error = null;
+        expect(await verify(publicKey, signature), isTrue);
+      },
+    );
+
+    test(
+      'comparte aciertos simultáneos y no guarda firmas rechazadas',
+      () async {
+        final previous = Cryptography.instance;
+        final counting = _CountingCryptography();
+        Cryptography.instance = counting;
+        addTearDown(() => Cryptography.instance = previous);
+        final keys = await DeviceKeys.generate();
+        final publicKey = keys.publicKeys.signing;
+        final signature = await keys.sign([1, 2]);
+        Future<bool> verify(
+          List<int> message,
+          List<int> signature,
+          List<int> key,
+        ) => verifyDeviceSignature(
+          message: message,
+          signature: signature,
+          signingPublicKey: key,
+        );
+
+        expect(
+          await Future.wait([
+            verify([1, 2], signature, publicKey),
+            verify([1, 2], signature.toList(), publicKey.toList()),
+          ]),
+          [true, true],
+        );
+        expect(await verify([1, 2], signature, publicKey), isTrue);
+        expect(counting.verifier.calls, 1);
+        expect(await verify([257, 2], signature, publicKey), isFalse);
+        expect(counting.verifier.calls, 1);
+        for (var i = 0; i < 2; i++) {
+          expect(await verify([1, 3], signature, publicKey), isFalse);
+        }
+        expect(await verify([1, 2], Uint8List(64), publicKey), isFalse);
+        final other = await DeviceKeys.generate();
+        expect(
+          await verify([1, 2], signature, other.publicKeys.signing),
+          isFalse,
+        );
+        expect(counting.verifier.calls, 5);
+      },
+    );
+
     test('se generan distintas cada vez, con credencial aleatoria', () async {
       final a = await DeviceKeys.generate();
       final b = await DeviceKeys.generate();

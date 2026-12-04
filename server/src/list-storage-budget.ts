@@ -8,6 +8,7 @@ export class StorageBlocksNeeded extends Error {
 type Row = Record<string, SqlStorageValue>;
 type Table = { keys: string[]; sizes: Map<string, number> };
 const size = (row: Row) => Object.values(row).reduce<number>((n, v) => n + (typeof v === "string" ? new TextEncoder().encode(v).length : v instanceof ArrayBuffer ? v.byteLength : v === null ? 0 : 8), 0);
+const sqlIdentifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const applicationContent = (value: object) => {
   const { storedBytes: _bytes, rowBudget: _budget, rowReports: _reports, ...rest } = value as Record<string, unknown>;
   return JSON.stringify(rest);
@@ -57,10 +58,20 @@ export class ListStorageBudget {
   }
   private key(table: Table, row: Row): string { return JSON.stringify(table.keys.map((k) => row[k])); }
   private loadTable(name: string): Table {
-    const columns = this.storage.sql.exec<{ name: string; pk: number }>(`PRAGMA table_info("${name}")`).toArray();
+    const tableName = sqlIdentifier(name);
+    const columns = this.storage.sql.exec<{ name: string; pk: number }>(`PRAGMA table_info(${tableName})`).toArray();
     const keys = columns.filter((c) => c.pk).sort((a, b) => a.pk - b.pk).map((c) => c.name);
     const table: Table = { keys: keys.length ? keys : columns.map((c) => c.name), sizes: new Map() };
-    for (const row of this.storage.sql.exec(`SELECT * FROM "${name}"`)) table.sizes.set(this.key(table, row), size(row));
+    if (!columns.length) return table;
+    const bytes = columns.map(({ name }) => {
+      const column = sqlIdentifier(name);
+      // Cast text to bytes so UTF-8 and embedded NULs agree with size().
+      return `CASE typeof(${column}) WHEN 'null' THEN 0 WHEN 'text' THEN length(CAST(${column} AS BLOB)) WHEN 'blob' THEN length(${column}) ELSE 8 END`;
+    }).join(" + ");
+    const projection = table.keys.map(sqlIdentifier).join(", ");
+    for (const row of this.storage.sql.exec<Row & { budget_bytes: number }>(`SELECT ${projection}, ${bytes} AS budget_bytes FROM ${tableName}`)) {
+      table.sizes.set(this.key(table, row), row.budget_bytes);
+    }
     return table;
   }
   private initialize(): void {
@@ -109,6 +120,13 @@ export class ListStorageBudget {
   }
   private total(m: Record<string, unknown>): number {
     return this.payload + size({ id: 1, data: JSON.stringify({ ...m, storedBytes: 0 }) });
+  }
+  /** Check a cutover while its legacy contributions are still present. */
+  checkPeak(m: object): void {
+    const meta = this.decorate(m) as Record<string, unknown>;
+    if (this.total(meta) > v2ListByteLimit(meta.credentials as Parameters<typeof v2ListByteLimit>[0], Date.now(), this.slotRows())) {
+      throw new ListTooLarge();
+    }
   }
   private accounting(written: number, pending = this.reportWritten): { rowBudget: { day: number; written: number }; rowReports?: RowReports } {
     const day = Math.floor(Date.now() / 86400000);

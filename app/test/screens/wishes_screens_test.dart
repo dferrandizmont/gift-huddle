@@ -48,6 +48,7 @@ import 'package:regalos/features/web_device/application/web_sync_engine.dart'
     show WebSyncStatus;
 import 'package:regalos/l10n/app_localizations.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import 'family_grid_test.dart' show openFamily;
@@ -1570,6 +1571,7 @@ void main() {
       'la franja fija de la propia persona se llama «Sorpresas»; la de otra, '
       'como siempre',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await openFamily(tester, all: false);
@@ -3518,6 +3520,7 @@ void main() {
       '3: el selector de estado también se retira mientras se recalcula la '
       'autorización, y no se abre si ya es dudosa',
       (tester, phone) async {
+        useLegacyFamilyFormat();
         _holderInitial = [
           _row(WishPlanState.claimed, plans: [_plan('p1')]),
         ];
@@ -3757,6 +3760,7 @@ void main() {
         'botón para sugerir un deseo visible, con «Visible para» fijo y la '
         'sorpresa apagada con su motivo',
         (tester, phone) async {
+          useLegacyFamilyFormat();
           lockedService.calls.clear();
           await _openNora(tester, phone);
           expect(find.text('Sorpresas'), findsNothing);

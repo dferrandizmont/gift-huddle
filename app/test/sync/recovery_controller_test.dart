@@ -110,8 +110,9 @@ class Reader implements RecoveryReader {
   Future<RecoveryDownload> download(
     RecoveryCapsulePayload p,
     Map<String, Object?> progress,
-    GenerationContext? local,
-  ) async {
+    GenerationContext? local, {
+    bool keepForInstall = true,
+  }) async {
     reads++;
     if (missing) {
       return RecoveryDownload(
@@ -250,6 +251,58 @@ void main() {
     );
     expect((await c.start(code)).phase, RecoveryPhase.active);
   });
+
+  test(
+    'abandon with an unauthentic recovery manifest reopens the local family',
+    () async {
+      final s = MemorySecretStore(), f = MemoryFileStore();
+      final local = FamilyStore(
+        secrets: s,
+        files: f,
+        deviceKeys: DeviceKeysStore(s),
+      );
+      await local.saveFamily(
+        StoredFamily(
+          identity: const FamilyIdentity(
+            listId: 'local-list',
+            node: 'local-node',
+            deviceName: 'Aritz',
+          ),
+          key: await FamilyKey.generate(),
+          doc: FamilyDoc.empty('local-list'),
+        ),
+      );
+      final reader = Reader();
+      final wire = Wire(await server(), reader)..loseClaim = true;
+      final c = controller(s, f, wire, reader);
+      await expectLater(
+        c.start(code, replaceExisting: true),
+        throwsA(isA<Cut>()),
+      );
+      final workspace = c.generations.recoveryReader(auth.syncId);
+      await workspace.family.saveRecoverySlotBlock(
+        'nora/aritz-phone',
+        1,
+        Uint8List(1),
+      );
+      final prefix = 'recovery.read.${auth.syncId}.';
+      final manifest = f.files['${prefix}family.recoverySlotManifest']!;
+      manifest[manifest.length - 1] ^= 1;
+
+      final reopened = controller(s, f, wire, Reader());
+      await reopened.abandon();
+      expect(await reopened.store.readRestore(), isNull);
+      expect(f.files.keys.where((name) => name.startsWith(prefix)), isEmpty);
+      expect(s.values.keys.where((name) => name.startsWith(prefix)), isEmpty);
+      final family = FamilyStore(
+        secrets: s,
+        files: f,
+        deviceKeys: DeviceKeysStore(s),
+      );
+      await family.assertWritable();
+      expect((await family.load())?.identity.listId, 'local-list');
+    },
+  );
 
   for (final phase in [
     RecoveryPhase.locating,
@@ -690,7 +743,11 @@ void main() {
     final floors = await active.family.readRecoveryRevisionFloors();
     expect(floors.slots['$person/${auth.deviceId}'], 999999);
     expect(floors.hlc! >= clock.last, isTrue);
-    expect(floors.hlc! < ahead, isTrue, reason: 'the public floor ignores scopes');
+    expect(
+      floors.hlc! < ahead,
+      isTrue,
+      reason: 'the public floor ignores scopes',
+    );
     expect(
       (await active.family.readScope(person2))!.maxStamp,
       privateScope.maxStamp,

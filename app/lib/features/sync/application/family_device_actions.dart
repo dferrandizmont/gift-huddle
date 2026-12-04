@@ -5,7 +5,6 @@
 library;
 
 import '../../../core/sync/device_registry.dart';
-import '../data/sync_transport_v2.dart';
 import 'family_devices.dart' show localView;
 import 'sync_v2_engine.dart';
 
@@ -42,6 +41,7 @@ Future<RemovalPreview> previewRemoval({
     deviceId: deviceId,
   );
   final after = await change.registry.viewFor(
+    rules: view.rules,
     me: view.me,
     mySigningKey: local.keys.publicKeys.signing,
     livePeople: view.livePeople,
@@ -76,10 +76,9 @@ KnownDevice? _find(RegistryView view, String deviceId) {
   return null;
 }
 
-/// Este móvil aprueba a [deviceId] («este móvil es de Q», confirmado por una
-/// persona en la pantalla): firma un aval de su ficha, lo guarda y publica el
-/// registro con una vuelta. Uno a uno: nunca aprueba más que el móvil que se
-/// pide.
+/// En RG 1/2, este móvil aprueba a [deviceId] («este móvil es de Q»):
+/// firma y guarda un aval de su ficha. Quien llama publica el registro
+/// después de liberar el cerrojo.
 ///
 /// La ficha es la actual de ese móvil en el registro (activo, pendiente o
 /// que cuelga de uno revocado y nos avaló). Un huérfano que ya no sale en la
@@ -89,18 +88,21 @@ KnownDevice? _find(RegistryView view, String deviceId) {
 ///
 /// Si llega [recordDigest] y la ficha actual del móvil es otra, lanza
 /// [RegistryException] con [kRecordChangedMessage]: el aval va ligado a lo que
-/// se enseñó. Si la vuelta falla después de guardar el aval (cualquier
-/// error, no solo de red), el aval ya está guardado y saldrá en la siguiente.
-/// Lanza [RegistryException] si el móvil no se puede aprobar (es este, está
-/// revocado o no hay ficha suya).
+/// se enseñó. Lanza [RegistryException] si este móvil no está aprobado o si
+/// el otro no se puede aprobar (es este, está revocado o no hay ficha suya).
 Future<RegistryChange> approveFamilyDevice({
-  required SyncV2Transport transport,
   required SyncV2Local local,
   required String deviceId,
   String? recordDigest,
 }) async {
   final registry = await local.registry();
   final view = await localView(local);
+  if (view.rules == IdentityRules.common4) {
+    throw const RegistryException('este formato no admite avales de revisión');
+  }
+  if (!view.selfApproved || view.revokedByOthers) {
+    throw const RegistryException('este móvil no está aprobado');
+  }
   final known = _find(view, deviceId);
   // Lo que se avala es la ficha que la persona vio en la pantalla: si el móvil
   // ha publicado otra entre tanto, no se avala (hay que volver a mirarla).
@@ -121,10 +123,5 @@ Future<RegistryChange> approveFamilyDevice({
     record: record,
   );
   await local.saveRegistry(change.registry);
-  try {
-    await SyncV2Engine(transport: transport, local: local).sync();
-  } on Object {
-    // El aval está guardado: la siguiente vuelta lo publica.
-  }
   return change;
 }

@@ -19,6 +19,8 @@ import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
+import '../helpers/host_person.dart' show acceptRg4PrivacyNotice;
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
@@ -64,6 +66,7 @@ void main() {
     FakePhone phone, {
     bool pin = false,
   }) async {
+    useLegacyFamilyFormat();
     await seedSample(tester, phone, pin: pin);
     await tester.runAsync(() async {
       await familyOf(phone).markPaired(peerName: 'Nora');
@@ -438,6 +441,7 @@ void main() {
         await seedSample(tester, phone);
         final syncId = (await tester.runAsync(() async {
           final container = phone.container;
+          await acceptRg4PrivacyNotice(phone);
           final sync = container.read(syncControllerProvider.notifier);
           final local = await container.read(prepareV2)();
           final store = container.read(familyStoreProvider);
@@ -460,7 +464,15 @@ void main() {
         expect(find.text(failedTitle), findsOneWidget);
         expect(find.text('Reintentar'), findsOneWidget);
 
-        await tapText(tester, 'Reintentar');
+        await tester.tap(find.text('Reintentar'));
+        // RG 4 erases the migration journal and the generation's encrypted
+        // state. Pump frames while the storage work completes in real time.
+        for (var i = 0; i < 100 && find.text(welcome).evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
         await settleSaved(tester);
         expect(deletes, 4);
         expect(worker.hasList(syncId), isFalse);

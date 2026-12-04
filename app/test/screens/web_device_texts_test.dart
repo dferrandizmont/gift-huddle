@@ -25,6 +25,7 @@ import 'package:regalos/features/web_device/application/web_sync_engine.dart'
     show WebSyncStatus;
 import 'package:regalos/l10n/app_localizations.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
@@ -68,6 +69,7 @@ Future<void> _mountWeb(WidgetTester tester, FakePhone phone) async {
 }
 
 void main() {
+  setUp(useLegacyFamilyFormat);
   setUpAll(loadInter);
 
   screenTest(

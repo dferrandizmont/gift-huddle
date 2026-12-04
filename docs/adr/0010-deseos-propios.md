@@ -1,5 +1,7 @@
 # ADR 0010 · Deseos propios y sorpresas por regalo
 
+**Sustituido en parte por [0011](0011-sorpresas-en-el-comun.md).** RG 4 guarda los planes en el común cifrado, aplica la vista por identidad y fija el corte por familia. Se conservan los derechos y las reglas de deseos y reservas.
+
 Estado: aceptada, alcance recortado (decisiones de producto de Daniel, 2026-11-23; 1 a 6, 8, 9 y la versión mínima, confirmadas el mismo día). Diseño técnico pendiente de revisión. Sale en la 1.0.7, en Android e iOS a la vez. Cambia el ADR 0004 (sorpresas) y el ADR 0009 (web).
 
 ## Por qué

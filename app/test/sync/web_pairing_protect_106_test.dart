@@ -12,6 +12,7 @@ import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/web_device/application/web_pairing_guest.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
@@ -75,6 +76,8 @@ Future<String> _pair(FakePhone a, FakeWorkerV2 worker, String? person) async {
 }
 
 void main() {
+  // Ejercita la protección por slot al emparejar una web con una familia heredada.
+  setUp(useLegacyFamilyFormat);
   TestWidgetsFlutterBinding.ensureInitialized();
   test('una web para Nora pone en secreto los regalos de Nora antes de '
       'aprobarla', () async {

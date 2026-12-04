@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:regalos/core/motion/success_mark.dart';
 import 'package:regalos/core/sync/model.dart' show Recipient;
+import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/features/family/application/family_controller.dart'
     show familyControllerProvider;
 import 'package:regalos/features/family/application/family_providers.dart'
@@ -13,6 +14,9 @@ import 'package:regalos/features/family/application/family_providers.dart'
         giftRecipientAccessProvider;
 import 'package:regalos/features/family/application/self_person_gate.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
+import 'package:regalos/features/sync/application/sync_controller.dart'
+    show SyncController, syncControllerProvider;
+import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/presentation/code_card.dart';
 import 'package:regalos/features/sync/presentation/join_invite_screen.dart'
     show joinedBody;
@@ -56,6 +60,9 @@ class _FakeHost extends PairingV2HostController {
   Future<void> confirmMigration() async => calls.add('confirmMigration');
 
   @override
+  Future<void> retryAfterNotice() async => calls.add('retryAfterNotice');
+
+  @override
   Future<void> cancel() async => calls.add('cancel');
 
   @override
@@ -63,6 +70,17 @@ class _FakeHost extends PairingV2HostController {
 
   /// Cambia el estado como lo haría el controlador de verdad.
   void set(PairingV2HostState next) => state = next;
+}
+
+/// La sincronización de mentira: solo cuenta las aceptaciones del aviso.
+class _NoticeSync extends SyncController {
+  static int accepted = 0;
+
+  @override
+  SyncStatus build() => const SyncStatus(SyncPhase.idle);
+
+  @override
+  Future<void> acceptSurpriseMigrationNotice() async => accepted++;
 }
 
 /// El invitado de mentira.
@@ -181,6 +199,100 @@ Future<void> _pumpGuest(
 
 void main() {
   group('anfitrión', () {
+    group('aviso de las sorpresas (RG 4)', () {
+      const failed = PairingV2HostState(
+        PairingV2HostPhase.failed,
+        needsPrivacyNotice: true,
+        failureCode: 'create:SurpriseMigrationNoticeRequired',
+      );
+
+      Future<void> pump(WidgetTester tester, _FakeHost host) async {
+        _NoticeSync.accepted = 0;
+        tester.view
+          ..physicalSize = const Size(390, 900)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        // El ProviderScope va por encima del MaterialApp, como en la app: la
+        // hoja del aviso se abre en el navegador raíz y tiene que verlo.
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              pairingV2HostProvider.overrideWith(() => host),
+              syncControllerProvider.overrideWith(_NoticeSync.new),
+            ],
+            child: MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              locale: const Locale('es'),
+              theme: buildTheme(AccentId.lavender.palette, Brightness.light),
+              home: const Scaffold(
+                body: SingleChildScrollView(child: PairingV2HostView()),
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+      }
+
+      AppLocalizations l10nOf(WidgetTester tester) =>
+          AppLocalizations.of(tester.element(find.byType(PairingV2HostView)));
+
+      testWidgets('si falta el aviso, sale en el momento en lugar del error '
+          'genérico, no se cierra sin aceptar y al aceptar se reintenta', (
+        tester,
+      ) async {
+        final host = _FakeHost(
+          const PairingV2HostState(PairingV2HostPhase.waiting, link: _link),
+        );
+        await pump(tester, host);
+        final l10n = l10nOf(tester);
+        host.set(failed);
+        await _settle(tester);
+        expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
+        expect(find.text(l10n.pairingV2HostFailed), findsNothing);
+        // Tocar fuera no lo cierra.
+        await tester.tapAt(const Offset(195, 30));
+        await _settle(tester);
+        expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
+        expect(host.calls, isNot(contains('retryAfterNotice')));
+        await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
+        await _settle(tester);
+        expect(_NoticeSync.accepted, 1);
+        expect(find.text(l10n.surprisesV4NoticeTitle), findsNothing);
+        expect(host.calls, contains('retryAfterNotice'));
+      });
+
+      testWidgets('un segundo intento sin aceptar vuelve a enseñar el aviso', (
+        tester,
+      ) async {
+        final host = _FakeHost(const PairingV2HostState(PairingV2HostPhase.idle));
+        await pump(tester, host);
+        final l10n = l10nOf(tester);
+        host.set(failed);
+        await _settle(tester);
+        // Debajo, un texto claro y el botón para leerlo; no el error genérico.
+        expect(find.text(l10n.pairingV2NoticeNeeded), findsOneWidget);
+        expect(find.text(l10n.pairingV2HostFailed), findsNothing);
+        await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
+        await _settle(tester);
+        expect(find.text(l10n.surprisesV4NoticeTitle), findsNothing);
+        // El motor vuelve a pararse por lo mismo (otro intento): sale otra vez.
+        host.set(
+          const PairingV2HostState(PairingV2HostPhase.waiting, link: _link),
+        );
+        await _settle(tester);
+        host.set(failed);
+        await _settle(tester);
+        expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
+        await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
+        await _settle(tester);
+        // Y el botón del fallo lo abre a mano.
+        await tester.tap(find.text(l10n.pairingV2NoticeRead));
+        await _settle(tester);
+        expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
+      });
+    });
+
     testWidgets('al montarse, si estaba en reposo, pide elegir la persona '
         '(1.0.6)', (tester) async {
       final host = _FakeHost(const PairingV2HostState(PairingV2HostPhase.idle));
@@ -730,7 +842,7 @@ void main() {
       await _pumpGuest(tester, guest);
       expect(
         find.text(
-          'Quien te invita ha elegido de quién es este móvil. Lo verás al '
+          'Quien te invita ha elegido quién eres en este móvil. Lo verás al '
           'entrar.',
         ),
         findsOneWidget,
@@ -784,7 +896,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(
         find.text(
-          'Ya estás en la familia. Este móvil es de Nora: aquí no verás los '
+          'Ya estás en la familia. Entras como Nora: en este móvil no verás los '
           'regalos para Nora.',
         ),
         findsOneWidget,

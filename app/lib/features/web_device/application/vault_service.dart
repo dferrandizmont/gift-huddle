@@ -21,19 +21,37 @@ class OpenVault {
 
 enum VaultStatus { locked, open, suspended, disconnected }
 
+typedef _PinAuthorization = ({
+  String headerRevision,
+  GuardOpened response,
+  VaultDerivation derivation,
+});
+
+/// Encrypted vault schema version field inside [OpenVault.data].
+const String kWebVaultSchemaField = 'vaultSchema';
+
+/// Vault schema version once the browser vault & queue have been migrated
+/// under Web Lock + IndexedDB v2 (ADR 0011).
+const int kWebVaultSchemaV2 = 2;
+
 class VaultService {
   VaultService({
-    required this.store,
+    required this._store,
     required this.guard,
     VaultCrypto? crypto,
     this.persist = requestVaultPersistence,
     this.revokeSelf,
     this.onForgotten,
   }) : crypto = crypto ?? VaultCrypto();
-  final VaultStore store;
+  VaultStore _store;
+  VaultStore get store => _store;
   final GuardClient guard;
   final VaultCrypto crypto;
   final Future<bool> Function() persist;
+
+  /// Whether the currently opened vault carries the durable v2 migration mark.
+  bool get isMigratedVault =>
+      _opened?.data[kWebVaultSchemaField] == kWebVaultSchemaV2;
 
   /// Lot 3: revoke own credential (also removes guard), before local erasure.
   final Future<void> Function(OpenVault vault)? revokeSelf;
@@ -170,13 +188,12 @@ class VaultService {
     }
   });
 
-  Future<OpenVault> unlock(String pin) => serial(() async {
-    final generation = _generation;
-    final state = await store.read();
-    final sets = [
-      if (state.current != null) state.current!,
-      if (state.pending != null) state.pending!,
-    ];
+  List<VaultSet> _sets(VaultState state) => [
+    if (state.current != null) state.current!,
+    if (state.pending != null) state.pending!,
+  ];
+
+  List<VaultHeader> _headers(List<VaultSet> sets) {
     if (sets.isEmpty) throw StateError('No identity');
     // Validate *all* headers before deriving even the first one.
     final headers = sets.map((s) => VaultHeader.fromJson(s.header)).toList();
@@ -189,28 +206,74 @@ class VaultService {
             headers.last.guardVersion != headers.first.guardVersion + 1)) {
       throw const FormatException('Inconsistent vault sets');
     }
+    return headers;
+  }
+
+  String _headerRevision(List<VaultHeader> headers) =>
+      jsonEncode([for (final header in headers) header.toJson()]);
+
+  Future<_PinAuthorization> _authorizePin(
+    String pin,
+    List<VaultHeader> headers,
+    int generation,
+  ) async {
+    final derived = <int, VaultDerivation>{};
+    final proofs = <GuardProof>[];
+    for (final h in headers) {
+      final d = await crypto.derive(pin, h);
+      derived[h.guardVersion] = d;
+      proofs.add(
+        GuardProof(h.guardVersion, h.guardToken, await d.proof.extractBytes()),
+      );
+    }
+    _check(generation);
+    final response = await guard.open(headers.first, proofs);
+    _check(generation);
+    return (
+      headerRevision: _headerRevision(headers),
+      response: response,
+      derivation: derived[response.version]!,
+    );
+  }
+
+  /// Validates the PIN before asking the other tab to release the Web Lock.
+  /// The returned action opens the latest box after acquiring that lock.
+  Future<Future<OpenVault> Function()> prepareUnlock(String pin) =>
+      serial(() async {
+        final generation = _generation;
+        try {
+          final headers = _headers(_sets(await store.read()));
+          final authorized = await _authorizePin(pin, headers, generation);
+          return () => serial(() {
+            _check(generation);
+            return _unlock(pin, authorized: authorized);
+          });
+        } catch (e) {
+          if (generation == _generation) _error(e);
+          rethrow;
+        }
+      });
+
+  Future<OpenVault> unlock(String pin) => serial(() => _unlock(pin));
+
+  Future<OpenVault> _unlock(String pin, {_PinAuthorization? authorized}) async {
+    final generation = _generation;
+    final state = await store.read();
+    final sets = _sets(state);
+    final headers = _headers(sets);
     try {
-      final derived = <VaultDerivation>[];
-      final proofs = <GuardProof>[];
-      for (final h in headers) {
-        final d = await crypto.derive(pin, h);
-        derived.add(d);
-        proofs.add(
-          GuardProof(
-            h.guardVersion,
-            h.guardToken,
-            await d.proof.extractBytes(),
-          ),
-        );
+      if (authorized == null ||
+          authorized.headerRevision != _headerRevision(headers)) {
+        // The owner may have changed the PIN while this tab waited.
+        authorized = await _authorizePin(pin, headers, generation);
       }
       _check(generation);
-      final response = await guard.open(headers.first, proofs);
-      _check(generation);
+      final response = authorized.response;
       final index = headers.indexWhere(
         (h) => h.guardVersion == response.version,
       );
       final h = headers[index];
-      final key = await crypto.key(derived[index], response.b);
+      final key = await crypto.key(authorized.derivation, response.b);
       final payload = await crypto.openSet(sets[index], key, h);
       var opened = OpenVault(h, payload.data, key, payload.counter);
       lastUnlockFailedAttempts = response.failedSince;
@@ -221,8 +284,16 @@ class VaultService {
           _check(generation);
           await store.promotePending();
         } else {
-          await guard.cancel(headers.last, opened.credential);
+          final currentVersion = await guard.cancel(
+            headers.last,
+            opened.credential,
+          );
           _check(generation);
+          // A takeover may have validated the old PIN before the other tab
+          // committed. Keep both sets so the new PIN can authenticate pending.
+          if (currentVersion != h.guardVersion) {
+            throw const GuardException(GuardFailure.conflict);
+          }
           await store.deletePending();
         }
       }
@@ -241,7 +312,7 @@ class VaultService {
       if (generation == _generation) _error(e);
       rethrow;
     }
-  });
+  }
 
   Future<void> changePin(String pin) => serial(() async {
     final result = await _changePin(pin, opened);
@@ -400,6 +471,41 @@ class VaultService {
     final current = await readCurrent();
     await replaceCurrent(current, current, data: data);
   });
+
+  /// Runs a vault data + queue + marks update inside a single serialized
+  /// IndexedDB transaction, verifying the exact previous [VaultSet] and counter.
+  Future<void> atomicUpdate(
+    Future<({VaultSet next, VaultJson? data})> Function(
+      VaultSet current,
+      OpenVault open,
+    )
+    update,
+  ) => serial(() async {
+    final current = await readCurrent();
+    final result = await update(current, opened);
+    if (!identical(current, result.next) || result.data != null) {
+      await replaceCurrent(current, result.next, data: result.data);
+    }
+  });
+
+  /// Closes the current [VaultStore] handle and opens an upgraded handle (e.g.
+  /// IndexedDB v1 -> v2) under [serial]. Callers MUST hold the exclusive Web
+  /// Lock before invoking this so an older tab has already saved and released
+  /// its handle voluntarily (ADR 0011).
+  Future<void> upgradeStore(Future<VaultStore> Function() openUpgraded) =>
+      serial(() async {
+        final previous = _store;
+        final previousVersion = previous.schemaVersion;
+        previous.close();
+        final upgraded = await openUpgraded();
+        if (upgraded.schemaVersion < previousVersion) {
+          upgraded.close();
+          throw const VaultStoreVersionException(
+            'Upgraded vault store has a lower schema version',
+          );
+        }
+        _store = upgraded;
+      });
 
   /// localOnly is an explicit local erasure when the credential is unavailable.
   /// A disconnected computer can always erase its retained ciphertext.

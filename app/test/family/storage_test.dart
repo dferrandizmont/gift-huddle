@@ -64,11 +64,13 @@ void main() {
     final marked = <String>[];
     final store = DirectoryFileStore(
       () async => dir,
-      excludeFromBackupHook: (path) async =>
-          marked.add(path.split(Platform.pathSeparator).last),
+      excludeDirectory: true,
+      excludeFromBackupHook: (path) async => marked.add(
+        path == dir.path ? 'directory' : path.split(Platform.pathSeparator).last,
+      ),
     );
     await store.writeAtomic('family.doc', Uint8List.fromList([1, 2, 3]));
-    expect(marked, ['family.doc.tmp', 'family.doc']);
+    expect(marked, ['directory', 'family.doc.tmp', 'family.doc']);
     expect(await store.read('family.doc'), [1, 2, 3]);
     expect(
       File('${dir.path}${Platform.pathSeparator}family.doc.tmp').existsSync(),
@@ -76,7 +78,55 @@ void main() {
     );
 
     await store.writeAtomic('family.doc', Uint8List.fromList([4]));
-    expect(marked, hasLength(4));
+    expect(marked, hasLength(5));
+  });
+
+  test(
+    'el destino confirmado se puede leer mientras se reintenta marcarlo',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('regalos_storage_mark');
+      addTearDown(() => dir.delete(recursive: true));
+      var fail = true;
+      final store = DirectoryFileStore(
+        () async => dir,
+        excludeFromBackupHook: (path) async {
+          if (fail && path.endsWith('family.doc')) {
+            throw const FileSystemException('exclusión interrumpida');
+          }
+        },
+      );
+      await store.writeAtomic('family.doc', Uint8List.fromList([1]));
+      expect(await store.read('family.doc'), [1]);
+      await store.writeAtomic('family.doc', Uint8List.fromList([2]));
+      expect(await store.read('family.doc'), [2]);
+      fail = false;
+      await store.writeAtomic('family.doc', Uint8List.fromList([3]));
+      expect(await store.read('family.doc'), [3]);
+    },
+  );
+
+  test('un fallo de exclusión del directorio se reintenta sin bloquear el guardado', () async {
+    final dir = await Directory.systemTemp.createTemp('regalos_storage_parent');
+    addTearDown(() => dir.delete(recursive: true));
+    var parentAttempts = 0;
+    final marked = <String>[];
+    final store = DirectoryFileStore(
+      () async => dir,
+      excludeDirectory: true,
+      excludeFromBackupHook: (path) async {
+        if (path == dir.path && ++parentAttempts == 1) {
+          throw const FileSystemException('exclusión interrumpida');
+        }
+        marked.add(path);
+      },
+    );
+    await store.writeAtomic('family.doc', Uint8List.fromList([1]));
+    expect(await store.read('family.doc'), [1]);
+    expect(marked.first, endsWith('family.doc.tmp'));
+    await store.writeAtomic('family.doc', Uint8List.fromList([2]));
+    expect(await store.read('family.doc'), [2]);
+    expect(marked, contains(dir.path));
+    expect(parentAttempts, 2);
   });
 
   test('fuera de iOS excluir de la copia no hace nada ni falla', () async {

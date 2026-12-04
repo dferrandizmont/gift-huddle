@@ -386,6 +386,41 @@ void main() {
     );
 
     screenTest(
+      'la tabla personal recorre solo los regalos visibles en el orden de las filas',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BoardSidebar),
+            matching: find.text('Aritz'),
+          ),
+        );
+        await settle(tester);
+        expect(_path(phone), '/people/aritz');
+        final cursor = phone.container.read(boardGiftCursorProvider);
+        cursor.set('g1');
+        await tester.tap(find.text('Falta comprar'));
+        await settle(tester);
+        expect(cursor.current, isNull);
+        expect(find.text('Pijama de astronautas, talla 8'), findsNothing);
+        final rows = [
+          ('g2', 'Libro de dinosaurios con solapas'),
+          ('g4', 'Bici de 20" con cambios'),
+          ('g5', 'Patinete'),
+        ];
+        double rowY(String title) =>
+            tester.getTopLeft(find.text(title)).dy;
+        rows.sort((a, b) => rowY(a.$2).compareTo(rowY(b.$2)));
+        for (final (id, _) in rows) {
+          expect(cursor.step(1), id);
+        }
+        expect(cursor.step(1), rows.last.$1);
+      },
+      size: const Size(1280, 900),
+      overrides: _web(),
+    );
+
+    screenTest(
       'Ocasiones es el tablero filtrado por la ocasión elegida',
       (tester, phone) async {
         await _mountWeb(tester, phone);

@@ -5,6 +5,7 @@ import '../../../core/motion/haptics.dart';
 import '../../../core/motion/sheet_motion.dart';
 import '../../../core/motion/success_mark.dart';
 import '../../../core/motion/unfold_section.dart';
+import '../../../core/sync/protected_doc.dart' show ProtectedPersonReason;
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/person_avatar.dart';
@@ -12,6 +13,8 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../sync/application/sync_controller.dart'
+    show syncProjectionRevokedProvider;
 import '../application/family_providers.dart';
 import 'protection_actions.dart';
 import 'protection_texts.dart';
@@ -36,14 +39,24 @@ Future<void> showPendingGiftsSheet(BuildContext context, {String? personId}) =>
       builder: (_) => PendingGiftsSheet(personId: personId),
     );
 
-/// Los pendientes de [personId] (o de todas las personas), ya leídos.
-List<PendingProtectedGift> pendingOf(
-  AsyncValue<List<PendingProtectedGift>> value,
+bool _accessConfirmed(AsyncValue<bool> revoked) =>
+    !revoked.isLoading && revoked.asData?.value == false;
+
+List<PendingProtectedGift>? _pendingOf(
+  PendingProtectedGiftsRead? pending,
   String? personId,
-) => [
-  for (final p in value.value ?? const <PendingProtectedGift>[])
-    if (personId == null || p.personId == personId) p,
-];
+) {
+  final gifts = pending?.gifts;
+  if (gifts == null || personId == null) return gifts;
+  return [
+    for (final p in gifts)
+      if (p.personId == personId) p,
+  ];
+}
+
+PendingProtectedGiftsRead? _confirmedRead(
+  AsyncValue<PendingProtectedGiftsRead> pending,
+) => pending.isLoading ? null : pending.asData?.value;
 
 /// Aviso discreto «N regalos pendientes de guardar» con un «Ver» que abre la
 /// hoja. No ocupa nada si no hay pendientes; aparece y se va con un
@@ -64,62 +77,71 @@ class PendingGiftsNotice extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final pending = pendingOf(
-      ref.watch(pendingProtectedGiftsProvider),
+    if (!_accessConfirmed(ref.watch(syncProjectionRevokedProvider))) {
+      return const SizedBox.shrink();
+    }
+    final pending = _pendingOf(
+      _confirmedRead(ref.watch(pendingProtectedGiftsProvider)),
       personId,
     );
+    if (pending == null) return const SizedBox.shrink();
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final text = l10n.pendingGiftsNotice(pending.length);
+    final text =
+        pending.any((p) => p.reason == ProtectedPersonReason.pendingShare)
+        ? l10n.pendingGiftsShareNotice(pending.length)
+        : l10n.pendingGiftsNotice(pending.length);
     void open() => showPendingGiftsSheet(context, personId: personId);
     return UnfoldSection(
       show: pending.isNotEmpty,
-      child: Padding(
-        padding: padding,
-        child: Semantics(
-          container: true,
-          liveRegion: true,
-          button: true,
-          label: '$text. ${l10n.pendingGiftsNoticeAction}',
-          excludeSemantics: true,
-          onTap: open,
-          child: InkWell(
-            onTap: open,
-            borderRadius: RegalosShape.card,
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 48),
-              padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-              decoration: BoxDecoration(
-                color: t.surface,
-                borderRadius: RegalosShape.card,
-                border: Border.all(color: t.separator),
-              ),
-              child: Row(
-                children: [
-                  ExcludeSemantics(
-                    child: StrokeIcon(
-                      SettingsIcons.lock,
-                      size: 18,
-                      color: t.textSecondary,
-                      strokeWidth: 1.9,
+      child: pending.isEmpty
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: padding,
+              child: Semantics(
+                container: true,
+                liveRegion: true,
+                button: true,
+                label: '$text. ${l10n.pendingGiftsNoticeAction}',
+                excludeSemantics: true,
+                onTap: open,
+                child: InkWell(
+                  onTap: open,
+                  borderRadius: RegalosShape.card,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+                    decoration: BoxDecoration(
+                      color: t.surface,
+                      borderRadius: RegalosShape.card,
+                      border: Border.all(color: t.separator),
+                    ),
+                    child: Row(
+                      children: [
+                        ExcludeSemantics(
+                          child: StrokeIcon(
+                            SettingsIcons.lock,
+                            size: 18,
+                            color: t.textSecondary,
+                            strokeWidth: 1.9,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text(text, style: t.styles.meta)),
+                        const SizedBox(width: 8),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: Text(
+                            l10n.pendingGiftsNoticeAction,
+                            style: t.styles.metaStrong.copyWith(color: t.text),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(child: Text(text, style: t.styles.meta)),
-                  const SizedBox(width: 8),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    child: Text(
-                      l10n.pendingGiftsNoticeAction,
-                      style: t.styles.metaStrong.copyWith(color: t.text),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -143,32 +165,45 @@ class _PendingGiftsSheetState extends ConsumerState<PendingGiftsSheet> {
   final Map<String, _Result> _results = <String, _Result>{};
 
   Future<void> _retry(String personId) async {
-    if (_busy.contains(personId)) return;
+    final before = _confirmedRead(ref.read(pendingProtectedGiftsProvider));
+    if (_busy.contains(personId) ||
+        !_accessConfirmed(ref.read(syncProjectionRevokedProvider)) ||
+        before?.gifts.any((gift) => gift.personId == personId) != true) {
+      return;
+    }
     setState(() {
       _busy.add(personId);
       _results.remove(personId);
     });
     _Result? result;
+    var confirmed = false;
     try {
       await ref.read(protectionActionsProvider).retryPending(personId);
+      if (!mounted) return;
       ref.invalidate(pendingProtectedGiftsProvider);
       final after = await ref.read(pendingProtectedGiftsProvider.future);
-      if (after.any((p) => p.personId == personId)) {
+      confirmed = after.confirmedEmpty(personId);
+      if (after.gifts.any((p) => p.personId == personId)) {
         result = _Result.still;
       }
     } on Object {
       result = _Result.failed;
     }
     if (!mounted) return;
-    final haptics = ref.read(hapticsProvider);
-    if (result == null) {
-      haptics.success();
-    } else {
-      haptics.warning();
+    final canShowResult = _accessConfirmed(
+      ref.read(syncProjectionRevokedProvider),
+    );
+    if (canShowResult) {
+      final haptics = ref.read(hapticsProvider);
+      if (confirmed) {
+        haptics.success();
+      } else if (result != null) {
+        haptics.warning();
+      }
     }
     setState(() {
       _busy.remove(personId);
-      if (result != null) _results[personId] = result;
+      if (canShowResult && result != null) _results[personId] = result;
     });
   }
 
@@ -176,18 +211,38 @@ class _PendingGiftsSheetState extends ConsumerState<PendingGiftsSheet> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final people = ref.watch(familyFullViewProvider).recipientsById;
-    final pending = pendingOf(
-      ref.watch(pendingProtectedGiftsProvider),
-      widget.personId,
-    );
-    final byPerson = <String, List<PendingProtectedGift>>{};
-    for (final p in pending) {
-      byPerson.putIfAbsent(p.personId, () => []).add(p);
-    }
-    final done = pending.isEmpty;
+    final revoked = ref.watch(syncProjectionRevokedProvider);
+    final removed = !revoked.isLoading && revoked.asData?.value == true;
+    final read = _accessConfirmed(revoked)
+        ? _confirmedRead(ref.watch(pendingProtectedGiftsProvider))
+        : null;
+    final pending = _pendingOf(read, widget.personId);
+    final done = read?.confirmedEmpty(widget.personId) == true;
+    final hasGifts = pending != null && pending.isNotEmpty;
     final Widget content;
-    if (done) {
+    if (removed) {
+      content = Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            l10n.pendingGiftsRemovedBody,
+            style: t.styles.body.copyWith(color: t.textSecondary),
+          ),
+        ),
+      );
+    } else if (read?.awaitingApproval == true) {
+      content = Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            l10n.selfChangePendingTitle,
+            style: t.styles.body.copyWith(color: t.textSecondary),
+          ),
+        ),
+      );
+    } else if (done) {
       content = Padding(
         key: const ValueKey<String>('pending-done'),
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -215,7 +270,12 @@ class _PendingGiftsSheetState extends ConsumerState<PendingGiftsSheet> {
           ),
         ),
       );
-    } else {
+    } else if (hasGifts) {
+      final people = ref.watch(familyFullViewProvider).recipientsById;
+      final byPerson = <String, List<PendingProtectedGift>>{};
+      for (final p in pending) {
+        byPerson.putIfAbsent(p.personId, () => []).add(p);
+      }
       content = Padding(
         key: const ValueKey<String>('pending-list'),
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -241,6 +301,8 @@ class _PendingGiftsSheetState extends ConsumerState<PendingGiftsSheet> {
           ],
         ),
       );
+    } else {
+      content = const SizedBox.shrink();
     }
     return SafeArea(
       top: false,
@@ -250,8 +312,15 @@ class _PendingGiftsSheetState extends ConsumerState<PendingGiftsSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SheetHeading(title: l10n.pendingGiftsTitle),
-            SheetSteps(step: done ? 'done' : 'list', child: content),
+            SheetHeading(
+              title: removed
+                  ? l10n.pendingGiftsRemovedTitle
+                  : l10n.pendingGiftsTitle,
+            ),
+            if (done || hasGifts)
+              SheetSteps(step: done ? 'done' : 'list', child: content)
+            else
+              content,
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
               child: OutlinedButton(
@@ -341,7 +410,10 @@ class _PersonGroup extends StatelessWidget {
             const SizedBox(height: 6),
             Text(reason, style: t.styles.meta),
             UnfoldSection(
-              show: result != null,
+              show:
+                  result == _Result.failed ||
+                  (result == _Result.still &&
+                      gifts.first.reason != ProtectedPersonReason.pendingShare),
               child: Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Semantics(

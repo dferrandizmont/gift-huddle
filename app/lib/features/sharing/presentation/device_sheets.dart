@@ -18,6 +18,7 @@ import '../../sync/application/family_devices.dart' show FamilyDeviceRow;
 import '../../sync/application/family_device_rows.dart'
     show familyDeviceRowsProvider;
 import '../../sync/application/pairing_v2_controller.dart';
+import '../../sync/presentation/identity_rules_ui.dart';
 
 // Hojas de «Móviles de la familia» (fase 3, lote 2): el detalle de un móvil,
 // con quitarlo o aprobarlo, y la bandeja «Revisar móviles». Todo es de un solo
@@ -26,11 +27,15 @@ import '../../sync/application/pairing_v2_controller.dart';
 /// El nombre con que se enseña un móvil: la persona, si la tiene y se
 /// conoce; si no, el nombre del móvil; si tampoco, «Otro móvil» (o «Este
 /// móvil» para el propio). Una web se llama «Web de Nora» (o «Web»).
+///
+/// Con las reglas nuevas ([phoneOf], RG 4) un móvil con persona se llama
+/// «Móvil de Nora»: la persona es de quien es el móvil, no el móvil mismo.
 String deviceTitle(
   AppLocalizations l10n,
   FamilyDeviceRow row, {
   required Map<String, String> people,
   required String selfName,
+  bool phoneOf = false,
 }) {
   final person = people[row.personId]?.trim();
   if (row.isWeb) {
@@ -40,20 +45,38 @@ String deviceTitle(
   }
   final deviceName = (row.isSelf ? selfName : row.deviceName)?.trim();
   final fallback = row.isSelf ? l10n.devicesThisPhone : l10n.devicesOtherPhone;
-  return person != null && person.isNotEmpty
-      ? person
-      : (deviceName != null && deviceName.isNotEmpty ? deviceName : fallback);
+  if (person != null && person.isNotEmpty) {
+    return phoneOf ? l10n.devicesPhoneOf(person) : person;
+  }
+  return deviceName != null && deviceName.isNotEmpty ? deviceName : fallback;
 }
 
 /// La frase del estado de un móvil en la lista y en su hoja.
-String deviceStatusLabel(AppLocalizations l10n, FamilyDeviceStatus status) =>
-    switch (status) {
-      FamilyDeviceStatus.active => l10n.deviceStatusActive,
-      FamilyDeviceStatus.noPerson => l10n.deviceStatusNoPerson,
-      FamilyDeviceStatus.reconfirm => l10n.deviceStatusReconfirm,
-      FamilyDeviceStatus.pending => l10n.deviceStatusPending,
-      FamilyDeviceStatus.frozen => l10n.deviceStatusFrozen,
-    };
+String deviceStatusLabel(
+  AppLocalizations l10n,
+  FamilyDeviceStatus status, {
+  bool common4 = false,
+}) => switch (status) {
+  FamilyDeviceStatus.active => l10n.deviceStatusActive,
+  FamilyDeviceStatus.noPerson =>
+    common4 ? l10n.identityPeerNoPerson : l10n.deviceStatusNoPerson,
+  FamilyDeviceStatus.reconfirm => l10n.deviceStatusReconfirm,
+  FamilyDeviceStatus.pending => l10n.deviceStatusPending,
+  FamilyDeviceStatus.frozen => l10n.deviceStatusFrozen,
+};
+
+/// Sin aval en las reglas nuevas (RG 4): la web es del móvil que la emparejó.
+String? webDeviceStatusHint(
+  AppLocalizations l10n,
+  FamilyDeviceRow row, {
+  bool common4 = false,
+}) {
+  if (row.isInactiveWeb) {
+    return common4 ? l10n.identityWebInactiveHint : l10n.devicesWebInactiveHint;
+  }
+  if (row.needsWebVouch && !common4) return l10n.devicesWebUnconfirmedHint;
+  return null;
+}
 
 /// Cómo acaba una hoja de móvil, para que la pantalla avise o siga.
 enum DeviceSheetResult {
@@ -93,11 +116,15 @@ class _RemovalStarted {
 /// espera a la red y la lista de debajo ya no lleva ese móvil); el resultado
 /// llega cuando termina el corte, así que [context] es el de la pantalla de
 /// debajo: se sigue usando después de cerrar la hoja.
+///
+/// Con [startInReview] y una petición por revisar, la hoja se abre ya en ella
+/// («¿Este móvil es de Leo?», con aprobar y quitar) y no en el detalle.
 Future<DeviceSheetResult?> showDeviceDetailSheet(
   BuildContext context, {
   required FamilyDeviceEntry entry,
   required Map<String, String> people,
   required String selfName,
+  bool startInReview = false,
 }) async {
   final container = ProviderScope.containerOf(context, listen: false);
   final popped = await showRegalosSheet<Object>(
@@ -109,6 +136,7 @@ Future<DeviceSheetResult?> showDeviceDetailSheet(
       entry: entry,
       people: people,
       selfName: selfName,
+      startInReview: startInReview,
       anchor: context,
       container: container,
     ),
@@ -213,12 +241,20 @@ Future<(_Outcome, List<DeviceReviewItem>)> _removeFlow(
     }
   }
   haptics.warning();
+  final pending =
+      read(deviceReviewProvider).value?.of(deviceId)?.isPending ?? false;
   final sure = await showRegalosConfirm(
     context,
     title: web
         ? l10n.deviceRemoveWebConfirmTitle
         : l10n.deviceRemoveConfirmTitle,
-    body: web ? l10n.deviceRemoveWebConfirmBody : l10n.deviceRemoveConfirmBody,
+    // Un móvil que aún espera aprobación avisa de que lo que hizo mientras
+    // tanto puede no llegar.
+    body: web
+        ? l10n.deviceRemoveWebConfirmBody
+        : (pending
+              ? l10n.deviceRemoveConfirmBodyPending
+              : l10n.deviceRemoveConfirmBody),
     confirmLabel: web
         ? l10n.deviceRemoveWebConfirmAction
         : l10n.deviceRemoveConfirmAction,
@@ -425,11 +461,15 @@ class _DeviceSheet extends ConsumerStatefulWidget {
     required this.selfName,
     required this.anchor,
     required this.container,
+    this.startInReview = false,
   });
 
   final FamilyDeviceEntry entry;
   final Map<String, String> people;
   final String selfName;
+
+  /// Abre ya en la petición, si la hay.
+  final bool startInReview;
 
   /// El contexto de la pantalla de debajo: sigue vivo cuando la hoja se cierra.
   final BuildContext anchor;
@@ -442,7 +482,13 @@ class _DeviceSheet extends ConsumerStatefulWidget {
 }
 
 class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
-  _Step _step = _Step.detail;
+  late _Step _step =
+      widget.startInReview &&
+          widget.entry.review != null &&
+          !widget.entry.row.isWeb &&
+          !widget.entry.isSelf
+      ? _Step.review
+      : _Step.detail;
   bool _back = false;
   bool _busy = false;
   _Fail _failed = _Fail.none;
@@ -458,14 +504,6 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
     _back = back;
     _failed = _Fail.none;
   });
-
-  // La persona de la ficha que se va a firmar: si hay ficha en pantalla, es
-  // la suya aunque no tenga persona (nunca se recupera la anterior).
-  String? get _person {
-    final item = _item;
-    final id = item != null ? item.personId : widget.entry.row.personId;
-    return widget.people[id]?.trim();
-  }
 
   // El móvil publicó otra ficha mientras la hoja estaba abierta: se enseña la
   // nueva, con aviso, y se vuelve a preguntar.
@@ -600,18 +638,43 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final entry = widget.entry;
+    final deviceId = widget.entry.row.deviceId;
+    final rows = ref.watch(familyDeviceRowsProvider).value;
+    // Sin aprobaciones en las reglas nuevas (RG 4): nada que revisar.
+    final common4 = ref.watch(identityIsCommon4Provider);
+    final currentReview = common4
+        ? DeviceReview.empty
+        : ref.watch(deviceReviewProvider).value ?? DeviceReview.empty;
+    final entry = rows == null
+        ? widget.entry
+        : familyDeviceEntries(
+                rows,
+                currentReview,
+              ).where((entry) => entry.row.deviceId == deviceId).firstOrNull ??
+              widget.entry;
     final name = deviceTitle(
       l10n,
       entry.row,
       people: widget.people,
       selfName: widget.selfName,
+      phoneOf: common4,
     );
-    final status = deviceStatusLabel(l10n, entry.status);
-    final review = _item;
+    final webHint = webDeviceStatusHint(l10n, entry.row, common4: common4);
+    final status = webHint == null
+        ? deviceStatusLabel(
+            l10n,
+            common4 && entry.status != FamilyDeviceStatus.noPerson
+                ? FamilyDeviceStatus.active
+                : entry.status,
+            common4: common4,
+          )
+        : null;
+    final review = common4 ? null : _item;
+    final owner = widget.people[entry.row.personId]?.trim();
+    final reviewPerson = widget.people[review?.personId]?.trim();
     ref.listen(deviceReviewProvider, (previous, next) {
       final shown = _item;
-      final current = next.value?.of(widget.entry.row.deviceId);
+      final current = next.value?.of(deviceId);
       if (shown != null &&
           current != null &&
           current.recordDigest != shown.recordDigest) {
@@ -626,13 +689,16 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
           Divider(height: 1, thickness: 1, color: t.separator),
           SettingsRow(
             title: l10n.deviceDetailOwner,
-            value: _person != null && _person!.isNotEmpty
-                ? _person
-                : l10n.deviceDetailNoPerson,
+            value: owner != null && owner.isNotEmpty
+                ? owner
+                : (common4
+                      ? l10n.identityPeerNoPerson
+                      : l10n.deviceDetailNoPerson),
             chevron: false,
           ),
           SettingsRow(
             title: l10n.deviceDetailStatus,
+            hint: webHint,
             value: status,
             chevron: false,
           ),
@@ -706,14 +772,14 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
       case _Step.review:
         children = [
           SheetHeading(
-            title: _question(l10n, _person),
+            title: _question(l10n, reviewPerson),
             backLabel: l10n.backTo(name),
             onBack: () => _go(_Step.detail, back: true),
           ),
           _ReviewBody(
             item: review!,
             isWeb: widget.entry.row.isWeb,
-            personName: _person,
+            personName: reviewPerson,
             busy: _busy,
             notice: _changed ? l10n.deviceChangedNotice : null,
             error: _failed == _Fail.none

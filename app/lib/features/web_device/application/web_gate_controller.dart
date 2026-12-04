@@ -4,14 +4,18 @@ import 'package:cryptography/cryptography.dart'
     show SecretBoxAuthenticationError;
 import 'package:flutter/foundation.dart';
 
+import '../../../core/sync/envelope.dart' show EnvelopeException;
 import '../../../core/sync/pairing_v2.dart';
 import '../../sync/application/invite_poll_pacer.dart';
 import '../../sync/application/pairing_v2_flow.dart'
     show PairingV2VersionMismatchException, kWebPairingOrigin;
 import '../../sync/data/sync_transport.dart';
+import '../../sync/data/sync_transport_common.dart' show UnconfirmedWorkerError;
 import '../../sync/data/sync_transport_v2.dart';
 import '../data/guard_client.dart';
 import '../presentation/web_gate_model.dart';
+import 'legacy_queue_migration.dart';
+import '../data/vault_store.dart';
 import 'pending_queue.dart';
 import 'vault_service.dart';
 import 'web_pairing_guest.dart';
@@ -38,6 +42,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     required this.transport,
     required this.createContainer,
     required this.disposeContainer,
+    this.openBrowserStore,
     this.cancelTransport,
     this.withdrawInvite,
     this.candidateChanged,
@@ -54,12 +59,25 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
       clock: clock,
       cover: () => _publish(const WebGateLocked()),
       cancelWork: _cancelWork,
-      disposeContainer: disposeContainer,
+      disposeContainer: _disposeFamilyContainer,
       lockVault: vault.lock,
-      unlockVault: _unlockVault,
-      createContainer: () => createContainer(engine!),
+      prepareStore: openBrowserStore == null ? null : _prepareBrowserStore,
+      unlockVault: (pin) => _openVault(() => vault.unlock(pin)),
+      prepareTakeoverUnlock: (pin) async {
+        final open = await _vaultAction(() => vault.prepareUnlock(pin));
+        return () => _openVault(open);
+      },
+      createContainer: () {
+        final next = engine!;
+        if (!next.isCommonV4 || next.familyAccess == WebFamilyAccess.open) {
+          _createFamilyContainer(next);
+        }
+      },
       onStateChanged: _sessionChanged,
+      onTakeoverWait: (limit) => _publish(WebGateTakeoverWait(limit: limit)),
+      onTakeoverGranted: () => _publish(const WebGateLocked()),
       onHidden: () => engine?.suspend(),
+      onOnline: () => engine?.online(),
       secretsOpen: () => engine?.secretsOpen ?? false,
       onVisible: () {
         if (vault.status == VaultStatus.open) {
@@ -69,6 +87,21 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     );
   }
   final VaultService vault;
+  final Future<VaultStore> Function({int? version})? openBrowserStore;
+
+  bool get _requiresVaultUpgrade =>
+      openBrowserStore != null &&
+      (vault.store.isClosed ||
+          vault.store.schemaVersion < kCurrentVaultDbVersion);
+
+  Future<void> _prepareBrowserStore() async {
+    if (_requiresVaultUpgrade) {
+      await vault.upgradeStore(
+        () => openBrowserStore!(version: kCurrentVaultDbVersion),
+      );
+    }
+  }
+
   final SyncV2Transport Function() transport;
   final void Function(WebSyncEngine) createContainer;
   final void Function() disposeContainer;
@@ -103,13 +136,22 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   Duration? nextPairingPoll;
   Future<void>? _pairingCheck;
 
-  /// Fallos pasajeros (red o vigilante) seguidos mientras se compara el
-  /// código: hasta [_comparingTolerance] se reintenta sin dar el intento por
-  /// fallido.
-  int _comparingFailures = 0;
-  static const _comparingTolerance = 2;
+  /// Fallos pasajeros seguidos que permiten conservar el mismo QR.
+  int _pairingFailures = 0;
+  static const _pairingFailureTolerance = 2;
   bool _damaged = false;
   int _viewRevision = 0;
+  bool _hasFamilyContainer = false;
+  WebFamilyAccess? _shownFamilyAccess;
+  WebFamilyAccess _disconnectedFamilyAccess = WebFamilyAccess.legacy;
+  String? _shownPersonId;
+
+  /// Family access can be closed while the PIN session continues syncing.
+  WebFamilyAccess get familyAccess =>
+      engine?.familyAccess ?? _disconnectedFamilyAccess;
+
+  String? get familyPersonId =>
+      familyAccess == WebFamilyAccess.open ? engine?.ownPersonId : null;
 
   /// Si hay un emparejamiento aprobado cuya identidad aún solo está en
   /// memoria: el móvil ya lo aprobó pero no se ha escrito en este ordenador
@@ -142,13 +184,14 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   }
 
   void _sessionChanged() {
+    if (_disposed) return;
     switch (session.state) {
       case WebSessionState.abierta:
-        _publish(const WebGateOpen());
+        _showFamilyAccess();
       case WebSessionState.bloqueada:
         unawaited(_recoverIdentity());
       case WebSessionState.otraPestana:
-        _publish(const WebGateOtherTab());
+        _publish(WebGateOtherTab(timedOut: session.takeoverTimedOut));
       case WebSessionState.suspendida:
         _publish(const WebGateSuspended());
       case WebSessionState.desconectada:
@@ -161,11 +204,62 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     }
   }
 
+  void _createFamilyContainer(WebSyncEngine current) {
+    createContainer(current);
+    _hasFamilyContainer = true;
+  }
+
+  void _disposeFamilyContainer() {
+    _hasFamilyContainer = false;
+    disposeContainer();
+  }
+
+  void _showFamilyAccess() {
+    final current = engine!;
+    final access = current.familyAccess;
+    final person = familyPersonId;
+    if (access == _shownFamilyAccess &&
+        person == _shownPersonId &&
+        (view is WebGateOpen ||
+            view is WebGateLocked ||
+            view is WebGateDisconnected)) {
+      return;
+    }
+    final personChanged = _shownPersonId != null && person != _shownPersonId;
+    _shownFamilyAccess = access;
+    _shownPersonId = person;
+    if (access == WebFamilyAccess.legacy || access == WebFamilyAccess.open) {
+      if (personChanged && _hasFamilyContainer) _disposeFamilyContainer();
+      if (!_hasFamilyContainer) _createFamilyContainer(current);
+      _publish(const WebGateOpen());
+    } else {
+      _publish(const WebGateLocked());
+      if (_hasFamilyContainer) _disposeFamilyContainer();
+      if (access == WebFamilyAccess.rePair) {
+        unawaited(_showRepair().catchError((Object _) {}));
+      }
+    }
+  }
+
+  Future<void> _showRepair() async {
+    final generation = session.generation;
+    final stored = await vault.store.read();
+    if (!session.accept(generation) || familyAccess != WebFamilyAccess.rePair) {
+      return;
+    }
+    unsentChanges = (stored.pending ?? stored.current)?.entries.length ?? 0;
+    _publish(WebGateDisconnected(unsentChanges: unsentChanges));
+  }
+
   /// The durable box, including a pending enrollment, decides recovery. An
   /// enrollment interrupted before its local write has no identity to unlock.
   Future<void> _recoverIdentity() async {
     final generation = session.generation;
     final revision = _viewRevision;
+    if (vault.store.isClosed && openBrowserStore != null) {
+      await vault.upgradeStore(() => openBrowserStore!());
+      if (_disposed || generation != session.generation) return;
+    }
     final stored = await vault.store.read();
     if (_disposed ||
         generation != session.generation ||
@@ -185,7 +279,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   void _cancelWork() {
     _run++;
     _pairingCheck = null;
-    _comparingFailures = 0;
+    _pairingFailures = 0;
     _poll?.cancel();
     _poll = null;
     nextPairingPoll = null;
@@ -193,16 +287,27 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     guest = null;
     engine?.stop();
     engine = null;
+    _shownFamilyAccess = null;
+    _shownPersonId = null;
     cancelTransport?.call();
   }
 
-  Future<void> _unlockVault(String pin) async {
+  Future<T> _vaultAction<T>(Future<T> Function() action) async {
     try {
-      await vault.unlock(pin);
+      return await action();
     } on FormatException catch (e) {
       throw VaultDamagedException(e);
     } on SecretBoxAuthenticationError catch (e) {
       throw VaultDamagedException(e);
+    }
+  }
+
+  Future<void> _openVault(Future<OpenVault> Function() open) async {
+    await _vaultAction(open);
+    if (openBrowserStore != null) {
+      await session.withVaultStoreLease(
+        () => WebVaultUpgradeCoordinator.markOpenVault(vault, queue),
+      );
     }
     await _prepareEngine();
   }
@@ -221,28 +326,42 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
         // (final review, B2).
         session.secretsChanged();
         if (!session.accept(captured)) return;
-        candidateChanged?.call();
+        if (session.state == WebSessionState.abierta) _showFamilyAccess();
+        if (_hasFamilyContainer) candidateChanged?.call();
       },
       onDisconnected: () {
         if (_disposed || captured != session.generation) return;
+        _disconnectedFamilyAccess = engine!.familyAccess;
         session.disconnect();
         unawaited(_retained());
       },
     );
+    _disconnectedFamilyAccess = WebFamilyAccess.legacy;
     engine = next;
-    await next.sync();
+    try {
+      await next.sync();
+    } on SyncTransportException {
+      if (!next.isCommonV4) rethrow;
+    } on EnvelopeException {
+      if (!next.isCommonV4) rethrow;
+    }
     if (captured != session.generation || vault.status != VaultStatus.open) {
       next.stop();
       throw StateError('Web session invalidated');
     }
   }
 
-  Future<void> _retained() async {
+  Future<void> _retained({bool confirmErase = false}) async {
     final run = _run;
     final state = await vault.store.read();
     if (_disposed || run != _run) return;
     unsentChanges = (state.pending ?? state.current)?.entries.length ?? 0;
-    _publish(WebGateDisconnected(unsentChanges: unsentChanges));
+    _publish(
+      WebGateDisconnected(
+        unsentChanges: unsentChanges,
+        confirmErase: confirmErase,
+      ),
+    );
   }
 
   void _startEngine() {
@@ -255,7 +374,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   @override
   Future<void> submitPin(String pin) async {
     try {
-      await session.unlock(pin, useHere: _useHere);
+      await session.unlock(pin, useHere: _useHere && !_requiresVaultUpgrade);
       _useHere = false;
       _startEngine();
     } on GuardException catch (e) {
@@ -280,6 +399,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     } else {
       _publish(
         WebGateUnlock(
+          takeover: _useHere,
           wrongPin: e.failure == GuardFailure.wrongPin,
           attemptsLeft: e.left,
           retryAfter: e.retryAfter,
@@ -290,8 +410,8 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
 
   @override
   Future<void> useHere() async {
-    // Transfer ownership now, but ask for the PIN afresh; no PIN is retained.
-    session.platform.requestTakeover();
+    // Ask for the PIN afresh; no PIN is retained. The other tab is only asked
+    // to let go after the guard accepts the PIN.
     if (session.state == WebSessionState.desconectada) {
       await _retained();
       return;
@@ -300,9 +420,13 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
       await restartPairing();
       return;
     }
-    _useHere = true;
-    _publish(WebGateUnlock());
+    _useHere = !_requiresVaultUpgrade;
+    _publish(WebGateUnlock(takeover: _useHere));
   }
+
+  /// Gives up the wait for the other tab: back to "open in another tab".
+  @override
+  Future<void> cancelTakeover() async => session.cancelTakeover();
 
   @override
   Future<void> retry() async => _publish(WebGateUnlock());
@@ -341,22 +465,29 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     _schedule(run);
   }
 
-  /// Programa el siguiente sondeo. [limited]: tras un 429 ([retryAfter] es
-  /// lo que pidió el Worker); [soon]: en cuanto lo permita el presupuesto.
+  /// Programa el siguiente sondeo. [limited] aplica la espera de un 429 o
+  /// de un fallo pasajero con [retryAfter]. [soon] pide el primer turno.
   void _schedule(
     int run, {
     bool limited = false,
+    bool rateLimited = false,
     Duration? retryAfter,
     bool soon = false,
   }) {
     final next = guest;
     if (next == null || _disposed || run != _run) return;
     final pacer = next.pacer;
-    var wait = soon
-        ? pacer.soon()
-        : limited
-        ? pacer.limited(retryAfter)
-        : next.pollDelay;
+    Duration wait;
+    if (rateLimited) {
+      // Un 429 conserva su tope de 60 s aunque el código ya esté confirmado.
+      wait = pacer.limited(retryAfter);
+    } else if (next.confirmed && retryAfter != null) {
+      wait = pacer.defer(retryAfter);
+    } else if (limited) {
+      wait = pacer.limited(retryAfter);
+    } else {
+      wait = soon ? pacer.soon() : next.pollDelay;
+    }
     // Nunca más allá de la vida del QR: al acabarse, el siguiente sondeo
     // dice «caducado» en vez de esperar a un 429 largo.
     final left = next.remainingLifetime + const Duration(milliseconds: 10);
@@ -403,19 +534,20 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     // Mientras se compara solo se mira si el móvil sigue ahí: un corte o un
     // vigilante sueltos no deben tirar el emparejamiento.
     final comparing = next.comparing;
-    bool tolerated() {
-      if (!comparing || _comparingFailures >= _comparingTolerance) {
+    bool tolerated({bool networkFailure = false, Duration? retryAfter}) {
+      if ((!comparing && !networkFailure) ||
+          _pairingFailures >= _pairingFailureTolerance) {
         return false;
       }
-      _comparingFailures++;
-      _schedule(run);
+      _pairingFailures++;
+      _schedule(run, limited: retryAfter != null, retryAfter: retryAfter);
       return true;
     }
 
     try {
       await next.poll().timeout(pairingWatchdog);
       if (_disposed || run != _run) return;
-      _comparingFailures = 0;
+      _pairingFailures = 0;
       next.pacer.succeeded();
       if (next.joined != null) {
         if (view is! WebGateChoosePin) {
@@ -436,17 +568,26 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
       _pairingFailed(run, WebConnectFailure.outdated);
     } on PairingException {
       _pairingFailed(run, WebConnectFailure.codeMismatch);
+    } on UnconfirmedWorkerError catch (e) {
+      _schedule(run, limited: e.retryAfter != null, retryAfter: e.retryAfter);
     } on SyncTransportException catch (e) {
       if (_disposed || run != _run) return;
-      if (e.failure == SyncFailure.rateLimited) {
-        _schedule(run, limited: true, retryAfter: e.retryAfter);
+      final transient =
+          e.failure == SyncFailure.network || e.failure == SyncFailure.server;
+      if (e.failure == SyncFailure.rateLimited ||
+          (transient && next.confirmed && e.retryAfter != null)) {
+        _schedule(
+          run,
+          limited: true,
+          rateLimited: e.failure == SyncFailure.rateLimited,
+          retryAfter: e.retryAfter,
+        );
       } else if (e.failure == SyncFailure.unauthorized) {
         // 401/410 on the public invitation routes: it is no longer usable.
         _gone(run, next);
-      } else if ((e.failure == SyncFailure.network ||
-              e.failure == SyncFailure.server) &&
-          tolerated()) {
-        // Pasajero mientras se compara: el siguiente sondeo ya está programado.
+      } else if (transient &&
+          tolerated(networkFailure: true, retryAfter: e.retryAfter)) {
+        // El siguiente sondeo conserva el QR y la respuesta que ya se envió.
       } else {
         _pairingFailed(run, WebConnectFailure.network);
       }
@@ -520,6 +661,11 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     try {
       await session.enroll(pin, (value) async {
         await next!.enroll(vault, value);
+        if (openBrowserStore != null) {
+          await session.withVaultStoreLease(
+            () => WebVaultUpgradeCoordinator.markOpenVault(vault, queue),
+          );
+        }
         await _prepareEngine();
       });
       if (session.state == WebSessionState.abierta) {
@@ -538,6 +684,14 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   Future<void> reconnect() async {
     // The existing erase action includes explicit confirmation. Reconnecting
     // must never silently erase or move retained changes to a new identity.
+    if (session.state == WebSessionState.abierta &&
+        (familyAccess == WebFamilyAccess.rePair ||
+            familyAccess == WebFamilyAccess.revoked)) {
+      _disconnectedFamilyAccess = familyAccess;
+      session.disconnect();
+      await _retained(confirmErase: true);
+      return;
+    }
     _publish(
       WebGateDisconnected(unsentChanges: unsentChanges, confirmErase: true),
     );
@@ -548,7 +702,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     final generation = session.generation;
     // A disconnected/locked tab has no session lease. Erasure still needs the
     // same Web Lock, so it cannot race another tab's queue or PIN transaction.
-    final lease = await session.platform.acquire(wait: false);
+    final lease = await session.platform.acquire();
     if (_disposed || generation != session.generation) {
       await lease?.release();
       return;
@@ -563,6 +717,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
       await vault.forget(localOnly: true);
       session.state = WebSessionState.sinIdentidad;
       unsentChanges = 0;
+      _disconnectedFamilyAccess = WebFamilyAccess.legacy;
       _damaged = false;
     } finally {
       await lease.release();
@@ -611,7 +766,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     _publish(const WebGateLocked());
     engine?.stop();
     engine = null;
-    disposeContainer();
+    _disposeFamilyContainer();
     try {
       await vault.forget();
     } catch (_) {

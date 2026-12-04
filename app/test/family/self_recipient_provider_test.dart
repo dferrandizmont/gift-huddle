@@ -9,6 +9,7 @@ import 'package:regalos/features/family/application/self_recipient_provider.dart
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/other_phone.dart';
 
@@ -33,7 +34,10 @@ Future<void> _drain() => Future<void>.delayed(const Duration(milliseconds: 20));
 void main() {
   late FakePhone phone;
 
-  setUp(() => phone = FakePhone());
+  setUp(() {
+    useLegacyFamilyFormat();
+    phone = FakePhone();
+  });
   tearDown(() => phone.dispose());
 
   /// Una familia con Nora y Leo, y el provider escuchado (como en Ajustes).

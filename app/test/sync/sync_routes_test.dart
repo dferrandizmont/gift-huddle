@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/sync/data/http_sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_routes.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 
 /// Almacén en memoria que cuenta lo que se escribe.
 class _Store implements SyncRouteStore {
@@ -47,6 +48,67 @@ void main() {
     now = DateTime.utc(2026, 12, 24, 9);
     SyncRoutes.resetShared();
   });
+
+  test(
+    'QA 56: pending offer finds the host without changing the saved route',
+    () async {
+      const id = 'AAAAAAAAAAAAAAAAAAAAAA';
+      final mobile = SyncRoutes([_main, _spare]);
+      final memo = _Store((
+        index: 1,
+        untilMillis: now.add(kSyncRouteMemory).millisecondsSinceEpoch,
+      ));
+      final web = at(() => SyncRoutes([_main, _spare], store: memo));
+      final offer = _main.resolve('/v2/invites/$id/offer?pending=204');
+      final attempts = <String>[];
+      var isolatedFailure = true;
+      Future<SyncResponse> poll(Uri target, void Function() connected) async {
+        attempts.add(target.host);
+        if (isolatedFailure) {
+          isolatedFailure = false;
+          throw const SyncRouteConnectFailure('fetch rejected');
+        }
+        return SyncResponse(
+          target.host == _main.host ? 204 : 200,
+          const {},
+          Uint8List(0),
+        );
+      }
+
+      final create = _main.resolve('/v2/lists/list/invites');
+      await mobile.runInvitation('POST', create, (target, connected) async {
+        if (target.host == _main.host) {
+          throw const SyncRouteConnectFailure('main unavailable for mobile');
+        }
+        return SyncResponse(
+          201,
+          const {},
+          Uint8List.fromList(utf8.encode('{"inviteId":"$id"}')),
+        );
+      });
+      expect((await web.runInvitation('GET', offer, poll)).status, 204);
+      expect(attempts.take(2), [_main.host, _main.host]);
+      expect((await web.runInvitation('GET', offer, poll)).status, 204);
+      expect((await web.runInvitation('GET', offer, poll)).status, 200);
+      expect(attempts, [_main.host, _main.host, _main.host, _spare.host]);
+
+      final answer = _main.resolve('/v2/invites/$id/answer');
+      await web.runInvitation('POST', answer, (target, connected) async {
+        expect(target.host, _spare.host);
+        return SyncResponse(204, const {}, Uint8List(0));
+      }, retryConnection: false);
+      await mobile.runInvitation(
+        'GET',
+        create.replace(path: '${create.path}/$id'),
+        (target, connected) async {
+          expect(target.host, _spare.host);
+          return SyncResponse(200, const {}, Uint8List(0));
+        },
+      );
+      expect(memo.writes, 0);
+      expect(mobile.current, 0);
+    },
+  );
 
   group('lista de hosts', () {
     test('el servidor por defecto da los dos hosts compilados; el de '

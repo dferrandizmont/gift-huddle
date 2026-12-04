@@ -690,7 +690,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                         web: ref.watch(webAppProvider),
                         excluded: excluded,
                         secret: ref.watch(lockedPeopleProvider),
-                        ownHidden: ref.watch(ownHiddenPeopleProvider),
+                        ownHidden: ref.watch(surprisesBlockPeopleProvider),
                         skipLabels: skipLabels,
                         excludedText: excludedText,
                         outside: grid.outsideReparto,
@@ -706,6 +706,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                               fromColor,
                               stats,
                               group?.occasion,
+                              selectedKey,
                             ),
                       ),
                       const SliverToBoxAdapter(child: SizedBox(height: 24)),
@@ -895,6 +896,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
     Color fromColor,
     Map<String, RepartoCellStats> stats,
     Occasion? single,
+    String occasionKey,
   ) {
     final cell = stats[repartoCellKey(recipient.id, giver?.id)];
     final empty = giver != null && (cell?.count ?? 0) == 0;
@@ -912,6 +914,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
       giftIds: ids,
       empty: empty,
       occasionId: single?.id,
+      occasionKey: occasionKey,
       bumps: _bumps,
       onOpenList: () => context.push(
         Uri(

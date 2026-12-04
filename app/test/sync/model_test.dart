@@ -876,12 +876,15 @@ void main() {
         view.gifts.map((gift) => gift.title).toList(),
         equals(<String>['Bicicleta', 'Camión']),
       );
+      expect(view.giftsFor('r1').map((gift) => gift.id), ['g1']);
       expect(view.budget().total.plannedCents, equals(1000));
     });
 
     test('sin año se ven los regalos de todos los años', () {
       final view = FamilyView.fromDoc(docWithYears());
       expect(view.gifts.length, equals(3));
+      expect(view.gifts, same(view.allGifts));
+      expect(view.giftsFor('r1').map((gift) => gift.id), ['g1', 'g2']);
       // La bicicleta de 2026 y el puzle de 2025 los paga la casa; el
       // camión lo pagan los yayos, que están archivados.
       expect(view.budget().total.plannedCents, equals(3000));
@@ -901,10 +904,20 @@ void main() {
     });
 
     test('los archivados salen cuando se piden', () {
-      final view = FamilyView.fromDoc(docWithYears(), includeArchived: true);
+      final doc = docWithYears();
+      final active = FamilyView.fromDoc(doc, hiddenGiftIds: {'g3'});
+      final view = active.withArchived;
+      final direct = FamilyView.fromDoc(
+        doc,
+        includeArchived: true,
+        hiddenGiftIds: {'g3'},
+      );
 
-      expect(view.recipients.length, equals(2));
-      expect(view.givers.length, equals(2));
+      expect(view, same(active.withArchived));
+      expect(view.recipients.map((person) => person.id), ['r1', 'r2']);
+      expect(view.givers.map((giver) => giver.id), direct.givers.map((g) => g.id));
+      expect(view.gifts, same(active.gifts));
+      expect(view.giftsFor('r2'), isEmpty);
     });
 
     test('los regalos de los archivados no salen en la rejilla', () {

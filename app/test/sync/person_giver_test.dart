@@ -537,13 +537,14 @@ void main() {
         );
         await ca.deleteGift(original.id);
         final afterDelete = common(a);
+        // RG 4 exposes only the fact that the gift is absent from PersonView.
         expect(
           await ca.setGiftGiver(original.id, null),
-          GiftWriteResult.giftDeleted,
+          GiftWriteResult.giftUnavailable,
         );
         expect(
           await ca.assignPersonAsGiver(original.id, nora.id),
-          GiftWriteResult.giftDeleted,
+          GiftWriteResult.giftUnavailable,
         );
         expect(
           await ca.upsertGiftWithGiverPerson(
@@ -551,7 +552,7 @@ void main() {
             nora.id,
             original: original,
           ),
-          GiftWriteResult.giftDeleted,
+          GiftWriteResult.giftUnavailable,
         );
         expect(common(a), same(afterDelete));
       },
@@ -748,7 +749,8 @@ void main() {
 
         final reopened = controller(a);
         final repaired = await reopened.mergeRemote(stale, fromNode: 'legacy');
-        expect(repaired.docChanged, isTrue);
+        // The repaired fields already render as the person's name and colour.
+        expect(repaired.docChanged, isFalse);
         final afterSync = a.files.files['family.doc'];
         expect(afterSync, isNot(same(beforeOpening)));
         final corrected = giverRecord(common(a), giver.id);

@@ -38,6 +38,7 @@ import 'package:clock/clock.dart';
 import 'package:cryptography/dart.dart';
 import 'package:meta/meta.dart';
 
+import '../platform/task_runner.dart';
 import 'access_policy.dart';
 import 'device_keys.dart';
 import 'device_registry.dart';
@@ -358,11 +359,15 @@ class SlotSet {
 
   /// Igualdad por contenido (mismos bytes en cada posición).
   bool sameAs(SlotSet other) {
+    if (identical(this, other)) return true;
     final a = all;
     final b = other.all;
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
-      if (!constantTimeEquals(a[i].bytes, b[i].bytes)) return false;
+      if (!identical(a[i], b[i]) &&
+          !constantTimeEquals(a[i].bytes, b[i].bytes)) {
+        return false;
+      }
     }
     return true;
   }
@@ -410,6 +415,8 @@ class OpenedScope {
     required this.unreadableWriters,
     required this.ignoredWriters,
     this.frozenWriters = const <String>[],
+    this.invalidWriters = const <String>[],
+    this.coveredWriters = const <String>[],
   });
 
   /// Persona protegida.
@@ -429,8 +436,21 @@ class OpenedScope {
   /// de esa época, o el GCM no vale). Es pasajero: lo arregla que llegue la
   /// clave o que ese móvil vuelva a sellar; si no, revocarlo. Mientras
   /// tanto, lo que haya dentro no se ve ni se publica, y no se compactan
-  /// lápidas.
+  /// lápidas. No incluye [coveredWriters].
   final List<String> unreadableWriters;
+
+  /// Escritores con derecho cuyo slot no se puede descifrar porque falta la
+  /// clave de su época, pero que otro slot abierto de un escritor con
+  /// derecho ya ha fusionado (su `seen` llega a esa versión): lo que hay
+  /// dentro ya está en lo abierto, así que no bloquean (B1 de la QA de la
+  /// 1.0.10: un móvil emparejado después de una revocación no recibe las
+  /// claves de épocas anteriores, y el slot viejo de un móvil que no ha
+  /// vuelto a sincronizar lo bloqueaba). Un GCM que no vale nunca está
+  /// aquí. Sin parte abierta, tampoco se compactan lápidas por ellos.
+  final List<String> coveredWriters;
+
+  /// Escritores de [unreadableWriters] cuyo slot falló al abrirlo con su clave.
+  final List<String> invalidWriters;
 
   /// Escritores sin derecho según el registro (revocados, pendientes, sin
   /// persona o de la persona protegida): su slot se ignora.
@@ -472,8 +492,12 @@ Future<OpenedScope?> openScope({
   PolicyState? policy;
   final parts = <String, OpenedSlot>{};
   final unreadable = <String>[];
+  final invalid = <String>[];
   final ignored = <String>[];
   final frozen = <String>[];
+  // Sin la clave de su época: la versión de su slot, para ver si otro
+  // escritor ya lo ha fusionado.
+  final missingKey = <String, SlotVersion>{};
   for (final slot in slots.slotsFor(personId)) {
     final header = slot.header;
     final writer = view.entitled(header.writer, personId);
@@ -495,7 +519,7 @@ Future<OpenedScope?> openScope({
     policy = policy == null ? header.policy : policy.max(header.policy);
     final key = keyring.keyFor(personId, header.epoch, header.kid);
     if (key == null) {
-      unreadable.add(header.writer);
+      missingKey[header.writer] = header.version;
       continue;
     }
     try {
@@ -508,7 +532,26 @@ Future<OpenedScope?> openScope({
       parts[header.writer] = opened;
     } on ProtectedEnvelopeException {
       unreadable.add(header.writer);
+      invalid.add(header.writer);
     }
+  }
+  // Un slot sin clave no bloquea si otro escritor con derecho, cuyo slot sí
+  // se ha abierto (firma y GCM comprobados), declara haberlo fusionado en
+  // esa versión o una posterior: su contenido ya está en [doc]. Si no, sigue
+  // siendo ilegible y bloquea (M1).
+  final covered = <String>[];
+  for (final e in missingKey.entries) {
+    // El slot propio nunca queda cubierto: si este móvil no puede abrirlo,
+    // tiene que bloquear y avisar (recuperación, publicación).
+    if (e.key == view.me) {
+      unreadable.add(e.key);
+      continue;
+    }
+    final merged = parts.entries.any((part) {
+      final seen = part.value.seen[e.key];
+      return seen != null && seen.compareTo(e.value) >= 0;
+    });
+    (merged ? covered : unreadable).add(e.key);
   }
   return OpenedScope(
     personId: personId,
@@ -516,8 +559,10 @@ Future<OpenedScope?> openScope({
     authenticatedPolicy: policy,
     parts: Map.unmodifiable(parts),
     unreadableWriters: List.unmodifiable(unreadable),
+    invalidWriters: List.unmodifiable(invalid),
     ignoredWriters: List.unmodifiable(ignored),
     frozenWriters: List.unmodifiable(frozen),
+    coveredWriters: List.unmodifiable(covered),
   );
 }
 
@@ -689,47 +734,72 @@ Future<PublishedSlot> publishScope({
       if (e.key != view.me) e.key: e.value.header.version,
   };
   final rejected = <String, SlotVersion>{
-    for (final e in previous?.rejectedInboxes.entries ??
+    for (final e
+        in previous?.rejectedInboxes.entries ??
             const <MapEntry<String, SlotVersion>>[])
       if (!extraSeen.containsKey(e.key) && seen[e.key] == e.value)
         e.key: e.value,
     ...extraRejected,
   };
   final planInboxSeen = <String, SlotVersion>{
-    for (final e in previous?.planInboxSeen.entries ??
+    for (final e
+        in previous?.planInboxSeen.entries ??
             const <MapEntry<String, SlotVersion>>[])
       if (!extraSeen.containsKey(e.key) && seen[e.key] == e.value)
         e.key: e.value,
     ...extraPlanInboxSeen,
   };
   final scope = compactScope(doc: doc, opened: opened, view: view);
-  final (sealed, leftOut) = fitScopeToSlot(
-    scope,
-    personId,
-    seen: seen,
-    rejected: rejected,
-    planInboxSeen: planInboxSeen,
-    maxLive: slotGiftLimitFor([
-      for (final device in view.entitledDevices(personId))
-        if (device != view.me) opened.parts[device],
-    ]),
+  final maxLive = slotGiftLimitFor([
+    for (final device in view.entitledDevices(personId))
+      if (device != view.me) opened.parts[device],
+  ]);
+  final revision = max(
+    slots.nextRevision(personId, view.me, nowMillis: nowMillis),
+    revisionFloor + 1,
+  );
+  final (sealed, leftOut, slot) = await runTask(
+    taskWith(
+      (
+        scope: scope,
+        personId: personId,
+        seen: seen,
+        rejected: rejected,
+        planInboxSeen: planInboxSeen,
+        maxLive: maxLive,
+        writerKeys: writerKeys,
+        writer: view.me,
+        revision: revision,
+        key: key,
+        policy: policy,
+      ),
+      (input) async {
+        final (sealed, leftOut) = fitScopeToSlot(
+          input.scope,
+          input.personId,
+          seen: input.seen,
+          rejected: input.rejected,
+          planInboxSeen: input.planInboxSeen,
+          maxLive: input.maxLive,
+        );
+        final slot = await SealedSlot.seal(
+          writerKeys: input.writerKeys,
+          writer: input.writer,
+          revision: input.revision,
+          key: input.key,
+          policy: input.policy,
+          doc: sealed,
+          seen: input.seen,
+          rejected: input.rejected,
+          planInboxSeen: input.planInboxSeen,
+        );
+        return (sealed, leftOut, slot);
+      },
+    ),
   );
   return PublishedSlot(
     scope: scope,
-    slot: await SealedSlot.seal(
-      writerKeys: writerKeys,
-      writer: view.me,
-      revision: max(
-        slots.nextRevision(personId, view.me, nowMillis: nowMillis),
-        revisionFloor + 1,
-      ),
-      key: key,
-      policy: policy,
-      doc: sealed,
-      seen: seen,
-      rejected: rejected,
-      planInboxSeen: planInboxSeen,
-    ),
+    slot: slot,
     sealed: sealed,
     leftOut: leftOut,
   );
@@ -1619,6 +1689,7 @@ enum ProtectedPersonReason {
   giftTooLarge,
   writerSlotsFull,
   slotsFull,
+  pendingShare,
   requiresV2,
 
   /// Capa de pantalla (1.0.6): este móvil es de esa persona y está
@@ -2202,6 +2273,30 @@ SyncRecord _withoutWebNew(SyncRecord record) =>
       )
     : record;
 
+/// Validates the whole original inbox before filtering acknowledged records.
+WebInboxRejection? validateWebInbox(
+  OpenedSlot inbox, {
+  required int nowMillis,
+}) {
+  if (inbox.foreignRecords > 0) return WebInboxRejection.foreignRecords;
+  final records = [
+    for (final name in kScopeCollectionNames) ...inbox.doc.recordsIn(name),
+  ];
+  if (records.length > kMaxWebInboxRecords) {
+    return WebInboxRejection.tooManyRecords;
+  }
+  if (records.where((r) => r.isDeleted).length > kMaxWebInboxTombstones) {
+    return WebInboxRejection.tooManyTombstones;
+  }
+  final limit = nowMillis + kMaxHlcDrift.inMilliseconds;
+  for (final record in records) {
+    if (record.fields.values.any((f) => f.stamp.millis > limit)) {
+      return WebInboxRejection.futureStamp;
+    }
+  }
+  return null;
+}
+
 /// Aplica el buzón abierto [inbox] de una web sobre [scope], el ámbito ya
 /// fusionado de su persona protegida (1.0.6, ADR 0009; planes de deseos, ADR
 /// 0010). Función pura.
@@ -2243,11 +2338,9 @@ WebInboxAbsorption absorbWebInbox({
   FamilyDoc? common,
   bool plansAllowed = true,
 }) {
-  if (inbox.foreignRecords > 0) {
-    return WebInboxAbsorption(
-      scope: scope,
-      rejected: WebInboxRejection.foreignRecords,
-    );
+  final rejection = validateWebInbox(inbox, nowMillis: nowMillis);
+  if (rejection != null) {
+    return WebInboxAbsorption(scope: scope, rejected: rejection);
   }
   final records = [...?inbox.doc.collections[Collections.gifts]?.values]
     ..sort((a, b) => a.id.compareTo(b.id));
@@ -2257,28 +2350,6 @@ WebInboxAbsorption absorbWebInbox({
       if (a.isDeleted != b.isDeleted) return a.isDeleted ? -1 : 1;
       return a.id.compareTo(b.id);
     });
-  if (records.length + plans.length > kMaxWebInboxRecords) {
-    return WebInboxAbsorption(
-      scope: scope,
-      rejected: WebInboxRejection.tooManyRecords,
-    );
-  }
-  if ([...records, ...plans].where((r) => r.isDeleted).length >
-      kMaxWebInboxTombstones) {
-    return WebInboxAbsorption(
-      scope: scope,
-      rejected: WebInboxRejection.tooManyTombstones,
-    );
-  }
-  final limit = nowMillis + kMaxHlcDrift.inMilliseconds;
-  for (final record in [...records, ...plans]) {
-    if (record.fields.values.any((f) => f.stamp.millis > limit)) {
-      return WebInboxAbsorption(
-        scope: scope,
-        rejected: WebInboxRejection.futureStamp,
-      );
-    }
-  }
   if (plans.isNotEmpty && !plansAllowed) {
     return WebInboxAbsorption(scope: scope, waiting: true);
   }
@@ -2353,10 +2424,7 @@ WebInboxAbsorption absorbWebInbox({
   );
 }
 
-final Set<String> _planFieldNames = {
-  ...WishPlan.fieldNames,
-  kDeletedField,
-};
+final Set<String> _planFieldNames = {...WishPlan.fieldNames, kDeletedField};
 
 /// Los campos de un plan que una web nunca cambia una vez creado.
 const List<String> _planImmutable = [
@@ -2417,7 +2485,12 @@ const List<String> _planImmutable = [
     }
   }
   final merged = next.merge(
-    FamilyDoc(listId: scope.listId, collections: {name: {clean.id: clean}}),
+    FamilyDoc(
+      listId: scope.listId,
+      collections: {
+        name: {clean.id: clean},
+      },
+    ),
   );
   final result = merged.record(name, record.id)!;
   if (!result.isDeleted &&

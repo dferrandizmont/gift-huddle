@@ -129,6 +129,61 @@ void main() {
       expect(one.merge(other).record('gifts', 'g1')!['title'], equals('zzz'));
       expect(other.merge(one).record('gifts', 'g1')!['title'], equals('zzz'));
     });
+
+    test('change detection follows canonical JSON for unknown data', () {
+      final stamp = Hlc(millis: 1000, counter: 0, node: 'aaaa');
+      FamilyDoc unknown(Object? value, {Hlc? at}) => FamilyDoc(
+        listId: 'list-1',
+        collections: {
+          'unknown': {
+            'record': SyncRecord(
+              id: 'record',
+              fields: {'value': FieldValue(value: value, stamp: at ?? stamp)},
+            ),
+          },
+        },
+      );
+
+      final first = unknown({
+        'b': [1, null, -0.0],
+        'a': true,
+      });
+      final reordered = unknown({
+        'a': true,
+        'b': [1, null, -0.0],
+      });
+      expect(first.sameContents(reordered), isTrue);
+      expect(first.merge(reordered).sameContents(first), isTrue);
+
+      for (final second in [
+        unknown({
+          'b': [1.0, null, -0.0],
+          'a': true,
+        }),
+        unknown({
+          'b': [1, null, 0.0],
+          'a': true,
+        }),
+        unknown({
+          'b': [1, null, -0.0],
+          'a': true,
+        }, at: Hlc(millis: 1001, counter: 0, node: 'aaaa')),
+        FamilyDoc(
+          listId: 'list-1',
+          collections: {...first.collections, 'empty': {}},
+        ),
+      ]) {
+        expect(
+          first.sameContents(second),
+          first.canonicalJson() == second.canonicalJson(),
+        );
+        final merged = first.merge(second);
+        expect(
+          merged.sameContents(first),
+          merged.canonicalJson() == first.canonicalJson(),
+        );
+      }
+    });
   });
 
   group('casos de la especificación', () {

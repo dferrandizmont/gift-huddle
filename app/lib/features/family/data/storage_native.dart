@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -62,24 +63,31 @@ Future<void> excludeFromBackup(String path) async {
 ///
 /// En iOS excluye de las copias de seguridad tanto el temporal como el
 /// fichero final, tras cada escritura.
-class DirectoryFileStore implements ListableFileStore {
+class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
   /// Crea el almacén en el directorio que devuelva [directory].
   ///
   /// [excludeFromBackupHook] sustituye al aviso nativo (para pruebas).
   DirectoryFileStore(
     this.directory, {
+    this._excludeDirectory = false,
     Future<void> Function(String path) excludeFromBackupHook =
         excludeFromBackup,
   }) : _exclude = excludeFromBackupHook;
 
   /// Directorio de soporte de la app.
   factory DirectoryFileStore.appSupport() =>
-      DirectoryFileStore(getApplicationSupportDirectory);
+      DirectoryFileStore(
+        getApplicationSupportDirectory,
+        excludeDirectory: Platform.isIOS,
+      );
 
   /// Quién da el directorio.
   final Future<Directory> Function() directory;
 
+  final bool _excludeDirectory;
   final Future<void> Function(String path) _exclude;
+  final Set<String> _excludedDirectories = {};
+  final Set<String> _pendingExclusions = {};
   @override
   Future<List<String>> listNames() async {
     final dir = await directory();
@@ -124,17 +132,74 @@ class DirectoryFileStore implements ListableFileStore {
     if (!await file.exists()) {
       return null;
     }
+    await _excludeCommitted(file.path);
     return file.readAsBytes();
   });
 
   @override
+  Future<Object?> readRevision(String name, {required int headerLength}) =>
+      _serial(name, () async {
+        final file = await _file(name);
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.notFound) return null;
+        await _excludeCommitted(file.path);
+        final RandomAccessFile handle;
+        try {
+          handle = await file.open();
+        } on FileSystemException {
+          if (!await file.exists()) return null;
+          rethrow;
+        }
+        try {
+          return (
+            stat.size,
+            stat.modified,
+            stat.changed,
+            base64Encode(await handle.read(headerLength)),
+          );
+        } finally {
+          await handle.close();
+        }
+      });
+
+  Future<void> _retryExclusion(String path) async {
+    if (_pendingExclusions.contains(path)) {
+      await _exclude(path);
+      _pendingExclusions.remove(path);
+    }
+  }
+
+  Future<void> _excludeCommitted(String path) async {
+    try {
+      await _retryExclusion(path);
+    } on Object {
+      // The rename already committed the bytes. Keep the exclusion queued
+      // without turning a successful replacement into a failed save.
+    }
+  }
+
+  @override
   Future<void> writeAtomic(String name, Uint8List bytes) =>
       _serial(name, () async {
+        final target = await _file(name);
+        await _excludeCommitted(target.path);
+        final parent = target.parent.path;
+        if (_excludeDirectory && !_excludedDirectories.contains(parent)) {
+          // Also cover an interruption between rename and the final marking.
+          try {
+            await _exclude(parent);
+            _excludedDirectories.add(parent);
+          } on Object {
+            // Retry on a subsequent write. Each temporary file must still
+            // be excluded before it can replace the destination.
+          }
+        }
         final temp = await _file(name, temp: true);
         await temp.writeAsBytes(bytes, flush: true);
         await _exclude(temp.path);
-        final target = await temp.rename((await _file(name)).path);
-        await _exclude(target.path);
+        await temp.rename(target.path);
+        _pendingExclusions.add(target.path);
+        await _excludeCommitted(target.path);
       });
 
   @override
@@ -143,6 +208,7 @@ class DirectoryFileStore implements ListableFileStore {
       if (await file.exists()) {
         await file.delete();
       }
+      _pendingExclusions.remove(file.path);
     }
   });
 }

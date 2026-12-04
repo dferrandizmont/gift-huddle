@@ -1,5 +1,8 @@
 /// Resultado de cambiar «Este móvil es de».
 enum ChangeSelfPersonResult {
+  /// Primera elección RG 4 guardada y lista para sincronizar.
+  accepted,
+
   /// Ficha v2 guardada; otro móvil debe aprobarla. Se publica en la próxima
   /// vuelta de sincronización.
   pendingApproval,
@@ -11,6 +14,14 @@ enum ChangeSelfPersonResult {
 
   /// La persona ya era esa, no existe, o todavía no hay familia.
   unchanged,
+}
+
+/// La persona de este móvil RG 4 ya está fijada o no se puede elegir aquí.
+class SelfPersonFixedException implements Exception {
+  const SelfPersonFixedException();
+
+  @override
+  String toString() => 'SelfPersonFixedException';
 }
 
 /// Se agotaron los cambios de ficha permitidos para este móvil.

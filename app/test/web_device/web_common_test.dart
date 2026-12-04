@@ -361,6 +361,10 @@ void installTests() {
       'red', () async {
     final data = await install();
     expect(webCommonFloor(data), 2);
+    expect(data[kWebPairingMobileField], {
+      'deviceId': 'aritz-phone',
+      'signingKey': encodeBase64Url(family.aritz.keys.publicKeys.signing),
+    });
     final ks = webCommonKeys(data);
     expect(ks.lastKid, candidate.kid);
     expect(ks.keyring.entry(candidate.kid)!.references, contains(kCommonRef));
@@ -374,9 +378,15 @@ void installTests() {
     expect(data['familyKey'], 'local');
   });
 
-  test('B7: formato 1 deja la caja como siempre; sin la candidata del '
+  test('B7: formato 1 fija el móvil del QR; sin la candidata del '
       'checkpoint o con un formato posterior, no se instala', () async {
-    expect(await install(format: 1, noKeys: true), same(saved));
+    expect(await install(format: 1, noKeys: true), {
+      ...saved,
+      kWebPairingMobileField: {
+        'deviceId': 'aritz-phone',
+        'signingKey': encodeBase64Url(family.aritz.keys.publicKeys.signing),
+      },
+    });
     await expectLater(
       install(noKeys: true),
       throwsA(isA<CommonStateException>()),

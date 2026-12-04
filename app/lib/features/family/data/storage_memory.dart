@@ -3,8 +3,11 @@ import 'dart:typed_data';
 import 'storage.dart';
 
 /// Ephemeral secrets, scoped to the owning provider container.
-class MemorySecretStore implements ErasableSecretStore {
+class MemorySecretStore implements ErasableSecretStore, ListableSecretStore {
   final _values = <String, String>{};
+  @override
+  Future<List<String>> listKeys() async => _values.keys.toList();
+
   @override
   Future<void> eraseAllSecrets() async => _values.clear();
   @override

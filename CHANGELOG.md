@@ -4,6 +4,64 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.11 · 2026-12-04
+
+- Fixed a crash on some Android phones a few minutes after moving to the new format. The app now uses a newer version of Flutter that fixes a memory bug.
+- After you remove a phone, the phones that stay can invite new phones and webs again.
+- Moving to the new format no longer floods the sync service with retries, and a phone that missed the switch catches up on its own.
+- A surprise that was too long for the old format is saved on its own after the switch.
+- Pairing keeps trying the same server after a brief network error, so the phone and the web no longer end up on different servers.
+- When the sync service asks you to wait, the message says so and, when known, for how many minutes.
+- Sync can retry when the background worker fails before it can verify a device signature.
+- The pending gifts sheet shows “All saved” once the gifts you can see have been shared.
+- When you set up a new family, you now choose who you are (“Who are you?”): pick your name or type it. Gifts for you stay hidden on your phone, and that choice is fixed. To change it, leave the family and join again.
+- A phone that joins by QR code now gets its person from the phone that invites it, which always has to pick someone (there is no “Nobody” option). The new phone then says “You joined as …”.
+- In a family that has moved to the new format, a phone that had not said who it belongs to is asked “Who are you?” once, before it shows anything.
+- Phones no longer need another phone to approve them. The “waiting for approval”, “sync paused” and “Review phone” notices are gone, and the device list shows “Phone of …” and “Web of …”.
+- The web opens as the person of the phone that paired it, and says so (“Open as …”). If that phone has not chosen who it is, or the access was removed, the web says what to do instead of showing a lock.
+- The web keeps gifts hidden until a phone confirms access. If that access ends, the device list and sync status update and the web tells you how to reconnect.
+- When you remove a recovery code offline, the preview includes computers that can still sync.
+- Moving to the new format can finish even when checking signatures takes longer than usual. Sync retries temporary errors and rejects invalid signatures.
+- Mobile sync uses platform-side signature verification to avoid a crash during migration, and explains when a gift is saved on the phone because it exceeds the old format’s limit.
+- Fixed a crash that could happen a few seconds after accepting the privacy notice while a family moves to the new format. The heavy work now runs in the background.
+- Gifts that didn't fit under the old size limit are now saved on their own after the switch, without tapping "Try again".
+- A phone waiting for approval can no longer approve or connect other devices.
+- Approving a phone now shows any sync problem and tries again on its own, and your phone keeps warning you about edits it hasn't been able to share.
+- Restoring with an older recovery code keeps the gifts that were still waiting to be saved.
+- Fixed an error that could stop you from erasing a family from a phone.
+- Surprises are rebuilt so every family member sees the same gifts again. In some families, a phone that joined through the phone of the person being surprised could end up with a separate copy of that person's surprises; that can no longer happen, and existing families keep every gift when they move to the new format.
+- Your family's devices now receive the whole list, encrypted with the family key. On your phone and on the web, Gift Huddle hides your own surprises and the purchase plans for your wishes everywhere: lists, search, totals, counters, notices and exported files. Before the change, each device shows a short privacy notice that everyone has to accept.
+- Families already using Gift Huddle move to the new format on their own once every phone and web in the family is updated. Until then, everything keeps working as before.
+- Adding a phone after removing another one, removing a phone that had written surprises, and the "not saved" warnings on a removed phone are more reliable.
+- Shared gift files (.gifthuddle) never include surprises or purchase plans, even when the person exporting them can see them.
+- On the web, unlocking clears your PIN from the page, locking clears any text left in gift editors, and Undo can no longer restore a submitted PIN.
+- The web reconnects faster after a long time without connection.
+- If the phone that connected your computer changes who it belongs to or is removed, the web tells you when to reconnect. Your family can still find the computer by name.
+- "Synced N min ago" keeps up with each check against the server.
+
+## 1.0.10 · 2026-12-01
+
+- Secret gifts and wish plans you've already received stay on your phone when the phone that shared them is removed from the family.
+- Removing a phone always cuts its access, even if this phone has trouble saving its local copy of surprises.
+- A phone that joins the family after another phone was removed can add and edit secret gifts straight away. Before, it could stay locked out of a person's secret gifts until every other family phone had opened the app again.
+- If a gift's status can't be changed because part of that person's secret gifts can't be opened on this phone, tapping the status icon now says why instead of doing nothing.
+- A phone removed from the family no longer marks already shared secret gifts as unsaved or warns that it has run out of space.
+- If a phone is removed while the pending gifts sheet is open, it hides the gift details and explains that changes that weren't uploaded stay on that phone.
+- On phones and tablets, in the "Who gives what" sheet that opens from a grid cell, tapping a gift's status icon now moves it to the next status, with the same notice and Undo as in a person's list (a long press opens the status picker). If the gift is deleted or no longer visible on the phone, the picker closes by itself, and a status change that cannot be saved now says so instead of failing silently.
+- Syncing is more reliable on slow or unstable connections, on phones and on the web. Large lists upload with more time, and the app waits and retries when the server asks it to or returns an unexpected error, without losing your family connection.
+- Large families and long lists are faster: syncing, opening People and opening archived lists do less work, and large lists can now create their first online copy when you pair a phone or set up recovery.
+- Restoring a list with the recovery code picks up where it left off after an interruption, and you can always cancel a restore.
+- Deleting a gift and Undo hold up if the app closes in the middle. The gift stays on screen until the deletion is saved, edits wait for Undo or the deletion, and gift names stay off the PIN screen.
+- You can save gifts on a phone while a sync is in progress, and a phone that has been removed can no longer get back to surprises. You can also erase a phone after its sync credential has been moved to another device.
+- If a phone needs a newer version to read the list, it stops retrying and asks you to update.
+- The web handles two open tabs better: "Use it here" only closes the other tab after the right PIN is entered, and the encrypted vault and unsent changes are kept if you take over while a PIN change finishes.
+- On the web, pairing keeps your invitation while the browser waits for approval, and if the browser cannot open its storage the app shows a message with a Try again button instead of failing.
+- The web reconnects and confirms queued changes faster, loads its fonts more smoothly between visits, keeps checking for new versions, and moves through large gift tables with the keyboard faster.
+- In landscape on phones with a notch or Dynamic Island, the "Who gives what" sheet keeps its content, including the status icons, clear of the cutout, so everything can be tapped whichever side it is on.
+- In the "Who gives what" sheet for gifts without a giver, the title now updates as soon as you give away the last one.
+- On a person's page, the notice with Undo now appears above the add-gift button instead of on top of it, so tapping Undo can no longer open a new gift by mistake.
+- In the "Who gives what" sheet, a gift you add from it now shows up in the list right away and the count updates, and when a cell empties, the gifts still without a giver appear so you can assign them.
+
 ## 1.0.9 · 2026-11-30
 
 - After you unlock the app, it opens without stutter and the list appears smoothly.
@@ -13,6 +71,7 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 - The web now tells you when a new version has been published while the tab is open: a floating notice with "Update" and "Later" (hides it until another version appears), on the lock screen and inside the app. On a phone or a tablet in portrait it sits above the "+" button. "Update" only reloads the page when nothing is open for editing (no gift or wish editor, sheet or dialog, and no save in progress); otherwise it asks you to close what you are editing and press it again.
 - The web shows which version is open (for example "1.0.8 (49)") in small muted text: at the foot of the side rail and sidebar inside the app, and bottom left on the lock screen. Phone-sized windows do not show it.
 - If saving a wish or a wish plan fails, the editor no longer stays stuck on "Saving": your text is kept and you can try again.
+- On the web, in the "Who gives what" sheet that opens from a grid cell, tapping a gift's status icon now moves it to the next status, with the same notice and Undo as in a person's list (and a long press opens the status picker). The status picker closes by itself if the gift is deleted or no longer visible on this phone, and a status change on protected gifts that cannot be saved now says so instead of failing silently.
 
 ## 1.0.8 · 2026-11-27
 

@@ -1,8 +1,68 @@
+import 'dart:async';
+
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/gift_delete_store.dart';
+import 'package:regalos/features/family/data/storage_providers.dart';
+import 'package:regalos/features/lock/application/lock_controller.dart';
+import 'package:regalos/features/lock/presentation/lock_screen.dart';
 
 import '../helpers/screens.dart';
+
+class _PausedDeleteStore extends GiftDeleteStore {
+  _PausedDeleteStore(super.secrets, super.files, this.started, this.wait);
+
+  final Completer<void> started;
+  final Future<void> wait;
+
+  @override
+  Future<void> save(
+    FamilyIdentity identity,
+    Map<String, GiftDeleteIntent> intents,
+  ) async {
+    if (intents.isNotEmpty && !started.isCompleted) {
+      started.complete();
+      await wait;
+    }
+    await super.save(identity, intents);
+  }
+}
+
+class _FailingDeleteDocStore extends FamilyStore {
+  _FailingDeleteDocStore({
+    required super.secrets,
+    required super.files,
+    required super.deviceKeys,
+  });
+
+  bool failDeletion = false;
+  final deletionSaved = Completer<void>();
+
+  @override
+  Future<void> saveDoc(FamilyDoc doc) async {
+    final deletesScooter = doc.record(Collections.gifts, 'g5')?.isDeleted == true;
+    if (failDeletion && deletesScooter) {
+      throw StateError('disco lleno');
+    }
+    await super.saveDoc(doc);
+    if (deletesScooter && !deletionSaved.isCompleted) {
+      deletionSaved.complete();
+    }
+  }
+}
+
+Future<void> confirmScooterDeletion(WidgetTester tester) async {
+  await tapText(tester, 'Patinete');
+  await scrollTo(tester, find.text('Eliminar regalo'));
+  await tapText(tester, 'Eliminar regalo');
+  await tapText(tester, 'Eliminar');
+}
 
 Future<void> openAritz(WidgetTester tester) async {
   await tapText(tester, 'Aritz');
@@ -250,6 +310,9 @@ void main() {
 
     await tapText(tester, 'Eliminar regalo');
     await tapText(tester, 'Eliminar');
+    expect(await giftByTitle(tester, phone, 'Patinete'), isNotNull);
+    expect(find.text('Patinete'), findsOneWidget);
+    await flushDeletes(tester, phone);
     expect(await giftByTitle(tester, phone, 'Patinete'), isNull);
     // La fila se pliega después de confirmar y acaba quitándose.
     await tester.pumpAndSettle();
@@ -268,16 +331,16 @@ void main() {
     await tapText(tester, 'Eliminar regalo');
     await tapText(tester, 'Eliminar');
     await tester.pumpAndSettle(const Duration(milliseconds: 100));
-    expect(find.text('«Patinete» eliminado'), findsOneWidget);
+    expect(find.text('Se eliminará «Patinete»'), findsOneWidget);
     expect(find.text('Deshacer'), findsOneWidget);
     // Mientras el aviso está vivo la lápida no está escrita: el contenido
-    // sigue en el documento y Deshacer lo devuelve.
+    // sigue visible y Deshacer cancela el borrado.
     var state = await familyState(tester, phone);
-    expect(state.hiddenGiftIds, {'g5'});
+    expect(state.hiddenGiftIds, isEmpty);
     expect(state.doc.record('gifts', 'g5')!.isDeleted, isFalse);
     expect(state.doc.record('gifts', 'g5')!['title'], 'Patinete');
-    expect(await giftByTitle(tester, phone, 'Patinete'), isNull);
-    expect(find.text('Patinete'), findsNothing);
+    expect(await giftByTitle(tester, phone, 'Patinete'), isNotNull);
+    expect(find.text('Patinete'), findsOneWidget);
 
     // Deshacer: el regalo vuelve tal cual, sin lápida.
     await tapText(tester, 'Deshacer');
@@ -297,6 +360,138 @@ void main() {
     expect(state.hiddenGiftIds, isEmpty);
     expect(state.doc.record('gifts', 'g5')!.isDeleted, isTrue);
     expect(state.doc.canonicalJson(), isNot(contains('Patinete')));
+    await settle(tester);
+    expect(find.text('Patinete'), findsNothing);
+  }, size: tall);
+
+  for (final lockDuringSave in [true, false]) {
+    late Completer<void> started;
+    late Completer<void> release;
+    screenTest(
+      lockDuringSave
+          ? 'el título del borrado no sale sobre el PIN si el guardado termina tarde'
+          : 'un guardado más lento que el plazo no ofrece Deshacer',
+      (tester, phone) async {
+        started = Completer<void>();
+        release = Completer<void>();
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        var now = kToday;
+        await withClock(Clock(() => now), () async {
+          await seedSample(tester, phone, pin: lockDuringSave);
+          await pumpRegalos(tester, phone);
+          await openAritz(tester);
+          await confirmScooterDeletion(tester);
+          expect(started.isCompleted, isTrue);
+          expect(find.text('Deshacer'), findsNothing);
+          if (lockDuringSave) {
+            await driveAsync(
+              tester,
+              () => phone.container
+                  .read(lockControllerProvider.notifier)
+                  .lockNow(),
+            );
+            await settle(tester);
+            expect(find.byType(LockScreen), findsOneWidget);
+          } else {
+            now = now.add(const Duration(seconds: 8));
+          }
+          release.complete();
+          await settle(tester);
+          expect(find.text('Se eliminará «Patinete»'), findsNothing);
+          expect(find.text('Deshacer'), findsNothing);
+          if (lockDuringSave) {
+            expect(find.byType(LockScreen), findsOneWidget);
+            expect(
+              find.text('Ya no se puede deshacer la eliminación.'),
+              findsNothing,
+            );
+            expect(await giftByTitle(tester, phone, 'Patinete'), isNotNull);
+          } else {
+            expect(
+              find.text('Ya no se puede deshacer la eliminación.'),
+              findsOneWidget,
+            );
+            expect(await giftByTitle(tester, phone, 'Patinete'), isNull);
+          }
+        });
+      },
+      size: tall,
+      overrides: [
+        giftDeleteStoreProvider.overrideWith(
+          (ref) => _PausedDeleteStore(
+            ref.read(secretStoreProvider),
+            ref.read(fileStoreProvider),
+            started,
+            release.future,
+          ),
+        ),
+      ],
+    );
+  }
+
+  screenTest(
+    'el temporizador avisa si falla y el borrado se puede reintentar',
+    (tester, phone) async {
+      final store =
+          phone.container.read(familyStoreProvider) as _FailingDeleteDocStore;
+      var now = kToday;
+      await withClock(Clock(() => now), () async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openAritz(tester);
+        await confirmScooterDeletion(tester);
+        expect(find.text('Se eliminará «Patinete»'), findsOneWidget);
+
+        store.failDeletion = true;
+        now = now.add(FamilyController.undoWindow);
+        await tester.pump(FamilyController.undoWindow);
+        await settle(tester);
+        expect(
+          find.text('No se ha podido eliminar. Inténtalo de nuevo.'),
+          findsOneWidget,
+        );
+        expect(await giftByTitle(tester, phone, 'Patinete'), isNotNull);
+
+        store.failDeletion = false;
+        await confirmScooterDeletion(tester);
+        await driveAsync(tester, () => store.deletionSaved.future);
+        await settle(tester);
+        expect(await giftByTitle(tester, phone, 'Patinete'), isNull);
+        expect(find.text('Patinete'), findsNothing);
+      });
+    },
+    size: tall,
+    overrides: [
+      familyStoreProvider.overrideWith(
+        (ref) => _FailingDeleteDocStore(
+          secrets: ref.read(secretStoreProvider),
+          files: ref.read(fileStoreProvider),
+          deviceKeys: ref.read(deviceKeysStoreProvider),
+        ),
+      ),
+    ],
+  );
+
+  screenTest('Deshacer avisa si una acción queda fuera de plazo', (
+    tester,
+    phone,
+  ) async {
+    var now = kToday;
+    await withClock(Clock(() => now), () async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await openAritz(tester);
+      await confirmScooterDeletion(tester);
+      expect(find.text('Deshacer'), findsOneWidget);
+      now = now.add(FamilyController.undoWindow);
+      await tapText(tester, 'Deshacer');
+      expect(
+        find.text('Ya no se puede deshacer la eliminación.'),
+        findsOneWidget,
+      );
+    });
   }, size: tall);
 
   screenTest('los filtros: falta comprar, falta envolver y ocasión', (

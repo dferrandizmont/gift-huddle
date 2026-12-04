@@ -39,14 +39,18 @@ library;
 import 'dart:typed_data';
 
 import '../../../core/platform/task_runner.dart';
-import '../../../core/sync/access_policy.dart' show livePeopleOf;
+import '../../../core/sync/access_policy.dart'
+    show effectivePolicy, livePeopleOf, publishedPolicy;
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/exchange_file.dart';
 import '../../../core/sync/family_doc.dart';
-import '../../../core/sync/protected_doc.dart' show publishableCommon;
+import '../../../core/sync/family_envelope.dart' show kFamilyEnvelopeVersion;
+import '../../../core/sync/model.dart' show Collections;
+import '../../../core/sync/protected_doc.dart' show publicGiftsBlockedFor;
+import '../../../core/sync/wish_boundary.dart';
 import 'common_v2.dart';
-import 'common_v2_cutover.dart' show kCommonFormatLatest;
 import 'sync_v2_engine.dart' show SyncV2Local;
 
 /// Un común de fichero abierto, aún sin fusionar.
@@ -61,28 +65,269 @@ class ExchangeOpened {
   final String fromNode;
 }
 
-/// El común de [local] que puede salir de este móvil en una exportación:
-/// el común local sin los regalos públicos de las personas protegidas
-/// ([publishableCommon]). Nunca parte de la proyección autorizada.
-Future<FamilyDoc> publishableCommonFor(
+/// Comprueba que el suelo de formato del común pertenezca al conjunto cerrado
+/// `{1, 2, 4}` (ADR 0011). Lanza [EnvelopeFormatException] ante suelos no
+/// soportados o posteriores.
+int requireSupportedCommonFormatFloor(int floor) {
+  if (floor == kSimpleEnvelopeVersion ||
+      floor == kFamilyEnvelopeVersion ||
+      floor == kCommonEnvelopeV4Version) {
+    return floor;
+  }
+  throw const EnvelopeFormatException(
+    'la familia usa un formato posterior: hay que actualizar la app',
+  );
+}
+
+/// Si los regalos ordinarios vivos de [personId] en un documento RG 4 están
+/// pendientes de traslado y deben excluirse de una copia ordinaria.
+///
+/// Sigue la misma regla que al guardar regalos RG 4: la política publicada
+/// decide si existe y, sin ella, cualquier persona con dispositivo en el
+/// registro verificado está protegida.
+bool hidesGiftsInCommonV4(
+  FamilyDoc doc,
+  String personId, {
+  RegistryView? view,
+}) =>
+    publishedPolicy(doc, personId)?.hideOwnGifts ??
+    (view != null && view.devicePeople.contains(personId));
+
+/// Resuelve si una generación con suelo [floor] y modo autenticado y
+/// persistido [keyMode] usa intercambio por época (`RX`) o copias simples
+/// (`RG 3`). En RG 4 exige conocer el modo persistido: si se desconoce
+/// (`null`), bloquea el intercambio con [ExchangeNotReadyException].
+bool usesEpochExchangeForMode({
+  required int floor,
+  required CommonKeyMode? keyMode,
+}) {
+  final supported = requireSupportedCommonFormatFloor(floor);
+  if (supported == kFamilyEnvelopeVersion) return true;
+  if (supported == kSimpleEnvelopeVersion) return false;
+  return switch (keyMode) {
+    CommonKeyMode.epoch => true,
+    CommonKeyMode.simple => false,
+    null => throw const ExchangeNotReadyException(
+      'el modo de clave de esta generación aún no está verificado: hay que '
+      'sincronizar',
+    ),
+  };
+}
+
+/// Si [local] usa clave común por época (RG 2 o RG 4 en modo 1) y, por tanto,
+/// intercambia ficheros firmados RX en vez de copias RG 3. Valida antes el
+/// suelo de formato del común y exige el modo persistido en RG 4.
+Future<bool> usesEpochExchangeFor(SyncV2Local local) async {
+  final floor = requireSupportedCommonFormatFloor(
+    await local.commonFormatFloor(),
+  );
+  return usesEpochExchangeForMode(
+    floor: floor,
+    keyMode: floor == kCommonEnvelopeV4Version
+        ? await local.commonKeyMode()
+        : null,
+  );
+}
+
+FamilyDoc _policyDocForImport(FamilyDoc localDoc, FamilyDoc remote) {
+  final incoming = FamilyDoc(
+    listId: remote.listId,
+    collections: {
+      Collections.recipients: ?remote.collections[Collections.recipients],
+      Collections.policies: ?remote.collections[Collections.policies],
+    },
+  );
+  return localDoc.merge(incoming);
+}
+
+bool _hidesGiftsInCommonV4Import({
+  required FamilyDoc localDoc,
+  required FamilyDoc policyDoc,
+  required String personId,
+  RegistryView? view,
+}) {
+  final local = publishedPolicy(localDoc, personId);
+  final merged = publishedPolicy(policyDoc, personId);
+  final effective = switch ((local, merged)) {
+    (final l?, final m?) => l.max(m),
+    (final l?, null) => l,
+    (null, final m?) => m,
+    (null, null) => null,
+  };
+  if (effective != null) return effective.hideOwnGifts;
+  return view != null && view.devicePeople.contains(personId);
+}
+
+Set<String> _incomingPendingGiftTransfers({
+  required FamilyDoc localDoc,
+  required FamilyDoc remote,
+  required bool Function(String personId) hidesGifts,
+}) {
+  final pending = pendingGiftTransfersFor(remote, hidesGifts);
+  final gifts = remote.collections[Collections.gifts];
+  if (gifts == null) return pending;
+  for (final entry in gifts.entries) {
+    final record = entry.value;
+    if (record.isDeleted) continue;
+    final id = entry.key;
+    if (localDoc.record(Collections.surprises, id) != null) {
+      pending.add(id);
+      continue;
+    }
+    if (record['recipientId'] == null) {
+      final localPerson = localDoc.record(Collections.gifts, id)?['recipientId'];
+      if (localPerson is String && hidesGifts(localPerson)) {
+        pending.add(id);
+      }
+    }
+  }
+  return pending;
+}
+
+/// Sanea un documento entrante de copia o intercambio (`FamilyDocPurpose.exchange`)
+/// bajo el cerrojo de la familia, calculando los regalos pendientes de traslado
+/// sobre los regalos entrantes con la política efectiva de [local].
+Future<FamilyDoc> sanitizeExchangeDocFor(
+  SyncV2Local local,
+  FamilyDoc remote, {
+  int? floor,
+  DeviceRegistry? registry,
+}) async {
+  final localDoc = await local.common();
+  final resolvedFloor = requireSupportedCommonFormatFloor(
+    floor ?? await local.commonFormatFloor(),
+  );
+  final policyDoc = _policyDocForImport(localDoc, remote);
+  final view = await (registry ?? await local.registry()).viewFor(
+    rules: identityRulesForCommonFormat(resolvedFloor),
+    me: local.identity.deviceId,
+    mySigningKey: local.keys.publicKeys.signing,
+    livePeople: livePeopleOf(policyDoc),
+  );
+  final Set<String> pending;
+  if (resolvedFloor == kCommonEnvelopeV4Version) {
+    pending = _incomingPendingGiftTransfers(
+      localDoc: localDoc,
+      remote: remote,
+      hidesGifts: (person) => _hidesGiftsInCommonV4Import(
+        localDoc: localDoc,
+        policyDoc: policyDoc,
+        personId: person,
+        view: view,
+      ),
+    );
+  } else {
+    final slots = await local.slots();
+    final keyring = await local.readKeyring();
+    pending = _incomingPendingGiftTransfers(
+      localDoc: localDoc,
+      remote: remote,
+      hidesGifts: (person) => publicGiftsBlockedFor(
+        common: policyDoc,
+        slots: slots,
+        keyring: keyring,
+        view: view,
+        personId: person,
+      ),
+    );
+  }
+  return remote.commonBoundary(
+    format: resolvedFloor == kCommonEnvelopeV4Version
+        ? kCommonEnvelopeV4Version
+        : resolvedFloor == kFamilyEnvelopeVersion
+        ? kFamilyEnvelopeVersion
+        : kFileEnvelopeVersion,
+    purpose: FamilyDocPurpose.exchange,
+    pendingGiftTransfers: pending,
+  );
+}
+
+/// Sanea un documento entrante de copia simple en una familia sin sincronización
+/// v2 (sin registro ni slots locales), calculando los traslados pendientes con
+/// la política efectiva de [localDoc] y [remote].
+FamilyDoc sanitizeSimpleExchangeDoc({
+  required FamilyDoc localDoc,
+  required FamilyDoc remote,
+  required int floor,
+}) {
+  final resolvedFloor = requireSupportedCommonFormatFloor(floor);
+  final policyDoc = _policyDocForImport(localDoc, remote);
+  final pending = _incomingPendingGiftTransfers(
+    localDoc: localDoc,
+    remote: remote,
+    hidesGifts: (person) => resolvedFloor == kCommonEnvelopeV4Version
+        ? _hidesGiftsInCommonV4Import(
+            localDoc: localDoc,
+            policyDoc: policyDoc,
+            personId: person,
+          )
+        : effectivePolicy(published: publishedPolicy(policyDoc, person))
+              .hideOwnGifts,
+  );
+  return remote.commonBoundary(
+    format: resolvedFloor == kCommonEnvelopeV4Version
+        ? kCommonEnvelopeV4Version
+        : kFileEnvelopeVersion,
+    purpose: FamilyDocPurpose.exchange,
+    pendingGiftTransfers: pending,
+  );
+}
+
+/// Proyección de copia (`FamilyDocPurpose.exchange`) a partir del documento
+/// íntegro local y los regalos vivos pendientes de traslado.
+///
+/// En RG 4 parte siempre del documento íntegro y aplica la frontera de
+/// intercambio (excluye todas las sorpresas, planes, lápidas privadas y
+/// regalos ordinarios pendientes de traslado, conservando los deseos visibles).
+/// En RG 1/2 consulta la política autenticada de los slots.
+Future<(FamilyDoc, Set<String>)> exchangeSourceFor(
   SyncV2Local local, {
   DeviceRegistry? registry,
 }) async {
   final common = await local.common();
+  final floor = requireSupportedCommonFormatFloor(
+    await local.commonFormatFloor(),
+  );
   final view = await (registry ?? await local.registry()).viewFor(
+    rules: identityRulesForCommonFormat(floor),
     me: local.identity.deviceId,
     mySigningKey: local.keys.publicKeys.signing,
     livePeople: livePeopleOf(common),
   );
-  return publishableCommon(
-    common: common,
-    slots: await local.slots(),
-    keyring: await local.updateKeyring((k) => k),
-    view: view,
+  final Set<String> pending;
+  if (floor == kCommonEnvelopeV4Version) {
+    pending = pendingGiftTransfersFor(
+      common,
+      (person) => hidesGiftsInCommonV4(common, person, view: view),
+    );
+  } else {
+    final slots = await local.slots();
+    final keyring = await local.readKeyring();
+    pending = pendingGiftTransfersFor(
+      common,
+      (person) => publicGiftsBlockedFor(
+        common: common,
+        slots: slots,
+        keyring: keyring,
+        view: view,
+        personId: person,
+      ),
+    );
+  }
+  final projected = common.commonBoundary(
+    format: floor == kCommonEnvelopeV4Version
+        ? kCommonEnvelopeV4Version
+        : floor == kFamilyEnvelopeVersion
+        ? kFamilyEnvelopeVersion
+        : kFileEnvelopeVersion,
+    purpose: FamilyDocPurpose.exchange,
+    pendingGiftTransfers: pending,
   );
+  return (projected, pending);
 }
 
-/// Guardar y abrir ficheros `.gifthuddle` de intercambio en el formato 2.
+/// Guardar y abrir ficheros `.gifthuddle` / `.regalos` de intercambio RX en
+/// modo por época (RG 2 o RG 4 en modo 1).
 class ExchangeV2 {
   /// Crea el intercambio sobre [local]. [run] ejecuta lo criptográfico fuera
   /// del hilo de la interfaz (por defecto `runTask`).
@@ -94,13 +339,16 @@ class ExchangeV2 {
   final CommonTaskRunner _run;
 
   Future<void> _requireCut() async {
-    final floor = await local.commonFormatFloor();
-    if (floor > kCommonFormatLatest) {
-      throw const EnvelopeFormatException(
-        'la familia usa un formato posterior: hay que actualizar la app',
-      );
-    }
-    if (floor < kCommonFormatLatest) {
+    final floor = requireSupportedCommonFormatFloor(
+      await local.commonFormatFloor(),
+    );
+    final epoch = usesEpochExchangeForMode(
+      floor: floor,
+      keyMode: floor == kCommonEnvelopeV4Version
+          ? await local.commonKeyMode()
+          : null,
+    );
+    if (!epoch) {
       throw const ExchangeNotReadyException(
         'este móvil aún no ha pasado al formato nuevo: hay que sincronizar',
       );
@@ -109,6 +357,7 @@ class ExchangeV2 {
 
   Future<RegistryView> _viewOf(DeviceRegistry registry) async =>
       registry.viewFor(
+        rules: identityRulesForCommonFormat(await local.commonFormatFloor()),
         me: local.identity.deviceId,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: livePeopleOf(await local.common()),
@@ -122,8 +371,13 @@ class ExchangeV2 {
     await _requireCut();
     final registry = await local.registry();
     final view = await _viewOf(registry);
+    final (common, pendingGiftTransfers) = await exchangeSourceFor(
+      local,
+      registry: registry,
+    );
     final sealed = await CommonV2Cycle(local).sealForFile(
-      common: await publishableCommonFor(local, registry: registry),
+      common: common,
+      pendingGiftTransfers: pendingGiftTransfers,
       view: view,
       run: _run,
     );

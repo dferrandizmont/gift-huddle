@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -53,6 +54,7 @@ import '../../family/presentation/giver_person_flow.dart';
 import '../../family/presentation/pending_gifts_sheet.dart';
 import '../../family/presentation/person_sheet.dart';
 import '../../family/presentation/protection_texts.dart';
+import '../../lock/application/lock_controller.dart';
 import '../../web_board/application/gift_editor_panel.dart';
 import '../../web_board/application/web_board.dart';
 import '../../web_device/application/web_app_provider.dart';
@@ -65,6 +67,8 @@ import 'gift_link_actions.dart';
 import 'editor_footer_row.dart';
 import 'wish_editor.dart'
     show openWishEditor, openWishPlanEditor, showWishProblem;
+
+const _editorAutofillHints = kIsWeb ? null : <String>[];
 
 /// Si el editor de una ventana de escritorio (desde 1280) es un diálogo: solo
 /// en la web. Las pruebas lo cambian sin montar toda la web.
@@ -174,6 +178,19 @@ Future<String?> _openGiftEditorFrame(
       ).then((_) => null);
     }
   }
+  // RG 4 (ADR 0011): un regalo que ya no está en la vista de esta identidad
+  // (una ruta directa a uno oculto, una fila vieja tras cambiar «Yo») no abre
+  // el editor ni deja nada de su contenido en pantalla.
+  if (gift != null) {
+    final readers = ProviderScope.containerOf(context);
+    if (readers.read(isCommonV4ViewProvider) &&
+        !readers
+            .read(familyFullViewProvider)
+            .allGifts
+            .any((candidate) => candidate.id == gift.id)) {
+      return Future<String?>.value();
+    }
+  }
   // En el tablero de la web de escritorio (desde 1280) el editor es el panel
   // fijo de la derecha: no tapa nada y se puede pasar de un regalo a otro.
   final container = ProviderScope.containerOf(context);
@@ -199,16 +216,22 @@ Future<String?> _openGiftEditorFrame(
   final dialog =
       RegalosLayout.isDesktop(MediaQuery.sizeOf(context).width) &&
       ProviderScope.containerOf(context).read(giftEditorAsDialogProvider);
-  Widget editor(BuildContext _) => GiftEditorScreen(
-    gift: gift,
-    initialRecipientId: recipientId,
-    initialOccasionId: occasionId,
-    initialGiverId: giverId,
-    initialStatus: status,
-    chooseRecipient: chooseRecipient,
-    suggestVisible: suggestVisible,
-    onOwnPerson: onOwnPerson,
-    asDialog: dialog,
+  // Los avisos que el editor enseña al irse (el «Deshacer» de un borrado)
+  // caen sobre la pantalla de origen: llevan su hueco sobre el «+».
+  final originClearance = SnackBarClearance.of(context);
+  Widget editor(BuildContext _) => SnackBarOriginClearance(
+    bottom: originClearance,
+    child: GiftEditorScreen(
+      gift: gift,
+      initialRecipientId: recipientId,
+      initialOccasionId: occasionId,
+      initialGiverId: giverId,
+      initialStatus: status,
+      chooseRecipient: chooseRecipient,
+      suggestVisible: suggestVisible,
+      onOwnPerson: onOwnPerson,
+      asDialog: dialog,
+    ),
   );
   return dialog
       ? showCardDialog<String>(context, builder: editor)
@@ -1001,7 +1024,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         // No se ha guardado nada y el formulario se conserva: el motivo, junto
         // a los campos.
         ref.read(hapticsProvider).medium();
-        final reason = protectionReasonText(
+        final message = protectedGiftRejectedText(
           l10n,
           e.reason,
           name,
@@ -1009,7 +1032,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         );
         setState(() {
           _busy = false;
-          _rejected = '$reason ${l10n.giftProtectedRejected}';
+          _rejected = message;
         });
         unawaited(_scrollToTop());
       }
@@ -1322,46 +1345,86 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     if (!ok || !mounted || _busy || _deleting || _saved || _closing) {
       return;
     }
-    // El regalo desaparece al momento y la fila se pliega con la salida de
-    // borrado cuando la tarjeta baja, pero la lápida no se escribe hasta que
-    // caduca el aviso con «Deshacer» (el contenido sigue en memoria). Todo lo
-    // que necesita el aviso se toma antes de cerrar: después ya no hay
-    // pantalla de la que leerlo.
+    // En móvil el regalo sigue visible hasta que se guarda la lápida. Todo
+    // lo que necesita el aviso se toma antes de cerrar el editor.
     final controller = ref.read(familyControllerProvider.notifier);
+    final web = ref.read(webAppProvider);
     final messenger = ScaffoldMessenger.of(context);
     final style = regalosSnackBarStyle(context);
+    final clearance = SnackBarOriginClearance.of(context);
+    final undoError = regalosSnackBar(
+      context,
+      SnackBar(content: Text(l10n.obSaveError)),
+      clearance: clearance,
+    );
+    final unavailable = regalosSnackBar(
+      context,
+      SnackBar(content: Text(l10n.giftUndoUnavailable)),
+      clearance: clearance,
+    );
+    final container = ProviderScope.containerOf(context, listen: false);
+    final visibility = TickerMode.getValuesNotifier(context);
+    bool canShowNotice() {
+      if (!messenger.mounted) return false;
+      if (web) return true;
+      if (!visibility.value.enabled) return false;
+      final lock = container.read(lockControllerProvider).asData?.value;
+      return lock != null && !lock.locked && !lock.needsSetup;
+    }
+
     // El aviso sale cuando el editor ya ha bajado: lo pinta la pantalla de
     // debajo, y si es la de las pestañas va centrado junto al raíl.
-    final undoNotice = regalosSnackBar(
+    SnackBar undoNotice(Duration duration) => regalosSnackBar(
       context,
       SnackBar(
         // Con acción, Flutter la deja fija hasta que se toca: que caduque,
         // siempre antes que el borrado pendiente (ver [FamilyController.undoWindow]).
         persist: false,
-        duration: FamilyController.undoNoticeDuration,
-        content: Text(l10n.giftDeletedNotice(gift.title)),
+        duration: duration,
+        content: Text(
+          web
+              ? l10n.giftDeletedNotice(gift.title)
+              : l10n.giftDeletePendingNotice(gift.title),
+        ),
         action: SnackBarAction(
           label: l10n.actionUndo,
-          onPressed: () => unawaited(controller.undoDeleteGift(gift.id)),
+          onPressed: () async {
+            try {
+              if (!await controller.undoDeleteGift(gift.id) &&
+                  !web &&
+                  canShowNotice()) {
+                messenger.showSnackBar(
+                  unavailable,
+                  snackBarAnimationStyle: style,
+                );
+              }
+            } on Object {
+              if (web) rethrow;
+              if (canShowNotice()) {
+                messenger.showSnackBar(
+                  undoError,
+                  snackBarAnimationStyle: style,
+                );
+              }
+            }
+          },
         ),
       ),
       besideRail: SheetPane.anchorOf(context) != null,
+      clearance: clearance,
     );
     ref.read(hapticsProvider).medium();
-    ref.read(recentlyDeletedProvider.notifier).add(gift.id);
+    if (web) ref.read(recentlyDeletedProvider.notifier).add(gift.id);
     setState(() => _deleting = true);
-    var hidden = false;
+    var pending = false;
     try {
-      hidden = await controller.deleteGiftWithUndo(gift.id);
-      if (mounted) {
-        _close();
-      }
+      pending = await controller.deleteGiftWithUndo(gift.id);
     } on Object {
-      if (mounted) {
+      if (mounted && canShowNotice()) {
         showRegalosSnackBar(context, SnackBar(content: Text(l10n.deleteError)));
       }
     } finally {
-      if (!hidden) {
+      if (!pending) {
         // Falló o no borró nada: el regalo sigue ahí y se vuelve a mirar si
         // sigue autorizado.
         if (mounted) {
@@ -1372,12 +1435,41 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         }
       }
     }
-    if (!hidden) {
-      return;
+    if (!pending || !mounted) return;
+    SnackBar? notice;
+    if (canShowNotice()) {
+      final commonV4 = ref.read(isCommonV4ViewProvider);
+      final remaining = web
+          ? FamilyController.undoNoticeDuration
+          : (await controller.visibleGiftDeleteDeadline(gift.id))
+                ?.difference(clock.now());
+      if (!mounted) return;
+      if (remaining == null || remaining <= Duration.zero) {
+        notice = unavailable;
+      } else {
+        final projection = ref.read(authorizedProjectionProvider);
+        if (web ||
+            commonV4 ||
+            (!projection.isLoading &&
+                !projection.hasError &&
+                ref
+                    .read(familyFullViewProvider)
+                    .allGifts
+                    .any((g) => g.id == gift.id))) {
+          notice = undoNotice(
+            remaining < FamilyController.undoNoticeDuration
+                ? remaining
+                : FamilyController.undoNoticeDuration,
+          );
+        }
+      }
     }
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(undoNotice, snackBarAnimationStyle: style);
+    _close();
+    if (notice != null && canShowNotice()) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(notice, snackBarAnimationStyle: style);
+    }
   }
 
   void _scheduleAuthorizationCheck() {
@@ -1671,6 +1763,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             gap,
           ],
           TextField(
+            autofillHints: _editorAutofillHints,
             key: _titleKey,
             controller: _title,
             focusNode: _titleFocus,
@@ -1846,6 +1939,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   TextField(
+                    autofillHints: _editorAutofillHints,
                     key: _actualKey,
                     controller: _actual,
                     focusNode: _actualFocus,
@@ -1862,6 +1956,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                   ),
                   gap,
                   TextField(
+                    autofillHints: _editorAutofillHints,
                     controller: _store,
                     textCapitalization: TextCapitalization.sentences,
                     // Solo salta con lo que escribe la persona, no con el
@@ -1877,6 +1972,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
               ),
             ),
             TextField(
+              autofillHints: _editorAutofillHints,
               controller: _url,
               keyboardType: TextInputType.url,
               autocorrect: false,
@@ -1892,11 +1988,13 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             ),
             gap,
             TextField(
+              autofillHints: _editorAutofillHints,
               controller: _size,
               decoration: InputDecoration(labelText: l10n.giftFieldSize),
             ),
             gap,
             TextField(
+              autofillHints: _editorAutofillHints,
               // Un campo distinto para cada uso: la descripción pública y
               // la nota privada tienen cada una su borrador.
               key: ValueKey<String>(visible ? 'gift-description' : 'gift-note'),
@@ -1935,6 +2033,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                   children: [
                     Expanded(
                       child: TextField(
+                        autofillHints: _editorAutofillHints,
                         controller: _planned,
                         focusNode: _plannedFocus,
                         keyboardType: moneyKeyboard,
@@ -2005,6 +2104,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                         child: Padding(
                           padding: const EdgeInsets.only(top: 12),
                           child: TextField(
+                            autofillHints: _editorAutofillHints,
                             key: _requestNameKey,
                             controller: _requestName,
                             focusNode: _requestNameFocus,
@@ -2026,6 +2126,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                       ),
                       const SizedBox(height: 12),
                       TextField(
+                        autofillHints: _editorAutofillHints,
                         controller: _requestNote,
                         minLines: 1,
                         maxLines: 3,

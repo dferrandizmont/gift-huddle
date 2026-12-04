@@ -7,6 +7,8 @@ import '../core/theme/app_theme.dart';
 import '../core/theme/regalos_motion.dart';
 import '../core/widgets/focus_ring.dart';
 import '../features/family/presentation/own_gifts_notice_listener.dart';
+import '../features/sync/presentation/surprise_notice.dart';
+import '../features/family/presentation/reopened_gift_delete_notice.dart';
 import '../features/lock/presentation/lock_gate.dart';
 import '../features/recovery/presentation/recovery_file_listener.dart';
 import '../features/recovery/presentation/transferred_gate.dart';
@@ -14,6 +16,7 @@ import '../features/settings/application/appearance_provider.dart';
 import '../features/settings/application/locale_provider.dart';
 import '../features/sharing/presentation/share_dialogs.dart';
 import '../features/sync/presentation/peer_connected_listener.dart';
+import '../features/sync/presentation/who_are_you_gate.dart';
 import '../features/web_device/application/web_app_provider.dart';
 import '../features/web_device/application/web_version_check.dart';
 import '../features/web_device/presentation/web_operation_guard.dart';
@@ -89,9 +92,17 @@ class RegalosApp extends ConsumerWidget {
                             navigatorKey: rootNavigatorKey,
                             child: PeerConnectedListener(
                               navigatorKey: rootNavigatorKey,
-                              child: OwnGiftsNoticeListener(
+                              child: SelfPersonRequiredListener(
                                 navigatorKey: rootNavigatorKey,
-                                child: child ?? const SizedBox(),
+                                child: SurpriseNoticeListener(
+                                  navigatorKey: rootNavigatorKey,
+                                  child: OwnGiftsNoticeListener(
+                                    navigatorKey: rootNavigatorKey,
+                                    child: ReopenedGiftDeleteNotice(
+                                      child: child ?? const SizedBox(),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),

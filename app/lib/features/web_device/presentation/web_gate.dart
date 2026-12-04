@@ -14,6 +14,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../sharing/presentation/pairing_qr_view.dart' show PairingQrFrame;
 import '../../sync/presentation/code_card.dart';
+import '../application/web_sync_engine.dart' show WebFamilyAccess;
 import '../data/vault_crypto.dart';
 import 'web_gate_model.dart';
 import 'web_gate_parts.dart';
@@ -26,6 +27,11 @@ import 'web_gate_parts.dart';
 /// ([WebGateLocked]) entra de golpe, para que el contenido no se vea ni un
 /// fotograma de más.
 ///
+/// Con las reglas nuevas (RG 4) la web hereda la persona del móvil que la
+/// emparejó: [familyAccess] dice si se está comprobando, si el móvil aún no
+/// ha elegido quién es, si se quitó el acceso o si hay que emparejar otra vez.
+/// Cada estado tiene su mensaje corto en lugar de la tapa.
+///
 /// No abre diálogos ni rutas: puede vivir encima del `Navigator`. La
 /// confirmación de borrar los datos va dentro de la misma tarjeta.
 class WebGate extends StatelessWidget {
@@ -37,6 +43,7 @@ class WebGate extends StatelessWidget {
     required this.child,
     this.onConfirmCode,
     this.onRejectCode,
+    this.familyAccess = WebFamilyAccess.legacy,
   });
 
   /// Qué enseñar.
@@ -51,6 +58,17 @@ class WebGate extends StatelessWidget {
   /// Batch 4 numeric comparison; omitted by presentation-only doubles.
   final Future<void> Function()? onConfirmCode, onRejectCode;
 
+  /// El acceso de esta web a la familia (RG 4). `legacy`: la puerta de
+  /// siempre.
+  final WebFamilyAccess familyAccess;
+
+  /// Si la tapa se sustituye por el mensaje del acceso familiar.
+  bool get _familyCover =>
+      view is WebGateLocked &&
+      (familyAccess == WebFamilyAccess.checking ||
+          familyAccess == WebFamilyAccess.noPerson ||
+          familyAccess == WebFamilyAccess.revoked);
+
   static int _index(WebGateView view) => switch (view) {
     WebGateConnect() => 0,
     WebGateComparing() => 1,
@@ -60,10 +78,17 @@ class WebGate extends StatelessWidget {
     WebGateSuspended() => 5,
     WebGateDisconnected() => 6,
     WebGateOtherTab() => 7,
-    WebGateOpen() => 8,
-    WebGateLocked() => 9,
-    WebGateDamaged() => 10,
+    // La espera va entre la otra pestaña y la app: al conseguir la web el eje
+    // sigue avanzando, y al cancelar vuelve a «otra pestaña».
+    WebGateTakeoverWait() => 8,
+    WebGateOpen() => 9,
+    WebGateLocked() => 10,
+    WebGateDamaged() => 11,
   };
+
+  /// Entre la tapa y la app: el mensaje del acceso familiar tiene su sitio
+  /// aparte para que el eje compartido lo cruce.
+  static const int _familyIndex = 12;
 
   Widget _pane(BuildContext context) => switch (view) {
     final WebGateConnect v => _ConnectPane(url: v.url),
@@ -88,17 +113,29 @@ class WebGate extends StatelessWidget {
       unsentChanges: v.unsentChanges,
       confirmErase: v.confirmErase,
       actions: actions,
+      rePair: familyAccess == WebFamilyAccess.rePair,
     ),
-    WebGateOtherTab() => _OtherTabPane(actions: actions),
+    final WebGateOtherTab v => _OtherTabPane(
+      timedOut: v.timedOut,
+      actions: actions,
+    ),
+    final WebGateTakeoverWait v => _TakeoverWaitPane(
+      limit: v.limit,
+      actions: actions,
+    ),
     WebGateDamaged() => _DamagedPane(actions: actions),
     WebGateOpen() => child,
+    WebGateLocked() when _familyCover => _FamilyAccessPane(
+      access: familyAccess,
+      actions: actions,
+    ),
     WebGateLocked() => const SizedBox.shrink(),
   };
 
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
-    final locked = view is WebGateLocked;
+    final locked = view is WebGateLocked && !_familyCover;
     return _CascadeOnUnlock(
       unlocking: view is WebGateUnlock,
       open: view is WebGateOpen,
@@ -111,7 +148,7 @@ class WebGate extends StatelessWidget {
             // siguen vivos detrás de la tapa.
             if (!locked)
               SharedAxisSwitcher(
-                index: _index(view),
+                index: _familyCover ? _familyIndex : _index(view),
                 child: SizedBox.expand(child: _pane(context)),
               ),
             _CoverLayer(show: locked),
@@ -533,11 +570,15 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
   final TextEditingController _repeat = TextEditingController();
   final FocusNode _repeatFocus = FocusNode();
   _PinProblem _problem = _PinProblem.none;
+  int _fieldEpoch = 0;
+  bool _autofocus = true;
   bool _busy = false;
   bool _confirmRestart = false;
 
   @override
   void dispose() {
+    _pin.clear();
+    _repeat.clear();
     _pin.dispose();
     _repeat.dispose();
     _repeatFocus.dispose();
@@ -548,6 +589,13 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
     if (_problem != _PinProblem.none) {
       setState(() => _problem = _PinProblem.none);
     }
+  }
+
+  void _clearPinFields() {
+    _pin.clear();
+    _repeat.clear();
+    FocusScope.of(context).unfocus();
+    _fieldEpoch++;
   }
 
   Future<void> _submit() async {
@@ -564,6 +612,8 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
       return;
     }
     setState(() {
+      _clearPinFields();
+      _autofocus = false;
       _problem = _PinProblem.none;
       _busy = true;
     });
@@ -600,7 +650,10 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
               ),
               const SizedBox(height: 8),
               TextButton(
-                onPressed: () => setState(() => _confirmRestart = false),
+                onPressed: () => setState(() {
+                  _confirmRestart = false;
+                  _autofocus = true;
+                }),
                 child: Text(l10n.actionCancel),
               ),
             ],
@@ -636,9 +689,10 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
         Text(l10n.webGateChoosePinCheck, style: t.styles.meta),
         const SizedBox(height: 20),
         WebPinField(
+          key: ValueKey(('pin', _fieldEpoch)),
           controller: _pin,
           label: l10n.webGatePinLabel,
-          autofocus: true,
+          autofocus: _autofocus,
           enabled: !_busy,
           error: invalid,
           textInputAction: TextInputAction.next,
@@ -655,6 +709,7 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
         ),
         const SizedBox(height: 16),
         WebPinField(
+          key: ValueKey(('repeat', _fieldEpoch)),
           controller: _repeat,
           focusNode: _repeatFocus,
           label: l10n.webGatePinRepeatLabel,
@@ -685,7 +740,12 @@ class _ChoosePinPaneState extends State<_ChoosePinPane> {
         _AsyncButton(
           kind: _ButtonKind.outlined,
           label: l10n.webGateStartAgain,
-          onPressed: () async => setState(() => _confirmRestart = true),
+          onPressed: () async {
+            setState(() {
+              _clearPinFields();
+              _confirmRestart = true;
+            });
+          },
         ),
       ],
     );
@@ -708,6 +768,7 @@ class _UnlockPaneState extends State<_UnlockPane> {
   final TextEditingController _pin = TextEditingController();
   final FocusNode _focus = FocusNode();
   Timer? _timer;
+  int _fieldEpoch = 0;
   int _remaining = 0;
   bool _busy = false;
 
@@ -725,9 +786,12 @@ class _UnlockPaneState extends State<_UnlockPane> {
       _busy = false;
       if (widget.view.wrongPin) {
         _pin.clear();
-        _focus.requestFocus();
+        _fieldEpoch++;
       }
       _startCountdown();
+      if (_remaining == 0) {
+        _focus.requestFocus();
+      }
     }
   }
 
@@ -755,6 +819,7 @@ class _UnlockPaneState extends State<_UnlockPane> {
   @override
   void dispose() {
     _timer?.cancel();
+    _pin.clear();
     _pin.dispose();
     _focus.dispose();
     super.dispose();
@@ -765,7 +830,13 @@ class _UnlockPaneState extends State<_UnlockPane> {
     if (_busy || _remaining > 0 || pin.isEmpty) {
       return;
     }
-    setState(() => _busy = true);
+    setState(() {
+      // Send the empty value before disconnecting and replacing the editable.
+      _pin.clear();
+      _focus.unfocus();
+      _fieldEpoch++;
+      _busy = true;
+    });
     try {
       await widget.actions.submitPin(pin);
     } on Object {
@@ -796,14 +867,19 @@ class _UnlockPaneState extends State<_UnlockPane> {
           title: l10n.webGateUnlockTitle,
           body: l10n.webGateUnlockBody,
         ),
+        if (view.takeover) ...[
+          const SizedBox(height: 16),
+          WebGateNote(text: l10n.webGateUnlockTakeoverNote),
+        ],
         const SizedBox(height: 20),
         WebShakeOnChange(
           shakeToken: view.wrongPin ? view : null,
           child: WebPinField(
+            key: ValueKey(_fieldEpoch),
             controller: _pin,
             focusNode: _focus,
             label: l10n.webGatePinLabel,
-            autofocus: true,
+            autofocus: _fieldEpoch == 0,
             enabled: !_busy,
             error: view.wrongPin,
             onSubmitted: _submit,
@@ -863,11 +939,16 @@ class _DisconnectedPane extends StatefulWidget {
     required this.unsentChanges,
     required this.actions,
     this.confirmErase = false,
+    this.rePair = false,
   });
 
   final int unsentChanges;
   final bool confirmErase;
   final WebGateActions actions;
+
+  /// Sin aprobaciones (RG 4): no se quitó la web, hay que emparejarla otra vez
+  /// desde el móvil.
+  final bool rePair;
 
   @override
   State<_DisconnectedPane> createState() => _DisconnectedPaneState();
@@ -923,8 +1004,12 @@ class _DisconnectedPaneState extends State<_DisconnectedPane> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               WebGateHeading(
-                title: l10n.webGateDisconnectedTitle,
-                body: l10n.webGateDisconnectedBody,
+                title: widget.rePair
+                    ? l10n.identityWebRePairTitle
+                    : l10n.webGateDisconnectedTitle,
+                body: widget.rePair
+                    ? l10n.identityWebRePairBody
+                    : l10n.webGateDisconnectedBody,
               ),
               if (unsent > 0) ...[
                 const SizedBox(height: 16),
@@ -969,6 +1054,49 @@ class _DisconnectedPaneState extends State<_DisconnectedPane> {
           alignment: Alignment.topCenter,
           child: ValueSwitcher(alignment: Alignment.topLeft, child: content),
         ),
+      ],
+    );
+  }
+}
+
+// --- Acceso familiar (RG 4) -------------------------------------------------
+
+/// Lo que dice la web mientras no tiene acceso a la familia y no se ha dado
+/// por desconectada: comprobando, el móvil que la emparejó aún no ha elegido
+/// quién es, o se quitó el acceso. Sin «aval» ni aprobaciones: la web es de la
+/// persona del móvil que la emparejó.
+class _FamilyAccessPane extends StatelessWidget {
+  const _FamilyAccessPane({required this.access, required this.actions});
+
+  final WebFamilyAccess access;
+  final WebGateActions actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return WebGatePane(
+      children: [
+        switch (access) {
+          WebFamilyAccess.noPerson => WebGateHeading(
+            title: l10n.identityWebNoPersonTitle,
+            body: l10n.identityWebNoPersonBody,
+          ),
+          WebFamilyAccess.revoked => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              WebGateHeading(
+                title: l10n.identityWebRevokedTitle,
+                body: l10n.identityWebRevokedBody,
+              ),
+              const SizedBox(height: 24),
+              _AsyncButton(
+                label: l10n.webGateReconnect,
+                onPressed: actions.reconnect,
+              ),
+            ],
+          ),
+          _ => WebGateWaiting(text: l10n.identityWebChecking),
+        },
       ],
     );
   }
@@ -1050,8 +1178,9 @@ class _DamagedPaneState extends State<_DamagedPane> {
 // --- Otra pestaña -----------------------------------------------------------
 
 class _OtherTabPane extends StatelessWidget {
-  const _OtherTabPane({required this.actions});
+  const _OtherTabPane({required this.timedOut, required this.actions});
 
+  final bool timedOut;
   final WebGateActions actions;
 
   @override
@@ -1061,10 +1190,121 @@ class _OtherTabPane extends StatelessWidget {
       children: [
         WebGateHeading(
           title: l10n.webGateOtherTabTitle,
-          body: l10n.webGateOtherTabBody,
+          body: timedOut
+              ? l10n.webGateOtherTabTimedOut
+              : l10n.webGateOtherTabBody,
+          announceBody: timedOut,
         ),
-        const SizedBox(height: 24),
+        const SizedBox(height: 16),
+        // Antes de pulsar: usar la web aquí cierra la otra pestaña.
+        WebGateNote(text: l10n.webGateOtherTabLoseNote),
+        const SizedBox(height: 20),
         _AsyncButton(label: l10n.webGateUseHere, onPressed: actions.useHere),
+      ],
+    );
+  }
+}
+
+// --- Esperando a la otra pestaña --------------------------------------------
+
+/// El plazo visible de la espera: una cuenta atrás en segundos y una barra
+/// que se vacía, con «Cancelar» siempre a mano. Si la otra pestaña no suelta
+/// la web a tiempo, el motor da el siguiente estado.
+class _TakeoverWaitPane extends StatefulWidget {
+  const _TakeoverWaitPane({required this.limit, required this.actions});
+
+  final Duration limit;
+  final WebGateActions actions;
+
+  @override
+  State<_TakeoverWaitPane> createState() => _TakeoverWaitPaneState();
+}
+
+class _TakeoverWaitPaneState extends State<_TakeoverWaitPane> {
+  Timer? _timer;
+  late int _remaining;
+
+  /// Segundos que faltan en los que el lector de pantalla lee la cuenta atrás:
+  /// no cada segundo, solo a mitad y cerca del final.
+  static const Set<int> _announceAt = {10, 5};
+
+  @override
+  void initState() {
+    super.initState();
+    _remaining = (widget.limit.inMilliseconds / 1000).ceil();
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || _remaining <= 0) {
+        timer.cancel();
+        return;
+      }
+      setState(() => _remaining -= 1);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    final motion = RegalosMotion.of(context);
+    final total = math.max(1, (widget.limit.inMilliseconds / 1000).ceil());
+    return WebGatePane(
+      children: [
+        WebGateHeading(
+          title: l10n.webGateTakeoverTitle,
+          body: l10n.webGateTakeoverBody,
+        ),
+        const SizedBox(height: 20),
+        // El número cambia cada segundo, pero el lector de pantalla solo lo
+        // anuncia en [_announceAt]; el resto de las veces se lee al navegar.
+        Semantics(
+          liveRegion: _announceAt.contains(_remaining),
+          child: Text(
+            l10n.webGateTakeoverCountdown(_remaining),
+            style: t.styles.meta.copyWith(
+              color: t.textSecondary,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        // La barra se vacía de forma continua hasta el final del plazo; con
+        // «Reducir movimiento» baja a saltos, un segundo cada vez. El texto
+        // ya dice el plazo: la barra no suma nada al lector de pantalla.
+        ExcludeSemantics(
+          child: ClipRRect(
+            borderRadius: RegalosShape.bar,
+            child: motion.reduce
+                ? LinearProgressIndicator(
+                    value: _remaining / total,
+                    minHeight: 4,
+                    color: t.ink,
+                    backgroundColor: t.track,
+                  )
+                : TweenAnimationBuilder<double>(
+                    tween: Tween<double>(begin: 1, end: 0),
+                    duration: widget.limit,
+                    curve: Curves.linear,
+                    builder: (context, value, _) => LinearProgressIndicator(
+                      value: value,
+                      minHeight: 4,
+                      color: t.ink,
+                      backgroundColor: t.track,
+                    ),
+                  ),
+          ),
+        ),
+        const SizedBox(height: 20),
+        _AsyncButton(
+          kind: _ButtonKind.outlined,
+          label: l10n.webGateTakeoverCancel,
+          onPressed: widget.actions.cancelTakeover,
+        ),
       ],
     );
   }

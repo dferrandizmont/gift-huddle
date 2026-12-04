@@ -47,6 +47,7 @@ import '../features/web_board/presentation/board_settings_screen.dart';
 import '../features/web_board/presentation/web_budget_page.dart';
 import '../features/web_board/presentation/board_sidebar.dart';
 import '../features/web_device/application/web_app_provider.dart';
+import '../features/web_device/application/web_device_providers.dart';
 import '../features/web_device/presentation/web_desktop_frame.dart';
 import '../features/web_device/presentation/web_status_strip.dart';
 import '../l10n/app_localizations.dart';
@@ -494,9 +495,12 @@ class AppShell extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final window = WindowClass.of(context);
+    final web = ref.watch(webAppProvider);
+    final needsVoucher = web &&
+        ref.watch(webDeviceStateProvider.select((s) => s.needsVoucher));
     // En la web, desde 1280, la app es el tablero «Hoy»: barra lateral, el
     // tablero y el editor como panel fijo a la derecha (`WebBoardGate`).
-    final board = isWebBoard(context, ref);
+    final board = !needsVoucher && isWebBoard(context, ref);
     final rail = window.usesRail && !board;
     // El router no ve el tamaño de la ventana: se lo cuenta este marco, para
     // que Personas lleve a una persona elegida cuando hay dos paneles. El
@@ -510,7 +514,6 @@ class AppShell extends ConsumerWidget {
     // En la barra inferior de la web (ancho de móvil) no hay quinto destino:
     // Ocasiones lleva arriba una tarjeta de Presupuesto, y desde ahí el
     // destino elegido sigue siendo Ocasiones.
-    final web = ref.watch(webAppProvider);
     final budgetEntry = web && rail;
     final onBudget =
         budgetEntry &&
@@ -579,7 +582,8 @@ class AppShell extends ConsumerWidget {
     final area = _ContentArea(
       besideRail: rail || board,
       syncInRail: rail || board,
-      child: shell,
+      // Ajustes permite olvidar el ordenador y volver a conectarlo.
+      child: needsVoucher && shell.currentIndex != 3 ? null : shell,
     );
     final content = Expanded(child: area);
 
@@ -805,7 +809,7 @@ class _ContentArea extends StatelessWidget {
   /// Si el estado de guardado de la web va en el pie del raíl (no hay raíl en
   /// el tablero: va en la franja de arriba).
   final bool syncInRail;
-  final Widget child;
+  final Widget? child;
 
   @override
   Widget build(BuildContext context) {
@@ -820,7 +824,8 @@ class _ContentArea extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           WebStatusStrip(syncInRail: syncInRail),
-          Expanded(child: PaneScope(child: child)),
+          if (child case final Widget content)
+            Expanded(child: PaneScope(child: content)),
         ],
       ),
     );

@@ -156,6 +156,7 @@ extension PersonProtectionActions on FamilyController {
         .run(
           () => _serial(() async {
             await _recoverProtection();
+            if (await _usesCommonV4()) await _finishSelfPersonChange();
             await _resumeRecipientPurge();
             return action();
           }),
@@ -178,6 +179,204 @@ extension PersonProtectionActions on FamilyController {
 
   /// Sync already holds the v2 lock. Also used before loading its local state.
   Future<void> recoverProtectionWithinLock() => _serial(_recoverProtection);
+
+  Future<bool> _usesCommonV4() async {
+    final active =
+        _store.supportsSecretScopes &&
+        await _selfPersonRules() == IdentityRules.common4;
+    _commonV4ForDeleteNotices = active;
+    return active;
+  }
+
+  /// La regla RG 4 de la familia cargada, también durante su primera proyección.
+  bool get usesCommon4IdentityRules => _commonV4ForDeleteNotices;
+
+  /// The current mobile RG 4 projection, with pending deletes applied by
+  /// default. A null result means this installation uses the legacy view.
+  Future<PersonView?> currentPersonView() async {
+    final current = await _current();
+    if (!current.hasFamily || !await _usesCommonV4()) return null;
+    return _personView(current.doc, applyPending: true);
+  }
+
+  /// A fresh local family can paint its filtered document during registry
+  /// loading. The verified local read reuses it for the same document and
+  /// identity.
+  PersonView? initialLocalPersonView(FamilyState family) {
+    final identity = family.identity;
+    if (!usesCommon4IdentityRules ||
+        identity == null ||
+        identity.paired ||
+        identity.inheritedSharedList ||
+        identity.listId != family.doc.listId ||
+        syncProtocolOf(family.doc) == kSyncProtocolV2) {
+      return null;
+    }
+    return _localPersonView(family.doc, identity, applyPending: true);
+  }
+
+  PersonView _localPersonView(
+    FamilyDoc doc,
+    FamilyIdentity identity, {
+    required bool applyPending,
+  }) {
+    // A local view only contains ordinary gifts. Match pending deletes to
+    // their recipient and collection before the projection traverses the list.
+    final hiddenGiftIds = {
+      if (applyPending)
+        for (final entry in _pending.entries)
+          for (final id in {entry.key, ?entry.value.publishedId})
+            if (doc.record(Collections.gifts, id)?['recipientId'] ==
+                    entry.value.recipientId &&
+                (id != entry.key ||
+                    entry.value.commonCollection != Collections.surprises))
+              id,
+    };
+    final existing = _localView;
+    if (existing != null &&
+        identical(existing.doc, doc) &&
+        identical(existing.identity, identity) &&
+        setEquals(existing.hiddenGiftIds, hiddenGiftIds)) {
+      return existing.view;
+    }
+    final view = PersonView.fromDoc(
+      doc,
+      PersonViewIdentity(
+        state: PersonIdentityState.local,
+        personId: identity.selfRecipientId,
+        ownHiddenPeople: identity.formerSelf,
+        rules: IdentityRules.common4,
+      ),
+      hiddenGiftIds: hiddenGiftIds,
+    );
+    _localView = (
+      doc: doc, identity: identity, hiddenGiftIds: hiddenGiftIds, view: view,
+    );
+    return view;
+  }
+
+  Future<PersonView> _personView(
+    FamilyDoc doc, {
+    bool applyPending = false,
+    FamilyIdentity? identity,
+    IdentityRules rules = IdentityRules.common4,
+  }) async {
+    identity ??= (await _current()).identity;
+    final common4 = rules == IdentityRules.common4;
+    if (identity == null || identity.listId != doc.listId) {
+      return PersonView.fromDoc(
+        doc,
+        PersonViewIdentity(state: PersonIdentityState.unknown, rules: rules),
+      );
+    }
+    RegistryView? registry;
+    var status = PersonIdentityState.unknown;
+    final person = identity.selfRecipientId;
+    try {
+      final read = await _store.readLocalRegistry(doc);
+      registry = common4
+          ? (await _common4Registry(doc, read))?.view
+          : read.snapshot?.view;
+      // Un reinicio con historial conocido puede mostrar los regalos
+      // ordinarios ajenos tras identificar el nuevo móvil local.
+      final knownLocalHistory =
+          common4 && identity.formerSelf.isNotEmpty && person != null;
+      if ((!identity.inheritedSharedList || knownLocalHistory) &&
+          (common4 || identity.formerSelf.isEmpty) &&
+          ((!read.hasV2Identity && syncProtocolOf(doc) != kSyncProtocolV2) ||
+              (registry != null &&
+                  registry.selfApproved &&
+                  !registry.revokedByOthers &&
+                  registry.myPerson == person &&
+                  await _ownRecordNeverLeft(registry, identity)))) {
+        status = PersonIdentityState.local;
+      }
+    } on RegistryIdentityAmbiguousException {
+      status = PersonIdentityState.ambiguous;
+    } on Object {
+      // The persisted registry or its keys could not establish this identity.
+      registry = null;
+    }
+    // Una ficha fundadora local no acredita quién mira un común heredado.
+    final mobile =
+        common4 &&
+            status != PersonIdentityState.local &&
+            !(identity.inheritedSharedList && registry?.alone == true)
+        ? registry
+        : null;
+    if (common4 && status == PersonIdentityState.local) {
+      return _localPersonView(doc, identity, applyPending: applyPending);
+    }
+    final evidence = mobile != null
+        ? PersonViewIdentity.mobile(
+            registry: mobile,
+            localPersonId: person,
+            history: identity.formerSelf,
+          )
+        : common4
+        ? PersonViewIdentity(
+            state: status,
+            personId: status == PersonIdentityState.local ? person : null,
+            localPersonId: person,
+            ownHiddenPeople: identity.formerSelf,
+            rules: rules,
+          )
+        : _legacyMigrationIdentity(identity, registry, status);
+    final view = PersonView.fromDoc(doc, evidence);
+    if (!applyPending || _pending.isEmpty) return view;
+    final hiddenGiftIds = {
+      for (final entry in _pending.entries)
+        for (final id in {entry.key, ?entry.value.publishedId})
+          if (_visibleDeleteCollection(view, id, entry.key, entry.value) !=
+              null)
+            id,
+    };
+    if (hiddenGiftIds.isEmpty) return view;
+    return PersonView.fromDoc(doc, evidence, hiddenGiftIds: hiddenGiftIds);
+  }
+
+  PersonViewIdentity _legacyMigrationIdentity(
+    FamilyIdentity identity,
+    RegistryView? registry,
+    PersonIdentityState status,
+  ) {
+    final person = identity.selfRecipientId;
+    final approvedChange =
+        registry?.approvedByActive == true &&
+        registry?.myPerson == person &&
+        registry?.selfApproved == true &&
+        registry?.revokedByOthers == false;
+    final history = approvedChange && !identity.inheritedSharedList
+        ? const <String>{}
+        : identity.formerSelf;
+    final inherited = history.isNotEmpty && registry?.alone == true;
+    final needsApproval =
+        identity.inheritedSharedList && history.isEmpty && !approvedChange;
+    if (registry != null &&
+        status != PersonIdentityState.local &&
+        !inherited &&
+        !needsApproval) {
+      return PersonViewIdentity.mobile(
+        registry: registry,
+        localPersonId: person,
+        history: history,
+      );
+    }
+    return PersonViewIdentity(
+      state: history.isEmpty ? status : PersonIdentityState.historical,
+      personId: status == PersonIdentityState.local ? person : null,
+      localPersonId: person,
+      ownHiddenPeople: history,
+    );
+  }
+
+  Future<void> _saveCommonV4(FamilyState current, FamilyDoc next) async {
+    if (identical(current.doc, next)) return;
+    await _store.saveDoc(next);
+    _protectionState = AsyncData(
+      current._withPublicChanges(doc: _store.savedDoc(next)),
+    );
+  }
 
   Future<_ProtectionContext?> _protectionContext(FamilyDoc doc) async {
     if (!_store.supportsSecretScopes) return null;
@@ -208,6 +407,12 @@ extension PersonProtectionActions on FamilyController {
     FamilyDoc? policySource,
     bool includePending = false,
   }) async {
+    if (await _usesCommonV4()) {
+      return (await _personView(
+        doc,
+        applyPending: !includePending,
+      )).toFamilyView(includePlanGifts: false);
+    }
     final effectiveDoc = policySource == null
         ? doc
         : FamilyDoc(
@@ -398,13 +603,31 @@ extension PersonProtectionActions on FamilyController {
     return true;
   }
 
-  /// Publishes only a request. It never creates keys or moves gifts. A phone
-  /// with entitlement confirms it through activateProtection (or on sync).
+  /// Activa la protección de una persona desde un móvil RG 4 acreditado.
+  /// Legacy requests are confirmed via [activateProtection] or during sync.
   Future<void> requestProtection(String personId) async {
     try {
       await _protectionSerial(() async {
         final current = await _requireFamily();
         _store.requireMobileOperation('requestProtection');
+        if (await _usesCommonV4()) {
+          final view = await _personView(current.doc);
+          final reason = !livePeopleOf(current.doc).contains(personId)
+              ? ProtectedPersonReason.recipientUnavailable
+              : view.hasApprovedIdentity
+              ? null
+              : view.canWrite
+              ? ProtectedPersonReason.requiresV2
+              : ProtectedPersonReason.noEntitlement;
+          if (reason != null) {
+            throw ProtectedPersonException(personId, reason: reason);
+          }
+          await _saveCommonV4(
+            current,
+            _transitionCommonV4(current.doc, personId, activate: true),
+          );
+          return;
+        }
         final LocalRegistryRead registry;
         try {
           registry = await _store.readLocalRegistry(current.doc);
@@ -541,6 +764,16 @@ extension PersonProtectionActions on FamilyController {
     try {
       await _protectionSerial(() async {
         final current = await _requireFamily();
+        if (await _usesCommonV4()) {
+          final view = await _personView(current.doc);
+          if (view.hasApprovedIdentity &&
+              !view.ownPeople.contains(personId) &&
+              livePeopleOf(current.doc).contains(personId) &&
+              !nothingToProtectFor(current.doc, personId)) {
+            await _transitionProtection(personId, true);
+          }
+          return;
+        }
         final ctx = await _protectionContext(current.doc);
         if (ctx == null ||
             ctx.view.myPerson == personId ||
@@ -568,35 +801,59 @@ extension PersonProtectionActions on FamilyController {
   /// lleve ninguno vivo. Si este móvil es de [personId] (conecta su segundo
   /// móvil) no hay a quién ocultar nada y no hace nada. Si no lo consigue,
   /// lanza [PairingProtectionException] y no se aprueba.
-  Future<void> protectForPairingWithinLock(String personId) =>
-      _serial(() async {
-        await _recoverProtection();
-        final current = await _requireFamily();
-        final ctx = await _protectionContext(current.doc);
-        if (ctx == null) throw PairingProtectionException(personId);
-        if (ctx.view.myPerson == personId) return;
-        // Quien solo regala no tiene regalos que ocultar.
-        if (nothingToProtectFor(current.doc, personId)) return;
-        if (ctx.slots.authenticatedPolicy(personId, ctx.view)?.hideOwnGifts !=
-                true ||
-            publishedPolicy(current.doc, personId)?.hideOwnGifts != true) {
-          try {
-            await _transitionProtection(personId, true);
-          } on ProtectedPersonException {
-            throw PairingProtectionException(personId);
-          } on SlotPublishBlockedException {
-            throw PairingProtectionException(personId);
-          }
-        }
-        final latest = await _current();
-        final after = await _protectionContext(latest.doc);
-        final policy = after?.slots.authenticatedPolicy(personId, after.view);
-        if (after == null ||
-            policy?.hideOwnGifts != true ||
-            publishedPolicy(latest.doc, personId)?.hideOwnGifts != true) {
-          throw PairingProtectionException(personId);
-        }
-      });
+  Future<void> protectForPairingWithinLock(
+    String personId,
+  ) => _serial(() async {
+    await _recoverProtection();
+    final current = await _requireFamily();
+    if (await _usesCommonV4()) {
+      final view = await _personView(current.doc);
+      if (!view.hasApprovedIdentity &&
+          (!view.canWrite ||
+              view.personId == null ||
+              (await _store.readLocalRegistry(current.doc)).snapshot == null)) {
+        throw PairingProtectionException(personId);
+      }
+      if (view.personId == personId ||
+          nothingToProtectFor(current.doc, personId)) {
+        return;
+      }
+      if (view.ownPeople.contains(personId) ||
+          !livePeopleOf(current.doc).contains(personId)) {
+        throw PairingProtectionException(personId);
+      }
+      final next = _transitionCommonV4(current.doc, personId, activate: true);
+      if (!commonHidesGiftsFor(next, personId)) {
+        throw PairingProtectionException(personId);
+      }
+      await _saveCommonV4(current, next);
+      return;
+    }
+    final ctx = await _protectionContext(current.doc);
+    if (ctx == null) throw PairingProtectionException(personId);
+    if (ctx.view.myPerson == personId) return;
+    // Quien solo regala no tiene regalos que ocultar.
+    if (nothingToProtectFor(current.doc, personId)) return;
+    if (ctx.slots.authenticatedPolicy(personId, ctx.view)?.hideOwnGifts !=
+            true ||
+        publishedPolicy(current.doc, personId)?.hideOwnGifts != true) {
+      try {
+        await _transitionProtection(personId, true);
+      } on ProtectedPersonException {
+        throw PairingProtectionException(personId);
+      } on SlotPublishBlockedException {
+        throw PairingProtectionException(personId);
+      }
+    }
+    final latest = await _current();
+    final after = await _protectionContext(latest.doc);
+    final policy = after?.slots.authenticatedPolicy(personId, after.view);
+    if (after == null ||
+        policy?.hideOwnGifts != true ||
+        publishedPolicy(latest.doc, personId)?.hideOwnGifts != true) {
+      throw PairingProtectionException(personId);
+    }
+  });
 
   /// Call after the UI confirms that all past gifts will become public.
   Future<void> deactivateProtection(String personId) =>
@@ -605,6 +862,43 @@ extension PersonProtectionActions on FamilyController {
   Future<void> _transitionProtection(String person, bool activate) async {
     _store.requireMobileOperation('personProtection');
     final current = await _requireFamily();
+    final commonV4 = await _usesCommonV4();
+    final view = commonV4 ? await _personView(current.doc) : null;
+    if (view != null) {
+      if (!view.hasApprovedIdentity ||
+          view.ownPeople.contains(person) ||
+          !livePeopleOf(current.doc).contains(person)) {
+        throw ProtectedPersonException(
+          person,
+          reason: ProtectedPersonReason.noEntitlement,
+        );
+      }
+    }
+    await _ensurePendingDeletesLoaded(current.identity!);
+    if (!activate &&
+        _pending.entries.any((entry) {
+          final intent = entry.value;
+          return intent.recipientId == person &&
+              (view == null ||
+                  _visibleDeleteCollection(
+                        view,
+                        intent.publishedId ?? entry.key,
+                        entry.key,
+                        intent,
+                      ) !=
+                      null);
+        })) {
+      // Publishing changes gift IDs. Wait for Undo or the durable tombstone
+      // before deriving any replacement IDs.
+      throw const GiftDeletionPendingException();
+    }
+    if (commonV4) {
+      await _saveCommonV4(
+        current,
+        _transitionCommonV4(current.doc, person, activate: activate),
+      );
+      return;
+    }
     var ctx = await _protectionContext(current.doc);
     if (ctx == null) {
       throw ProtectedPersonException(
@@ -657,28 +951,9 @@ extension PersonProtectionActions on FamilyController {
       node: ctx.view.me,
       last: _store.latestStoredStamp(scope),
     );
-    var common = current.doc;
-    final resolvedDeletes = <String>{};
-    if (!activate) {
-      // Publishing changes ids. Commit this person's Undo intentions in the
-      // same durable transition, before deriving any public destination ids.
-      for (final id in _pending.keys) {
-        final secret = scope.record(Collections.gifts, id);
-        final public = common.record(Collections.gifts, id);
-        if (secret?['recipientId'] != person &&
-            public?['recipientId'] != person) {
-          continue;
-        }
-        scope = scope.delete(scopeClock, Collections.gifts, id);
-        if (public != null && !public.isDeleted) {
-          common = common.delete(_clock!, Collections.gifts, id);
-        }
-        resolvedDeletes.add(id);
-      }
-    }
     final result = activate
         ? protection_model.activateProtection(
-            common: common,
+            common: current.doc,
             scope: scope,
             key: key,
             publicClock: _clock!,
@@ -686,7 +961,7 @@ extension PersonProtectionActions on FamilyController {
             authenticated: opened.authenticatedPolicy,
           )
         : protection_model.deactivateProtection(
-            common: common,
+            common: current.doc,
             scope: scope,
             key: key,
             publicClock: _clock!,
@@ -724,17 +999,236 @@ extension PersonProtectionActions on FamilyController {
       ...result.overflow,
       ...capacityOverflow,
     ], share: share);
-    if (resolvedDeletes.isNotEmpty) {
-      for (final id in resolvedDeletes) {
-        _pending.remove(id)?.cancel();
-      }
-      final latest = await _current();
-      _protectionState = AsyncData(
-        latest.copyWith(
-          hiddenGiftIds: {...latest.hiddenGiftIds}..removeAll(resolvedDeletes),
+  }
+
+  FamilyDoc _transitionCommonV4(
+    FamilyDoc doc,
+    String person, {
+    required bool activate,
+  }) {
+    final policy = publishedPolicy(doc, person);
+    var next = doc;
+    if (policy?.hideOwnGifts != activate) {
+      final rev = policy?.rev ?? 0;
+      next = writePublishedPolicy(
+        next,
+        _clock!,
+        person,
+        PolicyState(
+          hideOwnGifts: activate,
+          rev: rev < kMaxPolicyRev ? rev + 1 : rev,
         ),
       );
+      if (identical(next, doc)) return doc;
     }
+    final source = activate ? Collections.gifts : Collections.surprises;
+    for (final record in _live(doc, source)) {
+      if (record['recipientId'] != person ||
+          doc.hasGiftRecipientConflict(record.id)) {
+        continue;
+      }
+      if (activate) {
+        final existing = next.record(Collections.surprises, record.id);
+        // An existing tombstone or a conflicting recipient does not
+        // establish that this ordinary record was transferred.
+        if (existing != null && existing['recipientId'] != person) {
+          continue;
+        }
+        next = _placeGift(next, Collections.surprises, record);
+      } else {
+        final published = _publishCommonV4Gift(next, record, person);
+        if (identical(published, next)) continue;
+        next = published;
+      }
+      next = next.delete(_clock!, source, record.id);
+    }
+    return next;
+  }
+
+  FamilyDoc _placeGift(FamilyDoc doc, String collection, SyncRecord record) =>
+      doc.merge(
+        FamilyDoc(
+          listId: doc.listId,
+          collections: {
+            collection: {record.id: record},
+          },
+        ),
+      );
+
+  String _commonV4PublishedId(
+    String listId,
+    String person,
+    String id,
+    String salt,
+  ) => publishedGiftId(
+    listId: listId,
+    personId: person,
+    giftId: id,
+    salt: salt,
+    rev: 0,
+  );
+
+  FamilyDoc _publishCommonV4Gift(
+    FamilyDoc doc,
+    SyncRecord record,
+    String person, {
+    String? replacementId,
+  }) {
+    final id =
+        replacementId ??
+        _commonV4PublishedId(
+          doc.listId,
+          person,
+          record.id,
+          switch (record[kPublishSaltField]) {
+            final String salt => salt,
+            _ => '',
+          },
+        );
+    if (doc.hasGiftRecipientConflict(id)) return doc;
+    final existing = doc.record(Collections.gifts, id);
+    if (existing != null &&
+        !existing.isDeleted &&
+        existing['recipientId'] != person) {
+      return doc;
+    }
+    return _placeGift(
+      doc,
+      Collections.gifts,
+      SyncRecord(
+        id: id,
+        fields: {
+          for (final field in record.fields.entries)
+            if (field.key != kPublishSaltField &&
+                field.key != kMovedInField &&
+                field.key != kWebNewField)
+              field.key: field.value,
+        },
+      ),
+    );
+  }
+
+  Future<GiftWriteResult> _writeCommonV4Gift(
+    FamilyState current,
+    Gift gift,
+    Map<String, Object?> fields,
+    Gift? original, {
+    required String? giverPersonId,
+  }) async {
+    final doc = current.doc;
+    final view = await _personView(doc);
+    if (!view.canWrite) return GiftWriteResult.giftUnavailable;
+    if (doc.hasGiftRecipientConflict(gift.id)) {
+      return GiftWriteResult.giftUnavailable;
+    }
+    final source = view.giftCollection(gift.id);
+    final previous = view.giftRecord(gift.id);
+    if (previous != null &&
+        original != null &&
+        previous['recipientId'] != original.recipientId) {
+      return GiftWriteResult.giftUnavailable;
+    }
+    if (previous == null &&
+        (original != null ||
+            doc.collections[Collections.gifts]?.containsKey(gift.id) == true ||
+            doc.collections[Collections.surprises]?.containsKey(gift.id) ==
+                true)) {
+      return GiftWriteResult.giftUnavailable;
+    }
+    final oldPerson = previous?['recipientId'] as String?;
+    final person =
+        fields['recipientId'] as String? ?? oldPerson ?? gift.recipientId;
+    if (!livePeopleOf(doc).contains(person) ||
+        (person != oldPerson && receivesNoGifts(doc, person))) {
+      return GiftWriteResult.recipientUnavailable;
+    }
+    final registry = (await _store.readLocalRegistry(doc)).snapshot?.view;
+    final hide =
+        publishedPolicy(doc, person)?.hideOwnGifts ??
+        (view.hasApprovedIdentity &&
+            registry?.devicePeople.contains(person) == true);
+    if (hide &&
+        (!view.hasApprovedIdentity || view.ownPeople.contains(person))) {
+      return GiftWriteResult.giftUnavailable;
+    }
+    final target =
+        hide || (source == Collections.surprises && oldPerson == person)
+        ? Collections.surprises
+        : Collections.gifts;
+    final (result, prepared) = _prepareGiftGiver(
+      doc,
+      person,
+      fields,
+      previous: previous,
+      giverPersonId: giverPersonId,
+      protected: target == Collections.surprises,
+    );
+    if (result != GiftWriteResult.saved) return result;
+
+    final checkReview =
+        isStoreReviewEnabled &&
+        fields['status'] == GiftStatus.delivered.name &&
+        await _matchesDeliveredCount(
+          current,
+          null,
+          gift.id,
+          kReviewDeliveryTarget - 1,
+          targetDelivered: false,
+        );
+    var next = prepared;
+    var savedId = gift.id;
+    if (previous == null ||
+        (source == target &&
+            !(source == Collections.surprises && person != oldPerson))) {
+      next = next.setChanged(_clock!, target, gift.id, fields);
+    } else {
+      final record =
+          _placeGift(FamilyDoc.empty(doc.listId), Collections.gifts, previous)
+              .setChanged(_clock!, Collections.gifts, gift.id, fields)
+              .record(Collections.gifts, gift.id)!;
+      final relocated =
+          oldPerson != person &&
+          (source == Collections.surprises || target == Collections.surprises);
+      final id = relocated
+          ? publishedGiftId(
+              listId: doc.listId,
+              personId: oldPerson!,
+              giftId: gift.id,
+              salt:
+                  '${previous[kPublishSaltField] ?? ''}\u0000recipient:$person',
+              rev: 0,
+            )
+          : gift.id;
+      if (doc.hasGiftRecipientConflict(id) ||
+          doc.collections[target]?.containsKey(id) == true ||
+          (id != gift.id && doc.collections[source]?.containsKey(id) == true)) {
+        return GiftWriteResult.giftUnavailable;
+      }
+      savedId = id;
+      next = next.delete(_clock!, source!, gift.id);
+      if (target == Collections.surprises) {
+        next = _placeGift(
+          next,
+          target,
+          SyncRecord(
+            id: id,
+            fields: {
+              for (final field in record.fields.entries)
+                if (!relocated ||
+                    (field.key != kPublishSaltField &&
+                        field.key != kMovedInField &&
+                        field.key != kWebNewField))
+                  field.key: field.value,
+            },
+          ),
+        );
+      } else {
+        next = _publishCommonV4Gift(next, record, person, replacementId: id);
+      }
+    }
+    await _saveCommonV4(current, next);
+    if (checkReview) await _reviewDeliverySaved(doc.listId, savedId, false);
+    return GiftWriteResult.saved;
   }
 
   FamilyDoc _recordsDoc(String list, Iterable<SyncRecord> records) => FamilyDoc(
@@ -825,6 +1319,9 @@ extension PersonProtectionActions on FamilyController {
         tombstone?.isDeleted == true &&
         rejected == 0 &&
         policy == opened.authenticatedPolicy;
+    if (deletedGiftId != null && _pendingDeleteId(deletedGiftId) != null) {
+      _protectionRef.read(recentlyDeletedProvider.notifier).add(deletedGiftId);
+    }
     _protectionState = AsyncData(
       current._copyWith(
         doc: common,
@@ -1260,10 +1757,25 @@ extension PersonProtectionActions on FamilyController {
     return true;
   }
 
-  Future<SyncRecord?> _secretGift(String id) async {
-    final current = await _requireFamily();
-    final ctx = await _protectionContext(current.doc);
-    if (ctx == null) return null;
+  Future<SyncRecord?> _secretGift(
+    String id, {
+    FamilyState? current,
+    String? pendingRecipient,
+  }) async {
+    final family = current ?? await _requireFamily();
+    final ctx = await _protectionContext(family.doc);
+    if (ctx == null) {
+      if (pendingRecipient != null &&
+          (syncProtocolOf(family.doc) == kSyncProtocolV2 ||
+              await _store.readSyncV2() != null)) {
+        // A missing registry cannot confirm that a pending gift is gone.
+        throw ProtectedPersonException(
+          pendingRecipient,
+          reason: ProtectedPersonReason.registryUnavailable,
+        );
+      }
+      return null;
+    }
     for (final person in ctx.keyring.people) {
       if (!ctx.view.selfEntitled(person)) continue;
       final opened = await openScope(
@@ -1275,7 +1787,7 @@ extension PersonProtectionActions on FamilyController {
       if (opened == null) continue;
       final local = await _store.readScope(person);
       final record = await _localSecretRecord(
-        current.doc.listId,
+        family.doc.listId,
         person,
         id,
         opened,
@@ -1283,14 +1795,30 @@ extension PersonProtectionActions on FamilyController {
       );
       if (record != null && !record.isDeleted) return record;
     }
-    final public = current.doc.record(Collections.gifts, id);
+    final public = family.doc.record(Collections.gifts, id);
     final person = public?['recipientId'];
     if (public != null &&
         !public.isDeleted &&
         person is String &&
-        ctx.blocked(current.doc, person)) {
+        ctx.blocked(family.doc, person)) {
       ctx.requireKey(person);
       return public;
+    }
+    if (pendingRecipient != null &&
+        !_isGone(family.doc, Collections.recipients, pendingRecipient) &&
+        !_isAlive(family.doc, Collections.gifts, id) &&
+        (ctx.blocked(family.doc, pendingRecipient) ||
+            (await _localSecretRecord(
+                  family.doc.listId,
+                  pendingRecipient,
+                  id,
+                  null,
+                  await _store.readScope(pendingRecipient),
+                ))?.isDeleted ==
+                false)) {
+      // Check availability before deciding that a protected gift is gone.
+      // A temporary loss of the key or a slot must leave the intent intact.
+      await ctx.open(pendingRecipient);
     }
     return null;
   }
@@ -1310,14 +1838,19 @@ extension PersonProtectionActions on FamilyController {
     return scope.record(Collections.gifts, giftId);
   }
 
-  Future<bool> _deleteSecretGift(String id) =>
-      _protectionSerial(() => _deleteSecretGiftNow(id));
-
-  Future<bool> _deleteSecretGiftNow(String id) async {
-    final record = await _secretGift(id);
+  Future<bool> _deleteSecretGiftNow(
+    String id, {
+    FamilyState? current,
+    String? pendingRecipient,
+  }) async {
+    final family = current ?? await _requireFamily();
+    final record = await _secretGift(
+      id,
+      current: family,
+      pendingRecipient: pendingRecipient,
+    );
     if (record == null) return false;
-    final current = await _requireFamily();
-    final ctx = (await _protectionContext(current.doc))!;
+    final ctx = (await _protectionContext(family.doc))!;
     final person = record['recipientId'] as String;
     final opened = await ctx.open(person);
     final scope = (await _store.readScope(person) ?? opened.doc).merge(
@@ -1326,38 +1859,185 @@ extension PersonProtectionActions on FamilyController {
     await _saveProtected(
       ctx,
       person,
-      current.doc.record(Collections.gifts, id)?.isDeleted == false
-          ? current.doc.delete(_clock!, Collections.gifts, id)
-          : current.doc,
+      family.doc.record(Collections.gifts, id)?.isDeleted == false
+          ? family.doc.delete(_clock!, Collections.gifts, id)
+          : family.doc,
       scope.delete(
         HlcClock(node: ctx.view.me, last: _store.latestStoredStamp(scope)),
         Collections.gifts,
         id,
       ),
-      opened.effective(publishedPolicy(current.doc, person)),
+      opened.effective(publishedPolicy(family.doc, person)),
       (await _store.readOverflow(person)).where((r) => r.id != id).toList(),
       deletedGiftId: id,
     );
     return true;
   }
 
-  Future<bool> _deleteGiftWithProtection(String id) async {
-    final result = await _protectionSerial<bool?>(() async {
-      if (await _secretGift(id) == null) return null;
-      if (_pending.containsKey(id)) return false;
-      _pending[id] = Timer(
-        FamilyController.undoWindow,
-        () => unawaited(_commitPending(id)),
-      );
-      _observeLifecycle();
-      final current = await _current();
-      _protectionState = AsyncData(
-        current.copyWith(hiddenGiftIds: {...current.hiddenGiftIds, id}),
-      );
-      return true;
-    });
-    if (result != null) return result;
-    return _deletePublicGiftWithUndo(id);
+  Future<Set<String>> _followRemoteGiftPublications(
+    FamilyState current,
+    FamilyDoc common,
+  ) async {
+    if (_pending.isEmpty) return {};
+    if (await _usesCommonV4()) {
+      final view = await _personView(common);
+      if (!view.canWrite) return {};
+      final followed = <String, GiftDeleteIntent>{};
+      for (final MapEntry(key: id, value: intent) in _pending.entries) {
+        if (intent.publishedId != null ||
+            view.ownPeople.contains(intent.recipientId) ||
+            common.record(Collections.surprises, id)?.isDeleted != true) {
+          continue;
+        }
+        final published = _commonV4PublishedId(
+          common.listId,
+          intent.recipientId,
+          id,
+          intent.publishSalt ?? '',
+        );
+        final visible = view.doc.record(Collections.gifts, published);
+        if (visible?['recipientId'] == intent.recipientId ||
+            (visible == null &&
+                intent.commonCollection == Collections.surprises &&
+                publishedPolicy(common, intent.recipientId)?.hideOwnGifts ==
+                    false)) {
+          followed[id] = intent.copyWith(publishedId: published);
+        }
+      }
+      if (followed.isNotEmpty) {
+        await _savePendingDeletes(current.identity!, additions: followed);
+        _pending.addAll(followed);
+      }
+      return {};
+    }
+    final people = {
+      for (final intent in _pending.values)
+        if (publishedPolicy(common, intent.recipientId) case final policy?
+            when intent.publishedId == null && !policy.hideOwnGifts)
+          intent.recipientId: policy,
+    };
+    if (people.isEmpty) return {};
+    final ctx = await _protectionContext(common);
+    final awaitingPolicy = <String>{};
+    for (final MapEntry(key: person, value: policy) in people.entries) {
+      final opened = ctx != null && ctx.view.selfEntitled(person)
+          ? await openScope(
+              personId: person,
+              slots: ctx.slots,
+              keyring: ctx.keyring,
+              view: ctx.view,
+            )
+          : null;
+      if (opened != null) {
+        await _followGiftPublications(current.identity!, common, opened);
+      }
+      final authenticated = opened?.authenticatedPolicy;
+      if (authenticated != policy) {
+        // RX can carry a newer public policy while filtering its gifts
+        // against the old signed scope. Keep possible publications pending
+        // until that newer policy is authenticated.
+        final matches = await _giftPublicationMatches(
+          common,
+          person,
+          policy,
+          opened,
+          allowUnseenPublication:
+              authenticated != null &&
+              authenticated.hideOwnGifts &&
+              authenticated.rev < policy.rev,
+        );
+        awaitingPolicy.addAll(matches.keys);
+      }
+    }
+    return awaitingPolicy;
+  }
+
+  Future<void> _followGiftPublications(
+    FamilyIdentity identity,
+    FamilyDoc common,
+    OpenedScope opened,
+  ) async {
+    final person = opened.personId;
+    final policy = opened.effective(publishedPolicy(common, person));
+    if (policy.hideOwnGifts || policy != opened.authenticatedPolicy) return;
+    final followed = await _giftPublicationMatches(
+      common,
+      person,
+      policy,
+      opened,
+    );
+    // Keep both IDs blocked in memory while Undo is waiting to be saved.
+    final active = <String, GiftDeleteIntent>{};
+    for (final entry in followed.entries) {
+      if (_cancellingDeletes.contains(entry.key)) {
+        _pending[entry.key] = entry.value;
+      } else {
+        active[entry.key] = entry.value;
+      }
+    }
+    if (active.isEmpty) return;
+    // Persist the correspondence before exposing the new public ID or
+    // clearing its source record. The original timer continues to own it.
+    await _savePendingDeletes(identity, additions: active);
+    if (_protectionRef.mounted) _pending.addAll(active);
+  }
+
+  Future<Map<String, GiftDeleteIntent>> _giftPublicationMatches(
+    FamilyDoc common,
+    String person,
+    PolicyState policy,
+    OpenedScope? opened, {
+    bool allowUnseenPublication = false,
+  }) async {
+    final pending = _pending.entries.where(
+      (entry) =>
+          entry.value.recipientId == person &&
+          entry.value.publishedId == null,
+    );
+    if (pending.isEmpty) return {};
+    final local = await _store.readScope(person);
+    final overflow = await _store.readOverflow(person);
+    final followed = <String, GiftDeleteIntent>{};
+    for (final entry in pending) {
+      final id = entry.key;
+      final intent = entry.value;
+      final records = [
+        local?.record(Collections.gifts, id),
+        if (opened != null)
+          for (final part in opened.parts.values)
+            part.doc.record(Collections.gifts, id),
+        ...overflow.where((record) => record.id == id),
+      ];
+      // Older two-field intentions have no salt. Use the private source
+      // copies before reconciliation clears them or merges in a tombstone.
+      final salts = {
+        ?intent.publishSalt,
+        for (final record in records)
+          if (record != null && !record.isDeleted)
+            switch (record[kPublishSaltField]) {
+              final String salt => salt,
+              _ => '',
+            },
+      };
+      for (final salt in salts) {
+        final publishedId = publishedGiftId(
+          listId: common.listId,
+          personId: person,
+          giftId: id,
+          salt: salt,
+          rev: policy.rev,
+        );
+        final published = common.record(Collections.gifts, publishedId);
+        if ((published == null && allowUnseenPublication) ||
+            (published != null &&
+                !published.isDeleted &&
+                published['recipientId'] == person)) {
+          followed[id] = intent.copyWith(publishedId: publishedId);
+          break;
+        }
+      }
+    }
+    return followed;
   }
 
   /// Called by sync while it owns the lock, after reading the verified
@@ -1366,6 +2046,44 @@ extension PersonProtectionActions on FamilyController {
     await _recoverProtection();
     var changed = false;
     var current = await _requireFamily();
+    await _ensurePendingDeletesLoaded(current.identity!);
+    final awaitingPolicy = await _followRemoteGiftPublications(
+      current,
+      current.doc,
+    );
+    if (await _usesCommonV4()) {
+      final view = await _personView(current.doc);
+      if (!view.hasApprovedIdentity) return false;
+      final registry = (await _store.readLocalRegistry(current.doc))
+          .snapshot
+          ?.view;
+      if (registry == null) return false;
+      final otherPeople = otherActiveDevicePeople(registry);
+      if (!setEquals(otherPeople, current.otherDevicePeople)) {
+        current = current._withPublicChanges(otherDevicePeople: otherPeople);
+        _protectionState = AsyncData(current);
+      }
+      final policies = publishedPolicies(current.doc);
+      var doc = current.doc;
+      for (final person in {
+        for (final entry in policies.entries)
+          if (entry.value.hideOwnGifts) entry.key,
+        for (final person in registry.devicePeople)
+          if (!policies.containsKey(person) && !receivesNoGifts(doc, person))
+            person,
+      }) {
+        if (!view.ownPeople.contains(person) &&
+            livePeopleOf(doc).contains(person)) {
+          doc = _transitionCommonV4(doc, person, activate: true);
+        }
+      }
+      await _saveCommonV4(current, doc);
+      return !identical(doc, current.doc);
+    }
+    final awaitingPeople = {
+      for (final id in awaitingPolicy)
+        if (_pending[id] case final intent?) intent.recipientId,
+    };
     var ctx = await _protectionContext(current.doc);
     if (ctx == null) return false;
     // 1.0.6: aprobada la ficha nueva, ya no hay persona de antes que ocultar.
@@ -1417,6 +2135,9 @@ extension PersonProtectionActions on FamilyController {
       ...publishedPolicies(current.doc).keys,
       ...ctx.keyring.people,
     }) {
+      // Reconciliation could move the imported copy back into the scope and
+      // replace the claimed policy before we can verify its correspondence.
+      if (awaitingPeople.contains(person)) continue;
       if (!ctx!.view.selfEntitled(person)) continue;
       final common = (await _current()).doc;
       final policy = ctx.slots.authenticatedPolicy(person, ctx.view);
@@ -1476,6 +2197,11 @@ extension PersonProtectionActions on FamilyController {
           );
           overflow.addAll(result.overflow);
         }
+        await _followGiftPublications(
+          current.identity!,
+          result.common,
+          opened,
+        );
         if (result.common.canonicalJson() != common.canonicalJson() ||
             result.scope.canonicalJson() != scope.canonicalJson() ||
             _recordsDoc(common.listId, pending).canonicalJson() !=
@@ -1507,6 +2233,16 @@ extension PersonProtectionActions on FamilyController {
         // Sigue pendiente; la hoja de pendientes lo explica.
       } on SlotPublishBlockedException {
         // Igual.
+      }
+    }
+    for (final id in _pending.keys.toList()) {
+      final intent = _pending[id];
+      if (intent != null &&
+          intent.publishedId != null &&
+          !_cancellingDeletes.contains(id) &&
+          !clock.now().isBefore(intent.expiresAt)) {
+        await _finishPendingDelete(await _current(), id, intent);
+        changed = true;
       }
     }
     return changed;
@@ -1551,6 +2287,10 @@ extension PersonProtectionActions on FamilyController {
     final doc = current.doc;
     final ctx = await _wishContext(current);
     final write = op(doc, _clock!, ctx);
+    if (await _usesCommonV4()) {
+      if (write.ok) await _saveCommonV4(current, write.doc);
+      return write.withDoc((await _personView(write.doc)).doc);
+    }
     if (!write.ok || identical(write.doc, doc)) return write;
     await _store.saveDoc(write.doc);
     _protectionState = AsyncData(
@@ -1564,6 +2304,13 @@ extension PersonProtectionActions on FamilyController {
   /// antes). Un móvil v2 sin registro legible no escribe deseos.
   Future<WishContext> _wishContext(FamilyState current) async {
     final doc = current.doc;
+    if (await _usesCommonV4() && !(await _personView(doc)).canWrite) {
+      return WishContext.singlePhone(
+        identity: () => null,
+        registry: () => null,
+        livePeople: () => const {},
+      );
+    }
     final read = await _store.readLocalRegistry(doc);
     if (read.snapshot case final snapshot?) {
       return WishContext.device(
@@ -1605,7 +2352,14 @@ extension PersonProtectionActions on FamilyController {
     String? giverId,
   }) => _protectionSerial(() async {
     final current = await _requireFamily();
-    final wish = current.doc.record(Collections.wishes, wishId);
+    final view = await _usesCommonV4() ? await _personView(current.doc) : null;
+    if (view?.hasApprovedIdentity == false) {
+      return _planFailure(current.doc, WishPlanError.notEntitled);
+    }
+    final record = current.doc.record(Collections.wishes, wishId);
+    final wish = view == null || record?.isDeleted == true
+        ? record
+        : view.doc.record(Collections.wishes, wishId);
     // A tombstone has no recipient: tell removed from missing before needing it.
     final recipient = wish?['recipientId'];
     if (wish == null || (!wish.isDeleted && recipient is! String)) {
@@ -1617,15 +2371,17 @@ extension PersonProtectionActions on FamilyController {
     final id = planId ?? newWishPlanId();
     return _wishPlanWrite(
       recipient as String,
-      (scope, clock, ctx, limits, common) => scope.claimWish(
+      (scope, clock, view, limits, common, v4) => scope.claimWish(
         clock,
-        ctx.view,
+        view,
         common,
         wishId,
         planId: id,
         giverId: giverId,
         limits: limits,
+        commonFormat: v4,
       ),
+      newPlanId: id,
     );
   });
 
@@ -1637,6 +2393,15 @@ extension PersonProtectionActions on FamilyController {
     String? personId,
     Set<String> aliases,
   ) async {
+    if (await _usesCommonV4()) {
+      final view = await _personView(doc);
+      return [
+        for (final record in view.doc.recordsIn(Collections.wishPlans))
+          if ((personId != null && record['recipientId'] == personId) ||
+              aliases.contains(record['giverId']))
+            record.id,
+      ]..sort();
+    }
     final ctx = await _protectionContext(doc);
     if (ctx == null) return const <String>[];
     final ids = <String>{};
@@ -1678,8 +2443,14 @@ extension PersonProtectionActions on FamilyController {
   ) => _protectionSerial(
     () => _wishPlanWrite(
       person,
-      (scope, clock, ctx, limits, _) =>
-          scope.editPlan(clock, ctx.view, planId, patch, limits: limits),
+      (scope, clock, view, limits, _, v4) => scope.editPlan(
+        clock,
+        view,
+        planId,
+        patch,
+        limits: limits,
+        commonFormat: v4,
+      ),
       existingPlanId: planId,
     ),
   );
@@ -1689,8 +2460,8 @@ extension PersonProtectionActions on FamilyController {
       _protectionSerial(
         () => _wishPlanWrite(
           person,
-          (scope, clock, ctx, _, _) =>
-              scope.releasePlan(clock, ctx.view, planId),
+          (scope, clock, view, _, _, v4) =>
+              scope.releasePlan(clock, view, planId, commonFormat: v4),
           existingPlanId: planId,
         ),
       );
@@ -1700,8 +2471,8 @@ extension PersonProtectionActions on FamilyController {
       _protectionSerial(
         () => _wishPlanWrite(
           person,
-          (scope, clock, ctx, _, _) =>
-              scope.deletePlan(clock, ctx.view, planId),
+          (scope, clock, view, _, _, v4) =>
+              scope.deletePlan(clock, view, planId, commonFormat: v4),
           existingPlanId: planId,
         ),
       );
@@ -1719,15 +2490,16 @@ extension PersonProtectionActions on FamilyController {
     return _protectionSerial(
       () => _wishPlanWrite(
         person,
-        (scope, clock, ctx, limits, common) => scope.convertPlanToSurprise(
+        (scope, clock, view, limits, common, v4) => scope.convertPlanToSurprise(
           clock,
-          ctx.view,
+          view,
           planId,
           common: common,
           year: year,
           occasionId: occasionId,
           giftId: id,
           limits: limits,
+          commonFormat: v4,
         ),
         existingPlanId: planId,
       ),
@@ -1739,6 +2511,9 @@ extension PersonProtectionActions on FamilyController {
   /// ni cuenta ningún plan).
   Future<List<WishPlanRow>> wishPlanRows(String person) async {
     final current = await _requireFamily();
+    if (await _usesCommonV4()) {
+      return (await _personView(current.doc)).wishPlanRows(person);
+    }
     final ctx = await _protectionContext(current.doc);
     if (ctx == null || !ctx.view.selfEntitled(person)) {
       return const <WishPlanRow>[];
@@ -1767,15 +2542,46 @@ extension PersonProtectionActions on FamilyController {
     WishPlanWrite Function(
       FamilyDoc scope,
       HlcClock scopeClock,
-      _ProtectionContext ctx,
+      RegistryView view,
       SlotLimits limits,
       FamilyDoc common,
+      bool commonFormat,
     )
     op, {
     String? existingPlanId,
+    String? newPlanId,
   }) async {
     _store.requireMobileOperation('wishPlans');
     final current = await _requireFamily();
+    if (await _usesCommonV4()) {
+      final doc = current.doc;
+      final view = await _personView(doc);
+      if (!view.hasApprovedIdentity || view.ownPeople.contains(person)) {
+        return _planFailure(doc, WishPlanError.notEntitled);
+      }
+      if (existingPlanId != null &&
+          view.doc.record(
+                Collections.wishPlans,
+                existingPlanId,
+              )?['recipientId'] !=
+              person) {
+        return _planFailure(doc, WishPlanError.planNotFound);
+      }
+      if (newPlanId != null &&
+          doc.collections[Collections.wishPlans]?.containsKey(newPlanId) ==
+              true &&
+          view.doc.record(Collections.wishPlans, newPlanId) == null) {
+        return _planFailure(doc, WishPlanError.planIdInUse);
+      }
+      final registry = (await _store.readLocalRegistry(doc)).snapshot?.view;
+      if (registry == null) return _planFailure(doc, WishPlanError.notEntitled);
+      final write = op(doc, _clock!, registry, const SlotLimits(), doc, true);
+      if (!write.ok) return _planFailure(doc, write.error!);
+      await _saveCommonV4(current, write.scope);
+      return WishPlanOutcome(
+        write.withScope((await _personView(write.scope)).doc),
+      );
+    }
     final ctx = await _protectionContext(current.doc);
     if (ctx == null) {
       return _planFailure(
@@ -1845,7 +2651,7 @@ extension PersonProtectionActions on FamilyController {
           if (e.key != ctx.view.me) e.key: e.value.header.version,
       },
     );
-    final write = op(scope, clock, ctx, limits, current.doc);
+    final write = op(scope, clock, ctx.view, limits, current.doc, false);
     if (!write.ok || identical(write.scope, scope)) {
       return WishPlanOutcome(write);
     }

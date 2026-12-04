@@ -152,6 +152,26 @@ void main() {
     expect(t.routes.current, 0);
   });
 
+  test('QA 56: an isolated offer failure retries the same host', () async {
+    var failed = false;
+    fakeFetch((host) {
+      if (host == kSyncHosts.first && !failed) {
+        failed = true;
+        return _reject;
+      }
+      return 204;
+    });
+    final t = transport();
+    addTearDown(t.close);
+    final offer = Uri.parse(
+      'https://${kSyncHosts.first}/v2/invites/AAAAAAAAAAAAAAAAAAAAAA/offer?pending=204',
+    );
+    expect((await t.send('GET', offer)).status, 204);
+    expect((await t.send('GET', offer)).status, 204);
+    expect(hosts.take(2), [kSyncHosts.first, kSyncHosts.first]);
+    expect(t.routes.current, 0);
+  });
+
   test(
     'una mutación (PIN en guards/open) sale una sola vez, por la ruta '
     'que eligió una lectura; si su respuesta no llega, no se repite',

@@ -4,6 +4,7 @@ import 'package:regalos/core/widgets/confirm_dialog.dart';
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/settings/presentation/manage_screens.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/other_phone.dart';
 import '../helpers/screens.dart';
@@ -39,6 +40,9 @@ bool _enabled(WidgetTester tester, String name, String label) =>
 /// A la persona de un móvil de la familia no se la puede archivar ni eliminar
 /// desde Ajustes › Personas ni desde Ajustes › Archivo.
 void main() {
+  // Se elige con la hoja de «Este móvil es de» del formato anterior.
+  setUp(useLegacyFamilyFormat);
+
   screenTest(
     'la persona de este móvil tiene Archivar y Eliminar desactivados y una '
     'línea que dice por qué; las demás, no',

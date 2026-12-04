@@ -19,6 +19,8 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/common_v4_notices.dart'
+    show webForgetPendingChangesProvider;
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../lock/application/lock_controller.dart';
@@ -186,7 +188,9 @@ class SettingsScreen extends ConsumerWidget {
       // recarga o tras un error, aunque Riverpod conserve el valor anterior,
       // no (el mismo criterio que `registryFresh` en `share_screen.dart`).
       final fresh = !rows.isLoading && !rows.hasError;
-      final count = fresh && rows.hasValue ? rows.value?.length : null;
+      final count = fresh && rows.hasValue
+          ? rows.value?.where((r) => !r.isInactiveWeb).length
+          : null;
       devicesValue = count == null
           ? syncShort
           : count <= 1
@@ -336,11 +340,7 @@ class SettingsScreen extends ConsumerWidget {
                                       .watch(webDeviceStateProvider)
                                       .persistenceDenied,
                                   pendingSecretChanges: ref.watch(
-                                    webDeviceStateProvider.select(
-                                      (s) =>
-                                          s.pendingSecretGifts +
-                                          s.heldSecretChanges,
-                                    ),
+                                    webForgetPendingChangesProvider,
                                   ),
                                   leading: [const LanguageRow(), appearanceRow],
                                 ),

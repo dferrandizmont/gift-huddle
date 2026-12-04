@@ -7,6 +7,7 @@ import 'package:regalos/features/family/application/self_recipient_provider.dart
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/settings/application/locale_provider.dart';
 
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/other_phone.dart';
 import '../helpers/screens.dart';
@@ -38,6 +39,10 @@ Finder _option(String name) => find.widgetWithText(CheckOptionRow, name);
 
 /// «Este móvil es de» en Ajustes y su hoja (ADR 0004, «Yo»).
 void main() {
+  // La hoja para cambiar de persona es la del formato anterior: con las reglas
+  // nuevas (RG 4) la fila solo se lee (`test/screens/who_are_you_rg4_test.dart`).
+  setUp(useLegacyFamilyFormat);
+
   screenTest('la fila es la primera de Este móvil y dice «Nadie» si no se ha '
       'elegido', (tester, phone) async {
     await seedSample(tester, phone);

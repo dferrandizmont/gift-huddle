@@ -8,7 +8,9 @@ import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
@@ -23,6 +25,7 @@ import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/sync/domain/sync_status.dart';
 
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/fake_sync_server.dart';
@@ -666,11 +669,8 @@ void main() {
       await family().changeSelfPerson('leo');
       await sync();
       await b.engine(worker.client()).sync();
-      await approveFamilyDevice(
-        transport: worker.client(),
-        local: b,
-        deviceId: 'aritz-phone',
-      );
+      await approveFamilyDevice(local: b, deviceId: 'aritz-phone');
+      await b.engine(worker.client()).sync();
       await sync();
       await worker.client().revoke(a.auth, 'leo-phone');
       await sync();
@@ -798,17 +798,47 @@ void main() {
   });
 
   test('revocación explícita del servicio anterior al registro también sobrevive al reinicio', () async {
+    await family().activateProtection('nora');
+    await family().upsertGift(
+      const Gift(
+        id: 'secret-gift',
+        recipientId: 'nora',
+        title: 'Libro',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: false,
+        year: 2026,
+      ),
+    );
+    await sync();
+    final confirmed = worker.slotVersions(kV2Sync);
+    expect(confirmed, contains('nora/aritz-phone'));
+    Future<List<PendingProtectedGift>> pending() async =>
+        (await phone.container.read(pendingProtectedGiftsProvider.future)).gifts;
+    expect(await pending(), isEmpty);
+
     await worker.client().revoke(b.auth, 'aritz-phone');
     worker.tamper = (method, uri, response) => SyncResponse(
       403,
       const {},
       Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
     );
-    await expectLater(sync(), throwsException);
+    await phone.container.read(syncControllerProvider.notifier).syncNow();
+    expect(
+      phone.container.read(syncControllerProvider).phase,
+      SyncPhase.removed,
+    );
     expect((await health()).revokedByOthers, isTrue);
+    expect((await (await local()).readState()).slotVersions, confirmed);
+    expect(await pending(), isEmpty);
     phone.restart();
     expect((await health()).revokedByOthers, isTrue);
     expect((await health()).frozenPeople, contains('nora'));
+    expect(await pending(), isEmpty);
+    expect(
+      (await store().readScope('nora'))!.record(Collections.gifts, 'secret-gift'),
+      isNotNull,
+    );
   });
 
   test(

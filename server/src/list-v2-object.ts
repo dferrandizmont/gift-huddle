@@ -59,14 +59,20 @@ import {
   V2_WS_PROTOCOL,
   WINDOW_MS,
 } from "./limits";
-import { bytes, canonicalJson, commonFormatError, commonFormatValue, identifier, storedCommonFormat, key32, object, validateCommon, validateSlotData, validateSnapshot, type SlotChange, type Snapshot, type V2Route, type V2Device, type Role } from "./v2-contract";
+import { bytes, canonicalJson, commonFormatError, commonFormatValue, COMMON_FORMAT_FULL, fullCommonMode, identifier, legacyCommonMode, legacySlotError, storedCommonFormat, key32, object, validateCommon, validateSlotData, validateSnapshot, type CommonMode, type SlotChange, type Snapshot, type V2Route, type V2Device, type Role } from "./v2-contract";
 import { PinGuard } from "./pin-guard";
 import { renewalCanClose, renewalProjection, renewalHash, renewalCommand, verifyRenewalSignature, transitionRenewal, type RenewalState, type RenewalCommand, type RenewalHistory } from "./renewal";
 import { V2_RENEWAL_REQUESTS, V2_RENEWAL_WRITES, V2_MAX_RENEWAL_PARTICIPANTS, V2_RENEWAL_LOG_COMMANDS, V2_RENEWAL_LOG_BYTES, V2_RENEWAL_LOG_PAGE_COMMANDS, V2_RENEWAL_LOG_PAGE_BYTES } from "./limits";
 import { RecoveryStore, type RecoveryRow } from "./recovery-store";
 import { operationId, recoveryCas, recoveryEtag, recoveryFingerprint, recoveryShape, validateCapsule } from "./recovery-contract";
 import { RECOVERY_MAX_ACTIVE, RECOVERY_MAX_ACTIVE_BYTES, RECOVERY_RESERVATION_MS } from "./limits";
-import { V2_BODY_READ_DEADLINE_MS } from "./limits";
+import { V2_BODY_READ_DEADLINE_MS, V2_MAX_MIGRATION_INVENTORY_BYTES, V2_MAX_MIGRATION_MANIFEST_BYTES } from "./limits";
+import {
+  commonFormat, localMigrationDescriptor, migrationCommonHeader, migrationDigest, migrationEnvelope,
+  migrationHash, migrationInventory, migrationInventoryMessage, migrationLegacyBytes, migrationRecord, migrationRegistryDeclaration, migrationRevision,
+  migrationSlotHeader, migrationSourceId, migrationStoredCommonHeader, verifyMigrationSignature,
+  type MigrationDescriptor, type MigrationInventory, type MigrationRecord, type MigrationRequest, type MigrationRow,
+} from "./v2-contract";
 
 type Counter = { start: number; count: number };
 class RowsLimited extends Error {}
@@ -83,7 +89,13 @@ type Credential = {
   revoked: boolean;
   /** Fixed at service revocation; removed after the writer's slots are erased. */
   slotsExpireAt?: number;
+  retiredAtVersion?: number;
+  retiredRecord?: string | null;
   approvedBy?: string;
+  /** An approved pairing still awaiting the guest's installation acknowledgement. */
+  checkpointPending?: boolean;
+  /** Set on new approvals until the result is served. Older approvals lack delivery tracking. */
+  checkpointUndelivered?: boolean;
   /** Absent in pre-web rows: those credentials remain devices. */
   role?: Role;
   /** When this credential added its recent new record declarations (sliding 24 h, at most 8). */
@@ -111,11 +123,14 @@ type Meta = {
   renewalReturned?: string[];
   /** One activity fence per participant and operation, separate from signed resume. */
   renewalActivityUsed?: string[];
+  incomingRenewal?: IncomingRenewal;
   storedBytes?: number;
   rowBudget?: { day: number; written: number };
   rowReports?: RowReports;
   syncId: string;
   version: number;
+  /** The creator's first verified record, which bootstraps signed registry approval. */
+  foundingRecord?: string | null;
   /** Actual birth of the list, independent of credential age backfills. */
   createdAt?: number;
   lastAccess: number;
@@ -134,7 +149,18 @@ type Meta = {
    * format, never lowered: `PUT S` and `PUT S/common` refuse anything older.
    */
   minCommonFormat?: number;
+  /** The key mode fixed by the first RG 4 common (ADR 0011). */
+  commonMode?: CommonMode;
 };
+type StoredMigrationInventory = { inventory: MigrationInventory; sig: string; stale?: boolean };
+type MigrationRecords = {
+  latest: ReadonlyMap<string, MigrationRecord>;
+  approved: ReadonlyMap<string, MigrationRecord>;
+  webSponsors: ReadonlyMap<string, ReadonlySet<string>>;
+};
+type MigrationChanges = { common?: string; slots?: SlotChange[]; records?: MigrationRecords; retired?: Credential };
+type MigrationRetirement = { record: string | null; inboxes: MigrationRow[] };
+const migrationTables = ["migration_inventory", "migration_request", "migration_blob", "migration_expired", "migration_cancelled", "migration_slot_record"] as const;
 /**
  * All that is left of a deleted or expired list: its state row holds only this
  * marker (no credentials, device ids, hashes or content) and refuses `create`
@@ -185,12 +211,18 @@ function isCurrentMeta(v: unknown): v is Meta {
         ((c as Credential).renewalProtocol === undefined || (c as Credential).renewalProtocol === 1) &&
         ((c as Credential).lastRequest === undefined || (Number.isSafeInteger((c as Credential).lastRequest) && (c as Credential).lastRequest! >= 0)) &&
         ((c as Credential).approvedBy === undefined || identifier((c as Credential).approvedBy)) &&
+        ((c as Credential).checkpointPending === undefined || typeof (c as Credential).checkpointPending === "boolean") &&
+        ((c as Credential).checkpointUndelivered === undefined || (c as Credential).checkpointUndelivered === true) &&
         ((c as Credential).role === undefined || (c as Credential).role === "device" || (c as Credential).role === "web") &&
         numbers((c as Credential).records) &&
         ((c as Credential).commonFormat === undefined || storedCommonFormat((c as Credential).commonFormat)) &&
         ((c as Credential).slotCapacity === undefined || (c as Credential).slotCapacity === V2_SLOT_CAPACITY),
     ) &&
     (m.minCommonFormat === undefined || storedCommonFormat(m.minCommonFormat)) &&
+    (m.incomingRenewal === undefined || (object(m.incomingRenewal) && operationId(m.incomingRenewal.sourceSyncId) &&
+      operationId(m.incomingRenewal.operationId) && key32(m.incomingRenewal.hash) &&
+      Number.isSafeInteger(m.incomingRenewal.sourceVersion) && (m.incomingRenewal.sourceVersion as number) >= 1)) &&
+    (m.commonMode === undefined || m.commonMode === 0 || m.commonMode === 1) &&
     (m.renewalReturned === undefined || (Array.isArray(m.renewalReturned) && m.renewalReturned.length <= V2_MAX_RENEWAL_PARTICIPANTS && m.renewalReturned.every(identifier) && new Set(m.renewalReturned).size === m.renewalReturned.length)) &&
     (m.renewalActivityUsed === undefined || (Array.isArray(m.renewalActivityUsed) && m.renewalActivityUsed.length <= V2_MAX_RENEWAL_PARTICIPANTS && m.renewalActivityUsed.every(identifier) && new Set(m.renewalActivityUsed).size === m.renewalActivityUsed.length)) &&
     (m.renewalStartedAt === undefined || (Number.isSafeInteger(m.renewalStartedAt) && (m.renewalStartedAt as number) >= 0)) &&
@@ -225,15 +257,28 @@ type Invitation = {
   checkpoint?: { common: string; registry: string };
 };
 type Release = Pick<Invitation, "id" | "expiresAt" | "reservationId"> & { syncId: string };
+type IncomingRenewal = Pick<RenewalCommand, "sourceSyncId" | "sourceVersion" | "operationId"> & { hash: string };
+type RenewalDestination = {
+  syncId: string;
+  deviceId: string;
+  signingKey: string;
+  reservation: IncomingRenewal;
+  confirming: boolean;
+};
+export interface V2Result extends ApiResult { renewalDestination?: RenewalDestination }
 export type V2Call = {
   /** Internal router proof, never taken from a client header/body. */
   localRequest?: boolean;
   /** Router's fail-closed switch, independent of the object's environment. */
   renewalDisabled?: boolean;
+  /** Rollback mode refuses new RG 4 entries while preserving existing ones. */
+  rg4EntryDisabled?: boolean;
   recoveryReadVerifier?: string;
+  recoveryListVersion?: number;
   recoveryOperation?: string;
   automaticRetirement?: boolean;
-  destinationCreated?: boolean;
+  /** Router proof that the destination stored this signed reservation. */
+  destinationCreated?: true;
   route: V2Route;
   method: string;
   verifier: string | null;
@@ -243,6 +288,8 @@ export type V2Call = {
   none: string | null;
   body: Record<string, unknown>;
   bodyAuthorized?: boolean;
+  /** Set internally when the authenticated inventory stream exceeds its byte limit. */
+  inventoryTooLarge?: true;
 };
 
 /** WebSocket close codes. */
@@ -267,6 +314,45 @@ async function checkpointHash(part: "common" | "registry", text: string): Promis
   message.set(domain);
   message.set(body, domain.length + 1);
   return encodeB64Url(await sha256(message));
+}
+
+const pairingMessage = (domain: string, fields: object) =>
+  new TextEncoder().encode(`${domain}\0${canonicalJson(fields)}`);
+
+async function pairingSignature(key: unknown, signature: unknown, domain: string, fields: object): Promise<boolean> {
+  const sig = typeof signature === "string" ? decodeB64Url(signature, 64) : null;
+  return key32(key) && sig !== null && verifyMigrationSignature(key, sig, pairingMessage(domain, fields));
+}
+
+function declaresCommonOffer(offer: Record<string, unknown>): boolean {
+  return ["commonFormat", "commonSig", "minCommonFormat", "syncId"].some((field) => offer[field] !== undefined);
+}
+
+async function validCommonOffer(
+  offer: Record<string, unknown>, m: Meta, listId: string, deviceId: string, key: string | null,
+): Promise<boolean> {
+  const { commonSig, p1: _proof, ...signed } = offer;
+  return offer.v === 3 && offer.commonFormat === COMMON_FORMAT_FULL &&
+    commonFormatValue(offer.minCommonFormat) && offer.minCommonFormat <= (m.minCommonFormat ?? 1) && offer.syncId === m.syncId &&
+    object(offer.host) && offer.host.d === deviceId && offer.host.l === listId && offer.host.e === key &&
+    await pairingSignature(key, commonSig, "gift-huddle-pairing-common-offer-v4", signed);
+}
+
+function declaresCommonAnswer(answer: Record<string, unknown>): boolean {
+  return answer.commonFormat !== undefined || answer.commonSig !== undefined;
+}
+
+async function validCommonAnswer(i: Invitation, answer: Record<string, unknown>, verifier: unknown): Promise<boolean> {
+  const { commonSig, ...signed } = answer;
+  return answer.commonFormat === COMMON_FORMAT_FULL && i.offer.commonSig !== undefined &&
+    key32(verifier) && answer.sv === verifier && object(answer.guest) &&
+    await pairingSignature(answer.guest.e, commonSig, "gift-huddle-pairing-common-answer-v4", {
+      ...signed, inviteId: i.id, offerSignature: i.offer.commonSig,
+    });
+}
+
+function inviteFormatChanged(m: Meta, offer: Record<string, unknown>): boolean {
+  return (m.minCommonFormat === COMMON_FORMAT_FULL) !== (offer.minCommonFormat === COMMON_FORMAT_FULL);
 }
 /**
  * Slot ownership (ADR 0005, 7): a device credential changes only its own slots,
@@ -329,7 +415,8 @@ function canonical(v: unknown): unknown {
 /** Explicit allowlist: every newly added route starts closed to web credentials. */
 function webAllowed(auth: Credential, c: V2Call): boolean {
   const r = c.route;
-  return (c.method === "GET" && ["list", "slot", "ws", "renewal"].includes(r.resource)) ||
+  return (c.method === "GET" && ["list", "slot", "ws", "renewal", "migration"].includes(r.resource)) ||
+    r.resource === "migrationInventory" || r.resource === "migrationSource" ||
     (c.method === "PUT" && r.resource === "renewal" && ["ack", "resume", "capability"].includes(c.body.action as string)) ||
     (c.method === "PUT" && r.resource === "common") ||
     // 1.0.6 (ADR 0009): a web writes only its own inbox slots.
@@ -493,7 +580,7 @@ export class ListV2Object extends DurableObject<Env> {
   }
 
   /** Rows are rewritten only when their content changes (a row write is billed). */
-  private writeSnapshot(s: Snapshot, version: number): void {
+  private writeSnapshot(s: Snapshot, version: number, writerRecord?: string | null): void {
     this.writeCommon(s.common);
     for (const [name, value] of [["registry", s.registry], ["packages", s.keyPackages]] as const) {
       this.sql.exec(
@@ -502,23 +589,47 @@ export class ListV2Object extends DurableObject<Env> {
         JSON.stringify(value),
       );
     }
-    this.writeSlots(s.slots, version);
+    this.writeSlots(s.slots, version, writerRecord);
   }
 
-  private writeSlots(slots: SlotChange[], version: number): void {
+  private writeSlots(slots: SlotChange[], version: number, writerRecord?: string | null): void {
     for (const slot of slots) {
       if (slot.data === null) {
         this.sql.exec("DELETE FROM slot WHERE person = ? AND device = ?", slot.personId, slot.deviceId);
+        if (this.migrationTable("migration_slot_record")) {
+          this.sql.exec("DELETE FROM migration_slot_record WHERE person = ? AND device = ?", slot.personId, slot.deviceId);
+        }
       } else {
-        this.sql.exec(
+        const written = this.sql.exec(
           "INSERT INTO slot (person, device, ver, data) VALUES (?, ?, ?, ?) ON CONFLICT(person, device) DO UPDATE SET data = excluded.data, ver = excluded.ver WHERE data != excluded.data",
           slot.personId,
           slot.deviceId,
           version,
           slot.data,
-        );
+        ).rowsWritten;
+        if (written && writerRecord !== undefined) this.pinSlotRecord(slot.personId, slot.deviceId, writerRecord);
       }
     }
+  }
+
+  private deleteWriterSlots(deviceId: string): number {
+    if (this.migrationTable("migration_slot_record")) this.sql.exec("DELETE FROM migration_slot_record WHERE device = ?", deviceId);
+    return this.sql.exec("DELETE FROM slot WHERE device = ?", deviceId).rowsWritten;
+  }
+
+  private pinSlotRecord(person: string, device: string, record: string | null): void {
+    if (!this.migrationTable("migration_slot_record")) {
+      this.sql.exec("CREATE TABLE migration_slot_record (person TEXT NOT NULL, device TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (person, device))");
+    }
+    this.sql.exec("INSERT INTO migration_slot_record VALUES (?, ?, ?) ON CONFLICT(person, device) DO UPDATE SET record = excluded.record WHERE record != excluded.record",
+      person, device, record ?? "");
+  }
+
+  private unpinnedSlotRecords(): { person: string; device: string }[] {
+    const pinned = this.migrationTable("migration_slot_record");
+    return this.sql.exec<{ person: string; device: string }>(pinned
+      ? "SELECT s.person, s.device FROM slot s LEFT JOIN migration_slot_record p ON p.person = s.person AND p.device = s.device WHERE p.record IS NULL"
+      : "SELECT person, device FROM slot").toArray();
   }
 
   private writeCommon(common: string): void {
@@ -593,21 +704,62 @@ export class ListV2Object extends DurableObject<Env> {
     this.sql.exec("INSERT INTO resource (name, data) VALUES ('renewal', ?) ON CONFLICT(name) DO UPDATE SET data = excluded.data", JSON.stringify(p));
   }
 
-  /** Internal probe: minimal live destination creator and its committed key. */
-  async renewalDestination(deviceId: string, signingKey: string): Promise<boolean> {
-    return this.ctx.blockConcurrencyWhile(() => this.withLedger(async () => {
-      const m = await this.live();
-      if (!m || isRetired(m)) return false;
-      const registry = this.readResource("registry") as { records: unknown[] };
-      const creator = m.credentials[0];
-      return m.credentials.length === 1 && creator !== undefined && creator.deviceId === deviceId &&
-        !creator.revoked && (creator.role ?? "device") === "device" &&
-        creator.signingKey === signingKey &&
-        registry.records.some((r) => object(r) && r.d === deviceId && r.e === signingKey);
-    }));
+  /** Check with the source outside the destination lock. */
+  private async reconcileIncomingRenewal(localRequest: boolean): Promise<void> {
+    const m = this.stored();
+    if (!m || isRetired(m) || !m.incomingRenewal) return;
+    const reservation = m.incomingRenewal;
+    const ns = euNamespace(this.env.LISTS_V2, this.env, localRequest);
+    try {
+      if (await ns.get(ns.idFromName(reservation.sourceSyncId)).renewalDestinationPending(m.syncId, reservation)) return;
+    } catch { return; } // A failed probe cannot release a pending reservation.
+    await this.ctx.blockConcurrencyWhile(() => this.withLocalRequest(localRequest, () => this.withLedger(async () => {
+      const current = this.stored();
+      if (!current || isRetired(current) || current.incomingRenewal?.hash !== reservation.hash) return;
+      delete current.incomingRenewal;
+      await this.commit(() => this.saveMeta(current), true);
+    })));
   }
 
-  private async renewal(m: Meta, auth: Credential, c: V2Call, current: RenewalState | null): Promise<ApiResult> {
+  async renewalDestinationPending(targetSyncId: string, reservation: IncomingRenewal): Promise<boolean> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const m = this.stored();
+      if (!m || isRetired(m)) return false;
+      // The signed source CAS could still commit, even if the request that
+      // pinned the destination lost its response before reaching the source.
+      if (m.version <= reservation.sourceVersion) return true;
+      const current = this.readRenewal();
+      return current !== null && current.abortion === null && current.operationId === reservation.operationId &&
+        (current.targetSyncId === targetSyncId || current.branches.includes(targetSyncId)) &&
+        this.renewalHistory(reservation.operationId).exact(reservation.hash);
+    });
+  }
+
+  /** Validate the destination and persist the reservation before the source CAS. */
+  async renewalDestination(deviceId: string, signingKey: string, check?: RenewalDestination, localRequest = false): Promise<boolean> {
+    if (check) await this.reconcileIncomingRenewal(localRequest);
+    return this.ctx.blockConcurrencyWhile(() => this.withLocalRequest(localRequest, () => this.withLedger(async () => {
+      const m = await this.live();
+      if (!m || isRetired(m) || (m.minCommonFormat ?? 1) >= COMMON_FORMAT_FULL) return false;
+      if (check && m.incomingRenewal) return m.incomingRenewal.hash === check.reservation.hash;
+      const registry = this.readResource("registry") as { records: unknown[] };
+      const creator = m.credentials[0];
+      // An in-flight legacy operation can have paired participants by the
+      // time it confirms. New reservations still require an unused destination.
+      const eligible = (check?.confirming || m.credentials.length === 1) && creator?.deviceId === deviceId &&
+        (check?.confirming || !creator.revoked) && (creator.role ?? "device") === "device" &&
+        creator.signingKey === signingKey &&
+        (check?.confirming || registry.records.some((r) => object(r) && r.d === deviceId && r.e === signingKey));
+      if (eligible && check) {
+        m.incomingRenewal = check.reservation;
+        try { await this.commit(() => this.saveMeta(m)); }
+        catch (e) { if (e instanceof ListTooLarge) return false; throw e; }
+      }
+      return eligible;
+    })));
+  }
+
+  private async renewal(m: Meta, auth: Credential, c: V2Call, current: RenewalState | null): Promise<V2Result> {
     const currentProjection = () => {
       const row = this.sql.exec<{ data: string }>("SELECT data FROM resource WHERE name = 'renewal'").toArray()[0];
       return row ? JSON.parse(row.data) : null;
@@ -631,6 +783,7 @@ export class ListV2Object extends DurableObject<Env> {
       }
       return c.none === etag(m.version) ? { status: 304, headers: { ETag: etag(m.version) } } : response();
     }
+    if ((m.minCommonFormat ?? 1) >= COMMON_FORMAT_FULL) return err(409, "renewal_disabled");
     if (c.match === null) return err(428, "precondition_required", { ETag: etag(m.version) });
     // The signed validator and HTTP validator must be the same strong ETag.
     if (c.match !== etag(c.body.sourceVersion as number)) return err(412, "precondition_failed", { ETag: etag(m.version) });
@@ -660,13 +813,27 @@ export class ListV2Object extends DurableObject<Env> {
     });
     if (!next.ok) return { ...next.error, headers: { ...next.error.headers, ETag: etag(m.version) } };
     if (next.unchanged) return response();
-    if (["reserve", "replace", "recover"].includes(c.body.action as string)) {
-      if (c.destinationCreated !== true) return err(409, "renewal_destination_missing");
-    }
     // Reserve cancels only unfinished invitations. Approved results/checkpoints
     // remain recoverable until installation, expiry or explicit cancellation.
     const removed = this.invites().filter((i) => c.body.action === "reserve" ? !i.package : c.body.action === "revoke" && (i.owner === c.body.participantDeviceId || i.guest === c.body.participantDeviceId));
     if (c.body.action === "reserve" && this.pendingReleases().length + removed.length > MAX_OPEN_INVITES) return limited();
+    const confirming = c.body.action === "confirm";
+    if (confirming || ["reserve", "replace", "recover"].includes(c.body.action)) {
+      if (!confirming && c.renewalDisabled) return err(409, "renewal_destination_missing");
+      if (c.destinationCreated === undefined) {
+        const reservation = next.state.reservation;
+        return { status: 409, body: { error: "renewal_destination_missing" }, renewalDestination: {
+          syncId: reservation.targetSyncId, deviceId: reservation.newDeviceId as string, signingKey: reservation.newSigningKey as string,
+          reservation: { sourceSyncId: m.syncId, sourceVersion: reservation.sourceVersion, operationId: reservation.operationId,
+            hash: this.renewalHashes.get(reservation)! }, confirming,
+        } };
+      }
+    }
+    const revoked = c.body.action === "revoke"
+      ? m.credentials.find((a) => a.deviceId === c.body.participantDeviceId)!
+      : undefined;
+    const retirement = revoked && await this.describeMigrationRetirement(m, revoked);
+    const remainingRecords = revoked && await this.recordsAfterRetirement(m, revoked);
     m.version++;
     if (c.body.action === "reserve") { m.renewalStartedAt = Date.now(); m.renewalActivityUsed = []; }
     if (["reserve", "revise", "replace", "recover"].includes(c.body.action as string)) m.renewalReturned = [];
@@ -677,16 +844,12 @@ export class ListV2Object extends DurableObject<Env> {
       else if ((next.state.height > V2_RENEWAL_LOG_COMMANDS || next.state.logBytes > V2_RENEWAL_LOG_BYTES) && !["recover", "abort"].includes(c.body.action as string)) {
         this.sql.exec("INSERT INTO renewal_usage VALUES (?, ?, 1, ?) ON CONFLICT(operation, signer) DO UPDATE SET count = count + 1, bytes = bytes + excluded.bytes", next.state.operationId, auth.deviceId, bytes(c.body));
       }
-      if (c.body.action === "revoke") {
-        const target = m.credentials.find((a) => a.deviceId === c.body.participantDeviceId)!;
-        m.denied.push(target.verifier!); target.verifier = null; target.revoked = true;
-        // A web's inbox slots go at once, as in `revoke` (ADR 0009, B3).
-        if (target.role === "web") this.sql.exec("DELETE FROM slot WHERE device = ?", target.deviceId);
-        else target.slotsExpireAt = Date.now() + V2_REVOKED_SLOTS_GRACE_MS;
-        this.retireDeviceRecoveries(m, target.deviceId);
-        new PinGuard(this.sql).delete(target.deviceId);
+      if (revoked) {
+        const target = revoked;
+        this.retireCredential(m, target);
+        this.cleanRetiredCredential(m, target, retirement, remainingRecords);
       }
-      if (c.body.action === "capability") auth.commonFormat = 2;
+      if (c.body.action === "capability") auth.commonFormat = Math.max(auth.commonFormat ?? 1, 2);
       this.saveRenewal(next.state);
       for (const i of removed) {
         this.queueRelease(m.syncId, i);
@@ -900,7 +1063,7 @@ export class ListV2Object extends DurableObject<Env> {
 
   // ---- API --------------------------------------------------------------------
 
-  async handle(c: V2Call): Promise<ApiResult> {
+  async handle(c: V2Call): Promise<V2Result> {
     return this.ctx.blockConcurrencyWhile(() => this.withLocalRequest(c.localRequest === true, async () => {
       try {
         // The Worker has already buffered version-zero PUTs. Keep the same
@@ -942,11 +1105,17 @@ export class ListV2Object extends DurableObject<Env> {
       let parsed: Awaited<ReturnType<typeof readJsonObject>>;
       try { parsed = await readJsonObject(request, max, V2_BODY_READ_DEADLINE_MS); }
       finally { request[Symbol.dispose](); }
+      if (!parsed.ok && parsed.result.status === 413 && c.route.resource === "migrationInventory") {
+        return await this.handle({ ...c, bodyAuthorized: true, inventoryTooLarge: true });
+      }
       if (!parsed.ok) return c.route.recoveryId !== undefined || c.route.resource === "recoveries"
         ? err(parsed.result.status === 408 ? 408 : parsed.result.status === 413 ? 413 : 400, parsed.result.status === 413 ? "recovery_too_large" : "invalid_recovery") : parsed.result;
       if (c.route.recoveryId !== undefined || c.route.resource === "recoveries") {
         const kind = c.route.resource === "recoveryClaim" ? "claim" : c.route.resource === "recoveryRotation" ? "prepare" : c.route.resource === "recoveryCommit" ? "commit" : "put";
         if (!recoveryShape(kind, parsed.value)) return err(400, "invalid_recovery");
+      }
+      if (c.route.resource === "list" && c.method === "PUT" && parsed.value.minCommonFormat === COMMON_FORMAT_FULL) {
+        await this.reconcileIncomingRenewal(c.localRequest === true);
       }
       return await this.handle({ ...c, body: parsed.value, bodyAuthorized: true });
     } finally {
@@ -1118,7 +1287,7 @@ export class ListV2Object extends DurableObject<Env> {
     // in handle; they still stream outside the lock and have the same deadline.
     if (c.route.syncId === undefined) return this.rowsError(m, c);
     const auth = this.active(m, c.verifier);
-    if (!auth) return UNAUTHORIZED;
+    if (!auth) return this.migrationAuthError(m, c);
     if (auth.role === "web" && !webAllowed(auth, c)) return err(403, "forbidden_role");
     if (auth.role === "web" && new PinGuard(this.sql).requiresRotation(auth.deviceId) && c.route.resource !== "guard") return err(409, "guard_rotation_required");
     const rows = await this.rowsError(m, c);
@@ -1128,7 +1297,7 @@ export class ListV2Object extends DurableObject<Env> {
     return null;
   }
 
-  private async locked(c: V2Call): Promise<ApiResult> {
+  private async locked(c: V2Call): Promise<V2Result> {
     const recovery = c.route.resource === "recoveries" || c.route.recoveryId !== undefined;
     // Public recovery auth has its own 404/receipt precedence. All other ways
     // of presenting a retired Bearer, including public invite and guard/open,
@@ -1172,7 +1341,7 @@ export class ListV2Object extends DurableObject<Env> {
     }
 
     const auth = this.active(m, c.verifier);
-    if (!auth) return UNAUTHORIZED;
+    if (!auth) return this.migrationAuthError(m, c);
     await this.admitRows(c);
     const controlRow = this.sql.exec<{ data: string }>("SELECT data FROM resource WHERE name = 'renewal'").toArray()[0];
     if (controlRow && !key32((JSON.parse(controlRow.data) as Record<string, unknown>).head)) return err(409, "renewal_upgrade_required");
@@ -1182,8 +1351,9 @@ export class ListV2Object extends DurableObject<Env> {
     // Guard cancellation is recovery bookkeeping only: it never lifts this gate.
     if (auth.role === "web" && new PinGuard(this.sql).requiresRotation(auth.deviceId) && c.route.resource !== "guard") return err(409, "guard_rotation_required");
     const control = c.route.resource === "renewal";
-    if (!await this.hit(`${control ? "renewal-r" : "r"}:${auth.deviceId}`, control ? V2_RENEWAL_REQUESTS : V2_CREDENTIAL_REQUESTS, c.bodyAuthorized === true)) return limited();
-    if (control && c.method !== "GET" && !await this.hit(`renewal-w:${auth.deviceId}`, V2_RENEWAL_WRITES)) return limited();
+    const resumingRenewal = control && c.destinationCreated === true;
+    if (!resumingRenewal && !await this.hit(`${control ? "renewal-r" : "r"}:${auth.deviceId}`, control ? V2_RENEWAL_REQUESTS : V2_CREDENTIAL_REQUESTS, c.bodyAuthorized === true)) return limited();
+    if (control && c.method !== "GET" && !resumingRenewal && !await this.hit(`renewal-w:${auth.deviceId}`, V2_RENEWAL_WRITES)) return limited();
     if (c.method !== "GET" && c.route.resource !== "guard" && !control) {
       if (!await this.hit(`w:${auth.deviceId}`, V2_CREDENTIAL_WRITES, c.bodyAuthorized === true)) return limited();
       // Another writer spending the list budget must never block a revocation.
@@ -1202,7 +1372,7 @@ export class ListV2Object extends DurableObject<Env> {
         return this.renewal(m, auth, c, renewal);
       case "list":
         if (c.method === "GET") return this.read(m, c);
-        if (c.method === "PUT") return this.put(m, auth, c);
+        if (c.method === "PUT") return this.put(m, auth, c, renewal);
         return this.remove(m, c, auth);
       case "slot":
         if (c.method === "PUT") return this.putWebSlot(m, auth, c);
@@ -1211,6 +1381,11 @@ export class ListV2Object extends DurableObject<Env> {
         return this.putCommon(m, c);
       case "capability":
         return this.capability(m, auth, c);
+      case "migration":
+      case "migrationInventory":
+      case "migrationRequest":
+      case "migrationSource":
+        return this.migration(m, auth, c, renewal);
       case "guard":
         if (r.action !== "resume" && (auth.role !== "web" || auth.deviceId !== r.deviceId)) return err(403, "forbidden_role");
         let guarded!: ApiResult;
@@ -1318,7 +1493,14 @@ export class ListV2Object extends DurableObject<Env> {
       return RETIRED;
     }
     if (s !== null && !isRetired(s)) {
-      if (s.credentials.some((c) => c.createdAt === undefined)) {
+      const historicalGuests = s.credentials.filter((c) => !c.revoked && c.approvedBy && c.checkpointPending === undefined);
+      if (historicalGuests.length > 0) {
+        // Include expired approvals whose rows the alarm has yet to remove.
+        const approvals = this.sql.exec<{ data: string }>("SELECT data FROM invite").toArray()
+          .map(({ data }) => JSON.parse(data) as Invitation).filter((i) => i.package);
+        for (const guest of historicalGuests) guest.checkpointPending = approvals.some((i) => i.guest === guest.deviceId && i.verifier === guest.verifier);
+      }
+      if (historicalGuests.length > 0 || s.credentials.some((c) => c.createdAt === undefined)) {
         for (const c of s.credentials) c.createdAt ??= Date.now() - V2_CREDENTIAL_CAP_AGE_MS;
         this.saveMeta(s, true);
       }
@@ -1485,8 +1667,9 @@ export class ListV2Object extends DurableObject<Env> {
       if (c.method === "GET") return { ...this.recoveryResponse(row), body: { v: 2, recoveryId: row.rid, revision: row.revision, capsule: store.blob(row.rid) } };
       if (row.state === "candidate") return err(409, "recovery_not_active");
       if (!await this.hit(`r:${auth.deviceId}`, V2_CREDENTIAL_REQUESTS)) return limited();
+      const fingerprintBody = c.recoveryListVersion === undefined ? b : { ...b, listVersion: c.recoveryListVersion };
       if (row.claim && c.verifier === row.claim.verifier && b.operationId === row.claim.operationId) {
-        const fingerprint = await recoveryFingerprint(b, recoveryCas(c.match));
+        const fingerprint = await recoveryFingerprint(fingerprintBody, recoveryCas(c.match));
         return fingerprint === row.claim.fingerprint ? row.claim.response : err(409, "recovery_operation_conflict");
       }
       const replaced = this.replacedError(m, c.verifier);
@@ -1496,10 +1679,14 @@ export class ListV2Object extends DurableObject<Env> {
       if (!operationId(b.operationId) || !key32(b.newCredentialVerifier)) return err(400, "invalid_recovery");
       const cas = this.recoveryPrecondition(row, c.match);
       if (cas) return cas;
+      if (c.recoveryListVersion === undefined && (m.minCommonFormat ?? 1) >= COMMON_FORMAT_FULL) return err(409, "common_format_too_old");
+      if (c.recoveryListVersion !== undefined && c.recoveryListVersion !== m.version) {
+        return err(412, "precondition_failed", { ETag: recoveryEtag(row.revision) });
+      }
       if (row.revision === Number.MAX_SAFE_INTEGER || m.version === Number.MAX_SAFE_INTEGER) return err(409, "recovery_limit");
       const capsuleError = validateCapsule(b.capsule, row.rid, row.revision + 1);
       if (capsuleError) return capsuleError;
-      const fingerprint = await recoveryFingerprint(b, recoveryCas(c.match));
+      const fingerprint = await recoveryFingerprint(fingerprintBody, recoveryCas(c.match));
       const fresh = b.newCredentialVerifier;
       if (this.denied(m, fresh) || m.credentials.some((a) => a.verifier === fresh) || this.invites().some((i) => i.verifier === fresh)) return err(409, "recovery_credential_conflict");
       const updated = { ...row, revision: row.revision + 1, size: Math.floor((b.capsule as string).length * 3 / 4) };
@@ -1514,8 +1701,11 @@ export class ListV2Object extends DurableObject<Env> {
         auth!.verifier = fresh;
         // The receiving install may be an older app: it announces again (1.0.6).
         delete auth!.slotCapacity;
+        // RG 4 support was announced by the replaced credential.
+        if ((auth!.commonFormat ?? 1) >= COMMON_FORMAT_FULL) delete auth!.commonFormat;
         auth!.lastRequest = activityHour(Date.now());
         m.version++;
+        this.invalidateMigration(m, { retired: auth! });
         m.lastAccess = activityHour(Date.now());
         this.cancelRecoveryCandidate(m, row.rid);
         store.writeBlob(row.rid, b.capsule as string);
@@ -1714,6 +1904,13 @@ export class ListV2Object extends DurableObject<Env> {
     const minCommonFormat = (b.minCommonFormat as number | undefined) ?? 1;
     const formatError = commonFormatError(s.common, minCommonFormat);
     if (formatError) return formatError;
+    if (minCommonFormat === COMMON_FORMAT_FULL) {
+      if (c.rg4EntryDisabled) return err(409, "common_format_entry_disabled");
+      const mode = fullCommonMode(s.common, r.syncId);
+      if (mode === null) return err(400, "common_header_invalid");
+      if (mode !== 0) return err(409, "common_mode_mismatch");
+      if (s.slots.length !== 0) return legacySlotError(COMMON_FORMAT_FULL);
+    }
     const foreign = slotOwnership(s.slots, b.deviceId, "device");
     if (foreign) return foreign;
     const planted = packageOwnership(s.keyPackages, [], b.deviceId, "device");
@@ -1741,6 +1938,7 @@ export class ListV2Object extends DurableObject<Env> {
       recordTimes: [],
       approvals: [],
       ...(minCommonFormat > 1 ? { minCommonFormat } : {}),
+      ...(minCommonFormat === COMMON_FORMAT_FULL ? { commonMode: 0 } : {}),
     };
     const global = euNamespace(this.env.CREATION_BUDGET, this.env, this.localRequest);
     const reservation = await global.get(global.idFromName("v2:new-lists")).reserve();
@@ -1749,6 +1947,10 @@ export class ListV2Object extends DurableObject<Env> {
     // Arm before committing the first copy, including a crash before the reply.
     await this.scheduleAlarm(m.inviteCopyExpiresAt ?? now + LIST_TTL_MS);
     const slots = s.slots.filter((x) => x.data !== null);
+    const creator = m.credentials[0]!;
+    const foundingRecord = await this.slotWriterRecord(creator, s.common, s.registry, true);
+    if (foundingRecord !== undefined) m.foundingRecord = foundingRecord;
+    const writerRecord = slots.length ? await this.slotWriterRecord(creator, s.common, s.registry) : undefined;
     // Schema rows (13), snapshot/state rows (6), and slot index entries.
     const blocks = this.budget.initialBlocks(m, [
       { idx: 0, data: s.common },
@@ -1759,7 +1961,7 @@ export class ListV2Object extends DurableObject<Env> {
     await this.reserveBlocks(blocks);
     await this.commit(() => {
       this.createSchema();
-      this.writeSnapshot({ ...s, slots }, 1);
+      this.writeSnapshot({ ...s, slots }, 1, writerRecord);
       this.saveMeta(m);
     });
     return this.versioned(m, 201);
@@ -1779,14 +1981,23 @@ export class ListV2Object extends DurableObject<Env> {
         slots: this.manifest(),
         // Which service credentials the server accepts: a phone can spot one that
         // a later-revoked device approved without publishing it in the registry.
-        devices: m.credentials.map((a): V2Device => ({ deviceId: a.deviceId, revoked: a.revoked, role: a.role ?? "device",
-          ...(a.approvedBy === undefined ? {} : { approvedBy: a.approvedBy }),
-          ...((a.commonFormat ?? 1) > 1 ? { commonFormat: a.commonFormat } : {}),
-          ...((a.slotCapacity ?? 1) > 1 ? { slotCapacity: a.slotCapacity } : {}) })),
+        devices: m.credentials.map((a): V2Device => {
+          // A legacy approval may have recorded RG 4 before confirming installation.
+          // Prompt the installed client to announce again on the next sync.
+          const format = a.checkpointPending && a.commonFormat === COMMON_FORMAT_FULL &&
+            (m.minCommonFormat ?? 1) < COMMON_FORMAT_FULL ? 2 : a.commonFormat;
+          return {
+            deviceId: a.deviceId, revoked: a.revoked, role: a.role ?? "device",
+            ...(a.approvedBy === undefined ? {} : { approvedBy: a.approvedBy }),
+            ...((format ?? 1) > 1 ? { commonFormat: format } : {}),
+            ...((a.slotCapacity ?? 1) > 1 ? { slotCapacity: a.slotCapacity } : {}),
+          };
+        }),
         capacity: this.capacity(m),
         // This server takes `slotCapacity` announcements (1.0.6).
         slotCapacity: V2_SLOT_CAPACITY,
         ...((m.minCommonFormat ?? 1) > 1 ? { minCommonFormat: m.minCommonFormat } : {}),
+        ...(m.commonMode === undefined ? {} : { commonMode: m.commonMode }),
       },
     };
   }
@@ -1802,7 +2013,8 @@ export class ListV2Object extends DurableObject<Env> {
     // until their writers replace them or the family renews.
     const legacy = this.slotLimit(m) < V2_MAX_SLOTS;
     const slots = { used: this.slotKeys().size, warn: legacy ? V2_LEGACY_WARN_SLOTS : V2_WARN_SLOTS, max: this.slotLimit(m) };
-    return { credentials, records, slots, renew: credentials.used >= credentials.warn || records.used >= records.warn || slots.used >= slots.warn };
+    const nearLimit = credentials.used >= credentials.warn || records.used >= records.warn || slots.used >= slots.warn;
+    return { credentials, records, slots, renew: (m.minCommonFormat ?? 1) < COMMON_FORMAT_FULL && nearLimit };
   }
 
   /** A slot of one snapshot: `If-Match` must name the version the client is assembling. */
@@ -1816,27 +2028,506 @@ export class ListV2Object extends DurableObject<Env> {
     return { status: 200, headers: { ETag: etag(m.version) }, body: { version: m.version, slotVersion: row.ver, data: row.data } };
   }
 
-  private async put(m: Meta, auth: Credential, c: V2Call): Promise<ApiResult> {
+  private migrationAuthError(m: Meta, c: V2Call): ApiResult {
+    if ((c.route.resource.startsWith("migration") ||
+        (c.route.resource === "capability" && c.body.commonFormat === COMMON_FORMAT_FULL)) && this.denied(m, c.verifier)) {
+      return err(403, "revoked");
+    }
+    return UNAUTHORIZED;
+  }
+
+  private migrationTable(table: typeof migrationTables[number]): boolean {
+    return this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table).toArray().length > 0;
+  }
+
+  private migrationRows<T>(table: typeof migrationTables[number]): T[] {
+    return this.migrationTable(table)
+      ? this.sql.exec<{ data: string }>(`SELECT data FROM ${table} ORDER BY id`).toArray().map((r) => JSON.parse(r.data) as T)
+      : [];
+  }
+
+  private writeMigrationRow(table: Exclude<typeof migrationTables[number], "migration_blob" | "migration_slot_record">, id: string, value: object): void {
+    if (!this.migrationTable(table)) this.sql.exec(`CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY, data TEXT NOT NULL)`);
+    this.sql.exec(`INSERT INTO ${table} VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`, id, JSON.stringify(value));
+  }
+
+  private checkMigrationManifestBudget(): void {
+    let total = 0;
+    for (const table of ["migration_inventory", "migration_request"] as const) {
+      if (!this.migrationTable(table)) continue;
+      // Include a comma per row and reserve the contribution hash field
+      // (88 bytes) on requests whose contribution has yet to arrive.
+      const hash = table === "migration_request"
+        ? " + CASE WHEN json_type(data, '$.contributionSha256') IS NULL THEN 88 ELSE 0 END"
+        : "";
+      total += this.sql.exec<{ size: number }>(
+        `SELECT coalesce(sum(length(CAST(data AS BLOB)) + 1${hash}), 0) AS size FROM ${table}`,
+      ).one().size;
+    }
+    // Reserve room for the common, current and historical slot rows and JSON framing.
+    if (total > V2_MAX_MIGRATION_MANIFEST_BYTES - 2 * 1024 * 1024) throw new ListTooLarge();
+  }
+
+  private async verifiedMigrationRecords(a: Credential, listId: string, declarations: Record<string, unknown>[]): Promise<MigrationRecord[]> {
+    // Older credentials acquire this binding with their first signed inventory.
+    const key = a.signingKey ?? registrySigningKey(declarations, a.deviceId);
+    if (key === null) return [];
+    const verified = await Promise.all(declarations.map((r) => migrationRecord(r, listId, a.role ?? "device", key)));
+    return verified.filter((r): r is MigrationRecord => r !== null);
+  }
+
+  private latestMigrationRecord(records: MigrationRecord[]): MigrationRecord | undefined {
+    const newest = records.sort((a, b) => b.seq - a.seq)[0];
+    return newest && !records.some((r) => r.seq === newest.seq && r.digest !== newest.digest) ? newest : undefined;
+  }
+
+  private async migrationRecords(m: Meta, listId: string, raw: unknown): Promise<MigrationRecords> {
+    const registry = raw as Snapshot["registry"];
+    const candidates = new Map<string, Record<string, unknown>[]>();
+    for (const r of registry.records as unknown[]) {
+      if (!object(r) || !identifier(r.d)) continue;
+      const prior = candidates.get(r.d) ?? [];
+      prior.push(r);
+      candidates.set(r.d, prior);
+    }
+    const byDigest = new Map<string, MigrationRecord>();
+    const latest = new Map<string, MigrationRecord>();
+    await Promise.all(m.credentials.map(async (a) => {
+      const verified = await this.verifiedMigrationRecords(a, listId, candidates.get(a.deviceId) ?? []);
+      for (const record of verified) byDigest.set(record.digest, record);
+      const current = this.latestMigrationRecord(verified);
+      if (current) latest.set(a.deviceId, current);
+    }));
+    const mobiles = new Set(m.credentials.filter((a) => a.role !== "web").map((a) => a.deviceId));
+    const isMobile = (id: string) => mobiles.has(id);
+    const [vouches, revocations] = await Promise.all([
+      Promise.all((registry.vouches as unknown[]).map((r) => migrationRegistryDeclaration(r, listId, byDigest, isMobile, "vouch"))),
+      Promise.all((registry.revocations as unknown[]).map((r) => migrationRegistryDeclaration(r, listId, byDigest, isMobile, "revoke"))),
+    ]);
+    const founder = m.credentials[0]?.deviceId;
+    const foundingRecord = m.foundingRecord === undefined
+      ? this.latestMigrationRecord([...byDigest.values()].filter((r) => r.id === founder && r.seq === 1))?.digest
+      : m.foundingRecord;
+    const everLinked = new Set([founder]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const vouch of vouches) {
+        if (vouch && everLinked.has(vouch.signer.id) && !everLinked.has(vouch.deviceId)) {
+          everLinked.add(vouch.deviceId);
+          changed = true;
+        }
+      }
+    }
+    const revoked = new Set(revocations.flatMap((r) => r && everLinked.has(r.signer.id) ? [r.deviceId] : []));
+    const approved = new Map(m.credentials.flatMap((a) => {
+      const current = latest.get(a.deviceId);
+      return current && everLinked.has(a.deviceId) && !a.revoked && !a.checkpointPending && !revoked.has(a.deviceId)
+        ? [[a.deviceId, current] as const] : [];
+    }));
+    const sponsors = (record: MigrationRecord) => vouches.flatMap((vouch) => {
+      if (!vouch || vouch.record !== record.digest) return [];
+      const mobile = approved.get(vouch.signer.id);
+      if (!mobile) return [];
+      if (!mobiles.has(record.id) && (!record.person || mobile.person !== record.person || vouch.signer.person !== record.person)) return [];
+      return [mobile.id];
+    });
+    // A vouch for a previous record only establishes historical membership.
+    // The current record needs a vouch from a currently approved mobile.
+    changed = true;
+    while (changed) {
+      changed = false;
+      for (const [id, record] of approved) {
+        if ((id === founder && record.digest === foundingRecord) || sponsors(record).length > 0) continue;
+        approved.delete(id);
+        changed = true;
+      }
+    }
+    const webSponsors = new Map([...approved.values()].filter((r) => !mobiles.has(r.id)).map((r) => [r.id, new Set(sponsors(r))]));
+    return { latest, approved, webSponsors };
+  }
+
+  private migrationEligible(a: Credential | undefined, records: MigrationRecords): boolean {
+    return !!a && !a.revoked && !a.checkpointPending && (a.commonFormat ?? 1) >= COMMON_FORMAT_FULL && records.approved.has(a.deviceId);
+  }
+
+  private async snapshotMigrationRecords(m: Meta, common: string, registry: unknown): Promise<MigrationRecords | undefined> {
+    const header = migrationStoredCommonHeader(common);
+    return header ? this.migrationRecords(m, header.listId, registry) : undefined;
+  }
+
+  private async slotWriterRecord(writer: Credential, common: string, raw: unknown, initial = false): Promise<string | null | undefined> {
+    const header = migrationStoredCommonHeader(common);
+    if (!header) return;
+    const declarations = ((raw as Snapshot["registry"]).records as unknown[])
+      .filter((r): r is Record<string, unknown> => object(r) && r.d === writer.deviceId);
+    const records = await this.verifiedMigrationRecords(writer, header.listId, declarations);
+    return this.latestMigrationRecord(initial ? records.filter((r) => r.seq === 1) : records)?.digest ?? null;
+  }
+
+  private legacySlotRecord(writer: Credential | undefined, records: MigrationRecords): string | null {
+    if (!writer) return null;
+    return writer.retiredRecord !== undefined ? writer.retiredRecord : records.latest.get(writer.deviceId)?.digest ?? null;
+  }
+
+  private currentInventories(m: Meta, records: MigrationRecords): Map<string, StoredMigrationInventory> {
+    const active = new Map(m.credentials.map((a) => [a.deviceId, a]));
+    return new Map(this.migrationRows<StoredMigrationInventory>("migration_inventory").flatMap((row) => {
+      const { owner, ownerRecord } = row.inventory;
+      return !row.stale && records.approved.get(owner)?.digest === ownerRecord && this.migrationEligible(active.get(owner), records)
+        ? [[owner, row]] : [];
+    }));
+  }
+
+  private async migrationManifest(m: Meta, listId: string, records: MigrationRecords, only?: Set<string>): Promise<MigrationRow[]> {
+    const pinned = this.migrationTable("migration_slot_record");
+    const rows = this.sql.exec<{ person: string; device: string; data: string; ver: number; record: string | null }>(
+      `SELECT s.person, s.device, s.data, s.ver, ${pinned ? "p.record" : "NULL"} AS record FROM slot s ${pinned ?
+        "LEFT JOIN migration_slot_record p ON p.person = s.person AND p.device = s.device" : ""} ORDER BY s.person, s.device`,
+    ).toArray();
+    const credentials = new Map(m.credentials.map((a) => [a.deviceId, a]));
+    return (await Promise.all(rows.filter((r) => !only || only.has(r.device)).map(async (row): Promise<MigrationRow | null> => {
+      const raw = migrationLegacyBytes(row.data);
+      const head = raw && migrationSlotHeader(raw);
+      if (!raw || !head) return null;
+      const writer = credentials.get(row.device);
+      const descriptor: MigrationDescriptor = {
+        listId, syncId: m.syncId, kind: writer?.role === "web" ? "inbox" : "slot",
+        personId: row.person, writer: row.device,
+        writerRecord: row.record === "" ? null : row.record ?? this.legacySlotRecord(writer, records),
+        epoch: head.epoch, kid: head.kid, revision: head.revision, sha256: await migrationDigest(raw),
+      };
+      return { descriptor, sourceId: await migrationSourceId(descriptor), version: row.ver, available: !only,
+        ...(writer?.retiredAtVersion === undefined ? {} : { retirementVersion: writer.retiredAtVersion }) };
+    }))).filter((r): r is MigrationRow => r !== null);
+  }
+
+  private migrationAssignable(sourceId: string, descriptor: MigrationDescriptor, assigned: Credential,
+    inventories: ReturnType<ListV2Object["currentInventories"]>, records: MigrationRecords, commonWriter?: string): boolean {
+    if (descriptor.kind === "inbox") {
+      const web = records.approved.get(descriptor.writer!);
+      const sponsors = records.webSponsors.get(descriptor.writer!);
+      return !!web && !!sponsors && web.digest === descriptor.writerRecord && web.person !== descriptor.personId &&
+        (assigned.deviceId === web.id || sponsors.has(assigned.deviceId));
+    }
+    return assigned.deviceId === (descriptor.owner ?? descriptor.writer ?? commonWriter) ||
+      inventories.get(assigned.deviceId)?.inventory.entries.some((e) => e.originSourceId === sourceId) === true;
+  }
+
+  private removeMigrationRequest(sourceId: string): void {
+    this.sql.exec("DELETE FROM migration_request WHERE id = ?", sourceId);
+    if (this.migrationTable("migration_blob")) this.sql.exec("DELETE FROM migration_blob WHERE id = ?", sourceId);
+  }
+
+  private async describeMigrationRetirement(m: Meta, target: Credential): Promise<MigrationRetirement | undefined> {
+    if ((m.minCommonFormat ?? 1) >= COMMON_FORMAT_FULL) return;
+    if (!this.sql.exec("SELECT 1 FROM slot WHERE device = ? LIMIT 1", target.deviceId).toArray().length) return;
+    const raw = migrationLegacyBytes(this.readCommon());
+    const header = raw && migrationCommonHeader(raw);
+    if (!header) return;
+    const records = await this.migrationRecords(m, header.listId, this.readResource("registry"));
+    return {
+      record: records.latest.get(target.deviceId)?.digest ?? null,
+      inboxes: target.role === "web" ? await this.migrationManifest(m, header.listId, records, new Set([target.deviceId])) : [],
+    };
+  }
+
+  private async recordsAfterRetirement(m: Meta, target: Credential): Promise<MigrationRecords | undefined> {
+    if (!this.migrationTable("migration_inventory") && !this.migrationTable("migration_request")) return;
+    const credentials = m.credentials.map((a) => a === target ? { ...a, revoked: true } : a);
+    return this.snapshotMigrationRecords({ ...m, credentials }, this.readCommon(), this.readResource("registry"));
+  }
+
+  private retireMigrationSources(m: Meta, target: Credential, retirement: MigrationRetirement | undefined, records: MigrationRecords | undefined): void {
+    target.retiredAtVersion = m.version;
+    if (retirement) {
+      target.retiredRecord = retirement.record;
+      for (const row of retirement.inboxes) {
+        this.writeMigrationRow("migration_cancelled", row.sourceId, { ...row, retirementVersion: m.version });
+      }
+    }
+    this.invalidateMigration(m, { retired: target, records });
+  }
+
+  /** Run in the source/credential mutation's transaction, before publishing its ETag. */
+  private invalidateMigration(m: Meta, changes: MigrationChanges): void {
+    if (!this.migrationTable("migration_inventory") && !this.migrationTable("migration_request")) return;
+    const { records, retired } = changes;
+    const inventories = this.migrationRows<StoredMigrationInventory>("migration_inventory");
+    const active = new Map(m.credentials.map((a) => [a.deviceId, a]));
+    for (const row of inventories) {
+      const { owner, ownerRecord } = row.inventory;
+      const a = active.get(owner);
+      if (!row.stale && (owner === retired?.deviceId ||
+          records && (records.approved.get(owner)?.digest !== ownerRecord || !this.migrationEligible(a, records)))) {
+        row.stale = true;
+        this.writeMigrationRow("migration_inventory", owner, row);
+      }
+    }
+    const current = new Map(inventories.filter((r) => !r.stale).map((r) => [r.inventory.owner, r]));
+    for (const req of this.migrationRows<MigrationRequest>("migration_request")) {
+      const d = req.descriptor;
+      const assigned = active.get(req.assignedTo);
+      const expired = this.migrationTable("migration_expired") &&
+        this.sql.exec("SELECT 1 FROM migration_expired WHERE id = ?", req.sourceId).toArray().length > 0;
+      if (req.requestedBy === retired?.deviceId || req.assignedTo === retired?.deviceId ||
+          (d.kind === "inbox" && d.writer === retired?.deviceId) ||
+          (records && (!this.migrationEligible(active.get(req.requestedBy), records) ||
+            records.approved.get(req.requestedBy)?.digest !== req.requestedByRecord ||
+            !assigned || !this.migrationEligible(assigned, records) || records.approved.get(req.assignedTo)?.digest !== req.assignedRecord ||
+            !this.migrationAssignable(req.sourceId, d, assigned, current, records, this.migrationCommonWriter(d)))) ||
+          (d.kind === "common" && changes.common !== undefined && changes.common !== this.readCommon()) ||
+          (!expired && changes.slots?.some((s) => s.personId === d.personId && s.deviceId === d.writer &&
+            this.sql.exec<{ data: string }>("SELECT data FROM slot WHERE person = ? AND device = ?", s.personId, s.deviceId).toArray()[0]?.data !== (s.data ?? undefined))) ||
+          (d.owner !== undefined && !this.inventoryContains(current.get(d.owner), d))) {
+        this.removeMigrationRequest(req.sourceId);
+      }
+    }
+  }
+
+  private inventoryContains(row: StoredMigrationInventory | undefined, d: MigrationDescriptor): boolean {
+    const inventory = row?.inventory;
+    return inventory?.ownerRecord === d.ownerRecord && inventory?.entries.some((e) =>
+      e.id === d.id && canonicalJson(localMigrationDescriptor(inventory, e)) === canonicalJson(d)) === true;
+  }
+
+  private migrationCommonWriter(d: MigrationDescriptor): string | undefined {
+    if (d.kind !== "common") return undefined;
+    const raw = migrationLegacyBytes(this.readCommon());
+    return raw ? migrationCommonHeader(raw)?.writer : undefined;
+  }
+
+  private async migrationCoverageConfirmed(m: Meta, auth: Credential, c: V2Call, registry: Snapshot["registry"]): Promise<boolean> {
+    // The client attests it reopened its candidate and checked every source.
+    // The Worker checks the same ETag, service authorization, current signed
+    // inventories and absence of unanswered requests. It cannot certify coverage.
+    if (c.body.migrationCoverage !== c.match) return false;
+    const common = migrationLegacyBytes(this.readCommon());
+    const header = common && migrationCommonHeader(common);
+    const incoming = typeof c.body.common === "string" && migrationLegacyBytes(c.body.common);
+    if (!header || !incoming || migrationCommonHeader(incoming)?.listId !== header.listId) return false;
+    const records = await this.migrationRecords(m, header.listId, this.readResource("registry"));
+    const next = await this.migrationRecords(m, header.listId, registry);
+    const inventories = this.currentInventories(m, records);
+    const nextRequestsValid = this.migrationRows<MigrationRequest>("migration_request").every((r) => {
+      const assigned = m.credentials.find((a) => a.deviceId === r.assignedTo);
+      return r.contributionSha256 !== undefined && !!assigned &&
+        next.approved.get(r.requestedBy)?.digest === r.requestedByRecord && next.approved.get(r.assignedTo)?.digest === r.assignedRecord &&
+        this.migrationAssignable(r.sourceId, r.descriptor, assigned, inventories, next, this.migrationCommonWriter(r.descriptor));
+    });
+    return this.migrationEligible(auth, records) && m.credentials.every((a) => a.revoked ||
+      (inventories.has(a.deviceId) && records.approved.get(a.deviceId)?.digest === next.approved.get(a.deviceId)?.digest &&
+        this.migrationEligible(a, next))) && nextRequestsValid;
+  }
+
+  private async migration(m: Meta, auth: Credential, c: V2Call, renewal: RenewalState | null): Promise<ApiResult> {
+    const failed = this.precondition(m, c.match);
+    if (failed) return failed;
+    if ((auth.commonFormat ?? 1) < COMMON_FORMAT_FULL) return err(409, "common_format_too_old");
+    const response = (body: object): ApiResult => ({
+      status: 200, headers: { ETag: etag(m.version) }, body: { version: m.version, ...body },
+    });
+    const { resource, sourceId } = c.route;
+    if ((m.minCommonFormat ?? 1) > COMMON_FORMAT_FULL) return err(409, "common_format_unsupported");
+    if (m.minCommonFormat === COMMON_FORMAT_FULL) {
+      return resource === "migration" ? response({ closed: true, common: null, slots: [], cancelledInboxes: [], inventories: [], requests: [] })
+        : err(409, "migration_closed");
+    }
+    if (renewal?.abortion === null || m.incomingRenewal) return err(409, "renewal_in_progress");
+    const commonText = this.readCommon();
+    const raw = migrationLegacyBytes(commonText);
+    const header = raw && migrationCommonHeader(raw);
+    if (!raw || !header) return err(409, "migration_manifest_unavailable");
+    const records = await this.migrationRecords(m, header.listId, this.readResource("registry"));
+    if (!this.migrationEligible(auth, records)) return err(403, "migration_not_authorized");
+    const actor = records.approved.get(auth.deviceId)!;
+    const finalizer = auth.role !== "web";
+    const requests = this.migrationRows<MigrationRequest>("migration_request");
+    const prior = requests.find((r) => r.sourceId === sourceId);
+    const update = async (write: () => void, cleanup = false): Promise<void> => {
+      const next = { ...m, version: m.version + 1, lastAccess: activityHour(Date.now()) };
+      await this.commit(() => {
+        write();
+        this.saveMeta(next);
+      }, cleanup);
+      Object.assign(m, next);
+      this.notify(m);
+    };
+
+    if (resource === "migrationInventory") {
+      const previous = this.migrationRows<StoredMigrationInventory>("migration_inventory").find((r) => r.inventory.owner === auth.deviceId);
+      const tooLarge = async () => {
+        if (previous && !previous.stale) {
+          await update(() => {
+            this.writeMigrationRow("migration_inventory", auth.deviceId, { ...previous, stale: true });
+            this.invalidateMigration(m, { records });
+          }, true);
+        }
+        return err(413, "too_large", { ETag: etag(m.version) });
+      };
+      if (c.inventoryTooLarge || bytes(c.body) > V2_MAX_MIGRATION_INVENTORY_BYTES) return tooLarge();
+      const { inventory: value, sig } = c.body;
+      const inventory = migrationInventory(value);
+      const signature = typeof sig === "string" ? decodeB64Url(sig, 64) : null;
+      if (Object.keys(c.body).length !== 2 || !inventory || !signature || typeof sig !== "string" ||
+          inventory.listId !== header.listId || inventory.syncId !== m.syncId || inventory.owner !== auth.deviceId) return err(400, "bad_inventory");
+      if (inventory.ownerRecord !== actor.digest || !await verifyMigrationSignature(actor.key, signature, migrationInventoryMessage(inventory))) {
+        return err(403, "migration_bad_signature");
+      }
+      if (previous && inventory.revision <= previous.inventory.revision) {
+        if (!previous.stale && sig === previous.sig && canonicalJson(inventory) === canonicalJson(previous.inventory)) return response({});
+        return err(409, "migration_inventory_revision");
+      }
+      const priorKey = auth.signingKey;
+      const nextInventory = { inventory, sig, stale: false };
+      // Older lists can reduce their inventories even while still over budget.
+      const grows = !previous || bytes(nextInventory) > bytes(previous);
+      try {
+        auth.signingKey ??= actor.key;
+        await update(() => {
+          this.writeMigrationRow("migration_inventory", auth.deviceId, nextInventory);
+          this.invalidateMigration(m, { records });
+          if (grows) this.checkMigrationManifestBudget();
+        });
+      } catch (e) {
+        if (priorKey === undefined) delete auth.signingKey;
+        if (!(e instanceof ListTooLarge)) throw e;
+        return tooLarge();
+      }
+      return response({});
+    }
+
+    if (resource === "migrationSource") {
+      if (!prior) return NOT_FOUND;
+      if (c.method === "GET") {
+        if (!finalizer && prior.assignedTo !== auth.deviceId) return err(403, "migration_not_authorized");
+        if (!prior.contributionSha256) return NOT_FOUND;
+        const parts = this.sql.exec<{ data: string }>("SELECT data FROM migration_blob WHERE id = ? ORDER BY part", prior.sourceId).toArray();
+        return response({ requestId: prior.requestId, envelope: JSON.parse(parts.map((p) => p.data).join("")) });
+      }
+      if (prior.assignedTo !== auth.deviceId || prior.assignedRecord !== actor.digest) return err(403, "migration_not_authorized");
+      const envelope = migrationEnvelope(c.body);
+      if (envelope === 413) return err(413, "too_large");
+      if (!envelope) return err(400, "bad_migration_envelope");
+      const f = envelope.fields;
+      if (f.requestId !== prior.requestId || f.sourceId !== sourceId || f.sourceRevision !== prior.descriptor.revision ||
+          f.sourceSha256 !== prior.descriptor.sha256) return err(409, "migration_request_changed");
+      if (f.l !== header.listId || f.sid !== m.syncId || f.from !== auth.deviceId || f.fromRecord !== actor.digest ||
+          f.m !== legacyCommonMode(commonText) || !await verifyMigrationSignature(actor.key, envelope.sig, envelope.message)) {
+        return err(403, "migration_bad_signature");
+      }
+      const data = canonicalJson(c.body);
+      const contributionSha256 = await migrationDigest(new TextEncoder().encode(data));
+      if (prior.contributionSha256 === contributionSha256) return response({ requestId: prior.requestId, contributionSha256 });
+      if (prior.contributionSha256 !== undefined) return err(409, "migration_contribution_exists");
+      await update(() => {
+        this.sql.exec("CREATE TABLE IF NOT EXISTS migration_blob (id TEXT NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (id, part))");
+        for (let at = 0; at < data.length; at += CHUNK_CHARS) {
+          this.sql.exec("INSERT INTO migration_blob VALUES (?, ?, ?)", prior.sourceId, at, data.slice(at, at + CHUNK_CHARS));
+        }
+        this.writeMigrationRow("migration_request", prior.sourceId, { ...prior, contributionSha256 });
+      });
+      return response({ requestId: prior.requestId, contributionSha256 });
+    }
+
+    if (resource === "migrationRequest" && !finalizer) return err(403, "migration_not_authorized");
+    if (resource === "migrationRequest" && c.method === "DELETE") {
+      if (prior) await update(() => this.removeMigrationRequest(prior.sourceId));
+      return response({});
+    }
+    const common: MigrationDescriptor = {
+      listId: header.listId, syncId: m.syncId, kind: "common", format: header.format,
+      revision: header.revision, sha256: await migrationDigest(raw),
+    };
+    const commonRow = { descriptor: common, sourceId: await migrationSourceId(common), available: true };
+    const slots = [...await this.migrationManifest(m, header.listId, records), ...this.migrationRows<MigrationRow>("migration_expired")];
+    const inventories = this.currentInventories(m, records);
+    if (resource === "migration") {
+      const result = response({
+        closed: false, common: commonRow, slots,
+        cancelledInboxes: this.migrationRows<MigrationRow>("migration_cancelled"),
+        inventories: this.migrationRows<StoredMigrationInventory>("migration_inventory").map((row) => ({
+          ...row, stale: !inventories.has(row.inventory.owner),
+        })),
+        requests: requests.filter((r) => finalizer || r.assignedTo === auth.deviceId),
+      });
+      return bytes(result.body) <= V2_MAX_MIGRATION_MANIFEST_BYTES ? result : err(413, "too_large");
+    }
+    const { sourceRevision, sourceSha256, assignedTo, assignedRecord } = c.body;
+    if (Object.keys(c.body).length !== 4 || !migrationRevision(sourceRevision) || !migrationHash(sourceSha256) ||
+        !identifier(assignedTo) || !key32(assignedRecord)) return err(400, "bad_migration_request");
+    const assigned = m.credentials.find((a) => a.deviceId === assignedTo);
+    if (!assigned || !this.migrationEligible(assigned, records) || records.approved.get(assignedTo)?.digest !== assignedRecord) {
+      return err(403, "migration_not_authorized");
+    }
+    let descriptor = [commonRow, ...slots].find((r) => r.sourceId === sourceId)?.descriptor;
+    if (!descriptor) {
+      for (const { inventory } of inventories.values()) {
+        for (const entry of inventory.entries) {
+          if (entry.revision !== sourceRevision || entry.sha256 !== sourceSha256) continue;
+          const candidate = localMigrationDescriptor(inventory, entry);
+          if (await migrationSourceId(candidate) === sourceId) { descriptor = candidate; break; }
+        }
+        if (descriptor) break;
+      }
+    }
+    if (!descriptor || descriptor.revision !== sourceRevision || descriptor.sha256 !== sourceSha256) return err(409, "migration_source_changed");
+    if (!this.migrationAssignable(sourceId!, descriptor, assigned, inventories, records, header.writer)) return err(403, "migration_not_authorized");
+    if (prior?.assignedTo === assignedTo && prior.assignedRecord === assignedRecord) {
+      return response({ requestId: prior.requestId });
+    }
+    const requestId = encodeB64Url(randomBytes(16));
+    const request: MigrationRequest = { sourceId: sourceId!, descriptor, requestId, requestedBy: auth.deviceId, requestedByRecord: actor.digest, assignedTo, assignedRecord };
+    await update(() => {
+      if (prior) this.removeMigrationRequest(prior.sourceId);
+      this.writeMigrationRow("migration_request", request.sourceId, request);
+      this.checkMigrationManifestBudget();
+    });
+    return response({ requestId });
+  }
+
+  private async put(m: Meta, auth: Credential, c: V2Call, renewal: RenewalState | null): Promise<ApiResult> {
     const failed = this.precondition(m, c.match);
     if (failed) return failed;
     const invalid = validateSnapshot(c.body);
     if (invalid) return snapshotError(invalid);
     const s = c.body as unknown as Snapshot;
-    // The cut-over (ADR 0005, B4): a device that announced the format raises the
-    // minimum in the same write as the first common of that format. Never lowered.
+    // A mobile raises the floor with the first common of that format. The
+    // existing CAS lock also serializes changes to credentials and invitations.
+    const priorFormat = m.minCommonFormat ?? 1;
     const raise = c.body.minCommonFormat;
     if (raise !== undefined) {
       if (!commonFormatValue(raise)) return err(400, "bad_request");
       if ((auth.role ?? "device") !== "device") return err(403, "forbidden_role");
       // Every live credential, of any role (webs too), must have announced the
       // format: phones check their registry, but only honest ones do (M1).
-      if (raise > (m.minCommonFormat ?? 1) && m.credentials.some((a) => !a.revoked && (a.commonFormat ?? 1) < raise)) {
+      if (raise > priorFormat && m.credentials.some((a) => !a.revoked && (a.commonFormat ?? 1) < raise)) {
         return err(409, "common_format_unannounced");
       }
     }
-    const minCommonFormat = Math.max(m.minCommonFormat ?? 1, (raise as number | undefined) ?? 1);
+    const minCommonFormat = Math.max(priorFormat, (raise as number | undefined) ?? 1);
+    const cuttingOver = priorFormat < COMMON_FORMAT_FULL && minCommonFormat === COMMON_FORMAT_FULL;
+    if (!cuttingOver && "migrationCoverage" in c.body) return err(400, "bad_request");
     const formatError = commonFormatError(s.common, minCommonFormat);
     if (formatError) return formatError;
+    let mode = m.commonMode;
+    if (minCommonFormat === COMMON_FORMAT_FULL) {
+      if (s.slots.length !== 0) return legacySlotError(COMMON_FORMAT_FULL);
+      if (cuttingOver) {
+        if (c.rg4EntryDisabled) return err(409, "common_format_entry_disabled");
+        if (renewal?.abortion === null || m.incomingRenewal) return err(409, "renewal_in_progress");
+        if (m.credentials.some((a) => !a.revoked && a.checkpointPending)) {
+          return err(409, "checkpoint_pending");
+        }
+        const legacyMode = legacyCommonMode(this.readCommon());
+        if (legacyMode === null) return err(400, "common_format_unknown");
+        mode = legacyMode;
+      }
+      const incomingMode = fullCommonMode(s.common, m.syncId);
+      if (incomingMode === null) return err(400, "common_header_invalid");
+      if (incomingMode !== mode) return err(409, "common_mode_mismatch");
+      if (cuttingOver && !await this.migrationCoverageConfirmed(m, auth, c, s.registry)) return err(409, "migration_coverage_pending");
+    }
     // Only the writer's own slots, for data and for removal alike (B2).
     const foreign = slotOwnership(s.slots, auth.deviceId, auth.role ?? "device");
     if (foreign) return foreign;
@@ -1879,11 +2570,41 @@ export class ListV2Object extends DurableObject<Env> {
       m.knownRecords.push(...fresh);
     }
 
+    const legacy = !cuttingOver && priorFormat < COMMON_FORMAT_FULL;
+    const priorRegistry = this.readResource("registry");
+    const registryChanged = legacy && JSON.stringify(priorRegistry) !== JSON.stringify(s.registry);
+    if (registryChanged && m.foundingRecord === undefined) {
+      const foundingRecord = await this.slotWriterRecord(m.credentials[0]!, this.readCommon(), priorRegistry, true);
+      if (foundingRecord !== undefined) m.foundingRecord = foundingRecord;
+    }
+    const unpinned = registryChanged ? this.unpinnedSlotRecords() : [];
+    const priorRecords = unpinned.length
+      ? await this.snapshotMigrationRecords(m, this.readCommon(), priorRegistry) : undefined;
+    const recheckMigration = registryChanged && (this.migrationTable("migration_inventory") || this.migrationTable("migration_request"));
+    const records = recheckMigration
+      ? await this.snapshotMigrationRecords(m, s.common, s.registry) : undefined;
+    const writerRecord = legacy && s.slots.some((slot) => slot.data !== null)
+      ? records ? records.latest.get(auth.deviceId)?.digest ?? null : await this.slotWriterRecord(auth, s.common, s.registry)
+      : undefined;
     m.version++;
     m.lastAccess = activityHour(Date.now());
-    if (minCommonFormat > (m.minCommonFormat ?? 1)) m.minCommonFormat = minCommonFormat;
+    if (minCommonFormat > priorFormat) m.minCommonFormat = minCommonFormat;
+    if (mode !== undefined) m.commonMode = mode;
     await this.commit(() => {
-      this.writeSnapshot(s, m.version);
+      if (legacy) {
+        for (const row of unpinned) {
+          const writer = m.credentials.find((a) => a.deviceId === row.device);
+          this.pinSlotRecord(row.person, row.device, priorRecords ? this.legacySlotRecord(writer, priorRecords) : null);
+        }
+        this.invalidateMigration(m, { common: s.common, slots: s.slots, records: recheckMigration ? records ?? {
+          latest: new Map(), approved: new Map(), webSponsors: new Map(),
+        } : undefined });
+      }
+      this.writeSnapshot(s, m.version, writerRecord);
+      if (cuttingOver) {
+        this.budget.checkPeak(m);
+        for (const table of migrationTables) this.sql.exec(`DROP TABLE IF EXISTS ${table}`);
+      }
       this.saveMeta(m);
     });
     this.notify(m);
@@ -1903,7 +2624,13 @@ export class ListV2Object extends DurableObject<Env> {
     if (c.route.deviceId !== auth.deviceId) return err(403, "forbidden_slot");
     const failed = this.precondition(m, c.match);
     if (failed) return failed;
-    if (Object.keys(c.body).length !== 1 || !("data" in c.body)) return err(400, "bad_request");
+    if ((m.minCommonFormat ?? 1) >= COMMON_FORMAT_FULL) return legacySlotError(c.body.commonFormat);
+    if (!("data" in c.body) || Object.keys(c.body).some((k) => k !== "data" && k !== "commonFormat")) return err(400, "bad_request");
+    if (c.body.commonFormat !== undefined) {
+      if (!commonFormatValue(c.body.commonFormat)) return err(400, "common_format_unknown");
+      if (c.body.commonFormat < (m.minCommonFormat ?? 1)) return err(409, "common_format_too_old");
+      if (c.body.commonFormat === COMMON_FORMAT_FULL) return err(409, "common_format_cutover_required");
+    }
     const data = c.body.data;
     if (data !== null && typeof data !== "string") return err(400, "bad_request");
     const change: SlotChange = { personId: c.route.personId!, deviceId: auth.deviceId, data };
@@ -1918,10 +2645,12 @@ export class ListV2Object extends DurableObject<Env> {
       if (keys.size > this.slotLimit(m)) return err(413, "too_many_slots");
       if ([...keys].filter((k) => k.endsWith(`/${auth.deviceId}`)).length > V2_MAX_WEB_SLOTS) return err(413, "too_many_writer_slots");
     }
+    const writerRecord = data === null ? undefined : await this.slotWriterRecord(auth, this.readCommon(), this.readResource("registry"));
     m.version++;
     m.lastAccess = activityHour(Date.now());
     await this.commit(() => {
-      this.writeSlots([change], m.version);
+      this.invalidateMigration(m, { slots: [change] });
+      this.writeSlots([change], m.version, writerRecord);
       this.saveMeta(m);
     });
     this.notify(m);
@@ -1936,9 +2665,15 @@ export class ListV2Object extends DurableObject<Env> {
     if (invalid) return snapshotError(invalid);
     const formatError = commonFormatError(c.body.common as string, m.minCommonFormat ?? 1);
     if (formatError) return formatError;
+    if (m.minCommonFormat === COMMON_FORMAT_FULL) {
+      const mode = fullCommonMode(c.body.common as string, m.syncId);
+      if (mode === null) return err(400, "common_header_invalid");
+      if (mode !== m.commonMode) return err(409, "common_mode_mismatch");
+    }
     m.version++;
     m.lastAccess = activityHour(Date.now());
     await this.commit(() => {
+      this.invalidateMigration(m, { common: c.body.common as string });
       this.writeCommon(c.body.common as string);
       this.saveMeta(m);
     });
@@ -1962,13 +2697,19 @@ export class ListV2Object extends DurableObject<Env> {
       ("renewalProtocol" in c.body && c.body.renewalProtocol !== 1)) return err(400, "bad_request");
     // Mobiles and webs (B5): both read and write the common.
     if (!["device", "web"].includes(auth.role ?? "device")) return err(403, "forbidden_role");
+    // A guest already knows its service key when it answers the invitation.
+    // Treat its RG 4 announcement as an installation acknowledgement only
+    // once the approval has been served, or for older rows without tracking.
+    if (format === COMMON_FORMAT_FULL && auth.checkpointUndelivered) return this.versioned(m);
+    const installed = format === COMMON_FORMAT_FULL && auth.checkpointPending;
     const announceRenewal = c.body.renewalProtocol === 1 && auth.renewalProtocol !== 1;
     const announceSlots = c.body.slotCapacity === V2_SLOT_CAPACITY && (auth.slotCapacity ?? 1) < V2_SLOT_CAPACITY;
-    if ((slotOnly || (auth.commonFormat ?? 1) >= (format as number)) && !announceRenewal && !announceSlots) return this.versioned(m);
+    if ((slotOnly || (auth.commonFormat ?? 1) >= (format as number)) && !announceRenewal && !announceSlots && !installed) return this.versioned(m);
     const limitBefore = this.slotLimit(m);
     if (!slotOnly) auth.commonFormat = Math.max(auth.commonFormat ?? 1, format as number);
     if (announceRenewal) auth.renewalProtocol = 1;
     if (announceSlots) auth.slotCapacity = V2_SLOT_CAPACITY;
+    if (installed) auth.checkpointPending = false;
     // `slotCapacity` alone only moves the version (new ETag, notify) when it
     // changes the effective cap (the last phone announcing: 64 -> 128), so a
     // reader that kept 64 does not get a 304. Otherwise it is stored quietly.
@@ -2014,14 +2755,9 @@ export class ListV2Object extends DurableObject<Env> {
     const target = m.credentials.find((a) => a.deviceId === deviceId);
     if (!target) return NOT_FOUND;
     if (!target.revoked) {
-      m.denied.push(target.verifier!);
-      target.verifier = null;
-      target.revoked = true;
-      // A web's inbox slots go at once (1.0.6, ADR 0009): no honest reader
-      // needs them after the revocation, and what its phone has not
-      // collected yet is dropped with them. A phone's slots keep their grace.
-      const web = target.role === "web";
-      if (!web) target.slotsExpireAt = Date.now() + V2_REVOKED_SLOTS_GRACE_MS;
+      const retirement = await this.describeMigrationRetirement(m, target);
+      const remainingRecords = await this.recordsAfterRetirement(m, target);
+      this.retireCredential(m, target);
       m.version++;
       if (!m.credentials.some((credential) => !credential.revoked)) {
         // Preserve the v2 revoke response for installed clients; erase all content.
@@ -2031,15 +2767,12 @@ export class ListV2Object extends DurableObject<Env> {
       const removed = this.invites().filter((i) => i.owner === deviceId || i.guest === deviceId);
       await this.scheduleAlarm(Math.min(this.nextAlarm(m), Date.now() + WINDOW_MS));
       await this.commit(() => {
+        this.cleanRetiredCredential(m, target, retirement, remainingRecords);
         for (const i of removed) {
           this.queueRelease(m.syncId, i);
           this.sql.exec("DELETE FROM invite WHERE id = ?", i.id);
           this.dropCheckpoints(i.id);
         }
-        new PinGuard(this.sql).delete(deviceId);
-        if (web) this.sql.exec("DELETE FROM slot WHERE device = ?", deviceId);
-        // Surviving readers get a fixed grace before the alarm erases slots.
-        this.retireDeviceRecoveries(m, deviceId);
         this.saveMeta(m);
       }, true);
       this.closeSockets(CLOSE_REVOKED, deviceId);
@@ -2048,6 +2781,23 @@ export class ListV2Object extends DurableObject<Env> {
       await this.drainRecoveryReleases();
     }
     return this.versioned(m);
+  }
+
+  private retireCredential(m: Meta, target: Credential): void {
+    m.denied.push(target.verifier!);
+    target.verifier = null;
+    target.revoked = true;
+    delete target.checkpointPending;
+    delete target.checkpointUndelivered;
+    if (target.role !== "web") target.slotsExpireAt = Date.now() + V2_REVOKED_SLOTS_GRACE_MS;
+  }
+
+  private cleanRetiredCredential(m: Meta, target: Credential, retirement: MigrationRetirement | undefined, records?: MigrationRecords): void {
+    this.retireMigrationSources(m, target, retirement, records);
+    // Web inboxes are erased at once (ADR 0009, B3). Mobile slots keep their grace.
+    if (target.role === "web") this.deleteWriterSlots(target.deviceId);
+    this.retireDeviceRecoveries(m, target.deviceId);
+    new PinGuard(this.sql).delete(target.deviceId);
   }
 
   /** An invitation is usable only while it has not expired and its owner is still active. */
@@ -2065,6 +2815,15 @@ export class ListV2Object extends DurableObject<Env> {
       // `PairingOffer`: the host record must be this credential's device.
       if (!object(offer) || (offer.v !== 2 && offer.v !== 3) || !object(offer.host) || offer.host.d !== auth.deviceId || (offer.host.k !== undefined && offer.host.k !== "web") || !key32(offer.c)) {
         return err(400, "bad_offer");
+      }
+      if (inviteFormatChanged(m, offer)) return err(409, "common_format_too_old");
+      if (declaresCommonOffer(offer)) {
+        const registry = this.readResource("registry") as { l: string; records: unknown[] };
+        const key = auth.signingKey ?? registrySigningKey(registry.records, auth.deviceId);
+        if (offer.minCommonFormat !== (m.minCommonFormat ?? 1) ||
+            !await validCommonOffer(offer, m, registry.l, auth.deviceId, key)) {
+          return err(400, "bad_offer");
+        }
       }
       if (b.inviteId !== undefined && (typeof b.inviteId !== "string" || decodeB64Url(b.inviteId, 16) === null)) return err(400, "bad_request");
       if (b.guestPerson !== undefined && !identifier(b.guestPerson)) return err(400, "bad_request");
@@ -2138,6 +2897,11 @@ export class ListV2Object extends DurableObject<Env> {
     if (!i) return NOT_FOUND;
     if (i.owner !== auth.deviceId) return err(403, "forbidden");
     if (c.method === "DELETE") {
+      // Protect committed checkpoints. Older approvals without one may release
+      // the invitation, while the guest credential still gates the RG 4 cut.
+      if (i.package && (i.checkpoint !== undefined || m.minCommonFormat === COMMON_FORMAT_FULL)) {
+        return err(409, "already_approved");
+      }
       if (this.pendingReleases().length >= MAX_OPEN_INVITES) return limited(Math.ceil(WINDOW_MS / 1000));
       await this.scheduleAlarm(Math.min(this.nextAlarm(m), Date.now() + WINDOW_MS));
       await this.commit(() => {
@@ -2148,6 +2912,8 @@ export class ListV2Object extends DurableObject<Env> {
       if (!await this.drainReleases()) return err(500, "internal");
       return { status: 204 };
     }
+    const stale = !i.package && inviteFormatChanged(m, i.offer);
+    if (r.resource !== "approve" && stale) return err(409, "common_format_too_old");
     if (r.resource === "invite") {
       // `canApprove`: an approval now would fit the daily quota, the live
       // checkpoints and the generation, so the host can stop before publishing
@@ -2168,13 +2934,32 @@ export class ListV2Object extends DurableObject<Env> {
     // approve: registers the guest credential under the version the host saw.
     const failed = this.precondition(m, c.match);
     if (failed) return failed;
+    if (stale) return err(409, "common_format_too_old");
     if (!i.reveal || !i.guest || !i.verifier || i.package) return err(409, "invalid_state");
     if (!object(b.package)) return err(400, "bad_package");
     const role = b.role === undefined ? "device" : b.role;
     if (role !== "device" && role !== "web") return err(400, "bad_request");
-    const guestRecord = i.answer?.guest;
-    if (!object(guestRecord) || !key32(guestRecord.e)) return err(400, "renewal_key_binding_required");
-    if ((object(guestRecord) && guestRecord.k === "web") !== (role === "web")) return err(400, "role_mismatch");
+    const answer = i.answer;
+    const guestRecord = answer?.guest;
+    if (!answer || !object(guestRecord) || !key32(guestRecord.e)) return err(400, "renewal_key_binding_required");
+    if ((guestRecord.k === "web") !== (role === "web")) return err(400, "role_mismatch");
+    const fullCommon = m.minCommonFormat === COMMON_FORMAT_FULL;
+    const offerDeclaresCommon = declaresCommonOffer(i.offer);
+    const answerDeclaresCommon = declaresCommonAnswer(answer);
+    const list = this.readResource("registry") as { l: string; records: unknown[] };
+    const hostKey = auth.signingKey ?? registrySigningKey(list.records, auth.deviceId);
+    // Older Workers could persist extensions without checking their signatures.
+    if (offerDeclaresCommon && !await validCommonOffer(i.offer, m, list.l, auth.deviceId, hostKey)) {
+      return err(400, "bad_offer");
+    }
+    if (answerDeclaresCommon && !await validCommonAnswer(i, answer, i.verifier)) {
+      return err(400, "bad_answer");
+    }
+    const negotiated = offerDeclaresCommon && answerDeclaresCommon;
+    if ((b.package.v === 6 && !negotiated) ||
+        (fullCommon && (b.package.v !== 6 ||
+          (auth.commonFormat ?? 1) < COMMON_FORMAT_FULL))) return err(409, "common_format_too_old");
+    if (negotiated && b.checkpoint === undefined) return err(400, "bad_checkpoint");
     if (bytes(b.package) > V2_MAX_PACKAGE_BYTES) return err(413, "too_large");
     // B7: the host names the exact common and registry it approves (the state
     // at its `If-Match`); they are copied here and kept for the guest. Without
@@ -2186,13 +2971,38 @@ export class ListV2Object extends DurableObject<Env> {
       const live = this.invites().filter((x) => x.checkpoint !== undefined && x.id !== i.id).length;
       if (live >= V2_MAX_CHECKPOINTS) return err(429, "too_many_checkpoints", { "Retry-After": "3600" });
       const commonText = this.readCommon();
-      const registryText = canonicalJson(this.readResource("registry"));
+      const registryText = canonicalJson(list);
       const common = await checkpointHash("common", commonText);
       const registry = await checkpointHash("registry", registryText);
       if (!timingSafeEqual(decodeB64Url(common, 32)!, decodeB64Url(claim.common, 32)!) || !timingSafeEqual(decodeB64Url(registry, 32)!, decodeB64Url(claim.registry, 32)!)) {
         return err(409, "checkpoint_mismatch");
       }
       checkpoint = { common, registry, commonText, registryText };
+    }
+    if (negotiated) {
+      const { sig, ...signed } = b.package;
+      const offerHost = i.offer.host as Record<string, unknown>;
+      const host = hostKey === null ? null : await migrationRecord(offerHost, list.l, "device", hostKey);
+      const guest = await migrationRecord(guestRecord, list.l, role, guestRecord.e);
+      if (!host || !guest || !checkpoint) return err(400, "bad_checkpoint");
+      const format = commonFormat(checkpoint.commonText);
+      const mode = fullCommon ? m.commonMode : format === 2 ? 1 : 0;
+      const transcript = encodeB64Url(await sha256(pairingMessage("gift-huddle-pairing-transcript-v3", {
+        i: i.id, l: list.l, h: host.digest, c: i.offer.c,
+        g: guest.digest, gn: answer.gn, n: i.reveal.n,
+        wpo: i.offer.wp, wpa: answer.wp, cfo: i.offer.commonSig, cfa: answer.commonSig,
+      })));
+      if (format === null || mode === undefined || signed.v !== 6 || signed.wp !== 1 || signed.listId !== list.l ||
+          signed.syncId !== m.syncId || signed.inviteId !== i.id ||
+          signed.hostRecord !== host.digest || signed.guestRecord !== guest.digest ||
+          signed.transcriptHash !== transcript || signed.minVersion !== m.version + 1 ||
+          signed.personId !== guest.person || (i.guestPerson != null && guest.person !== i.guestPerson) ||
+          (fullCommon && role === "web" && (host.person === null || guest.person !== host.person)) ||
+          signed.role !== role || signed.minCommonFormat !== format || signed.commonMode !== mode ||
+          signed.commonCheckpointHash !== checkpoint.common || signed.registryCheckpointHash !== checkpoint.registry ||
+          !await pairingSignature(hostKey, sig, "gift-huddle-pairing-approval-v6", signed)) {
+        return err(400, "bad_checkpoint");
+      }
     }
     if (m.credentials.length >= V2_MAX_DEVICES) return generationFull();
     const guest = i.guest;
@@ -2208,8 +3018,8 @@ export class ListV2Object extends DurableObject<Env> {
     const wait = waitFor(approvals, 1, V2_NEW_DEVICES_PER_LIST, now);
     if (wait > 0) return err(429, "too_many_approvals", { "Retry-After": String(wait) });
     m.approvals = [...approvals, now];
-    m.credentials.push({ deviceId: guest, verifier, revoked: false, createdAt: now, records: [], approvedBy: i.owner, role,
-      signingKey: guestRecord.e });
+    m.credentials.push({ deviceId: guest, verifier, revoked: false, createdAt: now, records: [], approvedBy: i.owner, role, checkpointPending: true, checkpointUndelivered: true,
+      signingKey: guestRecord.e, ...(fullCommon ? { commonFormat: COMMON_FORMAT_FULL } : {}) });
     delete m.inviteCopyExpiresAt;
     delete m.inviteCopyMaxExpiresAt;
     m.version++;
@@ -2231,9 +3041,14 @@ export class ListV2Object extends DurableObject<Env> {
     if (!i) return NOT_FOUND;
     // Per invitation, so families behind one NAT do not share it (finding 16).
     if (!await this.hit(`i:${i.id}`, V2_INVITE_REQUESTS_PER_INVITE)) return limited();
-    if (c.route.resource === "offer") return { status: 200, body: { offer: i.offer, guestPerson: i.guestPerson ?? null, expiresAt: i.expiresAt } };
+    const stale = !i.package && inviteFormatChanged(m, i.offer);
+    if (c.route.resource === "offer") {
+      if (stale) return err(409, "common_format_too_old");
+      return { status: 200, body: { offer: i.offer, guestPerson: i.guestPerson ?? null, expiresAt: i.expiresAt } };
+    }
 
     if (c.route.resource === "answer") {
+      if (stale) return err(409, "common_format_too_old");
       const { answer, serviceCredentialVerifier: verifier } = c.body;
       if (bytes(answer) > V2_MAX_DECLARATION_BYTES) return err(413, "too_large");
       if (!object(answer) || answer.v !== 2 || !object(answer.guest) || !identifier(answer.guest.d) || (answer.guest.k !== undefined && answer.guest.k !== "web") || !object(answer.vouch) || !key32(verifier)) {
@@ -2246,6 +3061,11 @@ export class ListV2Object extends DurableObject<Env> {
       // `wp` must carry it.
       if (answer.sv !== undefined ? answer.sv !== verifier : answer.wp !== undefined) {
         return err(400, "verifier_mismatch");
+      }
+      if (declaresCommonAnswer(answer)) {
+        if (!await validCommonAnswer(i, answer, verifier)) {
+          return err(400, "bad_answer");
+        }
       }
       // QA 1.0.6, m1: an answer without a person (a 1.0.5 guest, which sends "p": null) reaches the
       // host, which refuses it and tells its user to update; another person is still rejected here.
@@ -2302,12 +3122,21 @@ export class ListV2Object extends DurableObject<Env> {
       if (c.method === "DELETE") {
         // Installation acknowledgement ends retries, including for older hosts
         // which did not provide a checkpoint. Erase the entire opaque package.
+        const guest = this.active(m, c.verifier);
+        if (!guest || guest.deviceId !== i.guest) return NOT_FOUND;
+        const bump = guest.checkpointPending && guest.commonFormat === COMMON_FORMAT_FULL &&
+          (m.minCommonFormat ?? 1) < COMMON_FORMAT_FULL;
+        guest.checkpointPending = false;
+        delete guest.checkpointUndelivered;
+        if (bump) m.version++;
         await this.scheduleAlarm(Math.min(this.nextAlarm(m), Date.now() + WINDOW_MS));
         await this.commit(() => {
           this.queueRelease(m.syncId, i);
           this.dropCheckpoints(i.id);
           this.sql.exec("DELETE FROM invite WHERE id = ?", i.id);
+          this.saveMeta(m);
         }, true);
+        if (bump) this.notify(m);
         await this.drainReleases();
         return { status: 204 };
       }
@@ -2319,7 +3148,13 @@ export class ListV2Object extends DurableObject<Env> {
     }
     // Clients pace at 1-2 s with their invitation budget; a 4 s hint would
     // unnecessarily delay pairing. Only rate limits prescribe a retry delay.
-    if (!i.package) return { status: 202, body: { status: "pending", reveal: i.reveal ?? null } };
+    if (!i.package) return stale ? err(409, "common_format_too_old")
+      : { status: 202, body: { status: "pending", reveal: i.reveal ?? null } };
+    const guest = this.active(m, c.verifier);
+    if (guest && guest.deviceId === i.guest && guest.checkpointUndelivered) {
+      delete guest.checkpointUndelivered;
+      await this.commit(() => this.saveMeta(m));
+    }
     // Repeatable until the invitation expires: a lost response must not strand a
     // guest whose credential is already registered.
     return { status: 200, body: { reveal: i.reveal, package: i.package, minVersion: i.minVersion, syncId: m.syncId } };
@@ -2405,7 +3240,7 @@ export class ListV2Object extends DurableObject<Env> {
     await this.commit(() => {
       if (m && !isRetired(m)) for (const i of invitations) this.queueRelease(m.syncId, i);
       if (m && !isRetired(m)) for (const row of this.recoveryStore().rows()) this.queueRecoveryLocator(m.syncId, { ...row, state: "retired" });
-      for (const table of ["common", "resource", "slot", "invite", "checkpoint", "guard", "rate", "renewal_command", "renewal_usage", "recovery", "recovery_blob", "recovery_retired", "recovery_quota", "row_attempts"]) this.sql.exec(`DROP TABLE IF EXISTS ${table}`);
+      for (const table of ["common", "resource", "slot", "invite", "checkpoint", "guard", "rate", "renewal_command", "renewal_usage", "recovery", "recovery_blob", "recovery_retired", "recovery_quota", "row_attempts", ...migrationTables]) this.sql.exec(`DROP TABLE IF EXISTS ${table}`);
       this.sql.exec("INSERT INTO state (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data", JSON.stringify({ retiring: true }));
     });
     this.closeSockets(CLOSE_GONE);
@@ -2475,20 +3310,44 @@ export class ListV2Object extends DurableObject<Env> {
         if (m === null) return;
         const now = Date.now();
         for (const [key, counter] of this.rate) if (counter.start <= now - WINDOW_MS) this.rate.delete(key);
+        const undelivered = this.sql.exec<{ data: string }>("SELECT data FROM invite WHERE expires_at <= ?", now).toArray()
+          .map(({ data }) => JSON.parse(data) as Invitation).flatMap((i) => {
+            const guest = i.package && m.credentials.find((a) => !a.revoked && a.deviceId === i.guest && a.verifier === i.verifier);
+            return guest && guest.checkpointPending && guest.checkpointUndelivered ? [guest] : [];
+          });
+        const retirements = await Promise.all(undelivered.map((guest) => this.describeMigrationRetirement(m, guest)));
+        const expiring = new Set(m.credentials.filter((a) => a.revoked && (a.slotsExpireAt ?? Infinity) <= now).map((a) => a.deviceId));
+        let expired: MigrationRow[] = [];
+        // Legacy slot retention also runs on objects without a stored snapshot.
+        if (expiring.size && (m.minCommonFormat ?? 1) < COMMON_FORMAT_FULL &&
+            this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('common', 'resource')").toArray().length === 2) {
+          const raw = migrationLegacyBytes(this.readCommon());
+          const header = raw && migrationCommonHeader(raw);
+          if (header) {
+            const records = await this.migrationRecords(m, header.listId, this.readResource("registry"));
+            expired = await this.migrationManifest(m, header.listId, records, expiring);
+          }
+        }
         let removedSlots = false;
         await this.commit(() => {
           this.sql.exec("DROP TABLE IF EXISTS rate");
           this.sql.exec("DELETE FROM invite WHERE expires_at <= ?", now);
           this.dropCheckpoints();
+          for (const row of expired) this.writeMigrationRow("migration_expired", row.sourceId, row);
           for (const credential of m.credentials) {
             if (!credential.revoked || credential.slotsExpireAt === undefined || credential.slotsExpireAt > now) continue;
-            removedSlots = this.sql.exec("DELETE FROM slot WHERE device = ?", credential.deviceId).rowsWritten > 0 || removedSlots;
+            removedSlots = this.deleteWriterSlots(credential.deviceId) > 0 || removedSlots;
             delete credential.slotsExpireAt;
           }
-          if (removedSlots) m.version++;
+          if (removedSlots || undelivered.length) m.version++;
+          for (const [index, guest] of undelivered.entries()) {
+            this.retireCredential(m, guest);
+            this.cleanRetiredCredential(m, guest, retirements[index]);
+          }
           this.saveMeta(m);
         }, true);
-        if (removedSlots) this.notify(m);
+        for (const guest of undelivered) this.closeSockets(CLOSE_REVOKED, guest.deviceId);
+        if (removedSlots || undelivered.length) this.notify(m);
         await this.expireRecoveries();
         await this.drainRecoveryReleases();
         await this.scheduleAlarm(this.nextAlarm(m));

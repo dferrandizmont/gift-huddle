@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:cryptography/dart.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/renewal_protocol.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/pairing_v2.dart'
@@ -42,6 +43,10 @@ class FakeWorkerV2 {
     if (credential.verifier == verifier) return;
     _recoveryRetiredVerifiers.add(credential.verifier!);
     credential.verifier = verifier;
+    credential.slotCapacity = 1;
+    if (credential.commonFormat == kCommonEnvelopeV4Version) {
+      credential.commonFormat = 1;
+    }
     final list = _lists[sid]!;
     // Claim advances the ordinary snapshot version in the same transaction.
     // A replay with the same verifier returned above must not advance it again.
@@ -81,6 +86,11 @@ class FakeWorkerV2 {
   /// La versión de una lista, o null.
   int? versionOf(String syncId) => _lists[syncId]?.version;
 
+  int get createdLists => _lists.length;
+
+  /// Los bytes del común que guarda el servidor para una lista.
+  Uint8List commonOf(String syncId) => decodeBase64Url(_lists[syncId]!.common);
+
   /// El formato mínimo del común de una lista (B4).
   int minCommonFormatOf(String syncId) => _lists[syncId]!.minCommonFormat;
 
@@ -113,10 +123,17 @@ class FakeWorkerV2 {
     String syncId,
     Uint8List common, {
     int? minCommonFormat,
+    CommonKeyMode? commonMode,
   }) {
     final list = _lists[syncId]!;
     list.common = encodeBase64Url(common);
+    if (minCommonFormat == 4 && list.commonMode == null) {
+      list.commonMode = list.minCommonFormat == 2
+          ? CommonKeyMode.epoch
+          : CommonKeyMode.simple;
+    }
     if (minCommonFormat != null) list.minCommonFormat = minCommonFormat;
+    list.commonMode = commonMode ?? list.commonMode;
     list.version++;
   }
 
@@ -448,12 +465,30 @@ class FakeWorkerV2 {
       if (deviceId is! String) return _err(400, 'bad_request');
       final invalid = _validate(body);
       if (invalid != null) return invalid;
-      // B4: puede nacer en formato 2 (renovación).
       final min = body['minCommonFormat'] ?? 1;
-      if (min is! int || min < 1 || min > 2) return _err(400, 'bad_request');
-      final format = _commonFormatError(body['common'] as String, min);
+      if (min is! int || !_validCommonFormat(min)) {
+        return _err(400, 'bad_request');
+      }
+      final common = body['common'] as String;
+      final format = _commonFormatError(common, min);
       if (format != null) return format;
       final slots = (body['slots'] as List).cast<Map>();
+      CommonKeyMode? mode;
+      if (min == kCommonEnvelopeV4Version) {
+        final header = _fullCommonHeader(common, syncId);
+        if (header == null) return _err(400, 'common_header_invalid');
+        mode = header.mode;
+        if (mode != CommonKeyMode.simple) {
+          return _err(409, 'common_mode_mismatch');
+        }
+        if (slots.isNotEmpty) return _err(409, 'common_format_too_old');
+        final records = (body['registry'] as Map)['records'] as List;
+        if (!records.any(
+          (r) => r is Map && r['d'] == deviceId && r['e'] is String,
+        )) {
+          return _err(400, 'renewal_key_binding_required');
+        }
+      }
       // B2: ningún slot ajeno, ni con datos ni con data: null.
       if (slots.any((s) => s['deviceId'] != deviceId)) {
         return _err(403, 'forbidden_slot');
@@ -473,6 +508,7 @@ class FakeWorkerV2 {
       }
       list = _lists[syncId] = _List(this, syncId);
       list.minCommonFormat = min;
+      list.commonMode = mode;
       list.credentials.add(_Credential(deviceId, verifier)..commonFormat = min);
       list.version = 1;
       list.knownRecords.addAll(_List.recordHashes(body));
@@ -607,6 +643,26 @@ class FakeWorkerV2 {
     return null;
   }
 
+  static bool _validCommonFormat(int format) =>
+      format == 1 || format == 2 || format == kCommonEnvelopeV4Version;
+
+  static CommonEnvelopeV4Header? _fullCommonHeader(String common, String sid) {
+    try {
+      final bytes = decodeBase64Url(common);
+      for (final mode in CommonKeyMode.values) {
+        try {
+          final header = peekCommonEnvelopeV4(bytes, expectedMode: mode);
+          if (header.syncId == sid) return header;
+        } on EnvelopeException {
+          // A different mode may have a valid header.
+        }
+      }
+    } on FormatException {
+      return null;
+    }
+    return null;
+  }
+
   /// Como `commonFormatError` del Worker (B4): un formato posterior es 400
   /// siempre; con el mínimo en 2, uno menor es 409 y lo que no es `RG`, 400.
   static SyncResponse? _commonFormatError(String common, int min) {
@@ -621,8 +677,11 @@ class FakeWorkerV2 {
     } on FormatException {
       format = null;
     }
-    if (format != null && format > 2) {
+    if (format != null && !_validCommonFormat(format)) {
       return _err(400, 'common_format_unknown');
+    }
+    if (format == kCommonEnvelopeV4Version && min != format) {
+      return _err(409, 'common_format_cutover_required');
     }
     if (min <= 1) return null;
     if (format == null) return _err(400, 'common_format_unknown');
@@ -740,7 +799,7 @@ class _Invite {
   final String? guestPerson;
   final String id;
   final String owner;
-  final Object? offer;
+  final Map offer;
   Object? answer;
   String? guest;
   String? verifier;
@@ -766,6 +825,7 @@ class _List {
 
   /// El formato mínimo del común (B4).
   int minCommonFormat = 1;
+  CommonKeyMode? commonMode;
   Object? registry;
   Map<String, Object?>? renewal;
   List<Object?> packages = const [];
@@ -951,6 +1011,7 @@ class _List {
             },
         ],
         if (minCommonFormat > 1) 'minCommonFormat': minCommonFormat,
+        if (commonMode != null) 'commonMode': commonMode!.wireValue,
         'slotCapacity': kV2SlotCapacity,
         'capacity': {
           'credentials': {'used': credentials.length, 'warn': 48, 'max': 64},
@@ -1108,8 +1169,21 @@ class _List {
     }
     final failed = _pre(match);
     if (failed != null) return failed;
-    if (b.length != 1 || !b.containsKey('data')) {
+    if (!b.containsKey('data') ||
+        b.keys.any((key) => key != 'data' && key != 'commonFormat')) {
       return FakeWorkerV2._err(400, 'bad_request');
+    }
+    final format = b['commonFormat'];
+    if (b.containsKey('commonFormat')) {
+      if (format != 1 && format != 2 && format != 4) {
+        return FakeWorkerV2._err(400, 'common_format_unknown');
+      }
+      if ((format as int) < minCommonFormat) {
+        return FakeWorkerV2._err(409, 'common_format_too_old');
+      }
+      if (format == 4) {
+        return FakeWorkerV2._err(409, 'common_format_cutover_required');
+      }
     }
     final data = b['data'];
     final key = '$person/$device';
@@ -1197,7 +1271,10 @@ class _List {
     final slotsOnly = !b.containsKey('commonFormat');
     if (b.keys.any((k) => k != 'commonFormat' && k != 'slotCapacity') ||
         b.isEmpty ||
-        (!slotsOnly && (format is! int || format < 2 || format > 2)) ||
+        (!slotsOnly &&
+            (format is! int ||
+                format < 2 ||
+                !FakeWorkerV2._validCommonFormat(format))) ||
         (b.containsKey('slotCapacity') && b['slotCapacity'] != 2)) {
       return FakeWorkerV2._err(400, 'bad_request');
     }
@@ -1298,6 +1375,9 @@ class _List {
       if ((offer['host'] as Map)['d'] != auth.deviceId) {
         return FakeWorkerV2._err(400, 'bad_offer');
       }
+      if (_inviteFormatChanged(offer)) {
+        return FakeWorkerV2._err(409, 'common_format_too_old');
+      }
       if (invites.values.where((i) => i.package == null).length >= 10) {
         return FakeWorkerV2._err(429, 'too_many_invites');
       }
@@ -1331,10 +1411,14 @@ class _List {
     if (i == null) return FakeWorkerV2._err(404, 'not_found');
     if (i.owner != auth.deviceId) return FakeWorkerV2._err(403, 'forbidden');
     if (method == 'DELETE') {
+      if (i.package != null) return FakeWorkerV2._err(409, 'already_approved');
       invites.remove(i.id);
       return FakeWorkerV2._r(204);
     }
     if (resource == 'invite') {
+      if (i.package == null && _inviteFormatChanged(i.offer)) {
+        return FakeWorkerV2._err(409, 'common_format_too_old');
+      }
       return FakeWorkerV2._r(200, {
         'offer': i.offer,
         'answer': i.answer,
@@ -1349,6 +1433,9 @@ class _List {
       });
     }
     if (resource == 'reveal') {
+      if (_inviteFormatChanged(i.offer)) {
+        return FakeWorkerV2._err(409, 'common_format_too_old');
+      }
       if (i.answer == null || i.reveal != null) {
         return FakeWorkerV2._err(409, 'invalid_state');
       }
@@ -1365,9 +1452,16 @@ class _List {
     if (i.reveal == null || i.guest == null || i.package != null) {
       return FakeWorkerV2._err(409, 'invalid_state');
     }
-    if (b['package'] is! Map) return FakeWorkerV2._err(400, 'bad_package');
+    final package = b['package'];
+    if (package is! Map) return FakeWorkerV2._err(400, 'bad_package');
     final guestRecord = (i.answer as Map)['guest'] as Map;
     final role = b['role'] ?? 'device';
+    final negotiated = i.offer['commonSig'] != null &&
+        (i.answer as Map)['commonSig'] != null;
+    if (_inviteFormatChanged(i.offer) ||
+        (minCommonFormat == 4 && (!negotiated || package['v'] != 6))) {
+      return FakeWorkerV2._err(409, 'common_format_too_old');
+    }
     if (role != (guestRecord['k'] == 'web' ? 'web' : 'device')) {
       return FakeWorkerV2._err(400, 'role_mismatch');
     }
@@ -1381,6 +1475,9 @@ class _List {
     // pide, con sus hashes contrastados.
     ({String common, String registry})? checkpoint;
     final claim = b['checkpoint'];
+    if (negotiated && claim == null) {
+      return FakeWorkerV2._err(400, 'bad_checkpoint');
+    }
     if (claim != null) {
       final hash = RegExp(r'^[A-Za-z0-9_-]{43}$');
       if (claim is! Map ||
@@ -1423,7 +1520,7 @@ class _List {
         i.verifier,
         approvedBy: auth.deviceId,
         role: role as String,
-      ),
+      )..commonFormat = minCommonFormat == 4 ? 4 : 1,
     );
     version++;
     i
@@ -1450,8 +1547,10 @@ class _List {
     }
     final i = _live(inviteId);
     if (i == null) return FakeWorkerV2._err(404, 'not_found');
+    final stale = i.package == null && _inviteFormatChanged(i.offer);
     const expires = 4102444800000;
     if (resource == 'offer') {
+      if (stale) return FakeWorkerV2._err(409, 'common_format_too_old');
       return FakeWorkerV2._r(200, {
         'offer': i.offer,
         'guestPerson': i.guestPerson,
@@ -1459,6 +1558,7 @@ class _List {
       });
     }
     if (resource == 'answer') {
+      if (stale) return FakeWorkerV2._err(409, 'common_format_too_old');
       final answer = b['answer'];
       final v = b['serviceCredentialVerifier'];
       if (answer is! Map || answer['guest'] is! Map || v is! String) {
@@ -1511,6 +1611,7 @@ class _List {
       });
     }
     if (i.package == null) {
+      if (stale) return FakeWorkerV2._err(409, 'common_format_too_old');
       return FakeWorkerV2._r(
         202,
         {'status': 'pending', 'reveal': i.reveal},
@@ -1524,4 +1625,7 @@ class _List {
       'syncId': syncId,
     });
   }
+
+  bool _inviteFormatChanged(Map offer) =>
+      (minCommonFormat == 4) != (offer['minCommonFormat'] == 4);
 }

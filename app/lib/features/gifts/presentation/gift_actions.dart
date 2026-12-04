@@ -3,10 +3,12 @@ import '../../web_device/application/web_app_provider.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 
 import '../../../core/motion/haptics.dart';
 import '../../../core/motion/sheet_motion.dart';
 import '../../../core/sync/model.dart';
+import '../../../core/sync/protected_doc.dart' show ProtectedPersonException;
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/choice_grid.dart';
 import '../../../core/widgets/gift_status_l10n.dart';
@@ -18,6 +20,7 @@ import '../../../core/sync/wish_plan.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/wish_service.dart';
+import '../../family/presentation/protection_texts.dart';
 import '../application/delivered_arm.dart';
 import '../application/person_completion.dart';
 import 'wish_editor.dart' show showWishProblem;
@@ -40,6 +43,13 @@ Future<void> advanceGiftStatus(
   }
   final controller = ref.read(familyControllerProvider.notifier);
   final l10n = AppLocalizations.of(context);
+  final web = ref.read(webAppProvider);
+  final recipientName =
+      ref
+          .read(familyFullViewProvider)
+          .allRecipientsById[gift.recipientId]
+          ?.name ??
+      '';
   final previous = gift.status;
   // Solo lo que hace la persona lleva háptica: un toque ligero al avanzar y
   // uno medio al entregar, cuando el sector de la casilla termina de barrer.
@@ -57,18 +67,21 @@ Future<void> advanceGiftStatus(
   if (next == GiftStatus.delivered) {
     ref.read(deliveredArmsProvider).arm(gift.id);
   }
-  final saved = await controller.setGiftStatus(gift.id, next);
+  final failure = await _saveGiftStatus(
+    controller,
+    gift,
+    next,
+    l10n,
+    recipientName,
+    web: web,
+  );
   if (!context.mounted) {
     return;
   }
-  if (!saved) {
-    // Otro móvil lo borró: se avisa en vez de contar un cambio que no existe.
-    showRegalosSnackBar(
-      context,
-      SnackBar(
-        content: Text(giftNotSavedText(l10n, web: ref.read(webAppProvider))),
-      ),
-    );
+  if (failure != null) {
+    // Otro móvil lo borró, o ya no se puede escribir: se avisa en vez de
+    // contar un cambio que no existe.
+    showRegalosSnackBar(context, SnackBar(content: Text(failure)));
     return;
   }
   showRegalosSnackBar(
@@ -82,13 +95,65 @@ Future<void> advanceGiftStatus(
       ),
       action: SnackBarAction(
         label: l10n.actionUndo,
-        onPressed: () {
+        onPressed: () async {
           haptics.light(after: arrival);
-          controller.setGiftStatus(gift.id, previous);
+          final rejected = await _saveGiftStatus(
+            controller,
+            gift,
+            previous,
+            l10n,
+            recipientName,
+            web: web,
+          );
+          // Si no se pudo devolver, el estado sigue cambiado: se dice.
+          if (rejected != null && context.mounted) {
+            showRegalosSnackBar(context, SnackBar(content: Text(rejected)));
+          }
         },
       ),
     ),
   );
+}
+
+/// Devuelve el aviso si no se guardó el cambio. `savedLocally` cuenta como
+/// guardado: el cambio ya está cifrado en este móvil.
+Future<String?> _saveGiftStatus(
+  FamilyController controller,
+  Gift gift,
+  GiftStatus status,
+  AppLocalizations l10n,
+  String recipientName, {
+  required bool web,
+}) async {
+  try {
+    final saved = await controller.setGiftStatus(
+      gift.id,
+      status,
+      recipientId: gift.recipientId,
+    );
+    return saved
+        ? null
+        : giftWriteResultText(l10n, GiftWriteResult.giftDeleted, web: web);
+  } on ProtectedPersonException catch (error) {
+    return error.savedLocally
+        ? null
+        : protectedGiftRejectedText(
+            l10n,
+            error.reason,
+            recipientName,
+            web: web,
+          );
+  }
+}
+
+/// Si la casilla de estado de [gift] se puede usar desde este móvil: un regalo
+/// suelto, siempre; el de un deseo cogido, solo quien lo cogió (ADR 0010).
+/// Úsalo en `build`: se suscribe a los dos datos.
+bool canChangeGiftStatus(WidgetRef ref, Gift gift) {
+  final plan = ref.watch(wishPlanOfGiftProvider(gift.id));
+  if (plan == null) return true;
+  final reader = ref.watch(wishReaderProvider);
+  return reader != null && reader == plan.claimantPersonId;
 }
 
 /// Lado de la forma del estado en una celda de `ChoiceGrid`, y su hueco con
@@ -134,7 +199,12 @@ Future<GiftStatus?> _pickStatus(
         if (!dismissed) {
           dismissed = true;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+            // Solo si el selector sigue siendo la ruta de arriba: si ya se
+            // fue, este cierre sería el de la pantalla de debajo.
+            if (sheetContext.mounted &&
+                ModalRoute.of(sheetContext)?.isCurrent == true) {
+              Navigator.of(sheetContext).pop();
+            }
           });
         }
         return const SizedBox.shrink();
@@ -256,48 +326,17 @@ Future<void> showPlanStatusPicker(
   // selector abierto, se cierra sin aplicar nada. La web no depende de la
   // proyección del móvil.
   final container = ProviderScope.containerOf(context);
-  final web = container.read(webAppProvider);
-  bool uncertain() {
-    final projection = container.read(authorizedProjectionProvider);
-    return !web && (projection.isLoading || projection.hasError);
-  }
-
-  bool live() => container
-      .read(wishPlanStateRowsProvider(plan.recipientId))
-      .where((r) => r.sourceWishId == plan.sourceWishId)
-      .any((r) => r.plans.any((p) => p.planId == plan.planId));
-  if (uncertain()) return;
-  bool authorized() => live() && !uncertain();
-  BuildContext? sheetContext;
-  void closeIfUnseen() {
-    final sheet = sheetContext;
-    if ((!live() || uncertain()) && sheet != null && sheet.mounted) {
-      sheetContext = null;
-      Navigator.of(sheet).pop();
-    }
-  }
-
-  final rowsSubscription = container.listen<List<WishPlanRow>>(
-    wishPlanStateRowsProvider(plan.recipientId),
-    (_, _) => closeIfUnseen(),
+  final chosen = await _pickWhileSeen(
+    context,
+    container,
+    plan.title,
+    plan.status,
+    source: wishPlanStateRowsProvider(plan.recipientId),
+    live: () => container
+        .read(wishPlanStateRowsProvider(plan.recipientId))
+        .where((r) => r.sourceWishId == plan.sourceWishId)
+        .any((r) => r.plans.any((p) => p.planId == plan.planId)),
   );
-  final projectionSubscription = container.listen(
-    authorizedProjectionProvider,
-    (_, _) => closeIfUnseen(),
-  );
-  final GiftStatus? chosen;
-  try {
-    chosen = await _pickStatus(
-      context,
-      plan.title,
-      plan.status,
-      onBuilt: (c) => sheetContext = c,
-      authorized: authorized,
-    );
-  } finally {
-    rowsSubscription.close();
-    projectionSubscription.close();
-  }
   if (chosen == null || chosen == plan.status || !context.mounted) return;
   final result = await ref
       .read(wishServiceProvider)
@@ -317,21 +356,116 @@ Future<void> showGiftStatusPicker(
 ) async {
   final plan = ref.read(wishPlanOfGiftProvider(gift.id));
   if (plan != null) return showPlanStatusPicker(context, ref, plan);
+  final container = ProviderScope.containerOf(context);
   final controller = ref.read(familyControllerProvider.notifier);
   final haptics = ref.read(hapticsProvider);
   final arrival = context.hapticArrival;
-  final chosen = await _pickStatus(context, gift.title, gift.status);
+  final l10n = AppLocalizations.of(context);
+  final web = ref.read(webAppProvider);
+  final recipientName =
+      ref
+          .read(familyFullViewProvider)
+          .allRecipientsById[gift.recipientId]
+          ?.name ??
+      '';
+  // El selector enseña el título y el estado del regalo: si deja de verse
+  // (le quitan el acceso, o se borra) con él abierto, se cierra sin escribir.
+  final chosen = await _pickWhileSeen(
+    context,
+    container,
+    gift.title,
+    gift.status,
+    source: familyViewProvider,
+    live: () =>
+        container.read(familyViewProvider).gifts.any((g) => g.id == gift.id),
+  );
   if (chosen != null && chosen != gift.status) {
     // Elegir en la rejilla ya dio su toque de selección: solo entregar,
     // que es lo importante, añade uno medio cuando la casilla termina de
-    // barrer (el servicio se lee antes de esperar, no con `ref` después).
+    // barrer (todo se leyó antes de esperar, no con `ref` después).
     if (chosen == GiftStatus.delivered) {
       haptics.medium(after: arrival);
     }
-    ref.read(celebrationArmedProvider.notifier).arm(gift.recipientId);
+    container.read(celebrationArmedProvider.notifier).arm(gift.recipientId);
     if (chosen == GiftStatus.delivered) {
-      ref.read(deliveredArmsProvider).arm(gift.id);
+      container.read(deliveredArmsProvider).arm(gift.id);
     }
-    await controller.setGiftStatus(gift.id, chosen);
+    final failure = await _saveGiftStatus(
+      controller,
+      gift,
+      chosen,
+      l10n,
+      recipientName,
+      web: web,
+    );
+    if (failure != null && context.mounted) {
+      showRegalosSnackBar(context, SnackBar(content: Text(failure)));
+    }
   }
+}
+
+/// Abre el selector de estado de [title] y devuelve el elegido, o `null` si
+/// no se eligió nada. Si [live] deja de cumplirse, o no se sabe si este móvil
+/// sigue viendo el elemento (la proyección se recalcula o falla; la web no
+/// depende de ella), con el selector abierto, se cierra sin devolver nada:
+/// [source] avisa de los cambios que pueden hacerlo. Tampoco abre el selector
+/// ni devuelve lo elegido si en ese momento ya no se ve.
+Future<GiftStatus?> _pickWhileSeen(
+  BuildContext context,
+  ProviderContainer container,
+  String title,
+  GiftStatus current, {
+  required ProviderListenable<Object?> source,
+  required bool Function() live,
+}) async {
+  final web = container.read(webAppProvider);
+  if (!web && container.read(isCommonV4ViewProvider)) {
+    try {
+      await container.read(authorizedProjectionProvider.future);
+    } on Object {
+      return null;
+    }
+    if (!context.mounted) return null;
+  }
+  bool uncertain() {
+    final projection = container.read(authorizedProjectionProvider);
+    return !web && (projection.isLoading || projection.hasError);
+  }
+
+  bool seen() => live() && !uncertain();
+  if (uncertain()) return null;
+  BuildContext? sheetContext;
+  var closed = false;
+  void closeIfUnseen() {
+    final sheet = sheetContext;
+    // Una sola vez, y solo si el selector es la ruta de arriba: otro aviso
+    // del mismo cambio no debe cerrar lo que haya debajo (la hoja de Reparto).
+    if (closed || seen() || sheet == null || !sheet.mounted) return;
+    if (ModalRoute.of(sheet)?.isCurrent != true) return;
+    closed = true;
+    Navigator.of(sheet).pop();
+  }
+
+  final sourceSubscription = container.listen<Object?>(
+    source,
+    (_, _) => closeIfUnseen(),
+  );
+  final projectionSubscription = container.listen(
+    authorizedProjectionProvider,
+    (_, _) => closeIfUnseen(),
+  );
+  final GiftStatus? chosen;
+  try {
+    chosen = await _pickStatus(
+      context,
+      title,
+      current,
+      onBuilt: (c) => sheetContext = c,
+      authorized: seen,
+    );
+  } finally {
+    sourceSubscription.close();
+    projectionSubscription.close();
+  }
+  return seen() ? chosen : null;
 }

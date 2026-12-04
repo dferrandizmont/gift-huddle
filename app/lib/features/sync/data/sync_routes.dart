@@ -7,8 +7,8 @@
 //   un fichero.
 // - Se pasa al siguiente host solo si no se puede conectar con uno (tiempo
 //   de conexión agotado, conexión cortada o rechazada, fallo de TLS o un
-//   certificado ajeno, como la página de bloqueo de un operador). Nunca por
-//   un estado HTTP: un 4xx o un 5xx ya es el servidor contestando.
+//   certificado ajeno, como la página de bloqueo de un operador). El sondeo
+//   de una oferta QR también alterna tras una respuesta HTTP transitoria.
 // - El host que funcionó, si no es el primero, se recuerda 30 minutos (en
 //   memoria y como índice guardado, que se valida contra la lista al
 //   leerlo). Después se vuelve a probar el primero.
@@ -23,6 +23,7 @@ import 'package:meta/meta.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'sync_transport.dart';
+import 'sync_transport_common.dart' show SyncResponse;
 
 /// Tiempo para conectar con un host (TCP y TLS) en los móviles.
 const Duration kSyncConnectTimeout = Duration(seconds: 5);
@@ -166,6 +167,118 @@ class SyncRoutes {
   int? _confirmedIndex;
   int? _confirmedAtMillis;
   final _blocked = StreamController<bool>.broadcast();
+  final _invitationRoutes = <String, int>{};
+  final _pendingOffers = <String, ({int host, int count})>{};
+
+  /// La ruta pública de un QR o la ruta de invitaciones del anfitrión.
+  static bool isInvitation(Uri uri) {
+    final path = uri.pathSegments;
+    return path.length >= 3 &&
+        path.first == 'v2' &&
+        (path[1] == 'invites' ||
+            (path.length >= 4 && path[1] == 'lists' && path[3] == 'invites'));
+  }
+
+  /// Una invitación elige su propia ruta. Un resultado pendiente permite
+  /// sondear el otro host en una vuelta posterior, dentro del mismo cupo.
+  /// Una mutación del navegador se envía una sola vez.
+  Future<SyncResponse> runInvitation(
+    String method,
+    Uri uri,
+    SyncRouteAttempt<SyncResponse> attempt, {
+    bool retryConnection = true,
+  }) async {
+    final path = uri.pathSegments;
+    final public = path[1] == 'invites';
+    final id = public
+        ? path[2]
+        : path.length > 4
+        ? path[4]
+        : null;
+    final offer = public && method == 'GET' && path.last == 'offer';
+    final routed = routes(uri) && bases.length > 1;
+    final pending = _pendingOffers[id];
+    final probes = pending?.count ?? 0;
+    final confirmed = _invitationRoutes[id];
+    final searching = routed && confirmed == null && offer;
+    final previous = pending?.host ?? 0;
+    final exploring = searching && probes % 3 == 2;
+    final first = !routed
+        ? 0
+        : confirmed ?? (exploring ? (previous + 1) % bases.length : previous);
+    final order = [
+      first,
+      if (retryConnection && routed) ...[
+        first,
+        if (confirmed == null)
+          for (var index = 0; index < bases.length; index++)
+            if (index != first) index,
+      ],
+    ];
+    void continueOnOtherHost(int index) {
+      _rememberInvitation(_pendingOffers, id!, (
+        host: (index + 1) % bases.length,
+        count: 0,
+      ));
+    }
+
+    var last = 'sin conexión';
+    for (var i = 0; i < order.length; i++) {
+      final index = order[i];
+      if (i == 1) await Future<void>.delayed(const Duration(milliseconds: 350));
+      final SyncResponse response;
+      try {
+        response = await attempt(_on(uri, index), () {});
+      } on SyncRouteConnectFailure catch (error) {
+        last = error.message;
+        if (searching) {
+          continueOnOtherHost(index);
+          if (exploring && index == first) break;
+        }
+        continue;
+      } on Exception catch (error) {
+        if (searching &&
+            (error is! SyncTransportException ||
+                const {
+                  SyncFailure.network,
+                  SyncFailure.server,
+                  SyncFailure.rateLimited,
+                }.contains(error.failure))) {
+          continueOnOtherHost(index);
+        }
+        rethrow;
+      }
+      if (!routed) return response;
+      if (searching && (response.status == 204 || response.status == 404)) {
+        _rememberInvitation(_pendingOffers, id!, (
+          host: index,
+          count: probes + 1,
+        ));
+      } else if (searching &&
+          (response.status == 408 ||
+              response.status == 429 ||
+              response.status >= 500)) {
+        continueOnOtherHost(index);
+      } else if (response.status >= 200 && response.status < 300) {
+        // POST de creación devuelve el id, también si el QR lo eligió la web.
+        final created = !public && id == null && method == 'POST';
+        final invite = created ? response.json()['inviteId'] : id;
+        if (invite is String &&
+            (created || (searching && response.status == 200))) {
+          _rememberInvitation(_invitationRoutes, invite, index);
+          _pendingOffers.remove(invite);
+        }
+      }
+      return response;
+    }
+    throw SyncTransportException(SyncFailure.network, last);
+  }
+
+  void _rememberInvitation<T>(Map<String, T> map, String id, T value) {
+    map.remove(id);
+    map[id] = value;
+    if (map.length > 16) map.remove(map.keys.first);
+  }
 
   /// Lee lo guardado en [store] y guarda ahí a partir de ahora. Un índice
   /// fuera de la lista, o una hora que ya pasó o que va más allá de

@@ -307,9 +307,12 @@ class RecoveryMaintenance {
       return;
     }
     if (pending != null) return resume();
-    if (await family.recoveryDirty() != null) {
+    final floor = await family.readCommonFormatFloor();
+    final formatAdvanced = floor > (material['commonFormatFloor'] as int? ?? 2);
+    if (formatAdvanced || await family.recoveryDirty() != null) {
       final uploadedAt = material['uploadedAt'] as int?;
-      if (uploadedAt != null &&
+      if (!formatAdvanced &&
+          uploadedAt != null &&
           now().millisecondsSinceEpoch - uploadedAt <
               minimumUpdateInterval.inMilliseconds) {
         return;
@@ -433,6 +436,7 @@ class RecoveryMaintenance {
               'fingerprint': fingerprint,
               'dirty': token,
               'personId': payload.personId,
+              'commonFormatFloor': payload.commonFormatFloor,
             });
           case 'send':
             final r = await _send(RecoveryRequest.fromJson(intent['request']));
@@ -567,6 +571,8 @@ class RecoveryMaintenance {
               'revision': intent['revision'],
               'fingerprint': intent['fingerprint'],
               'personId': intent['personId'],
+              if (intent['commonFormatFloor'] case final int floor)
+                'commonFormatFloor': floor,
               'uploadedAt': now().millisecondsSinceEpoch,
               if (kind == RecoveryMaintenanceKind.create ||
                   kind == RecoveryMaintenanceKind.rotate)

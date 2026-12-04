@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/sync/application/invite_poll_pacer.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
+import 'package:regalos/features/sync/data/sync_routes.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/web_device/application/vault_service.dart';
@@ -36,6 +37,13 @@ void main() {
   Future<WebGateController> start({
     Duration watchdog = const Duration(seconds: 30),
     InvitePollPacer Function()? pacer,
+    Future<SyncResponse> Function(
+      String method,
+      Uri uri,
+      Object? body,
+      Map<String, String> headers,
+    )?
+    send,
   }) async {
     final client = SyncV2Client(
       base: Uri.parse('https://sync.test'),
@@ -44,7 +52,9 @@ void main() {
         for (final entry in hang.entries.toList()) {
           if (uri.path.endsWith('/${entry.key}')) await entry.value.future;
         }
-        return h.worker.send(method, uri, body: body, headers: headers);
+        return send == null
+            ? h.worker.send(method, uri, body: body, headers: headers)
+            : send(method, uri, body, headers);
       },
     );
     final vault = VaultService(
@@ -140,6 +150,71 @@ void main() {
       for (final v in views.sublist(confirmedAt)) {
         if (v is WebGateComparing) expect(v.confirmed, isTrue);
       }
+    },
+  );
+
+  test('QA 56: the web keeps the QR after a transient offer error', () async {
+    gate = await start();
+    final qr = (gate.view as WebGateConnect).url;
+    h.worker.tamper = (method, uri, response) {
+      if (method == 'GET' && uri.path.endsWith('/offer')) {
+        return SyncResponse(503, const {}, Uint8List(0));
+      }
+      return response;
+    };
+    await gate.checkPairing();
+    expect((gate.view as WebGateConnect).url, qr);
+    expect(gate.nextPairingPoll, isNotNull);
+    h.worker.tamper = null;
+    await reachComparison();
+  });
+
+  test(
+    'the QR returns to the main host after a successful reserve poll and a 503',
+    () async {
+      final main = Uri.parse('https://sync.test');
+      final reserve = Uri.parse('https://reserve.test');
+      final routes = SyncRoutes([main, reserve]);
+      final hosts = <String>[];
+      final offers = <int>[];
+      var reservePolls = 0;
+      gate = await start(
+        send: (method, uri, body, headers) async {
+          return routes.runInvitation(method, uri, (target, _) async {
+            hosts.add(target.host);
+            final response = target.host == reserve.host
+                ? SyncResponse(
+                    reservePolls++ == 0 ? 204 : 503,
+                    const {},
+                    Uint8List(0),
+                  )
+                : await h.worker.send(
+                    method,
+                    target,
+                    body: body,
+                    headers: headers,
+                  );
+            if (target.path.endsWith('/offer')) offers.add(response.status);
+            return response;
+          }, retryConnection: method == 'GET');
+        },
+      );
+      final qr = (gate.view as WebGateConnect).url;
+      await gate.checkPairing();
+      await gate.checkPairing();
+      await gate.checkPairing();
+      await gate.checkPairing();
+      expect(offers, [204, 204, 204, 503]);
+      expect(hosts, [main.host, main.host, reserve.host, reserve.host]);
+      expect((gate.view as WebGateConnect).url, qr);
+
+      final host = await reachComparison();
+      await gate.confirmCode();
+      await host.confirm(confirmedPersonId: 'nora');
+      await gate.checkPairing();
+      expect(gate.view, isA<WebGateChoosePin>());
+      expect(offers, [204, 204, 204, 503, 200]);
+      expect(hosts.skip(4), everyElement(main.host));
     },
   );
 

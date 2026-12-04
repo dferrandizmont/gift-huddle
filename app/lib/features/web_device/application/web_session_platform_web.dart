@@ -19,6 +19,19 @@ class _Lease implements SessionLease {
   }
 }
 
+class _Takeover implements SessionTakeover {
+  final controller = web.AbortController();
+  _Lease? marker;
+  @override
+  late final Future<SessionLease?> granted;
+
+  @override
+  void abort() {
+    controller.abort();
+    unawaited(marker?.release());
+  }
+}
+
 class _BrowserSessionPlatform implements SessionPlatform {
   _BrowserSessionPlatform(this.name, {web.LockManager? locks})
     : locks = locks ?? web.window.navigator.locks,
@@ -43,6 +56,7 @@ class _BrowserSessionPlatform implements SessionPlatform {
       ),
     );
     listen(web.window, 'pagehide', (_) => _life.add(SessionLifecycle.pagehide));
+    listen(web.window, 'online', (_) => _life.add(SessionLifecycle.online));
     listen(
       web.window,
       'pageshow',
@@ -57,16 +71,22 @@ class _BrowserSessionPlatform implements SessionPlatform {
     }
     listen(channel, 'message', (event) {
       final data = (event as web.MessageEvent).data;
-      if (data.isA<JSString>() && (data as JSString).toDart == 'use-here') {
-        _takeover.add(null);
-      }
+      if (!data.isA<JSString>()) return;
+      final parts = (data as JSString).toDart.split(':');
+      if (parts.length != 3 || parts[0] != 'use-here') return;
+      final deadline = int.tryParse(parts[1]);
+      if (deadline == null) return;
+      final marker = _markerName(parts[2]);
+      _takeover.add(() => _isPending(marker, deadline));
     });
   }
   final String name;
   final web.LockManager locks;
   final web.BroadcastChannel channel;
   final _life = StreamController<SessionLifecycle>.broadcast(sync: true);
-  final _takeover = StreamController<void>.broadcast(sync: true);
+  final _takeover = StreamController<Future<bool> Function()>.broadcast(
+    sync: true,
+  );
   final _remove = <void Function()>[];
   final _requests = <web.AbortController>{};
   final _leases = <_Lease>{};
@@ -76,26 +96,80 @@ class _BrowserSessionPlatform implements SessionPlatform {
   @override
   Stream<SessionLifecycle> get lifecycle => _life.stream;
   @override
-  Stream<void> get takeoverRequests => _takeover.stream;
+  Stream<Future<bool> Function()> get takeoverRequests => _takeover.stream;
+
+  String _markerName(String id) => '$name:takeover:$id';
+
+  Future<bool> _isPending(String marker, int deadline) async {
+    bool expired() => DateTime.now().millisecondsSinceEpoch >= deadline;
+    if (_disposed || expired()) return false;
+    try {
+      final snapshot = await locks.query().toDart;
+      if (_disposed || expired()) return false;
+      return snapshot.held.toDart.any(
+        (held) =>
+            held.name == marker &&
+            snapshot.pending.toDart.any(
+              (pending) =>
+                  pending.name == name && pending.clientId == held.clientId,
+            ),
+      );
+    } on Object {
+      return false;
+    }
+  }
+
   @override
-  void requestTakeover() => channel.postMessage('use-here'.toJS);
+  SessionTakeover requestTakeover(Duration limit) {
+    final request = _Takeover();
+    final id = web.window.crypto.randomUUID();
+    final deadline = DateTime.now().add(limit).millisecondsSinceEpoch;
+    request.granted = _queueTakeover(request, id, deadline);
+    return request;
+  }
+
+  Future<SessionLease?> _queueTakeover(
+    _Takeover request,
+    String id,
+    int deadline,
+  ) async {
+    // The marker is browser-owned and vanishes on abort or tab close. A
+    // queued broadcast alone cannot ask the owner to close its editor.
+    final marker = await _acquire(_markerName(id));
+    if (marker == null) return null;
+    request.marker = marker;
+    try {
+      if (_disposed || request.controller.signal.aborted) return null;
+      final acquiring = _acquire(name, abort: request.controller);
+      channel.postMessage('use-here:$deadline:$id'.toJS);
+      return await acquiring;
+    } finally {
+      unawaited(marker.release());
+    }
+  }
+
   @override
-  Future<SessionLease?> acquire({required bool wait}) async {
+  Future<SessionLease?> acquire() => _acquire(name);
+
+  Future<_Lease?> _acquire(
+    String lockName, {
+    web.AbortController? abort,
+  }) async {
     if (_disposed) throw StateError('Platform disposed');
-    final granted = Completer<SessionLease?>();
+    final granted = Completer<_Lease?>();
     final hold = Completer<JSAny?>();
-    final abort = web.AbortController();
-    _requests.add(abort);
+    if (abort != null) _requests.add(abort);
     late Future<JSAny?> released;
     _Lease? acquired;
     released = locks
         .request(
-          name,
-          wait
+          lockName,
+          abort != null
               ? web.LockOptions(signal: abort.signal)
               : web.LockOptions(ifAvailable: true),
           ((web.Lock? lock) {
-            if (lock == null || _disposed) {
+            _requests.remove(abort);
+            if (lock == null || _disposed || abort?.signal.aborted == true) {
               granted.complete(null);
               return Future<JSAny?>.value(null).toJS;
             }
@@ -116,7 +190,11 @@ class _BrowserSessionPlatform implements SessionPlatform {
         onError: (Object error) {
           _requests.remove(abort);
           if (!granted.isCompleted) {
-            granted.completeError(StateError('Web Lock unavailable'));
+            if (abort?.signal.aborted == true) {
+              granted.complete(null);
+            } else {
+              granted.completeError(StateError('Web Lock unavailable'));
+            }
           }
         },
       ),

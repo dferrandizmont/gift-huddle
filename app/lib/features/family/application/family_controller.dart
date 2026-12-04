@@ -1,15 +1,18 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/device/device_name.dart' show isLegacyDeviceName;
+import '../../../core/motion/animated_rows.dart' show recentlyDeletedProvider;
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/access_policy.dart' as protection_policy;
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_names.dart';
 import '../../../core/sync/protected_doc.dart';
@@ -18,6 +21,7 @@ import '../../../core/sync/protected_envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/model.dart';
+import '../../../core/sync/person_view.dart';
 import '../../../core/sync/wish.dart';
 import '../../../core/sync/wish_author.dart';
 import '../../../core/sync/wish_boundary.dart';
@@ -28,6 +32,7 @@ import '../../review/application/review_providers.dart';
 import '../../review/domain/review_ports.dart';
 import '../data/family_store.dart';
 import '../data/device_keys_store.dart';
+import '../data/gift_delete_store.dart';
 import '../data/recovery_store.dart';
 import '../../sync/application/app_sync_v2_local.dart'
     show v2FamilyLockProvider;
@@ -39,7 +44,7 @@ import '../../sync/application/recovery_providers.dart'
         resumeRecoveryBeforeFamily,
         requireNoPendingRestore;
 import '../../sync/application/sync_controller.dart'
-    show localRegistryReadProvider;
+    show localRegistryReadProvider, syncControllerProvider;
 import '../../sync/data/sync_transport_v2.dart' show kV2MaxSlotsPerWriter;
 import '../../sync/application/sync_v2_engine.dart' show V2SyncState;
 import '../../web_device/application/web_pending_work.dart'
@@ -59,6 +64,23 @@ export '../domain/family_errors.dart'
 part 'person_protection.dart';
 
 const _uuid = Uuid();
+
+/// Signals a failed background deletion without exposing gift details.
+final giftDeleteFailureProvider = NotifierProvider<GiftDeleteFailure, int>(
+  GiftDeleteFailure.new,
+);
+
+class GiftDeleteFailure extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void report() => state++;
+}
+
+/// The current deletion must be resolved before publishing the gifts.
+class GiftDeletionPendingException implements Exception {
+  const GiftDeletionPendingException();
+}
 
 typedef _GiftWriteOutcome = ({GiftWriteResult result, String? savedId});
 
@@ -193,8 +215,8 @@ class FamilyState {
   /// contenido sigue en [doc], en memoria).
   final Set<String> hiddenGiftIds;
 
-  /// Local protected writes also need an upload when the common is unchanged.
-  /// This in-memory signal carries no gift content or count.
+  /// Local protected writes and self-person changes need an upload even
+  /// when the common is unchanged.
   final int protectionRevision;
 
   /// Identifies the state for which authorization was read.
@@ -204,13 +226,7 @@ class FamilyState {
   final Map<String, FamilyDoc> protectedGiftTombstones;
 
   /// El documento con todo, también lo archivado (para gestionar archivados).
-  FamilyView get fullView => FamilyView.fromDoc(
-    _authorized ? doc : _safeStateDoc(doc),
-    includeArchived: true,
-    hiddenGiftIds: hiddenGiftIds,
-    plansByWish: plansByWish,
-    planGiftIds: view.planGiftIds,
-  );
+  FamilyView get fullView => view.withArchived;
 
   /// Copia con otro documento, identidad o regalos a la espera de borrarse.
   FamilyState copyWith({
@@ -311,8 +327,17 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   @override
   Future<FamilyState> build() async {
+    _dropPending();
+    ref.onDispose(_dropPending);
     final supportsRecovery = ref.read(recoverySupportedProvider);
-    if (supportsRecovery) await resumeRecoveryBeforeFamily(ref);
+    if (supportsRecovery) {
+      try {
+        await resumeRecoveryBeforeFamily(ref);
+      } on GiftDeleteJournalUnavailable {
+        // An interrupted local renewal keeps the source active until its
+        // journal and the destination journal can both be read.
+      }
+    }
     final writable = await _canMaintainStorage();
     if (writable) await _store.recoverProtectionOperation();
     final stored = await _store.load();
@@ -322,15 +347,14 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       _key = null;
       return FamilyState.noFamily();
     }
-    _dropPending();
     _adopt(stored.identity, stored.key, stored.doc);
+    await _usesCommonV4();
     if (supportsRecovery) {
       final recoveryFloor = (await _store.readRecoveryRevisionFloors()).hlc;
       if (recoveryFloor != null && recoveryFloor > _clock!.last) {
         _clock = HlcClock(node: stored.identity.node, last: recoveryFloor);
       }
     }
-    ref.onDispose(_dropPending);
     // Las lápidas de versiones anteriores conservaban el contenido de lo
     // borrado: se vuelven a borrar con el reloj de ahora (así el vaciado gana
     // por marca, también en los móviles antiguos) y se guarda el resultado.
@@ -350,6 +374,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // The next locked write can replay cleanup from the saved tombstones.
     _recipientPurgePending =
         _store.supportsSecretScopes && _hasDeletedRecipients(doc);
+    if (writable) await _restorePendingDeletes(stored.identity, reopened: true);
     return FamilyState(
       doc: doc,
       identity: stored.identity,
@@ -489,6 +514,9 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<void> switchStoredGenerationWithinLock(
     Future<void> Function() activate,
   ) => _serial(() async {
+    if (_pendingDeletesDirty) {
+      await _savePendingDeletes((await _requireFamily()).identity!);
+    }
     try {
       await activate();
     } finally {
@@ -519,6 +547,14 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     if (max != null && max > _clock!.last) _clock!.receive(max);
     final otherPeople = await _readOtherActiveDevicePeople(stored.doc);
     if (!ref.mounted) return;
+    if (current.identity?.node != stored.identity.node ||
+        current.identity?.listId != stored.identity.listId) {
+      _dropPending();
+      await _restorePendingDeletes(stored.identity);
+    }
+    if (!ref.mounted) return;
+    await _usesCommonV4();
+    if (!ref.mounted) return;
     state = AsyncData(
       current.copyWith(
         doc: stored.doc,
@@ -547,9 +583,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
           deviceName: deviceName.trim(),
         );
         final doc = FamilyDoc.empty(identity.listId);
-        await _store.saveFamily(
-          StoredFamily(identity: identity, key: key, doc: doc),
-        );
+        await _saveNewLocalFamily(identity, key, doc);
+        _dropPending();
         _adopt(identity, key, doc);
         state = AsyncData(FamilyState(doc: doc, identity: identity));
       });
@@ -606,12 +641,27 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       );
     }
     doc = _withSeedOccasions(doc, clock, region, kinds);
-    await _store.saveFamily(
-      StoredFamily(identity: identity, key: key, doc: doc),
-    );
+    await _saveNewLocalFamily(identity, key, doc);
+    _dropPending();
     _adopt(identity, key, doc);
     state = AsyncData(FamilyState(doc: doc, identity: identity));
   });
+
+  Future<void> _saveNewLocalFamily(
+    FamilyIdentity identity,
+    FamilyKey key,
+    FamilyDoc doc,
+  ) async {
+    if (newFamiliesStartInCommonV4 && _store.supportsSecretScopes) {
+      // Set the floor and local key mode before publishing the new family.
+      await _store.saveCommonKeyMode(CommonKeyMode.simple);
+      await _store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+      _commonV4ForDeleteNotices = true;
+    }
+    await _store.saveFamily(
+      StoredFamily(identity: identity, key: key, doc: doc),
+    );
+  }
 
   /// Une este móvil a la familia de un QR ya interpretado.
   ///
@@ -662,9 +712,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       paired: true,
     );
     final doc = FamilyDoc.empty(identity.listId);
-    await _store.saveFamily(
+    await _store.installLegacyFamily(
       StoredFamily(identity: identity, key: payload.key, doc: doc),
     );
+    _commonV4ForDeleteNotices = false;
+    _dropPending();
     _adopt(identity, payload.key, doc);
     state = AsyncData(FamilyState(doc: doc, identity: identity));
     return JoinResult(peerName: payload.deviceName, replacedFamily: replaces);
@@ -764,10 +816,19 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       doc: doc,
     );
     if (pending.reset) await _markUnpaired();
+    if (pending.commonMode case final mode?) {
+      await store.saveCommonKeyMode(mode);
+    }
     // Un invitado que entró tras el corte (B7) nace con la marca: antes de la
     // identidad, para que ninguna vuelta abra nunca un formato 1.
     if (pending.commonFormat > 1) {
       await store.raiseCommonFormatFloor(pending.commonFormat);
+    }
+    if (pending.inviteId case final inviteId?) {
+      await store.savePendingInviteAcknowledgement({
+        'syncId': pending.syncId,
+        'inviteId': inviteId,
+      });
     }
     await store.saveSyncV2(
       SyncIdentityV2(
@@ -856,6 +917,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // El almacén de claves recuerda la persona: nunca guarda las de sus
     // propias sorpresas (M7).
     if (setSelfRecipient) await _store.saveSelfRecipient(selfRecipientId);
+    if (!same) _dropPending();
     _adopt(identity, key, reconciled);
     state = AsyncData(FamilyState(doc: reconciled, identity: identity));
   }
@@ -896,7 +958,10 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     // Una generación sin nadie: ni emparejado ni personas de antes que
     // ocultar (1.0.6; ya se purgaron).
-    final next = identity.copyWith(paired: false).withFormerSelf(const {});
+    final fullHistory = await _store.readCommonFormatFloor() == kCommonEnvelopeV4Version
+        ? {...identity.formerSelf, ?identity.selfRecipientId}
+        : const <String>{};
+    final next = identity.copyWith(paired: false).withFormerSelf(fullHistory);
     await _store.saveIdentity(next);
     state = AsyncData(current.copyWith(identity: next));
   }
@@ -924,160 +989,360 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<void> publishDeviceNameWithinLock() => _serial(() async {
     final current = await _requireFamily();
     final identity = current.identity!;
-    if (isLegacyDeviceName(identity.deviceName)) return;
-    final doc = withDeviceName(
-      current.doc,
-      _clock!,
-      identity.node,
-      identity.deviceName,
-    );
-    if (identical(doc, current.doc)) return;
-    await _store.saveDoc(doc);
-    state = AsyncData(current._withPublicChanges(doc: doc));
+    final name = identity.deviceName.trim();
+    if (name.isEmpty ||
+        isLegacyDeviceName(name) ||
+        deviceNameIn(current.doc, identity.node) == name ||
+        current.doc
+                .record(Collections.meta, 'device:${identity.node}')
+                ?.isDeleted ==
+            true) {
+      return;
+    }
+    // Startup sync may have captured an older document while loading the
+    // family. Add the name to the saved common so pending edits survive.
+    final saved = (await _store.load())?.doc ?? current.doc;
+    final latest = _store.latestStoredStamp(saved);
+    if (latest != null && latest > _clock!.last) _clock!.receive(latest);
+    final doc = withDeviceName(saved, _clock!, identity.node, name);
+    if (!identical(doc, saved)) await _store.saveDoc(doc);
+    if (!current.doc.sameContents(doc)) {
+      state = AsyncData(current._withPublicChanges(doc: doc));
+    }
   });
 
   /// Dice de quién es este móvil («Yo», ADR 0004): [recipientId] es el id
   /// estable de una persona de la familia, o `null` para quitarla.
   ///
-  /// Es local: no toca el documento ni viaja a otros móviles, y no da
-  /// permisos. Al elegir a alguien, el guardado quita antes del llavero sus
-  /// claves de sorpresa (revisión de seguridad, M7). No hace nada si no hay
-  /// familia o si [recipientId] no es de una persona que exista (eliminada o
-  /// desconocida).
-  Future<void> setSelfRecipient(String? recipientId) => _serial(() async {
-    final current = await _current();
-    final identity = current.identity;
-    if (identity == null) {
-      return;
-    }
-    if (recipientId == null) {
-      if (identity.selfRecipientId == null) {
-        return;
-      }
-    } else if (_isGone(current.doc, Collections.recipients, recipientId)) {
-      return;
-    }
-    await _store.saveSelfRecipient(recipientId);
-    state = AsyncData(
-      current.copyWith(identity: identity.withSelfRecipient(recipientId)),
+  /// En RG 4 aplica la misma elección fija que [changeSelfPerson].
+  /// En RG 1/2 cambia solo la identidad local y purga las claves propias.
+  Future<void> setSelfRecipient(String? recipientId) async {
+    final result = await withRecoveredSelfPersonChange(
+      () => _serial(() async {
+        final current = await _current();
+        final identity = current.identity;
+        if (identity == null) return ChangeSelfPersonResult.unchanged;
+        if (await _selfPersonRules() == IdentityRules.common4) {
+          _store.requireMobileOperation('changePerson');
+          return _chooseCommon4Person(current, identity, recipientId);
+        }
+        if (recipientId == null
+            ? identity.selfRecipientId == null
+            : _isGone(current.doc, Collections.recipients, recipientId)) {
+          return ChangeSelfPersonResult.unchanged;
+        }
+        await _store.saveSelfRecipient(recipientId);
+        state = AsyncData(
+          current.copyWith(identity: identity.withSelfRecipient(recipientId)),
+        );
+        return ChangeSelfPersonResult.localOnly;
+      }),
     );
-  });
+    if (result == ChangeSelfPersonResult.accepted) _syncSelfPerson();
+  }
 
   /// Cambia «Yo» y los permisos v2. Vive aquí porque este controlador posee
   /// la identidad local en memoria; toma primero el cerrojo v2 y después su
   /// cola habitual, como sincronización. No necesita conexión para guardar.
   /// La interfaz debe usar este método en lugar de [setSelfRecipient].
-  Future<ChangeSelfPersonResult> changeSelfPerson(String? personId) =>
-      withRecoveredSelfPersonChange(
-        () => _serial(() async {
-          _store.requireMobileOperation('changePerson');
-          final current = await _current();
-          final identity = current.identity;
-          if (identity == null ||
-              (personId != null &&
-                  !livePeopleOf(current.doc).contains(personId))) {
+  Future<ChangeSelfPersonResult> changeSelfPerson(String? personId) async {
+    final result = await withRecoveredSelfPersonChange(
+      () => _serial(() async {
+        _store.requireMobileOperation('changePerson');
+        final current = await _current();
+        final identity = current.identity;
+        if (identity == null) return ChangeSelfPersonResult.unchanged;
+        final rules = await _selfPersonRules();
+        if (rules == IdentityRules.common4) {
+          return _chooseCommon4Person(current, identity, personId);
+        }
+        if (personId != null && !livePeopleOf(current.doc).contains(personId)) {
+          return ChangeSelfPersonResult.unchanged;
+        }
+        final v2 = await _store.readSyncV2();
+        if (v2 == null) {
+          if (identity.selfRecipientId == personId) {
             return ChangeSelfPersonResult.unchanged;
           }
-          final v2 = await _store.readSyncV2();
-          if (v2 == null) {
-            if (identity.selfRecipientId == personId) {
-              return ChangeSelfPersonResult.unchanged;
-            }
-            // 1.0.6: emparejado, la persona de antes sigue oculta aquí (en
-            // v1 nadie aprueba el cambio): un regalo público tardío para
-            // ella no vuelve a verse.
-            var base = identity;
-            final old = identity.selfRecipientId;
-            if (old != null && identity.paired) {
-              base = identity.withFormerSelf({...identity.formerSelf, old});
-              await _store.saveIdentity(base);
-            }
-            await _store.saveSelfRecipient(personId);
-            state = AsyncData(
-              current.copyWith(identity: base.withSelfRecipient(personId)),
-            );
-            return ChangeSelfPersonResult.localOnly;
+          // 1.0.6: emparejado, la persona de antes sigue oculta aquí (en
+          // v1 nadie aprueba el cambio): un regalo público tardío para
+          // ella no vuelve a verse.
+          var base = identity;
+          final old = identity.selfRecipientId;
+          if (old != null && identity.paired) {
+            base = identity.withFormerSelf({...identity.formerSelf, old});
+            await _store.saveIdentity(base);
           }
-          final keys = (await ref.read(deviceKeysStoreProvider).read())!;
-          final anchor = RegistryAnchor(
-            deviceId: v2.deviceId,
-            signingKey: keys.publicKeys.signing,
+          await _store.saveSelfRecipient(personId);
+          state = AsyncData(
+            current.copyWith(identity: base.withSelfRecipient(personId)),
           );
-          final registry = (await _store.readRegistry(anchor: anchor))!;
-          final view = await registry.viewFor(
-            me: v2.deviceId,
-            mySigningKey: keys.publicKeys.signing,
-            livePeople: livePeopleOf(current.doc),
-          );
-          // Choque 6 (1.0.6): un móvil solo no tiene a nadie que apruebe su
-          // ficha nueva. Si su ficha nunca ha salido de este móvil (sin lista
-          // en el servidor, ni sincronización ni recuperación), se sustituye
-          // por una primera ficha con la persona nueva: vale sin aprobación y
-          // nadie puede tener la anterior para hacerla ambigua.
-          if (await _ownRecordNeverLeft(view, identity)) {
-            if (view.myPerson == personId && view.selfApproved) {
-              await _assignSelfLocally(current, identity, personId);
-              return ChangeSelfPersonResult.unchanged;
-            }
-            final fresh = await DeviceRegistry.empty(v2.listId).withRecord(
-              await DeviceRecord.create(
-                keys: keys,
-                listId: v2.listId,
-                deviceId: v2.deviceId,
-                personId: personId,
-              ),
-            );
-            await _store.prepareSelfPersonChange(
-              personId: personId,
-              registry: fresh,
-              orphans: const [],
-              replaceRegistry: true,
-            );
-            await _finishSelfPersonChange();
-            return ChangeSelfPersonResult.localOnly;
-          }
-          // 1.0.6: hasta que otro apruebe la ficha nueva, la persona de antes
-          // sigue oculta aquí (y se purga si este móvil se queda solo). Va en
-          // la misma intención que el cambio.
-          final old = identity.selfRecipientId ?? view.myPerson;
-          final RegistryChange change;
-          try {
-            change = await changePerson(
-              registry: registry,
-              view: view,
-              myKeys: keys,
-              personId: personId,
-            );
-          } on RegistryException catch (e) {
-            if (e.message == 'este móvil ya no puede cambiar de persona') {
-              throw const SelfPersonSequenceExhaustedException();
-            }
-            rethrow;
-          }
-          if (!change.rotates) {
-            state = AsyncData(current.copyWith(identity: identity));
+          return ChangeSelfPersonResult.localOnly;
+        }
+        final keys = (await ref.read(deviceKeysStoreProvider).read())!;
+        final anchor = RegistryAnchor(
+          deviceId: v2.deviceId,
+          signingKey: keys.publicKeys.signing,
+        );
+        final registry = (await _store.readRegistry(anchor: anchor))!;
+        final view = await registry.viewFor(
+          me: v2.deviceId,
+          mySigningKey: keys.publicKeys.signing,
+          livePeople: livePeopleOf(current.doc),
+          rules: rules,
+        );
+        // Choque 6 (1.0.6): un móvil solo no tiene a nadie que apruebe su
+        // ficha nueva. Si su ficha nunca ha salido de este móvil (sin lista
+        // en el servidor, ni sincronización ni recuperación), se sustituye
+        // por una primera ficha con la persona nueva: vale sin aprobación y
+        // nadie puede tener la anterior para hacerla ambigua.
+        if (await _ownRecordNeverLeft(view, identity)) {
+          if (view.myPerson == personId && view.selfApproved) {
+            await _assignSelfLocally(current, identity, personId);
             return ChangeSelfPersonResult.unchanged;
           }
+          final fresh = await DeviceRegistry.empty(v2.listId).withRecord(
+            await DeviceRecord.create(
+              keys: keys,
+              listId: v2.listId,
+              deviceId: v2.deviceId,
+              personId: personId,
+            ),
+          );
           await _store.prepareSelfPersonChange(
             personId: personId,
-            registry: change.registry,
-            formerSelf: old != null && old != personId ? old : null,
-            orphans: [
-              for (final d in change.orphans)
-                DeviceReviewItem(
-                  deviceId: d.deviceId,
-                  personId: d.personId,
-                  reason: DeviceReviewReason.orphan,
-                  recordDigest: d.recordDigest,
-                  recordChanged:
-                      (registry.recordByDigest(d.recordDigest)?.seq ?? 1) > 1,
-                ).toJson(),
-            ],
+            registry: fresh,
+            orphans: const [],
+            replaceRegistry: true,
           );
           await _finishSelfPersonChange();
-          return ChangeSelfPersonResult.pendingApproval;
-        }),
+          return ChangeSelfPersonResult.localOnly;
+        }
+        // 1.0.6: hasta que otro apruebe la ficha nueva, la persona de antes
+        // sigue oculta aquí (y se purga si este móvil se queda solo). Va en
+        // la misma intención que el cambio.
+        final old = identity.selfRecipientId ?? view.myPerson;
+        final change = await _changePersonRecord(
+          registry,
+          view,
+          keys,
+          personId,
+        );
+        if (!change.rotates) {
+          state = AsyncData(current.copyWith(identity: identity));
+          return ChangeSelfPersonResult.unchanged;
+        }
+        await _store.prepareSelfPersonChange(
+          personId: personId,
+          registry: change.registry,
+          formerSelf: old != null && old != personId ? old : null,
+          orphans: [
+            for (final d in change.orphans)
+              DeviceReviewItem(
+                deviceId: d.deviceId,
+                personId: d.personId,
+                reason: DeviceReviewReason.orphan,
+                recordDigest: d.recordDigest,
+                recordChanged:
+                    (registry.recordByDigest(d.recordDigest)?.seq ?? 1) > 1,
+              ).toJson(),
+          ],
+        );
+        await _finishSelfPersonChange();
+        return ChangeSelfPersonResult.pendingApproval;
+      }),
+    );
+    if (result == ChangeSelfPersonResult.accepted) _syncSelfPerson();
+    return result;
+  }
+
+  Future<IdentityRules> _selfPersonRules() async =>
+      identityRulesForCommonFormat(await _store.readCommonFormatFloor());
+
+  bool _isLocalSelfPerson(FamilyDoc doc, FamilyIdentity identity) =>
+      !identity.paired &&
+      !identity.inheritedSharedList &&
+      syncProtocolOf(doc) != kSyncProtocolV2;
+
+  Future<VerifiedRegistry?> _common4Registry(
+    FamilyDoc doc,
+    LocalRegistryRead read,
+  ) async {
+    final snapshot = read.snapshot;
+    if (snapshot == null || snapshot.view.rules == IdentityRules.common4) {
+      return snapshot;
+    }
+    final view = await snapshot.registry.viewFor(
+      me: snapshot.view.me,
+      mySigningKey: snapshot.keys.publicKeys.signing,
+      livePeople: livePeopleOf(doc),
+      rules: IdentityRules.common4,
+    );
+    return (registry: snapshot.registry, view: view, keys: snapshot.keys);
+  }
+
+  Future<bool> _canAssignCommon4Person(
+    RegistryView view,
+    FamilyIdentity identity,
+  ) async =>
+      view.self.kind == DeviceKind.mobile &&
+      view.selfApproved &&
+      !view.revokedByOthers &&
+      (!identity.inheritedSharedList ||
+          !view.alone ||
+          await _ownRecordNeverLeft(view, identity));
+
+  /// La elección disponible y si la persona de este móvil RG 4 está fijada.
+  Future<({bool canChoose, bool fixed})> readSelfPersonSelection({
+    LocalRegistryRead? registryRead,
+  }) async {
+    final current = await _current();
+    final identity = current.identity;
+    if (identity == null || !_store.supportsSecretScopes) {
+      return (canChoose: false, fixed: false);
+    }
+    final rules = await _selfPersonRules();
+    final local = _isLocalSelfPerson(current.doc, identity);
+    if (rules == IdentityRules.legacy) {
+      return (
+        canChoose:
+            local &&
+            identity.selfRecipientId == null &&
+            await _store.readSyncV2() == null,
+        fixed: false,
       );
+    }
+    final read = registryRead ?? await _store.readLocalRegistry(current.doc);
+    final registry = await _common4Registry(current.doc, read);
+    if (registry != null) {
+      return (
+        canChoose:
+            await _canAssignCommon4Person(registry.view, identity) &&
+            registry.view.self.personId == null,
+        fixed: registry.view.self.personId != null,
+      );
+    }
+    return (
+      canChoose:
+          !read.hasV2Identity && local && identity.selfRecipientId == null,
+      fixed: identity.selfRecipientId != null,
+    );
+  }
+
+  Future<ChangeSelfPersonResult> _chooseCommon4Person(
+    FamilyState current,
+    FamilyIdentity identity,
+    String? personId,
+  ) async {
+    final snapshot = await _requireSelfPersonAuthority(current, identity);
+    final assigned = _assignedSelfPerson(identity, snapshot);
+    if (assigned != null && assigned != personId) {
+      throw const SelfPersonFixedException();
+    }
+    if (personId != assigned && !livePeopleOf(current.doc).contains(personId)) {
+      return ChangeSelfPersonResult.unchanged;
+    }
+    if (personId != assigned || identity.selfRecipientId != personId) {
+      await _saveSelfPersonChoice(
+        identity,
+        snapshot,
+        personId,
+        changed: personId != assigned,
+      );
+    }
+    return personId == assigned
+        ? ChangeSelfPersonResult.unchanged
+        : ChangeSelfPersonResult.accepted;
+  }
+
+  Future<VerifiedRegistry?> _requireSelfPersonAuthority(
+    FamilyState current,
+    FamilyIdentity identity,
+  ) async {
+    final read = await _store.readLocalRegistry(current.doc);
+    final snapshot = await _common4Registry(current.doc, read);
+    final view = snapshot?.view;
+    if (view == null
+        ? read.hasV2Identity || !_isLocalSelfPerson(current.doc, identity)
+        : !await _canAssignCommon4Person(view, identity)) {
+      throw const SelfPersonFixedException();
+    }
+    return snapshot;
+  }
+
+  String? _assignedSelfPerson(
+    FamilyIdentity identity,
+    VerifiedRegistry? snapshot,
+  ) =>
+      snapshot == null ? identity.selfRecipientId : snapshot.view.self.personId;
+
+  Future<void> _saveSelfPersonChoice(
+    FamilyIdentity identity,
+    VerifiedRegistry? snapshot,
+    String? personId, {
+    required bool changed,
+    FamilyDoc? commonChange,
+  }) async {
+    final registry = snapshot == null || !changed
+        ? snapshot?.registry
+        : (await _changePersonRecord(
+            snapshot.registry,
+            snapshot.view,
+            snapshot.keys,
+            personId,
+          )).registry;
+    final view = snapshot?.view;
+    final history = {
+      if (identity.selfRecipientId != personId) ?identity.selfRecipientId,
+      if (view != null)
+        for (final record in view.registry.records)
+          if (record.deviceId == view.me &&
+              record.kind == view.self.kind &&
+              record.digest != view.self.recordDigest &&
+              constantTimeEquals(record.keys.signing, view.self.signingKey))
+            ?record.personId,
+    }..removeAll(identity.formerSelf);
+    await _store.prepareSelfPersonChange(
+      personId: personId,
+      registry: registry,
+      orphans: const [],
+      formerPeople: history,
+      commonChange: commonChange,
+    );
+    await _finishSelfPersonChange();
+  }
+
+  Future<RegistryChange> _changePersonRecord(
+    DeviceRegistry registry,
+    RegistryView view,
+    DeviceKeys keys,
+    String? personId,
+  ) async {
+    try {
+      return await changePerson(
+        registry: registry,
+        view: view,
+        myKeys: keys,
+        personId: personId,
+      );
+    } on RegistryException catch (error) {
+      if (error.message == 'este móvil ya no puede cambiar de persona') {
+        throw const SelfPersonSequenceExhaustedException();
+      }
+      rethrow;
+    }
+  }
+
+  void _syncSelfPerson() {
+    if (!ref.mounted) return;
+    // Sync already observes this controller. Trigger it through the container
+    // so the first choice does not add a dependency in the opposite direction.
+    final container = ref.container;
+    if (container.read(syncControllerProvider.exists) &&
+        container.read(syncControllerProvider).active) {
+      unawaited(container.read(syncControllerProvider.notifier).syncNow());
+    }
+  }
 
   // La identidad local con [personId] cuando la ficha ya lo dice.
   Future<void> _assignSelfLocally(
@@ -1115,10 +1380,55 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<ChangeSelfPersonResult> answerWhoAreYou(String personId) =>
       changeSelfPerson(personId);
 
-  /// «No estoy en la lista» o, con [noGifts], «Nadie» (quien regala y no
-  /// recibe: una persona de verdad marcada [Recipient.noGifts], para que el
-  /// móvil tenga todos sus derechos): da de alta a [name] y este móvil pasa
-  /// a ser suyo ([answerWhoAreYou]). Devuelve su id y el resultado.
+  /// Crea y asigna una persona protegida con una sola intención recuperable.
+  Future<String> createSelfPerson(String name) => _createSelfPerson(name);
+
+  Future<String> _createSelfPerson(String name, {int? colorIndex}) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw ArgumentError.value(name, 'name');
+    final id = await withRecoveredSelfPersonChange(
+      () => _serial(() async {
+        _store.requireMobileOperation('changePerson');
+        final current = await _requireFamily();
+        final identity = current.identity!;
+        if (await _selfPersonRules() == IdentityRules.legacy &&
+            (!_isLocalSelfPerson(current.doc, identity) ||
+                await _store.readSyncV2() != null)) {
+          throw const SelfPersonFixedException();
+        }
+        final snapshot = await _requireSelfPersonAuthority(current, identity);
+        if (_assignedSelfPerson(identity, snapshot) != null) {
+          throw const SelfPersonFixedException();
+        }
+        final id = _uuid.v4();
+        final person = Recipient(
+          id: id,
+          name: trimmed,
+          colorIndex: colorIndex ?? current.fullView.recipients.length,
+          archived: false,
+          inReparto: true,
+        );
+        final created = _withRecipient(
+          FamilyDoc.empty(identity.listId),
+          _clock!,
+          person,
+        );
+        await _saveSelfPersonChoice(
+          identity,
+          snapshot,
+          id,
+          changed: true,
+          commonChange: _transitionCommonV4(created, id, activate: true),
+        );
+        return id;
+      }),
+    );
+    _syncSelfPerson();
+    return id;
+  }
+
+  /// Crea y elige a [name]. En RG 1/2 también admite [noGifts] para «Nadie»,
+  /// la persona que regala sin recibir. Devuelve su id y el resultado.
   Future<(String, ChangeSelfPersonResult)> answerWhoAreYouNew(
     String name, {
     bool noGifts = false,
@@ -1127,6 +1437,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     final trimmed = name.trim();
     if (trimmed.isEmpty) throw ArgumentError.value(name, 'name');
     final family = await future;
+    if (await _selfPersonRules() == IdentityRules.common4) {
+      if (noGifts) throw const SelfPersonFixedException();
+      final id = await _createSelfPerson(trimmed, colorIndex: colorIndex);
+      return (id, ChangeSelfPersonResult.accepted);
+    }
     final id = _uuid.v4();
     await upsertRecipient(
       Recipient(
@@ -1161,23 +1476,37 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     final current = await _current();
     // Un fallo puede haber persistido parte del cambio: refrescar también
     // entonces. Si no había intención, las vistas en carga siguen su curso.
-    var touched = true;
+    bool? finished;
+    FamilyDoc? common;
     try {
-      touched = await _store.finishSelfPersonChange();
+      finished = await _store.finishSelfPersonChange(
+        onCommonChange: (doc) => common = doc,
+      );
     } finally {
-      if (touched) {
+      if (finished != false) {
         final identity = current.identity;
         if (identity != null) {
           final person = await _store.readSelfRecipient();
           final former = await _store.readFormerSelf();
-          if (identity.selfRecipientId != person ||
+          final doc = common ?? current.doc;
+          if (common != null) {
+            final latest = _store.latestStoredStamp(doc);
+            if (latest != null && latest > _clock!.last) {
+              _clock!.receive(latest);
+            }
+          }
+          if (finished == true ||
+              identity.selfRecipientId != person ||
               former.length != identity.formerSelf.length ||
               !former.containsAll(identity.formerSelf)) {
             state = AsyncData(
               current.copyWith(
+                doc: doc,
                 identity: identity
                     .withSelfRecipient(person)
                     .withFormerSelf(former),
+                protectionRevision:
+                    current.protectionRevision + (finished == true ? 1 : 0),
               ),
             );
           }
@@ -1196,13 +1525,17 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// Ajustes. Los regalos que esperaban su «Deshacer» se olvidan: ya no hay
   /// documento en el que escribir su lápida.
   Future<void> resetLocalData() => _serial(() async {
-    _dropPending();
+    final identity = state.value?.identity;
     await _store.clear();
+    _dropPending();
     _clock = null;
     _key = null;
     _generationReloadPending = false;
     _recipientPurgePending = false;
     state = AsyncData(FamilyState.noFamily());
+    if (_store.supportsSecretScopes && identity != null) {
+      await _giftDeleteStore.clear(identity);
+    }
   }, recoverGeneration: false);
 
   /// Mezcla un documento recibido de otro móvil y guarda el resultado.
@@ -1219,17 +1552,84 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         .run(() => mergeRemoteWithinLock(remote, fromNode: fromNode));
   }
 
-  /// The v2 engine and signed file import already hold the family lock.
+  /// La sincronización automática v1 adquiere el candado de la familia.
+  Future<void> mergeCommon(FamilyDoc remote, {required String fromNode}) async {
+    await _current();
+    await ref
+        .read(v2FamilyLockProvider)
+        .run(() => mergeCommonWithinLock(remote, fromNode: fromNode));
+  }
+
+  /// La importación firmada ya tiene el candado y muestra un resumen.
   Future<ImportSummary> mergeRemoteWithinLock(
     FamilyDoc remote, {
     required String fromNode,
+  }) async => (await _mergeRemoteWithinLock(
+    remote,
+    fromNode: fromNode,
+    summarize: true,
+  ))!;
+
+  /// El ciclo automático v2 ya tiene el candado de la familia.
+  Future<void> mergeCommonWithinLock(
+    FamilyDoc remote, {
+    required String fromNode,
+  }) async {
+    await _mergeRemoteWithinLock(remote, fromNode: fromNode, summarize: false);
+  }
+
+  Future<PersonView> migrationPersonViewWithinLock(FamilyDoc doc) async =>
+      _personView(doc, applyPending: true, rules: await _selfPersonRules());
+
+  Future<bool> hasPendingMigrationUndoWithinLock() => _serial(() async {
+    final identity = (await _requireFamily()).identity!;
+    await _ensurePendingDeletesLoaded(identity);
+    return _pendingDeletesUnavailable || _pending.isNotEmpty;
+  });
+
+  /// The converted document already contains the authorized local union.
+  Future<bool> installMigratedCommonWithinLock(
+    FamilyDoc doc, {
+    required FamilyDoc replacing,
+    required String fromNode,
+    required Future<void> Function() beforeInstall,
+  }) async {
+    var installs = false;
+    await _mergeRemoteWithinLock(
+      doc,
+      fromNode: fromNode,
+      summarize: false,
+      replacing: replacing,
+      beforeInstall: () async {
+        await beforeInstall();
+        installs = true;
+      },
+    );
+    return installs;
+  }
+
+  Future<ImportSummary?> _mergeRemoteWithinLock(
+    FamilyDoc remote, {
+    required String fromNode,
+    required bool summarize,
+    FamilyDoc? replacing,
+    Future<void> Function()? beforeInstall,
   }) => _serial(() async {
     _store.requireMobileOperation('import');
     final current = await _requireFamily();
+    final installMigration = replacing != null;
+    if (replacing != null && !current.doc.sameContents(replacing)) return null;
     final identity = current.identity!;
-    // Frontera de los deseos (ADR 0010): del común que llega no entra nada
-    // privado de los planes ni un deseo mal formado.
-    remote = remote.wishBoundary();
+    final paired = fromNode != identity.node && !identity.paired
+        ? identity.copyWith(paired: true)
+        : identity;
+    final commonV4 = installMigration || await _usesCommonV4();
+    remote = commonV4
+        ? remote.commonBoundary(
+            format: kCommonEnvelopeV4Version,
+            purpose: FamilyDocPurpose.sync,
+          )
+        : remote.wishBoundary();
     final remoteMax = remote.maxStamp;
     if (remoteMax != null) {
       // Antes de tocar nada: si el otro móvil va muy adelantado se rechaza.
@@ -1239,7 +1639,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         throw ImportClockDriftException(ahead: e.lead);
       }
     }
-    var merged = current.doc.merge(remote).normalizedWishes();
+    var merged = (installMigration ? remote : current.doc.merge(remote))
+        .normalizedWishes();
     // Una lápida que el otro móvil aún llena de contenido (un móvil antiguo,
     // o una edición suya posterior al borrado) se borra otra vez con el reloj
     // de ahora: así el vaciado gana por marca en cualquier versión y los dos
@@ -1256,28 +1657,70 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       merged: merged,
       clock: _clock!,
     );
+    final beforeGiverRepair = merged;
     merged = reconcileGiverCopies(merged, _clock!);
-    final changed = merged.canonicalJson() != current.doc.canonicalJson();
-    final summary = ImportSummary.between(
-      await _authorizedView(current.doc, policySource: merged),
-      await _authorizedView(merged),
-      docChanged: changed,
-    );
-    var next = current;
-    if (changed) {
-      await _store.saveDoc(merged);
-      next = current._withPublicChanges(doc: _store.savedDoc(merged));
-      // Lo que llega de fuera se anima en silencio (sin celebración).
-      ref.read(remoteChangeProvider.notifier).bump();
-      state = AsyncData(next);
+    final giverCopiesRepaired = !identical(beforeGiverRepair, merged);
+    await _ensurePendingDeletesLoaded(identity);
+    final rules = installMigration
+        ? await _selfPersonRules()
+        : IdentityRules.common4;
+    final before = commonV4
+        ? await _personView(current.doc, applyPending: true, rules: rules)
+        : null;
+    if (!installMigration) await _followRemoteGiftPublications(current, merged);
+    final changed = !current.doc.sameContents(merged);
+    var summary = summarize ? const ImportSummary() : null;
+    var visibleChanged = false;
+    if (before != null && (changed || paired != identity)) {
+      final after = await _personView(
+        merged,
+        applyPending: true,
+        identity: paired,
+        rules: rules,
+      );
+      visibleChanged = !before.sameVisibleContents(after);
+      if (summarize) {
+        summary = ImportSummary.between(
+          before.toFamilyView(),
+          after.toFamilyView(),
+          docChanged: visibleChanged,
+        );
+      }
     }
-    await _purgeRecipientScopes(merged);
-    final fromOther = fromNode != identity.node;
-    if (fromOther && !identity.paired) {
-      final paired = identity.copyWith(paired: true);
+    // The legacy views are read before the write, as they always were: a
+    // stopped projection must not hold back a common that is already merged.
+    if (!commonV4 && changed) {
+      try {
+        final oldView = await _authorizedView(current.doc, policySource: merged);
+        final newView = await _authorizedView(merged);
+        final viewChanged = !PersonView.sameFamilyView(oldView, newView);
+        if (summarize) {
+          summary = ImportSummary.between(
+            oldView,
+            newView,
+            // Both views already use the person's current name and color.
+            docChanged: viewChanged || giverCopiesRepaired,
+          );
+        }
+        visibleChanged = viewChanged;
+      } on Object {
+        // Without both authorized views there is no basis for a remote-change
+        // signal or summary; the common is still saved below.
+      }
+    }
+    await beforeInstall?.call();
+    if (changed) await _store.saveDoc(merged);
+    final next = changed
+        ? current._withPublicChanges(doc: _store.savedDoc(merged))
+        : current;
+    if (changed) state = AsyncData(next);
+    if (!installMigration) await _purgeRecipientScopes(merged);
+    if (paired != identity) {
       await _store.saveIdentity(paired);
       state = AsyncData(next.copyWith(identity: paired));
     }
+    // Lo que llega de fuera se anima en silencio (sin celebración).
+    if (visibleChanged) ref.read(remoteChangeProvider.notifier).bump();
     return summary;
   });
 
@@ -1626,12 +2069,16 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     String? giverPersonId,
   }) => _protectionSerial(() async {
     final current = await _requireFamily();
-    if (current.hiddenGiftIds.contains(giftId)) {
+    if (await _giftEditBlocked(current, giftId) ||
+        current.hiddenGiftIds.contains(giftId)) {
       return GiftWriteResult.giftUnavailable;
     }
-    final record =
-        await _secretGift(giftId) ??
-        current.doc.record(Collections.gifts, giftId);
+    final view = await _usesCommonV4() ? await _personView(current.doc) : null;
+    if (view?.canWrite == false) return GiftWriteResult.giftUnavailable;
+    final record = view != null
+        ? view.giftRecord(giftId)
+        : await _secretGift(giftId) ??
+              current.doc.record(Collections.gifts, giftId);
     if (record == null) return GiftWriteResult.giftUnavailable;
     if (record.isDeleted) return GiftWriteResult.giftDeleted;
     final gift = Gift.fromRecord(record);
@@ -1652,6 +2099,18 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     Gift? original, {
     String? giverPersonId,
   }) async {
+    if (await _giftEditBlocked(current, gift.id)) {
+      return GiftWriteResult.giftUnavailable;
+    }
+    if (await _usesCommonV4()) {
+      return _writeCommonV4Gift(
+        current,
+        gift,
+        fields,
+        original,
+        giverPersonId: giverPersonId,
+      );
+    }
     // Quien solo regala no recibe regalos (1.0.6): ni nuevos ni movidos a
     // él. Un regalo que ya era suyo se puede seguir editando.
     final target = fields['recipientId'];
@@ -1849,12 +2308,18 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     int expectedCount, {
     required bool targetDelivered,
   }) async {
-    if (context == null && syncProtocolOf(family.doc) == kSyncProtocolV2) {
+    final commonV4 = await _usesCommonV4();
+    if (!commonV4 &&
+        context == null &&
+        syncProtocolOf(family.doc) == kSyncProtocolV2) {
       return false;
     }
     try {
+      final view = commonV4
+          ? (await _personView(family.doc, applyPending: true)).toFamilyView()
+          : family.view;
       final delivered = context == null
-          ? family.view.allGifts
+          ? view.allGifts
                 .where((gift) => gift.status == GiftStatus.delivered)
                 .map((gift) => gift.id)
           : _deliveredGiftIds(
@@ -1931,8 +2396,13 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   }
 
   /// Cambia el estado de un regalo. Devuelve `false` (y no escribe nada) si
-  /// el regalo no existe o ya está eliminado.
-  Future<bool> setGiftStatus(String id, GiftStatus status) async {
+  /// el regalo no existe o ya está eliminado. [recipientId] permite indicar
+  /// que falta acceso cuando un regalo que se veía deja de estar disponible.
+  Future<bool> setGiftStatus(
+    String id,
+    GiftStatus status, {
+    String? recipientId,
+  }) async {
     if (!_store.supportsSecretScopes) {
       var exists = true;
       await _commit((doc, clock) {
@@ -1948,7 +2418,21 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     final record = await _protectionSerial<SyncRecord?>(() async {
       final current = await _requireFamily();
-      return await _secretGift(id) ?? current.doc.record(Collections.gifts, id);
+      if (await _giftEditBlocked(current, id)) return null;
+      if (await _usesCommonV4()) {
+        final view = await _personView(current.doc);
+        if (!view.canWrite) return null;
+        final record = view.giftRecord(id);
+        return recipientId == null || record?['recipientId'] == recipientId
+            ? record
+            : null;
+      }
+      return await _secretGift(
+            id,
+            current: current,
+            pendingRecipient: recipientId,
+          ) ??
+          current.doc.record(Collections.gifts, id);
     });
     if (record != null && !record.isDeleted) {
       final original = Gift.fromRecord(record);
@@ -2001,16 +2485,28 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   );
 
   /// Borra un regalo (queda una lápida). No hace nada si no existe.
-  Future<void> deleteGift(String id) async {
-    if (await _deleteSecretGift(id)) return;
-    await _commit((doc, clock) {
+  Future<void> deleteGift(String id) => _protectionSerial(() async {
+    final current = await _requireFamily();
+    if (await _usesCommonV4()) {
+      final view = await _personView(current.doc);
+      final collection = view.giftCollection(id);
+      if (view.canWrite && collection != null) {
+        await _saveCommonV4(
+          current,
+          current.doc.delete(_clock!, collection, id),
+        );
+      }
+      return;
+    }
+    if (await _deleteSecretGiftNow(id, current: current)) return;
+    await _commitNow((doc, clock) {
       final record = doc.record(Collections.gifts, id);
       if (record == null || record.isDeleted) {
         return doc;
       }
       return doc.delete(clock, Collections.gifts, id);
     });
-  }
+  });
 
   // ------------------------------------------- borrar un regalo con Deshacer
 
@@ -2022,28 +2518,106 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// se pueda pulsar cuando ya no hace nada.
   static const Duration undoNoticeDuration = Duration(seconds: 5);
 
-  final Map<String, Timer> _pending = <String, Timer>{};
-  _FlushOnBackground? _flushObserver;
+  final Map<String, GiftDeleteIntent> _pending = {};
+  final Map<String, Timer> _deleteTimers = {};
+  final Set<String> _reopenedDeletes = {};
+  final Set<String> _cancellingDeletes = {};
+  bool _pendingDeletesDirty = false;
+  bool _pendingDeletesUnavailable = false;
+  _RetryDeletesOnResume? _deleteObserver;
+  bool _commonV4ForDeleteNotices = false;
+  ({
+    FamilyDoc doc,
+    FamilyIdentity identity,
+    Set<String> hiddenGiftIds,
+    PersonView view,
+  })? _localView;
 
-  /// Quita un regalo de la vista y deja la escritura de su lápida para
-  /// cuando caduque [undoWindow] (o la app pase a segundo plano). Mientras
-  /// tanto el contenido sigue en memoria y [undoDeleteGift] lo devuelve tal
-  /// cual. Devuelve `false` si el regalo no existe o ya estaba eliminado.
+  GiftDeleteStore get _giftDeleteStore => ref.read(giftDeleteStoreProvider);
+
+  /// Confirma la intención de borrar un regalo. En móvil el regalo sigue
+  /// visible hasta guardar su lápida, después del plazo para deshacer.
+  /// Devuelve `false` si no hay un regalo vivo que borrar.
   Future<bool> deleteGiftWithUndo(String id) {
-    if (!_store.supportsSecretScopes) return _deletePublicGiftWithUndo(id);
-    return _deleteGiftWithProtection(id);
+    if (_store.durableGiftDeletes) return _deletePublicGiftWithUndo(id);
+    return _protectionSerial(() async {
+      final current = await _requireFamily();
+      final commonV4 = await _usesCommonV4();
+      final view = commonV4 ? await _personView(current.doc) : null;
+      if (view != null && (!view.canWrite || view.giftRecord(id) == null)) {
+        return false;
+      }
+      await _ensurePendingDeletesLoaded(current.identity!);
+      final pendingId = _pendingDeleteId(id);
+      if (pendingId != null) {
+        if (_cancellingDeletes.contains(pendingId)) {
+          await _savePendingDeletes(current.identity!);
+          return false;
+        }
+        final pending = _pending[pendingId]!;
+        if (clock.now().isBefore(pending.expiresAt)) return false;
+        // A failed timer leaves its intent durable. A new request for the
+        // same gift can retry the expired operation immediately.
+        await _commitPendingDelete(pendingId);
+        return true;
+      }
+      final legacyPublic = view == null
+          ? current.doc.record(Collections.gifts, id)
+          : null;
+      final record = view != null
+          ? view.giftRecord(id)
+          : await _secretGift(id, current: current) ?? legacyPublic;
+      final person = record?['recipientId'];
+      if (record == null || record.isDeleted || person is! String) return false;
+      final salt = record[kPublishSaltField];
+      final collection = view?.giftCollection(id);
+      final secret = view == null
+          ? !identical(record, legacyPublic)
+          : collection == Collections.surprises;
+      final intent = GiftDeleteIntent(
+        expiresAt: clock.now().add(undoWindow),
+        recipientId: person,
+        publishSalt: salt is String ? salt : (secret ? '' : null),
+        commonCollection: collection,
+      );
+      try {
+        await _savePendingDeletes(current.identity!, additions: {id: intent});
+      } on GiftDeleteJournalUnavailable {
+        rethrow;
+      } on Object {
+        // A slow failed write can consume the whole Undo window. Try the
+        // deletion itself while we still hold the write and protection locks.
+        if (clock.now().isBefore(intent.expiresAt)) rethrow;
+        return _commitGiftDeletion(current, id, intent);
+      }
+      if (!ref.mounted) return true;
+      if (!clock.now().isBefore(intent.expiresAt)) {
+        _pending[id] = intent;
+        _observeLifecycle();
+        await _commitPendingDelete(id);
+      } else {
+        _scheduleDelete(id, intent);
+        if (view != null) state = AsyncData(current._withPublicChanges());
+      }
+      return true;
+    });
   }
 
   Future<bool> _deletePublicGiftWithUndo(String id) {
-    final result = _serial(() => _deleteGiftWithUndo(id));
-    if (_store.durableGiftDeletes) {
-      _deleteIntents[id] = result;
-      unawaited(
-        result.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
-          if (identical(_deleteIntents[id], result)) _deleteIntents.remove(id);
-        }),
-      );
-    }
+    final result = _serial(() async {
+      final current = await _requireFamily();
+      if (!_isAlive(current.doc, Collections.gifts, id)) return false;
+      final deleted = current.doc.delete(_clock!, Collections.gifts, id);
+      await _store.saveGiftDeleteIntent(current.doc, deleted, id, undoWindow);
+      state = AsyncData(current.copyWith(doc: _store.savedDoc(deleted)));
+      return true;
+    });
+    _deleteIntents[id] = result;
+    unawaited(
+      result.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+        if (identical(_deleteIntents[id], result)) _deleteIntents.remove(id);
+      }),
+    );
     return result;
   }
 
@@ -2051,28 +2625,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// «Deshacer» espera solo a la de su regalo, no a toda la cola [_serial].
   final Map<String, Future<bool>> _deleteIntents = <String, Future<bool>>{};
 
-  Future<bool> _deleteGiftWithUndo(String id) async {
-    final current = await _requireFamily();
-    if (!_isAlive(current.doc, Collections.gifts, id) ||
-        _pending.containsKey(id)) {
-      return false;
-    }
-    if (_store.durableGiftDeletes) {
-      final deleted = current.doc.delete(_clock!, Collections.gifts, id);
-      await _store.saveGiftDeleteIntent(current.doc, deleted, id, undoWindow);
-      state = AsyncData(current.copyWith(doc: _store.savedDoc(deleted)));
-      return true;
-    }
-    _pending[id] = Timer(undoWindow, () => unawaited(_commitPending(id)));
-    _observeLifecycle();
-    state = AsyncData(
-      current.copyWith(hiddenGiftIds: {...current.hiddenGiftIds, id}),
-    );
-    return true;
-  }
-
-  /// Devuelve el regalo que se acaba de borrar si su lápida aún no se
-  /// escribió. Devuelve `false` si ya era tarde.
+  /// Cancela una intención que sigue dentro del plazo para deshacer.
   Future<bool> undoDeleteGift(String id) async {
     if (_store.durableGiftDeletes) {
       // La cancelación va directa a la cola cifrada, fuera de [_serial]: una
@@ -2099,74 +2652,420 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       }
       return undone;
     }
-    return _serial(() => _undoPendingDelete(id));
+    final requestedAt = clock.now();
+    Future<bool> undo() => _serial(() async {
+      final commonV4 = await _usesCommonV4();
+      if (commonV4) await _finishSelfPersonChange();
+      final current = await _current();
+      final identity = current.identity;
+      if (identity == null) return false;
+      await _ensurePendingDeletesLoaded(identity);
+      final pendingId = _pendingDeleteId(id);
+      if (pendingId == null) return false;
+      final intent = _pending[pendingId]!;
+      final view = commonV4 ? await _personView(current.doc) : null;
+      if (view != null) {
+        final giftId = intent.publishedId ?? pendingId;
+        if (!view.canWrite ||
+            _visibleDeleteCollection(view, giftId, pendingId, intent) == null) {
+          return false;
+        }
+      }
+      if (!_cancellingDeletes.contains(pendingId) &&
+          !requestedAt.isBefore(intent.expiresAt)) {
+        return false;
+      }
+      // Disarm the timer before any storage maintenance. Until the journal
+      // confirms Undo, the gift remains blocked for editing.
+      _deleteTimers.remove(pendingId)?.cancel();
+      _reopenedDeletes.remove(pendingId);
+      _cancellingDeletes.add(pendingId);
+      _pendingDeletesDirty = true;
+      await _savePendingDeletes(identity);
+      if (view != null) {
+        state = AsyncData(current._withPublicChanges());
+        return true;
+      }
+
+      // The journal is authoritative for cancellation. Scope reads are only
+      // needed to distinguish a separate deletion from a successful Undo.
+      try {
+        if (intent.publishedId case final publishedId?
+            when _isAlive(current.doc, Collections.gifts, publishedId)) {
+          return true;
+        }
+        final record =
+            await _secretGift(
+              pendingId,
+              current: current,
+              pendingRecipient: intent.recipientId,
+            ) ??
+            current.doc.record(Collections.gifts, pendingId);
+        return record != null && !record.isDeleted;
+      } on Object {
+        return true;
+      }
+    });
+    await _current();
+    // Only RG 4 reads the verified registry here, so only RG 4 orders Undo
+    // with sync. Before the cutover Undo stays durable without the v2 lock and
+    // takes its place in the queue right away, ahead of later flushes.
+    if (!_commonV4ForDeleteNotices) return undo();
+    return ref.read(v2FamilyLockProvider).run(undo);
   }
 
-  Future<bool> _undoPendingDelete(String id) async {
-    final timer = _pending.remove(id);
-    if (timer == null) {
-      return false;
+  String? _pendingDeleteId(String id) {
+    if (_pending.containsKey(id)) return id;
+    for (final entry in _pending.entries) {
+      if (entry.value.publishedId == id) return entry.key;
     }
-    timer.cancel();
+    return null;
+  }
+
+  DateTime? pendingGiftDeleteDeadline(String id) => _commonV4ForDeleteNotices
+      ? null
+      : _pending[_pendingDeleteId(id)]?.expiresAt;
+
+  /// The deadline for a deletion the current person is allowed to undo.
+  Future<DateTime?> visibleGiftDeleteDeadline(String id) async {
+    if (!await _usesCommonV4()) return pendingGiftDeleteDeadline(id);
+    return (await visiblePendingGiftDeletes())[id];
+  }
+
+  Future<bool> _giftEditBlocked(FamilyState current, String id) async {
+    try {
+      await _ensurePendingDeletesLoaded(current.identity!);
+    } on GiftDeleteJournalUnavailable {
+      return true;
+    }
+    final pendingId = _pendingDeleteId(id);
+    if (pendingId == null) return false;
+    if (!await _usesCommonV4()) return true;
+    final view = await _personView(current.doc);
+    return _visibleDeleteCollection(
+          view,
+          id,
+          pendingId,
+          _pending[pendingId]!,
+        ) !=
+        null;
+  }
+
+  /// Plazos para volver a ofrecer «Deshacer» al abrir la app.
+  Map<String, DateTime> get reopenedGiftDeletes => {
+    if (!_commonV4ForDeleteNotices)
+      for (final id in _reopenedDeletes)
+        _pending[id]!.publishedId ?? id: _pending[id]!.expiresAt,
+  };
+
+  /// Pending deadlines that may be shown to the currently verified person.
+  Future<Map<String, DateTime>> visiblePendingGiftDeletes({
+    bool reopenedOnly = false,
+  }) async {
     final current = await _current();
-    state = AsyncData(
-      current.copyWith(hiddenGiftIds: {...current.hiddenGiftIds}..remove(id)),
+    final view = await _personView(current.doc);
+    return {
+      if (view.canWrite)
+        for (final entry in _pending.entries)
+          if (!reopenedOnly || _reopenedDeletes.contains(entry.key))
+            if (_visibleDeleteCollection(
+                  view,
+                  entry.value.publishedId ?? entry.key,
+                  entry.key,
+                  entry.value,
+                ) !=
+                null)
+              entry.value.publishedId ?? entry.key: entry.value.expiresAt,
+    };
+  }
+
+  Future<void> _ensurePendingDeletesLoaded(FamilyIdentity identity) async {
+    if (!_pendingDeletesUnavailable) return;
+    await _restorePendingDeletes(identity, reopened: true);
+    if (_pendingDeletesUnavailable) {
+      throw const GiftDeleteJournalUnavailable();
+    }
+  }
+
+  Future<void> _restorePendingDeletes(
+    FamilyIdentity identity, {
+    bool reopened = false,
+  }) async {
+    if (!_store.supportsSecretScopes) return;
+    final Map<String, GiftDeleteIntent> saved;
+    try {
+      saved = await _giftDeleteStore.read(identity);
+    } on GiftDeleteJournalUnavailable {
+      _pendingDeletesUnavailable = true;
+      if (ref.mounted) _observeLifecycle();
+      return;
+    }
+    if (!ref.mounted) return;
+    _pendingDeletesUnavailable = false;
+    final latest = clock.now().add(undoWindow);
+    var shortened = false;
+    for (final entry in saved.entries) {
+      final intent = entry.value;
+      if (intent.expiresAt.isAfter(latest)) {
+        _scheduleDelete(entry.key, intent.copyWith(expiresAt: latest));
+        shortened = true;
+      } else {
+        _scheduleDelete(entry.key, intent);
+      }
+    }
+    if (reopened) _reopenedDeletes.addAll(saved.keys);
+    if (shortened) {
+      _pendingDeletesDirty = true;
+      try {
+        await _savePendingDeletes(identity);
+      } on Object {
+        // Use the shorter deadline now. Retry persisting it on the next
+        // journal write, resume or generation change.
+      }
+    }
+  }
+
+  void _scheduleDelete(String id, GiftDeleteIntent intent) {
+    _pending[id] = intent;
+    late final Timer timer;
+    timer = Timer(intent.expiresAt.difference(clock.now()), () {
+      if (!ref.mounted) return;
+      _reportDeleteFailure(
+        () => _protectionSerial(() async {
+          if (identical(_deleteTimers[id], timer)) {
+            await _commitPendingDelete(id);
+          }
+        }),
+        id: id,
+      ).ignore();
+    });
+    _deleteTimers[id] = timer;
+    _observeLifecycle();
+  }
+
+  Future<void> _reportDeleteFailure(
+    Future<void> Function() action, {
+    String? id,
+  }) async {
+    try {
+      await action();
+    } on Object {
+      if (!ref.mounted) return;
+      if (await _usesCommonV4()) {
+        final visible = await visiblePendingGiftDeletes();
+        if (id == null
+            ? visible.isEmpty
+            : !visible.containsKey(_pending[id]?.publishedId ?? id)) {
+          return;
+        }
+      }
+      if (ref.mounted) ref.read(giftDeleteFailureProvider.notifier).report();
+    }
+  }
+
+  /// Guarda las lápidas pendientes. Se retiran del registro una vez guardadas.
+  Future<void> flushPendingDeletes({bool expiredOnly = false}) =>
+      _protectionSerial(() async {
+        final identity = (await _current()).identity;
+        if (identity == null) return;
+        await _ensurePendingDeletesLoaded(identity);
+        Object? firstError;
+        StackTrace? firstTrace;
+        for (final id in _pending.keys.toList()) {
+          final intent = _pending[id];
+          if (intent != null &&
+              !_cancellingDeletes.contains(id) &&
+              (!expiredOnly || !clock.now().isBefore(intent.expiresAt))) {
+            try {
+              await _commitPendingDelete(id);
+            } catch (error, trace) {
+              firstError ??= error;
+              firstTrace ??= trace;
+            }
+          }
+        }
+        if (firstError != null) {
+          Error.throwWithStackTrace(firstError, firstTrace!);
+        }
+        if (_pendingDeletesDirty) await _savePendingDeletes(identity);
+      });
+
+  Future<void> _commitPendingDelete(String id) async {
+    if (_cancellingDeletes.contains(id)) return;
+    final current = await _requireFamily();
+    final awaitingPolicy = await _followRemoteGiftPublications(
+      current,
+      current.doc,
     );
+    final intent = _pending[id];
+    if (intent == null || awaitingPolicy.contains(id)) return;
+    await _finishPendingDelete(current, id, intent);
+  }
+
+  Future<void> _finishPendingDelete(
+    FamilyState current,
+    String id,
+    GiftDeleteIntent intent,
+  ) async {
+    if (!await _commitGiftDeletion(current, id, intent)) return;
+    if (!ref.mounted) return;
+    // The tombstone is durable. A failed cleanup can replay without
+    // rewriting the tombstone or resurrecting the gift.
+    _forgetPendingDelete(id);
+    _pendingDeletesDirty = true;
+    await _savePendingDeletes(current.identity!);
+  }
+
+  Future<bool> _commitGiftDeletion(
+    FamilyState current,
+    String id,
+    GiftDeleteIntent intent,
+  ) async {
+    if (await _usesCommonV4()) {
+      final view = await _personView(current.doc);
+      if (!view.canWrite) return false;
+      var doc = current.doc;
+      final source = _visibleDeleteCollection(view, id, id, intent);
+      final publishedId =
+          intent.publishedId ??
+          (source == Collections.surprises
+              ? _commonV4PublishedId(
+                  doc.listId,
+                  intent.recipientId,
+                  id,
+                  intent.publishSalt ?? '',
+                )
+              : null);
+      final deletedIds = <String>[];
+      for (final giftId in {id, ?publishedId}) {
+        final collection = _visibleDeleteCollection(view, giftId, id, intent);
+        if (collection != null) {
+          doc = doc.delete(_clock!, collection, giftId);
+          deletedIds.add(giftId);
+        }
+      }
+      if (identical(doc, current.doc) &&
+          view.ownPeople.contains(intent.recipientId)) {
+        return false;
+      }
+      // The deterministic publication can arrive after the undo window
+      // expires. Commit both tombstones together when its ID is still free.
+      if (publishedId != null &&
+          !view.ownPeople.contains(intent.recipientId) &&
+          !doc.hasGiftRecipientConflict(publishedId) &&
+          doc.collections[Collections.gifts]?.containsKey(publishedId) !=
+              true &&
+          doc.collections[Collections.surprises]?.containsKey(publishedId) !=
+              true) {
+        doc = doc.delete(_clock!, Collections.gifts, publishedId);
+      }
+      await _saveCommonV4(current, doc);
+      if (ref.mounted) {
+        for (final deletedId in deletedIds) {
+          ref.read(recentlyDeletedProvider.notifier).add(deletedId);
+        }
+      }
+      return true;
+    }
+    await _commitGiftId(current, id, intent.recipientId);
+    if (intent.publishedId case final publishedId? when ref.mounted) {
+      // The correspondence may have been saved before the matching common.
+      // Tombstone this ID even if the public record arrives on a later sync.
+      await _commitGiftId(
+        await _current(),
+        publishedId,
+        intent.recipientId,
+        published: true,
+      );
+    }
     return true;
   }
 
-  /// Escribe ya las lápidas de los regalos que esperan: al pasar la app a
-  /// segundo plano o al volver, para que cerrarla no deje el borrado a medias.
-  Future<void> flushPendingDeletes() async {
-    for (final id in _pending.keys.toList()) {
-      await _commitPending(id);
+  String? _visibleDeleteCollection(
+    PersonView view,
+    String id,
+    String originalId,
+    GiftDeleteIntent intent,
+  ) {
+    final collection = view.giftCollection(id);
+    if (view.giftRecord(id)?['recipientId'] != intent.recipientId ||
+        (id == originalId &&
+            intent.commonCollection == Collections.surprises &&
+            collection == Collections.gifts)) {
+      return null;
     }
+    return collection;
   }
 
-  Future<void> _commitPending(String id) => _protectionSerial(() async {
-    final timer = _pending.remove(id);
-    if (timer == null) {
-      return;
-    }
-    timer.cancel();
-    final deletedSecret = await _deleteSecretGiftNow(id);
-    final current = await _current();
-    var doc = current.doc;
-    if (!deletedSecret && _isAlive(doc, Collections.gifts, id)) {
-      doc = doc.delete(_clock!, Collections.gifts, id);
-      await _store.saveDoc(doc);
-      doc = _store.savedDoc(doc);
-    }
-    state = AsyncData(
-      current._withPublicChanges(
-        doc: doc,
-        hiddenGiftIds: {...current.hiddenGiftIds}..remove(id),
-      ),
+  Future<void> _commitGiftId(
+    FamilyState current,
+    String id,
+    String recipientId, {
+    bool published = false,
+  }) async {
+    final deletedSecret = await _deleteSecretGiftNow(
+      id,
+      current: current,
+      pendingRecipient: recipientId,
     );
-  });
+    final record = current.doc.record(Collections.gifts, id);
+    if (deletedSecret || (record?.isDeleted ?? !published)) return;
+    final doc = current.doc.delete(_clock!, Collections.gifts, id);
+    await _store.saveDoc(doc);
+    if (!ref.mounted) return;
+    ref.read(recentlyDeletedProvider.notifier).add(id);
+    state = AsyncData(current._withPublicChanges(doc: _store.savedDoc(doc)));
+  }
+
+  Future<void> _savePendingDeletes(
+    FamilyIdentity identity, {
+    Map<String, GiftDeleteIntent> additions = const {},
+  }) async {
+    await _giftDeleteStore.save(identity, {
+      for (final entry in _pending.entries)
+        if (!_cancellingDeletes.contains(entry.key)) entry.key: entry.value,
+      ...additions,
+    });
+    for (final id in _cancellingDeletes) {
+      _forgetPendingDelete(id);
+    }
+    _cancellingDeletes.clear();
+    _pendingDeletesDirty = false;
+  }
+
+  void _forgetPendingDelete(String id) {
+    _reopenedDeletes.remove(id);
+    _pending.remove(id);
+    _deleteTimers.remove(id)?.cancel();
+  }
 
   void _observeLifecycle() {
-    if (_flushObserver != null) {
+    if (_deleteObserver != null) {
       return;
     }
     try {
-      final observer = _FlushOnBackground(this);
+      final observer = _RetryDeletesOnResume(this);
       WidgetsBinding.instance.addObserver(observer);
-      _flushObserver = observer;
+      _deleteObserver = observer;
     } on Object {
       // Sin motor de widgets (pruebas de lógica): solo manda el temporizador.
     }
   }
 
   void _dropPending() {
-    for (final timer in _pending.values) {
+    for (final timer in _deleteTimers.values) {
       timer.cancel();
     }
+    _deleteTimers.clear();
+    _reopenedDeletes.clear();
     _pending.clear();
-    final observer = _flushObserver;
+    _cancellingDeletes.clear();
+    _pendingDeletesDirty = false;
+    _pendingDeletesUnavailable = false;
+    final observer = _deleteObserver;
     if (observer != null) {
       WidgetsBinding.instance.removeObserver(observer);
-      _flushObserver = null;
+      _deleteObserver = null;
     }
   }
 
@@ -2251,6 +3150,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   }) => _protectionSerial(() async {
     final current = await _requireFamily();
     final before = await _store.cascadeDoc(current.doc);
+    final commonV4 = await _usesCommonV4();
+    if (commonV4 && !(await _personView(before)).canWrite) return;
     final collection = person ? Collections.recipients : Collections.givers;
     final impact = impactOf(
       await _authorizedView(before, includePending: true),
@@ -2275,7 +3176,13 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // have arrived. Its id may be absent from the confirmation view
     // (see `aliases` above).
     FamilyDoc changeGifts(FamilyDoc doc, HlcClock clock) =>
-        _cascadeGiftReferences(doc, clock, person ? id : null, aliases);
+        _cascadeGiftReferences(
+          doc,
+          clock,
+          person ? id : null,
+          aliases,
+          commonV4: commonV4,
+        );
     var next = changeGifts(before, clock);
     if (person) {
       // Preserve the person's last name and color in their giver history.
@@ -2293,7 +3200,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     // A protected cascade can be replayed from its journal after an error.
     if (person && _store.supportsSecretScopes) _recipientPurgePending = true;
-    final protected = await _saveProtectedCascade(before, next, changeGifts);
+    final protected =
+        !commonV4 && await _saveProtectedCascade(before, next, changeGifts);
     if (!protected) await _store.saveCascadeDoc(before, next);
     _clock = clock;
     state = AsyncData(
@@ -2309,24 +3217,30 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     FamilyDoc doc,
     HlcClock clock,
     String? personId,
-    Set<String> aliases,
-  ) {
+    Set<String> aliases, {
+    bool commonV4 = false,
+  }) {
     var next = doc;
-    for (final record in _live(doc, Collections.gifts)) {
-      if (personId != null && record['recipientId'] == personId) {
-        next = next.delete(clock, Collections.gifts, record.id);
-        continue;
-      }
-      final by = RequestedBy.fromFields(record['requestedBy']);
-      final fields = <String, Object?>{
-        if (personId != null &&
-            by is RequestedByRecipient &&
-            by.recipientId == personId)
-          'requestedBy': null,
-        if (aliases.contains(record['giverId'])) 'giverId': null,
-      };
-      if (fields.isNotEmpty) {
-        next = next.setChanged(clock, Collections.gifts, record.id, fields);
+    for (final collection in [
+      Collections.gifts,
+      if (commonV4) Collections.surprises,
+    ]) {
+      for (final record in _live(doc, collection)) {
+        if (personId != null && record['recipientId'] == personId) {
+          next = next.delete(clock, collection, record.id);
+          continue;
+        }
+        final by = RequestedBy.fromFields(record['requestedBy']);
+        final fields = <String, Object?>{
+          if (personId != null &&
+              by is RequestedByRecipient &&
+              by.recipientId == personId)
+            'requestedBy': null,
+          if (aliases.contains(record['giverId'])) 'giverId': null,
+        };
+        if (fields.isNotEmpty) {
+          next = next.setChanged(clock, collection, record.id, fields);
+        }
       }
     }
     // Wish plans (ADR 0010) live in the secret scopes and get the same
@@ -2469,22 +3383,23 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   }
 }
 
-/// Escribe las lápidas pendientes cuando la app pasa a segundo plano o vuelve.
-class _FlushOnBackground with WidgetsBindingObserver {
-  _FlushOnBackground(this._controller);
+/// Reintenta los borrados vencidos al volver al primer plano.
+class _RetryDeletesOnResume with WidgetsBindingObserver {
+  _RetryDeletesOnResume(this._controller);
 
   final FamilyController _controller;
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    switch (state) {
-      case AppLifecycleState.resumed:
-      case AppLifecycleState.hidden:
-      case AppLifecycleState.paused:
-      case AppLifecycleState.detached:
-        unawaited(_controller.flushPendingDeletes());
-      case AppLifecycleState.inactive:
-        break;
+    if (state == AppLifecycleState.resumed &&
+        (_controller._pending.isNotEmpty ||
+            _controller._pendingDeletesDirty ||
+            _controller._pendingDeletesUnavailable)) {
+      _controller
+          ._reportDeleteFailure(
+            () => _controller.flushPendingDeletes(expiredOnly: true),
+          )
+          .ignore();
     }
   }
 }

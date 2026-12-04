@@ -2,13 +2,16 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kIsWeb, kReleaseMode;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/prefs/shared_preferences_provider.dart';
+import '../core/motion/pop_in.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/accent_palette.dart';
+import '../core/theme/regalos_tokens.dart';
 import '../core/sync/envelope.dart';
 import '../features/family/application/family_controller.dart';
 import '../features/family/application/protection_providers.dart'
@@ -18,6 +21,7 @@ import '../features/family/data/family_store.dart';
 import '../features/sync/application/sync_controller.dart';
 import '../features/sync/data/sync_config.dart';
 import '../features/sync/data/sync_endpoint.dart';
+import '../features/sync/data/sync_routes.dart';
 import '../features/sync/data/sync_transport_common.dart';
 import '../features/sync/data/sync_transport_factory.dart';
 import '../features/sync/data/sync_transport_v2.dart';
@@ -37,6 +41,7 @@ import '../features/web_device/data/web_device_keys_store.dart';
 import '../features/web_device/data/web_family_store.dart';
 import '../features/web_device/presentation/web_gate.dart';
 import '../features/web_device/presentation/web_gate_model.dart';
+import '../features/web_device/presentation/web_gate_parts.dart';
 import '../features/web_device/presentation/web_update_notice.dart';
 import '../features/web_device/presentation/web_secrets_notice.dart'
     show kWebSecretsSharedNoticeSeenKey;
@@ -52,26 +57,34 @@ typedef WebGateFactory = WebGateController Function(
   void Function() changed,
 );
 
-/// Application composition only: the already implemented gate supplies all UI.
+enum _StartupProblem { storageUnavailable, vaultDamaged }
+
 class WebBootstrap extends StatefulWidget {
   const WebBootstrap({
     super.key,
-    required this.preferences,
+    this.preferences,
     this.gateFactory,
+    this.vaultStoreOpener = openVaultStore,
+    this.sessionPlatformFactory = createSessionPlatform,
     this.versionCheck,
   });
   final WebGateFactory? gateFactory;
+  final Future<VaultStore> Function() vaultStoreOpener;
+  final SessionPlatform Function() sessionPlatformFactory;
 
   /// El avisador de versión nueva. Sin él, la web de producción crea el suyo;
   /// en depuración y en las pruebas no hay ninguno salvo que se inyecte.
   final WebVersionCheck? versionCheck;
-  final SharedPreferences preferences;
+  final SharedPreferences? preferences;
   @override
   State<WebBootstrap> createState() => _WebBootstrapState();
 }
 
 class _WebBootstrapState extends State<WebBootstrap> {
+  late SharedPreferences _preferences;
   WebGateController? _gate;
+  _StartupProblem? _startupProblem;
+  bool _initializing = false;
   ProviderContainer? _sessionContainer;
   BaseSyncTransport? _transport;
   WebVersionCheck? _version;
@@ -131,13 +144,25 @@ class _WebBootstrapState extends State<WebBootstrap> {
     _transport = null;
   }
 
-  Future<WebGateController> _createGate() async {
-    final store = await openVaultStore();
+  Future<WebGateController?> _createGate() async {
+    final store = await widget.vaultStoreOpener();
+    var handedOff = false;
+    try {
+      if (!mounted) return null;
+      final gate = _buildGate(store);
+      handedOff = true;
+      return gate;
+    } finally {
+      if (!handedOff) store.close();
+    }
+  }
+
+  WebGateController _buildGate(VaultStore store) {
     final vault = VaultService(
       store: store,
       // Forgetting this computer also forgets the dismissed notice.
       onForgotten: () => unawaited(
-        widget.preferences
+        _preferences
             .remove(kWebSecretsSharedNoticeSeenKey)
             .catchError((Object _) => false),
       ),
@@ -157,7 +182,10 @@ class _WebBootstrapState extends State<WebBootstrap> {
     );
     return WebGateController(
       vault: vault,
-      platform: createSessionPlatform(),
+      openBrowserStore: kIsWeb && widget.vaultStoreOpener == openVaultStore
+          ? openVaultStore
+          : null,
+      platform: widget.sessionPlatformFactory(),
       transport: () => _network().v2,
       cancelTransport: _cancelNetwork,
       withdrawInvite:
@@ -196,21 +224,63 @@ class _WebBootstrapState extends State<WebBootstrap> {
   }
 
   Future<void> _initialize() async {
-    final gate =
-        widget.gateFactory?.call(
-          _createContainer,
-          _disposeContainer,
-          _candidateChanged,
-        ) ??
-        await _createGate();
-    if (!mounted) {
-      await gate.close();
-      return;
+    if (_initializing) return;
+    setState(() => _initializing = true);
+    _StartupProblem? problem;
+    try {
+      final preferences =
+          widget.preferences ?? await SharedPreferences.getInstance();
+      if (!mounted) return;
+      _preferences = preferences;
+      SyncRoutes.useStore(PrefsSyncRouteStore(preferences));
+      final gate =
+          widget.gateFactory?.call(
+            _createContainer,
+            _disposeContainer,
+            _candidateChanged,
+          ) ??
+          await _createGate();
+      if (gate == null) return;
+      if (!mounted) {
+        await _closeGate(gate);
+        return;
+      }
+      _gate = gate;
+      gate.addListener(_changed);
+      await gate.initialize();
+    } on Object catch (error) {
+      // Avoid recording the box, queue or any browser-provided error text.
+      final gate = _gate;
+      final operation = gate == null ? 'opening' : 'reading';
+      debugPrint(
+        'Web vault startup failed while $operation (${error.runtimeType}).',
+      );
+      problem = error is VaultStoreFormatException
+          ? _StartupProblem.vaultDamaged
+          : _StartupProblem.storageUnavailable;
+      _gate = null;
+      if (gate != null) unawaited(_closeGate(gate));
+    } finally {
+      _initializing = false;
+      if (mounted) setState(() => _startupProblem = problem);
     }
-    _gate = gate;
-    gate.addListener(_changed);
-    await gate.initialize();
-    if (mounted) setState(() {});
+  }
+
+  Future<void> _closeGate(WebGateController gate) async {
+    gate.removeListener(_changed);
+    try {
+      final closing = gate.close();
+      // Release IndexedDB before the next attempt can open it.
+      final store = gate.vault.store;
+      store.close();
+      try {
+        await closing;
+      } finally {
+        if (!identical(store, gate.vault.store)) gate.vault.store.close();
+      }
+    } on Object catch (error) {
+      debugPrint('Web vault startup cleanup failed (${error.runtimeType}).');
+    }
   }
 
   void _changed() {
@@ -220,7 +290,11 @@ class _WebBootstrapState extends State<WebBootstrap> {
   void _disposeContainer() {
     final container = _sessionContainer;
     _sessionContainer = null;
-    container?.dispose();
+    if (container == null) return;
+    // This also discards dormant web forms from editors that already closed.
+    FocusManager.instance.primaryFocus?.unfocus();
+    TextInput.finishAutofillContext(shouldSave: false);
+    container.dispose();
   }
 
   void _createContainer(WebSyncEngine engine) {
@@ -235,7 +309,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
     _sessionContainer = ProviderContainer(
       retry: familyRetry,
       overrides: [
-        sharedPreferencesProvider.overrideWithValue(widget.preferences),
+        sharedPreferencesProvider.overrideWithValue(_preferences),
         deviceKeysStoreProvider.overrideWithValue(
           WebDeviceKeysStore(gate.vault),
         ),
@@ -265,8 +339,9 @@ class _WebBootstrapState extends State<WebBootstrap> {
 
   @override
   void dispose() {
-    _gate?.removeListener(_changed);
-    unawaited(_gate?.close());
+    final gate = _gate;
+    _gate = null;
+    if (gate != null) unawaited(_closeGate(gate));
     _disposeContainer();
     _cancelNetwork();
     if (widget.versionCheck == null) _version?.dispose();
@@ -276,6 +351,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
   @override
   Widget build(BuildContext context) {
     final gate = _gate;
+    final problem = _startupProblem;
     final session = _sessionContainer;
     // No family ProviderContainer exists outside an unlocked session.
     if (gate?.view is WebGateOpen && session != null) {
@@ -302,15 +378,97 @@ class _WebBootstrapState extends State<WebBootstrap> {
               versionLabel: true,
               child: child ?? const SizedBox.shrink(),
             ),
-      home: gate == null
+      home: problem != null
+          ? _StartupProblemPane(
+              problem: problem,
+              retrying: _initializing,
+              onRetry: _initialize,
+            )
+          : gate == null
           ? const SizedBox.shrink()
           : WebGate(
               view: gate.view,
               actions: gate,
               onConfirmCode: gate.confirmCode,
               onRejectCode: gate.rejectCode,
+              familyAccess: gate.familyAccess,
               child: const SizedBox.shrink(),
             ),
+    );
+  }
+}
+
+/// La pantalla de cuando el almacén del navegador no se abre o no se lee: el
+/// mismo hueco que la puerta, con un título, lo que pasa con los datos y el
+/// botón para reintentar. Entra con un rebote pequeño (solo un fundido con
+/// «Reducir movimiento»).
+class _StartupProblemPane extends StatelessWidget {
+  const _StartupProblemPane({
+    required this.problem,
+    required this.retrying,
+    required this.onRetry,
+  });
+
+  final _StartupProblem problem;
+  final bool retrying;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    final damaged = problem == _StartupProblem.vaultDamaged;
+    return Material(
+      type: MaterialType.transparency,
+      child: WebGatePane(
+        children: [
+          PopIn(
+            from: 0.97,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Semantics(
+                  liveRegion: true,
+                  child: WebGateHeading(
+                    title: damaged
+                        ? l10n.webGateDamagedTitle
+                        : l10n.webGateStorageUnavailable,
+                    body: damaged
+                        ? l10n.webGateStartupDamagedBody
+                        : l10n.webGateStorageUnavailableBody,
+                  ),
+                ),
+                const SizedBox(height: 24),
+                FilledButton(
+                  onPressed: retrying ? null : onRetry,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (retrying) ...[
+                        SizedBox.square(
+                          dimension: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.9,
+                            color: DefaultTextStyle.of(context).style.color,
+                            backgroundColor: t.track,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Flexible(
+                        child: Text(
+                          l10n.webGateRetry,
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

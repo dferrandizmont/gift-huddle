@@ -27,14 +27,17 @@ import '../../family/presentation/pending_gifts_sheet.dart';
 import '../../settings/presentation/settings_column.dart';
 import '../../sync/application/family_device_review.dart';
 import '../../sync/application/family_device_rows.dart';
+import '../../sync/application/family_devices.dart' show FamilyDeviceRow;
 import '../../sync/application/pairing_v2_controller.dart';
 import '../../sync/application/recovery_providers.dart'
     show RecoveryReadiness, recoveryStatusProvider;
 import '../../sync/application/sync_controller.dart';
+import '../../sync/application/surprise_migration.dart';
 import '../../sync/application/v2_health_provider.dart';
 import '../../sync/data/sync_config.dart' show syncLikelyBlockedProvider;
 import '../../sync/data/sync_transport.dart';
 import '../../sync/domain/sync_status.dart';
+import '../../sync/presentation/identity_rules_ui.dart';
 import '../../sync/presentation/invite_screen.dart';
 import '../../sync/presentation/join_invite_screen.dart';
 import '../../sync/presentation/sync_texts.dart';
@@ -100,13 +103,15 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
   Future<void> _openDevice(
     FamilyDeviceEntry entry,
     Map<String, String> people,
-    String selfName,
-  ) async {
+    String selfName, {
+    bool startInReview = false,
+  }) async {
     final result = await showDeviceDetailSheet(
       context,
       entry: entry,
       people: people,
       selfName: selfName,
+      startInReview: startInReview,
     );
     if (result == null || !mounted) {
       return;
@@ -145,6 +150,41 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
 
   Future<void> _review(Map<String, String> people) =>
       showDeviceReviewSheet(context, people: people);
+
+  /// «Revisar móvil» del aviso de pausa: la petición de ese móvil, directa.
+  /// Si ya no está por revisar, la bandeja.
+  Future<void> _reviewPhone(
+    String deviceId,
+    List<FamilyDeviceEntry>? entries,
+    Map<String, String> people,
+    String selfName,
+  ) {
+    final item = ref.read(deviceReviewProvider).value?.of(deviceId);
+    if (item == null) return _review(people);
+    final entry = entries
+        ?.where((e) => !e.isSelf && e.row.deviceId == deviceId)
+        .firstOrNull;
+    return _openDevice(
+      FamilyDeviceEntry(
+        row:
+            entry?.row ??
+            FamilyDeviceRow(
+              deviceId: deviceId,
+              isSelf: false,
+              personId: item.personId,
+            ),
+        status:
+            entry?.status ??
+            (item.reason == DeviceReviewReason.frozen
+                ? FamilyDeviceStatus.frozen
+                : FamilyDeviceStatus.pending),
+        review: item,
+      ),
+      people,
+      selfName,
+      startInReview: true,
+    );
+  }
 
   Future<void> _connect() async {
     final choice = await showConnectSheet(context);
@@ -197,9 +237,16 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
     }
   }
 
-  void _syncNow() {
+  Future<void> _syncNow() async {
     _manual = true;
-    ref.read(syncControllerProvider.notifier).syncNow();
+    await ref.read(syncControllerProvider.notifier).syncNow();
+    if (!mounted) return;
+    final status = ref.read(syncControllerProvider);
+    if (status.issue == SyncIssue.rateLimited) {
+      _manual = false;
+      final message = syncIssueText(AppLocalizations.of(context), status);
+      if (message != null) _say(message);
+    }
   }
 
   Future<void> _sendNow(BuildContext rowContext) async {
@@ -240,6 +287,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
         family != null && syncProtocolOf(family.doc) == kSyncProtocolV2;
     final devices = isV2 ? ref.watch(familyDeviceRowsProvider) : null;
     final v2Rows = devices?.hasValue == true ? devices!.value : null;
+    final connectedCount = v2Rows?.where((r) => !r.isInactiveWeb).length;
     final v2Failed = devices != null && devices.hasError && v2Rows == null;
     // Si hay otros móviles (la web cuenta). En v2 lo dice el registro firmado
     // (este móvil y los demás, activos): la marca `paired` de la identidad es
@@ -251,11 +299,13 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
     final registryFresh =
         devices != null && !devices.isLoading && !devices.hasError;
     final bool? companions = isV2
-        ? (v2Rows == null || !registryFresh ? null : v2Rows.length > 1)
+        ? (connectedCount == null || !registryFresh ? null : connectedCount > 1)
         : paired;
     // Qué móviles hay que revisar (pendientes, huérfanos...): si la lectura
     // falla, la lista sale sin estados.
-    final review = isV2
+    // En las reglas nuevas (RG 4) no hay aprobaciones: nada que revisar.
+    final common4 = ref.watch(identityIsCommon4Provider);
+    final review = isV2 && !common4
         ? (ref.watch(deviceReviewProvider).value ?? DeviceReview.empty)
         : DeviceReview.empty;
     final entries = v2Rows == null ? null : familyDeviceEntries(v2Rows, review);
@@ -282,6 +332,10 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
       for (final r in family?.fullView.recipients ?? const <Recipient>[])
         r.id: r.name.trim(),
     };
+    // El móvil que tiene la sincronización en pausa ya sale en su propio aviso:
+    // la tarjeta general cuenta solo los demás.
+    final pausedBy = health?.commonPendingWriter;
+    final toReview = review.items.where((i) => i.deviceId != pausedBy).length;
     // Con un código de recuperación activo la lista tiene copia cifrada en el
     // servidor aunque no haya otro móvil: la tarjeta no dice «Solo en este
     // móvil» a secas.
@@ -335,6 +389,10 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                           recoverySaved: recoverySaved,
                           celebrate: _result,
                           likelyBlocked: likelyBlocked,
+                          unconfirmed: ref.watch(changesUnconfirmedProvider),
+                          capacity:
+                              ref.watch(surpriseMigrationStatusProvider) ==
+                              SurpriseMigrationStatus.capacity,
                           onSyncNow: _syncNow,
                           onTurnOn: _turnOn,
                         ),
@@ -349,12 +407,12 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                         curve: Curves.easeOutCubic,
                         alignment: Alignment.topCenter,
                         child:
-                            review.isEmpty || (health?.revokedByOthers ?? false)
+                            toReview == 0 || (health?.revokedByOthers ?? false)
                             ? const SizedBox(width: double.infinity)
                             : Padding(
                                 padding: const EdgeInsets.only(top: 12),
                                 child: _ReviewNotice(
-                                  count: review.items.length,
+                                  count: toReview,
                                   onOpen: () => _review(people),
                                 ),
                               ),
@@ -362,9 +420,12 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                       if (health != null)
                         V2HealthNotices(
                           health: health,
+                          common4: common4,
                           people: people,
                           onReconnect: () => unawaited(context.push('/join')),
                           onReview: () => _review(people),
+                          onReviewPhone: (id) =>
+                              _reviewPhone(id, entries, people, myName),
                         ),
                       // Regalos en secreto guardados solo en este móvil.
                       if (isV2)
@@ -384,7 +445,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                     SectionHeader(
                       title: l10n.devicesConnected,
                       trailing: isV2
-                          ? (v2Rows != null ? '${v2Rows.length}' : null)
+                          ? (connectedCount != null ? '$connectedCount' : null)
                           : '${paired ? 2 : 1}',
                       padding: const EdgeInsets.fromLTRB(16, 18, 16, 6),
                     ),
@@ -404,6 +465,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                                 entry,
                                 people: people,
                                 selfName: myName,
+                                common4: common4,
                                 onTap: () => _openDevice(entry, people, myName),
                               ),
                             )
@@ -554,12 +616,29 @@ Widget _v2DeviceRow(
   required Map<String, String> people,
   required String selfName,
   required VoidCallback onTap,
+  bool common4 = false,
 }) {
   final row = entry.row;
-  final name = deviceTitle(l10n, row, people: people, selfName: selfName);
+  final name = deviceTitle(
+    l10n,
+    row,
+    people: people,
+    selfName: selfName,
+    phoneOf: common4,
+  );
+  final webHint = webDeviceStatusHint(l10n, row, common4: common4);
   final String? hint;
   if (row.isSelf) {
     hint = name == l10n.devicesThisPhone ? null : l10n.devicesThisPhone;
+  } else if (webHint != null) {
+    hint = webHint;
+  } else if (common4) {
+    // Sin aprobaciones: o está conectado o aún no ha elegido quién es.
+    hint = switch (entry.status) {
+      FamilyDeviceStatus.noPerson =>
+        row.isWeb ? l10n.devicesWebHint : l10n.identityPeerNoPerson,
+      _ => row.isWeb ? l10n.devicesWebHint : l10n.devicesPeerHint,
+    };
   } else {
     hint = switch (entry.status) {
       FamilyDeviceStatus.pending => l10n.devicesPeerPending,
@@ -759,9 +838,16 @@ class _StatusCard extends StatelessWidget {
     required this.onTurnOn,
     this.likelyBlocked = false,
     this.guestPending = false,
+    this.unconfirmed = false,
+    this.capacity = false,
   });
 
   final SyncStatus status;
+
+  /// Lo guardado en este móvil aún no está confirmado en la lista familiar
+  /// (RG 4): una frase neutra, igual para todos, sin cifras ni nombres.
+  final bool unconfirmed;
+  final bool capacity;
 
   /// Otro móvil espera la aprobación o está terminando de conectarse: en vez
   /// de «Solo en este móvil», la tarjeta dice que lo espera.
@@ -914,7 +1000,9 @@ class _StatusCard extends StatelessWidget {
       case SyncPhase.idle:
         leading = mark(AppIcons.check);
         title = l10n.syncStatusIdle;
-        body = l10n.devicesEncrypted;
+        body = unconfirmed
+            ? l10n.surprisesV4ChangesUnconfirmed
+            : l10n.devicesEncrypted;
         trailing = syncNow();
       case SyncPhase.synced:
         leading = celebrate
@@ -938,9 +1026,21 @@ class _StatusCard extends StatelessWidget {
         body = syncIssueText(l10n, status);
         trailing = syncNow();
     }
+    if (capacity && (shown == SyncPhase.idle || shown == SyncPhase.noFamily)) {
+      body = l10n.surprisesV4Capacity;
+    } else if (shown == SyncPhase.noFamily && unconfirmed) {
+      hint = l10n.surprisesV4ChangesUnconfirmed;
+    }
 
     final content = Row(
-      key: ValueKey<Object>((phase, celebrate, hint != null, guestPending)),
+      key: ValueKey<Object>((
+        phase,
+        celebrate,
+        hint != null,
+        guestPending,
+        unconfirmed,
+        capacity,
+      )),
       children: [
         if (leading != null) ...[leading, const SizedBox(width: 12)],
         Expanded(

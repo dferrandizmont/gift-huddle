@@ -10,6 +10,7 @@ import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
 import '../helpers/fake_sync_server.dart';
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
 
@@ -53,6 +54,7 @@ class SyncPhone {
     SyncTiming timing = kFastTiming,
     FakeSyncTransport? transport,
   }) async {
+    useLegacyFamilyFormat();
     final prefs = await mockPrefs();
     final t = transport ?? server.connect();
     final phone = FakePhone(

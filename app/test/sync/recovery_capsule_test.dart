@@ -7,6 +7,7 @@ import 'package:archive/archive.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_candidate.dart';
 import 'package:regalos/core/sync/family_doc.dart';
@@ -43,6 +44,45 @@ void main() {
   setUpAll(() async {
     payload = await RecoveryCapsulePayload.fromJson(vector['payload']);
   });
+
+  test(
+    'RG 4 adds a required mode without adding any document fields',
+    () async {
+      final old = payload.toJson();
+      expect(old, isNot(contains('commonMode')));
+      final legacyEpoch = await RecoveryCapsulePayload.fromJson({
+        ...old,
+        'commonFormatFloor': 2,
+        'resume': {...payload.resume.toJson(), 'commonFormatV2': true},
+      });
+      expect(legacyEpoch.expectedCommonMode, CommonKeyMode.epoch);
+      expect(legacyEpoch.toJson(), isNot(contains('commonMode')));
+      final full = {...old, 'commonFormatFloor': 4};
+      for (final mode in CommonKeyMode.values) {
+        final json = {...full, 'commonMode': mode.wireValue};
+        final parsed = await RecoveryCapsulePayload.fromJson(json);
+        expect(parsed.commonMode, mode);
+        expect(parsed.toJson(), json);
+        expect(parsed.resume.commonFormatV2, payload.resume.commonFormatV2);
+        for (final field in ['doc', 'slots', 'surprises', 'wishPlans']) {
+          await expectLater(
+            RecoveryCapsulePayload.fromJson({...json, field: const {}}),
+            fails,
+          );
+        }
+      }
+      for (final malformed in [
+        full,
+        {...full, 'commonMode': null},
+        {...full, 'commonMode': 0.0},
+        {...full, 'commonMode': 2},
+        {...old, 'commonMode': 0},
+        {...old, 'commonFormatFloor': 3},
+      ]) {
+        await expectLater(RecoveryCapsulePayload.fromJson(malformed), fails);
+      }
+    },
+  );
 
   // Produce authenticated malformed inputs without deriving a key repeatedly
   // during construction. The reader must still enforce every bound/schema.

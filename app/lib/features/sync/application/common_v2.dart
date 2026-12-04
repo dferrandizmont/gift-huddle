@@ -18,6 +18,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -27,10 +28,13 @@ import '../../../core/sync/family_candidate.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/family_envelope.dart';
 import '../../../core/sync/family_key_bundle.dart';
+import '../../../core/sync/hlc.dart';
 import '../../../core/sync/key_bundle.dart' show KeyBundleException;
 import '../../../core/sync/pairing_v2.dart' show syncProtocolOf;
+import '../../../core/sync/wish_boundary.dart';
 import '../../family/domain/family_errors.dart' show ImportClockDriftException;
 import 'common_v2_cutover.dart';
+import 'exchange_v2.dart' show sanitizeExchangeDocFor;
 import 'sync_v2_engine.dart' show SyncV2Local;
 
 /// Vueltas de sincronización (`sync()`, no reintentos tras `412`) con el
@@ -1207,7 +1211,6 @@ class CommonV2Cycle {
     await _save(ks);
 
     // 6. El común remoto.
-    final resolve = commonWriterResolver(view, registry);
     RemoteCommonStatus status;
     var writerVerified = false;
     FamilyDoc? doc;
@@ -1223,13 +1226,18 @@ class CommonV2Cycle {
         status = RemoteCommonStatus.forged;
       } else {
         try {
-          final opened = await open(
-            remote,
-            key: legacyKey,
-            expectedListId: _listId,
+          final (writer, legacy) = await runTask(
+            taskWith((remote, legacyKey, _listId), (input) async {
+              final opened = await open(
+                input.$1,
+                key: input.$2,
+                expectedListId: input.$3,
+              );
+              return (opened.header.fromNode, FamilyDoc.fromJson(opened.doc));
+            }),
           );
-          doc = FamilyDoc.fromJson(opened.doc);
-          fromNode = opened.header.fromNode;
+          doc = legacy;
+          fromNode = writer;
           status = RemoteCommonStatus.legacy;
         } on EnvelopeException {
           status = RemoteCommonStatus.forged;
@@ -1244,7 +1252,6 @@ class CommonV2Cycle {
     } else {
       (status, doc, writerVerified) = await _open(
         remote,
-        resolve,
         keyring,
         view,
         registry,
@@ -1260,7 +1267,11 @@ class CommonV2Cycle {
     }
 
     // Lo que no se fusiona se guarda aparte; lo retenido se vuelve a probar.
-    final currentHash = remote.isEmpty ? null : sha256Hex(remote);
+    final currentHash = remote.isEmpty
+        ? null
+        : remote.length > 64 * 1024
+        ? await runTask(taskWith(remote, sha256Hex))
+        : sha256Hex(remote);
     final fresh = <String, Uint8List>{};
     if (!commonReadable(status) &&
         !retained.any((r) => r.hash == currentHash)) {
@@ -1295,37 +1306,24 @@ class CommonV2Cycle {
       if (stored == null) {
         throw const CommonStateException('falta un común retenido');
       }
-      // Un retenido de fichero (B6) guarda el fichero entero: su común y los
-      // paquetes que trae, que se abren ahora con el registro de esta vuelta
-      // (B1 de la revisión de seguridad).
-      var bytes = stored;
-      if (r.fromFile && isExchangeFile(stored)) {
-        try {
-          final file = ExchangeFile.parse(stored);
-          bytes = file.common;
-          (keyring, _) = await _receivePackages(
-            keyring,
-            filePackagesFor(file.packages, kid: r.kid, me: view.me),
-            registry: registry,
-            view: view,
-            wanted: wanted,
-          );
-        } on EnvelopeException {
-          kept.add(r.withReason(RemoteCommonStatus.forged));
-          continue;
-        }
-      }
-      if (r.writer != null && reallyRevoked(view, r.writer!)) {
-        kept.add(r.withReason(await _revokedOrForged(bytes, view)));
+      if (r.fromFile) {
+        final (entry, ring) = await _retryFile(
+          r,
+          stored,
+          keyring,
+          wanted,
+          registry,
+          view,
+        );
+        if (entry != null) kept.add(entry);
+        keyring = ring;
         continue;
       }
-      final (again, opened, _) = await _open(
-        bytes,
-        resolve,
-        keyring,
-        view,
-        registry,
-      );
+      if (r.writer != null && reallyRevoked(view, r.writer!)) {
+        kept.add(r.withReason(await _revokedOrForged(stored, view)));
+        continue;
+      }
+      final (again, opened, _) = await _open(stored, keyring, view, registry);
       if (opened != null) {
         if (syncProtocolOf(opened) != null) {
           try {
@@ -1426,6 +1424,201 @@ class CommonV2Cycle {
       keyringFull: keyringFull,
       block: block,
     );
+  }
+
+  Future<(RetainedCommon?, FamilyKeyring)> _retryFile(
+    RetainedCommon entry,
+    Uint8List stored,
+    FamilyKeyring keyring,
+    Set<String> wanted,
+    DeviceRegistry registry,
+    RegistryView view,
+  ) async {
+    var bytes = stored;
+    var ring = keyring;
+    if (isExchangeFile(stored)) {
+      try {
+        final file = ExchangeFile.parse(stored);
+        if (file.listId != _listId || file.syncId != _syncId) {
+          return (entry.withReason(RemoteCommonStatus.forged), keyring);
+        }
+        bytes = file.common;
+        (ring, _) = await _receivePackages(
+          keyring,
+          filePackagesFor(file.packages, kid: entry.kid, me: view.me),
+          registry: registry,
+          view: view,
+          wanted: wanted,
+        );
+      } on EnvelopeException {
+        return (entry.withReason(RemoteCommonStatus.forged), keyring);
+      }
+    }
+    if (entry.writer case final writer? when reallyRevoked(view, writer)) {
+      return (entry.withReason(await _revokedOrForged(bytes, view)), keyring);
+    }
+    final (status, doc, _) = await _open(bytes, ring, view, registry);
+    if (doc == null) {
+      return (
+        status == entry.reason ? entry : entry.withReason(status),
+        keyring,
+      );
+    }
+    if (syncProtocolOf(doc) == null) return (entry, keyring);
+    final projected = await sanitizeExchangeDocFor(
+      local,
+      doc,
+      registry: registry,
+    );
+    try {
+      await local.mergeCommon(
+        projected,
+        fromNode: entry.writer == view.me ? local.node : entry.writer ?? '',
+      );
+    } on ImportClockDriftException {
+      return (entry, keyring);
+    }
+    return (null, ring);
+  }
+
+  /// RG 4 opens its server common separately. Only retry retained file
+  /// imports here, since an RG 2 remote snapshot belongs to the legacy path.
+  Future<void> retryFiles({
+    required DeviceRegistry registry,
+    required RegistryView view,
+  }) async {
+    final retained = await local.readRetainedCommons();
+    if (!retained.any((r) => r.fromFile && r.retryable && r.hasBytes)) return;
+    final state = await _read();
+    var ring = state.keyring;
+    final wanted = {
+      ?state.lastKid,
+      for (final r in retained)
+        if (r.hasBytes) ?r.kid,
+      for (final p in state.outbox) ?familyPackageKid(p),
+    };
+    final kept = <RetainedCommon>[];
+    final merged = <String>[];
+    var changed = false;
+    for (final entry in retained) {
+      if (!entry.fromFile || !entry.retryable || !entry.hasBytes) {
+        kept.add(entry);
+        continue;
+      }
+      final bytes = await local.readRetainedBytes(entry.hash);
+      if (bytes == null) {
+        throw const CommonStateException('falta un común retenido');
+      }
+      final (next, keys) = await _retryFile(
+        entry,
+        bytes,
+        ring,
+        wanted,
+        registry,
+        view,
+      );
+      ring = keys;
+      changed |= !identical(next, entry);
+      if (next == null) {
+        merged.add(entry.hash);
+      } else {
+        kept.add(next);
+      }
+    }
+    if (!changed) return;
+    await _save(
+      state.copyWith(
+        keyring: withCommonReferences(
+          ring,
+          lastKid: state.lastKid,
+          outbox: state.outbox,
+          retained: kept,
+        ),
+      ),
+    );
+    await local.saveRetainedCommons(kept);
+    for (final hash in merged) {
+      await local.deleteRetainedBytes(hash);
+    }
+  }
+
+  /// Open RG 4 without merging it. The caller verifies the snapshot and
+  /// coverage before installing the document or advancing the local floor.
+  Future<OpenedCommonEnvelopeV4> openFull(
+    Uint8List bytes, {
+    required List<Map<String, Object?>> packages,
+    required DeviceRegistry registry,
+    required RegistryView view,
+    required CommonKeyMode mode,
+    bool remember = true,
+    bool allowRetiredWriter = false,
+    Uint8List? retiredWebSigningKey,
+  }) async {
+    final header = peekCommonEnvelopeV4(bytes, expectedMode: mode);
+    if (header.mode == CommonKeyMode.simple) {
+      return openCommonEnvelopeV4Simple(
+        bytes,
+        expectedListId: _listId,
+        expectedSyncId: _syncId,
+        familyKey: local.familyKey,
+        purpose: FamilyDocPurpose.sync,
+      );
+    }
+    final state = await _read();
+    final (ring, _) = await _receivePackages(
+      state.keyring,
+      packages,
+      registry: registry,
+      view: view,
+      wanted: {header.epoch!.kid, ?state.lastKid},
+    );
+    final activeWriter = commonWriterResolver(view, registry);
+    Future<List<int>?> resolveWriter(String writer, String digest) async {
+      if (writer == header.writer && retiredWebSigningKey != null) {
+        return retiredWebSigningKey;
+      }
+      final linked = await activeWriter(writer, digest);
+      if (linked != null || writer != header.writer) {
+        return linked;
+      }
+      final record = registry.recordByDigest(digest);
+      final historical =
+          allowRetiredWriter && view.explicitlyRevoked.contains(writer)
+          ? view.linkedSigningKey(writer)
+          : null;
+      return record != null &&
+              record.deviceId == writer &&
+              record.kind == DeviceKind.mobile &&
+              historical != null &&
+              constantTimeEquals(record.keys.signing, historical)
+          ? historical
+          : null;
+    }
+
+    final signing = await resolveWriter(
+      header.writer,
+      header.epoch!.writerRecord,
+    );
+    final opened = await runTask(
+      taskWith(
+        (bytes, _listId, _syncId, ring, signing, header.epoch!),
+        (input) => openCommonEnvelopeV4Epoch(
+          input.$1,
+          expectedListId: input.$2,
+          expectedSyncId: input.$3,
+          keyring: input.$4,
+          resolveWriter: (writer, digest) async =>
+              writer == input.$6.writer && digest == input.$6.writerRecord
+              ? input.$5
+              : null,
+          purpose: FamilyDocPurpose.sync,
+        ),
+      ),
+    );
+    if (remember) {
+      await _save(state.copyWith(keyring: ring, lastKid: header.epoch!.kid));
+    }
+    return opened;
   }
 
   /// Abre los paquetes v4 de [packages] dirigidos a este móvil con
@@ -1570,6 +1763,19 @@ class CommonV2Cycle {
       if (syncProtocolOf(got.doc!) == null) {
         throw const EnvelopeFormatException('documento de otro protocolo');
       }
+      final projected = await sanitizeExchangeDocFor(
+        local,
+        got.doc!,
+        registry: registry,
+      );
+      final stamp = projected.maxStamp;
+      if (stamp != null) {
+        try {
+          HlcClock(node: local.node).receive(stamp);
+        } on HlcDriftException catch (error) {
+          throw ImportClockDriftException(ahead: error.lead);
+        }
+      }
       final candidate = got.candidate;
       if (candidate != null) {
         final retained = await local.readRetainedCommons();
@@ -1603,7 +1809,7 @@ class CommonV2Cycle {
       }
       return FileCommonReceived(
         status: got.status,
-        doc: got.doc,
+        doc: projected,
         writer: writer,
       );
     }
@@ -1724,6 +1930,7 @@ class CommonV2Cycle {
   /// [ExchangeNotAllowedException].
   Future<FileCommonSealed> sealForFile({
     required FamilyDoc common,
+    required Set<String> pendingGiftTransfers,
     required RegistryView view,
     CommonTaskRunner run = runTask,
   }) async {
@@ -1756,6 +1963,7 @@ class CommonV2Cycle {
     final (bytes, packages) = await _sealOff(
       run,
       common,
+      pendingGiftTransfers,
       sealing,
       view,
       revision,
@@ -1777,6 +1985,7 @@ class CommonV2Cycle {
   static Future<(Uint8List, List<Map<String, Object?>>)> _sealOff(
     CommonTaskRunner run,
     FamilyDoc common,
+    Set<String> pendingGiftTransfers,
     FamilyCandidate candidate,
     RegistryView view,
     int revision,
@@ -1789,6 +1998,8 @@ class CommonV2Cycle {
       writer: view.self,
       revision: revision,
       signer: keys,
+      purpose: FamilyDocPurpose.exchange,
+      pendingGiftTransfers: pendingGiftTransfers,
     );
     final bundles = await FamilyKeyBundle.sealForAudience(
       sender: keys,
@@ -1811,19 +2022,22 @@ class CommonV2Cycle {
   Future<RemoteCommonStatus> _revokedOrForged(
     Uint8List bytes,
     RegistryView view,
-  ) async {
-    try {
-      await verifyFamilyEnvelope(
-        bytes,
-        expectedListId: _listId,
-        expectedSyncId: _syncId,
-        resolveWriter: (writer, _) => view.linkedSigningKey(writer),
-      );
-      return RemoteCommonStatus.revokedWriter;
-    } on EnvelopeException {
-      return RemoteCommonStatus.forged;
-    }
-  }
+  ) => runTask(
+    taskWith((bytes, view, _listId, _syncId), (input) async {
+      final (bytes, view, listId, syncId) = input;
+      try {
+        await verifyFamilyEnvelope(
+          bytes,
+          expectedListId: listId,
+          expectedSyncId: syncId,
+          resolveWriter: (writer, _) => view.linkedSigningKey(writer),
+        );
+        return RemoteCommonStatus.revokedWriter;
+      } on EnvelopeException {
+        return RemoteCommonStatus.forged;
+      }
+    }),
+  );
 
   /// Abre [bytes]. Si el escritor no es un miembro activo, antes de esperar
   /// se comprueba la firma con la clave con la que este móvil conoce ese id
@@ -1833,53 +2047,56 @@ class CommonV2Cycle {
   /// `unknownWriter` está autenticado (entonces se espera sin plazo).
   Future<(RemoteCommonStatus, FamilyDoc?, bool)> _open(
     Uint8List bytes,
-    FamilyWriterResolver resolve,
     FamilyKeyring keyring,
     RegistryView view,
     DeviceRegistry registry,
-  ) async {
-    try {
-      await verifyFamilyEnvelope(
-        bytes,
-        expectedListId: _listId,
-        expectedSyncId: _syncId,
-        resolveWriter: resolve,
-      );
-    } on EnvelopeUnknownWriterException {
+  ) => runTask(
+    taskWith((bytes, keyring, view, registry, _listId, _syncId), (input) async {
+      final (bytes, keyring, view, registry, listId, syncId) = input;
+      final resolve = commonWriterResolver(view, registry);
       try {
         await verifyFamilyEnvelope(
           bytes,
-          expectedListId: _listId,
-          expectedSyncId: _syncId,
-          resolveWriter: (writer, record) =>
-              knownWriterKey(view, registry, writer, record),
+          expectedListId: listId,
+          expectedSyncId: syncId,
+          resolveWriter: resolve,
         );
-        return (RemoteCommonStatus.unknownWriter, null, true);
       } on EnvelopeUnknownWriterException {
-        // Ningún dispositivo con ese id que se pueda autenticar.
-        return (RemoteCommonStatus.unknownWriter, null, false);
+        try {
+          await verifyFamilyEnvelope(
+            bytes,
+            expectedListId: listId,
+            expectedSyncId: syncId,
+            resolveWriter: (writer, record) =>
+                knownWriterKey(view, registry, writer, record),
+          );
+          return (RemoteCommonStatus.unknownWriter, null, true);
+        } on EnvelopeUnknownWriterException {
+          // Ningún dispositivo con ese id que se pueda autenticar.
+          return (RemoteCommonStatus.unknownWriter, null, false);
+        } on EnvelopeException {
+          return (RemoteCommonStatus.forged, null, false);
+        }
       } on EnvelopeException {
+        // Firma que no vale, otra lista o bytes rotos: nadie lo ha escrito.
         return (RemoteCommonStatus.forged, null, false);
       }
-    } on EnvelopeException {
-      // Firma que no vale, otra lista o bytes rotos: nadie lo ha escrito.
-      return (RemoteCommonStatus.forged, null, false);
-    }
-    try {
-      final opened = await openFamilyEnvelope(
-        bytes,
-        expectedListId: _listId,
-        expectedSyncId: _syncId,
-        resolveWriter: resolve,
-        keyring: keyring,
-      );
-      return (RemoteCommonStatus.opened, opened.doc, true);
-    } on EnvelopeMissingKeyException {
-      return (RemoteCommonStatus.missingKey, null, true);
-    } on EnvelopeException {
-      return (RemoteCommonStatus.unreadable, null, true);
-    }
-  }
+      try {
+        final opened = await openFamilyEnvelope(
+          bytes,
+          expectedListId: listId,
+          expectedSyncId: syncId,
+          resolveWriter: resolve,
+          keyring: keyring,
+        );
+        return (RemoteCommonStatus.opened, opened.doc, true);
+      } on EnvelopeMissingKeyException {
+        return (RemoteCommonStatus.missingKey, null, true);
+      } on EnvelopeException {
+        return (RemoteCommonStatus.unreadable, null, true);
+      }
+    }),
+  );
 
   /// Pasos 8 y 9: elige la candidata (`kid` menor de las sellables) o crea
   /// una si no hay, reparte la candidata con la que se sube el común a toda
@@ -1902,6 +2119,7 @@ class CommonV2Cycle {
     required FamilyDoc common,
     required RegistryView view,
     required DeviceRegistry registry,
+    bool fullFormat = false,
   }) async {
     var ks = await _read();
     final me = view.me;
@@ -1926,8 +2144,7 @@ class CommonV2Cycle {
         keyringFull = true;
       }
     }
-    final docChanged =
-        got.doc == null || common.canonicalJson() != got.doc!.canonicalJson();
+    final docChanged = got.doc == null || !common.sameContents(got.doc!);
     final reseal =
         canReplace &&
         canShare &&
@@ -1997,15 +2214,24 @@ class CommonV2Cycle {
     );
     await _save(ks);
 
-    final bytes = reseal
-        ? await sealFamilyEnvelope(
+    final bytes = !reseal
+        ? serverCommon
+        : fullFormat
+        ? await sealCommonEnvelopeV4Epoch(
             doc: common,
             candidate: sealing,
             writer: view.self,
             revision: revision,
             signer: local.keys,
+            purpose: FamilyDocPurpose.sync,
           )
-        : serverCommon;
+        : await sealFamilyEnvelope(
+            doc: common,
+            candidate: sealing,
+            writer: view.self,
+            revision: revision,
+            signer: local.keys,
+          );
 
     // Los del servidor: los propios, solo los del común que se sube o de la
     // candidata de este móvil; los ajenos, solo si sirven, con cupo por
@@ -2071,11 +2297,10 @@ class CommonV2Cycle {
     );
   }
 
-  /// El `PUT` con [plan] ha entrado con los paquetes v4 [uploaded]: salen
-  /// de la intención y la candidata del común subido pasa a ser la del
-  /// último.
+  /// Los paquetes v4 confirmados salen de la intención. Con [plan], la
+  /// candidata del común subido pasa a ser la del último.
   Future<void> accepted(
-    CommonPlan plan,
+    CommonPlan? plan,
     List<Map<String, Object?>> uploaded,
   ) async {
     final ks = await _read();
@@ -2084,7 +2309,7 @@ class CommonV2Cycle {
       for (final p in ks.outbox)
         if (!sent.contains(jsonEncode(p))) p,
     ];
-    final lastKid = plan.uploadedKid ?? ks.lastKid;
+    final lastKid = plan?.uploadedKid ?? ks.lastKid;
     await _save(
       CommonKeyState(
         keyring: withCommonReferences(
@@ -2096,7 +2321,7 @@ class CommonV2Cycle {
         outbox: outbox,
         revision: ks.revision,
         lastKid: lastKid,
-        blocked: plan.resealed ? null : ks.blocked,
+        blocked: plan?.resealed == true ? null : ks.blocked,
       ),
     );
   }

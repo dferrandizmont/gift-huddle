@@ -5,9 +5,12 @@ library;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/sync/device_registry.dart';
 import '../../family/application/family_controller.dart';
+import '../../family/data/family_store.dart';
 import 'family_devices.dart';
 import 'sync_controller.dart';
+import 'sync_v2_engine.dart';
 import 'v2_health_provider.dart';
 
 /// Los móviles activos del registro firmado de la familia (este primero), o
@@ -36,9 +39,16 @@ final familyDeviceRowsProvider = FutureProvider<List<FamilyDeviceRow>?>((
       ),
     ];
   }
-  return familyDeviceRows(
+  final rows = await familyDeviceRows(
     view,
     selfName: family.identity?.deviceName,
     common: family.doc,
+    activePhones: health.activePhones,
   );
+  if (view.rules != IdentityRules.common4) return rows;
+  final saved = await ref.read(familyStoreProvider).readSyncV2State();
+  final revoked = V2SyncState.fromJson(saved).revokedWebCredentials;
+  return rows
+      .where((row) => !row.isWeb || !revoked.contains(row.deviceId))
+      .toList();
 });

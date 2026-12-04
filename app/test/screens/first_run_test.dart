@@ -48,13 +48,13 @@ void main() {
     screenTest('los pasos se cruzan con un eje compartido y el indicador '
         'llena un segmento', (tester, phone) async {
       await pumpRegalos(tester, phone);
-      // Cinco pasos, cinco segmentos; el primero ya lleno.
+      // Seis pasos, seis segmentos; el primero ya lleno.
       expect(
         find.descendant(
           of: find.byType(StepSegments),
           matching: find.byType(Transform),
         ),
-        findsNWidgets(5),
+        findsNWidgets(6),
       );
       expect(fillOf(tester, 0), 1);
       expect(fillOf(tester, 1), 0);
@@ -190,7 +190,7 @@ void main() {
       find.textContaining('Sin cuentas. Si sincronizáis dos móviles'),
       findsOneWidget,
     );
-    expect(find.text('Paso 1 de 5'), findsOneWidget);
+    expect(find.text('Paso 1 de 6'), findsOneWidget);
     await tester.enterText(
       find.widgetWithText(TextField, 'Nombre de este móvil'),
       'Móvil de Ana',
@@ -210,6 +210,11 @@ void main() {
     expect(find.text('Aritz'), findsOneWidget);
     expect(find.text('Nora'), findsOneWidget);
     await tapText(tester, 'Siguiente');
+
+    // Quién eres: de la lista, sin «Nadie»; la elección es fija.
+    expect(find.text('¿Quién eres tú?'), findsOneWidget);
+    expect(find.text('Nadie'), findsNothing);
+    await chooseSelfInFirstRun(tester, 'Nora');
 
     // Quién regala: «Nosotros» viene creado y paga la casa.
     expect(find.text('¿Quién regala?'), findsOneWidget);
@@ -251,6 +256,11 @@ void main() {
       state.view.recipients.firstWhere((r) => r.name == 'Aritz').relation,
       'Hijo',
     );
+    // Este móvil es de Nora, fijo desde el primer uso.
+    expect(
+      state.identity!.selfRecipientId,
+      state.view.recipients.firstWhere((r) => r.name == 'Nora').id,
+    );
     expect(state.view.givers.map((g) => g.name), ['Abuelos', 'Nosotros']);
     expect(
       state.view.givers.firstWhere((g) => g.name == 'Nosotros').householdPays,
@@ -279,6 +289,7 @@ void main() {
     await addPerson(tester, 'Aritz', relation: 'Hijo');
     await addPerson(tester, 'Nora');
     await tapText(tester, 'Siguiente');
+    await chooseSelfInFirstRun(tester, 'Nora');
     await tapLabel(tester, 'Añadir Abuelos');
     await tapText(tester, 'Siguiente');
     await tapText(tester, 'Tió');
@@ -333,7 +344,7 @@ void main() {
     await tapText(tester, 'Siguiente');
     await tapLabel(tester, 'Atrás');
     expect(find.text('Leo'), findsOneWidget);
-    expect(find.text('Paso 2 de 5'), findsOneWidget);
+    expect(find.text('Paso 2 de 6'), findsOneWidget);
   });
 
   screenTest('con cumpleaños, el paso de ocasiones los muestra', (
@@ -348,6 +359,7 @@ void main() {
     await tapText(tester, 'ACEPTAR');
     await tapText(tester, 'Guardar');
     await tapText(tester, 'Siguiente');
+    await chooseSelfInFirstRun(tester, 'Nora');
     await tapText(tester, 'Siguiente');
     expect(find.textContaining('Cumpleaños de Nora'), findsOneWidget);
   });
@@ -449,7 +461,10 @@ void main() {
     await pumpRegalos(tester, phone);
     await tapWelcomeChoice(tester, 'Escanear el QR');
     expect(
-      find.text('Apunta la cámara al código QR del otro móvil.'),
+      find.text(
+        'Apunta la cámara al código QR del otro móvil. Quien te invita elige '
+        'quién eres en este móvil.',
+      ),
       findsOneWidget,
     );
   }, scanner: (context, onCode) => const SizedBox());

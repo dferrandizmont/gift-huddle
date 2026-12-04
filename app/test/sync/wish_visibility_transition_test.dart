@@ -1,12 +1,19 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
+import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_store.dart';
 
+import '../helpers/memory_stores.dart';
 import 'fixtures/protected_envelope_v106.dart' as v106;
 import 'protected_harness.dart';
 
@@ -14,6 +21,10 @@ import 'protected_harness.dart';
 /// regalos y planes, compactación por colección, capacidad compartida,
 /// rotación y que un plan jamás se hace público.
 void main() {
+  setUpAll(() => newFamiliesStartInCommonV4 = true);
+  tearDownAll(() => newFamiliesStartInCommonV4 = false);
+
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Family family;
   const on1 = PolicyState(hideOwnGifts: true, rev: 1);
 
@@ -103,6 +114,150 @@ void main() {
 
   Future<SlotSet> withSlot(SlotSet slots, SealedSlot slot) async =>
       (await slots.acceptVerified(slot, view: family.view)).$1;
+
+  test('RG 4 activation, move and publication preserve the common', () async {
+    final phone = FakePhone();
+    addTearDown(phone.dispose);
+    final container = phone.container;
+    final store = container.read(familyStoreProvider);
+    final clock = HlcClock(node: family.aritz.id);
+    final doc = commonWithPeople(clock)
+        .set(clock, Collections.gifts, 'gift', giftFields('nora', 'Botas'));
+    await container.read(deviceKeysStoreProvider).restore(family.aritz.keys);
+    await store.saveFamily(
+      StoredFamily(
+        identity: FamilyIdentity(
+          listId: kListId,
+          node: family.aritz.id,
+          deviceName: 'Aritz',
+          selfRecipientId: 'aritz',
+          paired: true,
+        ),
+        key: await FamilyKey.generate(),
+        doc: doc,
+      ),
+    );
+    await store.saveSyncV2(
+      SyncIdentityV2(
+        listId: kListId,
+        deviceId: family.aritz.id,
+        syncId: 'AAAAAAAAAAAAAAAAAAAAAA',
+      ),
+    );
+    await store.saveRegistry(family.registry);
+    await store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+    await container.read(familyControllerProvider.future);
+    final controller = container.read(familyControllerProvider.notifier);
+    FamilyDoc common() => container.read(familyControllerProvider).value!.doc;
+
+    await controller.activateProtection('nora');
+    expect(common().record(Collections.gifts, 'gift')!.isDeleted, isTrue);
+    final original = common().record(Collections.surprises, 'gift')!;
+    expect(original.fields, doc.record(Collections.gifts, 'gift')!.fields);
+    final fresh = Gift.fromRecord(
+      doc
+          .set(clock, Collections.gifts, 'fresh', giftFields('nora', 'Taza'))
+          .record(Collections.gifts, 'fresh')!,
+    )!;
+    expect(await controller.upsertGift(fresh), isTrue);
+    expect(common().record(Collections.surprises, fresh.id), isNotNull);
+
+    final moved = Gift.fromRecord(
+      doc
+          .set(clock, Collections.gifts, 'gift', {'recipientId': 'leo'})
+          .record(Collections.gifts, 'gift')!,
+    )!;
+    expect(
+      await controller.upsertGift(moved, original: Gift.fromRecord(original)),
+      isTrue,
+    );
+    expect(common().record(Collections.surprises, 'gift')!.isDeleted, isTrue);
+    final replacement = common()
+        .recordsIn(Collections.surprises)
+        .singleWhere((r) => r['recipientId'] == 'leo');
+    expect(replacement.id, isNot('gift'));
+    expect(replacement.field('title')!.stamp, original.field('title')!.stamp);
+
+    final published = publishedGiftId(
+      listId: kListId,
+      personId: 'leo',
+      giftId: replacement.id,
+      salt: '',
+      rev: 0,
+    );
+    await controller.deactivateProtection('leo');
+    expect(
+      common().record(Collections.surprises, replacement.id)!.isDeleted,
+      isTrue,
+    );
+    expect(common().record(Collections.gifts, published)!['title'], 'Botas');
+    expect(common().record(Collections.surprises, fresh.id)!['title'], 'Taza');
+    expect((await store.load())!.doc.sameContents(common()), isTrue);
+  });
+
+  test('RG 4 local creation works before choosing a person', () async {
+    final phone = FakePhone();
+    addTearDown(phone.dispose);
+    final c = phone.container;
+    await c.read(familyControllerProvider.future);
+    final controller = c.read(familyControllerProvider.notifier);
+    await controller.createFamily(deviceName: 'Aritz');
+    final store = c.read(familyStoreProvider);
+    expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
+    final view = (await controller.currentPersonView())!;
+    expect(view.canWrite, isTrue);
+    expect(view.personId, isNull);
+    await controller.upsertRecipient(
+      const Recipient(id: 'nora', name: 'Nora', colorIndex: 1, archived: false),
+    );
+    final before = c.read(familyControllerProvider).requireValue;
+    final gift = Gift.fromRecord(
+      before.doc
+          .set(HlcClock(node: before.identity!.node), Collections.gifts, 'local', {
+            ...giftFields('nora', 'Libro'),
+            'giverId': null,
+          })
+          .record(Collections.gifts, 'local')!,
+    )!;
+    expect(await controller.upsertGift(gift), isTrue);
+    expect(
+      (await controller.currentPersonView())!.giftRecord(gift.id),
+      isNotNull,
+    );
+    final (id, _) = await controller.answerWhoAreYouNew('Aritz');
+    expect((await controller.currentPersonView())!.personId, id);
+    final state = c.read(familyControllerProvider).value!;
+    expect(commonHidesGiftsFor(state.doc, id), isTrue);
+    final listId = state.listId!;
+    final node = state.identity!.node;
+    final keys = family.aritz.keys;
+    await c.read(deviceKeysStoreProvider).restore(keys);
+    await store.saveRegistry(
+      await DeviceRegistry.empty(listId).withRecord(
+        await DeviceRecord.create(
+          keys: keys,
+          listId: listId,
+          deviceId: node,
+          personId: id,
+        ),
+      ),
+    );
+    await store.saveSyncV2(
+      SyncIdentityV2(
+        listId: listId,
+        deviceId: node,
+        syncId: 'AAAAAAAAAAAAAAAAAAAAAA',
+      ),
+    );
+    await controller.protectForPairingWithinLock('nora');
+    expect(
+      commonHidesGiftsFor(
+        c.read(familyControllerProvider).value!.doc,
+        'nora',
+      ),
+      isTrue,
+    );
+  });
 
   group('abrir y sellar las dos colecciones', () {
     test(
@@ -212,30 +367,27 @@ void main() {
       });
     });
 
-    test(
-      'un buzón de web con planes, sin la persona de la web, descarta los '
-      'planes (fase 4: ya no se rechaza entero)',
-      () async {
-        final doc = scopeOf(gifts: 1, plans: 1);
-        final slot = await seal(family.aritz, doc, revision: 1);
-        final key = family.key;
-        final opened = await slot.open(
-          expectedListId: kListId,
-          key: key,
-          signingKey: family.aritz.keys.publicKeys.signing,
-        );
-        expect(opened.planRecords, 1);
-        expect(opened.foreignRecords, 0);
-        final absorbed = absorbWebInbox(
-          scope: scopeOf(),
-          inbox: opened,
-          nowMillis: kFuture,
-        );
-        expect(absorbed.rejected, isNull);
-        expect(absorbed.discarded, greaterThanOrEqualTo(1));
-        expect(absorbed.scope.livePlans, isEmpty);
-      },
-    );
+    test('un buzón de web con planes, sin la persona de la web, descarta los '
+        'planes (fase 4: ya no se rechaza entero)', () async {
+      final doc = scopeOf(gifts: 1, plans: 1);
+      final slot = await seal(family.aritz, doc, revision: 1);
+      final key = family.key;
+      final opened = await slot.open(
+        expectedListId: kListId,
+        key: key,
+        signingKey: family.aritz.keys.publicKeys.signing,
+      );
+      expect(opened.planRecords, 1);
+      expect(opened.foreignRecords, 0);
+      final absorbed = absorbWebInbox(
+        scope: scopeOf(),
+        inbox: opened,
+        nowMillis: kFuture,
+      );
+      expect(absorbed.rejected, isNull);
+      expect(absorbed.discarded, greaterThanOrEqualTo(1));
+      expect(absorbed.scope.livePlans, isEmpty);
+    });
   });
 
   group('compactar lápidas por colección', () {
@@ -482,43 +634,40 @@ void main() {
   });
 
   group('compatibilidad byte a byte con la 1.0.6', () {
-    test(
-      'un slot sin planes sale como el de la versión anterior salvo «wp» '
-      'del cuerpo: misma cabecera, mismo tamaño, mismo documento',
-      () async {
-        final doc = scopeOf(gifts: 3);
-        final nonce = List<int>.generate(12, (i) => i + 1);
-        final now = await SealedSlot.sealForTesting(
-          writerKeys: family.aritz.keys,
-          writer: family.aritz.id,
-          revision: 7,
-          key: family.key,
-          policy: on1,
-          doc: doc,
-          nonce: nonce,
-        );
-        final before = await v106.SealedSlot.sealForTesting(
-          writerKeys: family.aritz.keys,
-          writer: family.aritz.id,
-          revision: 7,
-          key: family.key,
-          policy: on1,
-          doc: doc,
-          nonce: nonce,
-        );
-        // La cabecera (lo que la 1.0.6 comprueba) y el tamaño son los
-        // mismos; el cuerpo cifrado solo gana «wp», que la 1.0.6 no mira.
-        expect(now.header.toBytes(), before.header.toBytes());
-        expect(now.bytes.length, before.bytes.length);
-        final opened = await v106.SealedSlot.parse(now.bytes).open(
-          expectedListId: kListId,
-          key: family.key,
-          signingKey: family.aritz.keys.publicKeys.signing,
-        );
-        expect(opened.foreignRecords, 0);
-        expect(opened.doc.canonicalJson(), doc.canonicalJson());
-      },
-    );
+    test('un slot sin planes sale como el de la versión anterior salvo «wp» '
+        'del cuerpo: misma cabecera, mismo tamaño, mismo documento', () async {
+      final doc = scopeOf(gifts: 3);
+      final nonce = List<int>.generate(12, (i) => i + 1);
+      final now = await SealedSlot.sealForTesting(
+        writerKeys: family.aritz.keys,
+        writer: family.aritz.id,
+        revision: 7,
+        key: family.key,
+        policy: on1,
+        doc: doc,
+        nonce: nonce,
+      );
+      final before = await v106.SealedSlot.sealForTesting(
+        writerKeys: family.aritz.keys,
+        writer: family.aritz.id,
+        revision: 7,
+        key: family.key,
+        policy: on1,
+        doc: doc,
+        nonce: nonce,
+      );
+      // La cabecera (lo que la 1.0.6 comprueba) y el tamaño son los
+      // mismos; el cuerpo cifrado solo gana «wp», que la 1.0.6 no mira.
+      expect(now.header.toBytes(), before.header.toBytes());
+      expect(now.bytes.length, before.bytes.length);
+      final opened = await v106.SealedSlot.parse(now.bytes).open(
+        expectedListId: kListId,
+        key: family.key,
+        signingKey: family.aritz.keys.publicKeys.signing,
+      );
+      expect(opened.foreignRecords, 0);
+      expect(opened.doc.canonicalJson(), doc.canonicalJson());
+    });
   });
 
   group('capacidad compartida por gifts + wishPlans', () {

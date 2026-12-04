@@ -42,10 +42,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:meta/meta.dart';
 
+import '../platform/task_runner.dart';
 import 'access_policy.dart' show KeyScope;
 import 'device_keys.dart';
 import 'device_registry.dart' show KnownDevice;
@@ -56,12 +56,15 @@ import 'envelope.dart'
         EnvelopeFormatException,
         EnvelopeTooLargeException,
         EnvelopeWrongListException,
-        inflateWithLimit,
-        kMaxEnvelopeBytes,
-        kMaxPlainBytes;
+        decodeFamilyDocBody,
+        encodeFamilyDocBody,
+        kCommonEnvelopeV4Version,
+        kSimpleEnvelopeVersion,
+        kMaxEnvelopeBytes;
 import 'family_candidate.dart';
 import 'family_doc.dart';
 import 'hkdf.dart';
+import 'wish_boundary.dart';
 
 /// Versión (formato) del sobre común firmado.
 const int kFamilyEnvelopeVersion = 2;
@@ -153,7 +156,8 @@ class FamilyEnvelopeHeader {
   /// Revisión de las publicaciones del escritor.
   final int revision;
 
-  List<int> _bytes() => canonicalHeaderBytes(<String, Object?>{
+  /// Campos de la cabecera RG 2, también usados por el modo por época RG 4.
+  Map<String, Object?> toJson() => {
     'ctx': epochContext,
     'e': epochNumber,
     'kid': kid,
@@ -164,7 +168,30 @@ class FamilyEnvelopeHeader {
     'v': kFamilyEnvelopeVersion,
     'w': writer,
     'wr': writerRecord,
-  });
+  };
+
+  List<int> _bytes() => canonicalHeaderBytes(toJson());
+
+  /// Busca la candidata exacta y exige que el escritor figure con su ficha
+  /// en la audiencia. Se llama después de verificar la firma del sobre.
+  FamilyCandidate resolveCandidate(FamilyKeyring keyring) {
+    final candidate = keyring.forOpening(
+      listId: listId,
+      syncId: syncId,
+      epochNumber: epochNumber,
+      epochContext: epochContext,
+      kid: kid,
+    );
+    if (candidate == null) {
+      throw const EnvelopeMissingKeyException('falta la clave común del sobre');
+    }
+    if (!_writerInAudience(candidate, writer, writerRecord)) {
+      throw const EnvelopeAuthException(
+        'el escritor no conoce la clave común del sobre',
+      );
+    }
+    return candidate;
+  }
 
   @override
   String toString() =>
@@ -202,7 +229,28 @@ Future<SecretKey> _contentKey(FamilyCandidate candidate) => hkdfSha256(
 bool _writerInAudience(FamilyCandidate c, String writer, String record) =>
     c.audienceOf(writer)?.recordDigest == record;
 
-/// Si [bytes] empiezan como un sobre común firmado (formato 2). No valida.
+/// Identifica el formato por el prefijo, sin autenticar. Solo admite el
+/// conjunto cerrado de formatos del canal común.
+int commonEnvelopeVersion(Uint8List bytes) {
+  if (bytes.length > kMaxEnvelopeBytes) {
+    throw const EnvelopeTooLargeException('sobre demasiado grande');
+  }
+  if (bytes.length < _prefixLength ||
+      bytes[0] != _magic0 ||
+      bytes[1] != _magic1) {
+    throw const EnvelopeFormatException('no es un sobre de Regalos');
+  }
+  return switch (bytes[2]) {
+    kSimpleEnvelopeVersion ||
+    kFamilyEnvelopeVersion ||
+    kCommonEnvelopeV4Version => bytes[2],
+    final version => throw EnvelopeFormatException(
+      'versión $version no soportada',
+    ),
+  };
+}
+
+/// Si [bytes] empiezan como RG 2, también usado dentro de RX. No valida.
 bool isFamilyEnvelope(Uint8List bytes) =>
     bytes.length >= _prefixLength &&
     bytes[0] == _magic0 &&
@@ -215,24 +263,44 @@ bool isFamilyEnvelope(Uint8List bytes) =>
 /// [EnvelopeFormatException] si la cabecera no vale, el documento es de
 /// otra lista, [signer] no es la clave de [writer] o [writer] no está en la
 /// audiencia de [candidate] con esa ficha.
+/// Para intercambio se exige [pendingGiftTransfers], calculado con la
+/// política efectiva.
 Future<Uint8List> sealFamilyEnvelope({
   required FamilyDoc doc,
   required FamilyCandidate candidate,
   required KnownDevice writer,
   required int revision,
   required DeviceKeys signer,
+  FamilyDocPurpose purpose = FamilyDocPurpose.sync,
+  Set<String>? pendingGiftTransfers,
 }) async {
   if (!constantTimeEquals(signer.publicKeys.signing, writer.signingKey)) {
     throw const EnvelopeFormatException('la firma no es la del escritor');
   }
-  return sealFamilyEnvelopeForTesting(
-    doc: doc,
-    candidate: candidate,
-    writer: writer.deviceId,
-    writerRecord: writer.recordDigest,
-    revision: revision,
-    signer: signer,
-    nonce: secureRandomBytes(_nonceLength),
+  return runTask(
+    taskWith(
+      (
+        doc: doc,
+        candidate: candidate,
+        writer: writer.deviceId,
+        writerRecord: writer.recordDigest,
+        revision: revision,
+        signer: signer,
+        purpose: purpose,
+        pending: pendingGiftTransfers,
+      ),
+      (input) => sealFamilyEnvelopeForTesting(
+        doc: input.doc,
+        candidate: input.candidate,
+        writer: input.writer,
+        writerRecord: input.writerRecord,
+        revision: input.revision,
+        signer: input.signer,
+        nonce: secureRandomBytes(_nonceLength),
+        purpose: input.purpose,
+        pendingGiftTransfers: input.pending,
+      ),
+    ),
   );
 }
 
@@ -250,6 +318,8 @@ Future<Uint8List> sealFamilyEnvelopeForTesting({
   required DeviceKeys signer,
   required List<int> nonce,
   List<int>? bodyForTesting,
+  FamilyDocPurpose purpose = FamilyDocPurpose.sync,
+  Set<String>? pendingGiftTransfers,
 }) async {
   if (nonce.length != _nonceLength) {
     throw ArgumentError.value(nonce.length, 'nonce', 'debe tener 12 bytes');
@@ -275,11 +345,15 @@ Future<Uint8List> sealFamilyEnvelopeForTesting({
   if (header.length > kMaxFamilyHeaderBytes) {
     throw const EnvelopeFormatException('cabecera demasiado larga');
   }
-  final plain = utf8.encode(jsonEncode(doc.toJson()));
-  if (plain.length > kMaxPlainBytes) {
-    throw const EnvelopeTooLargeException('documento demasiado grande');
-  }
-  final body = bodyForTesting ?? Deflate(plain).getBytes();
+  final encoded = encodeFamilyDocBody(
+    doc.commonBoundary(
+      format: kFamilyEnvelopeVersion,
+      purpose: purpose,
+      pendingGiftTransfers: pendingGiftTransfers,
+    ),
+    bodyForTesting: bodyForTesting,
+  );
+  final body = encoded is List<int> ? encoded : await encoded;
   if (_prefixLength +
           header.length +
           _nonceLength +
@@ -476,21 +550,7 @@ Future<OpenedFamilyEnvelope> openFamilyEnvelope(
     resolveWriter: resolveWriter,
   );
   final h = parsed.header;
-  final candidate = keyring.forOpening(
-    listId: h.listId,
-    syncId: h.syncId,
-    epochNumber: h.epochNumber,
-    epochContext: h.epochContext,
-    kid: h.kid,
-  );
-  if (candidate == null) {
-    throw const EnvelopeMissingKeyException('falta la clave común del sobre');
-  }
-  if (!_writerInAudience(candidate, h.writer, h.writerRecord)) {
-    throw const EnvelopeAuthException(
-      'el escritor no conoce la clave común del sobre',
-    );
-  }
+  final candidate = h.resolveCandidate(keyring);
   final nonceEnd = parsed.aadEnd + _nonceLength;
   final macStart = bytes.length - _signatureLength - _macLength;
   final List<int> body;
@@ -507,19 +567,6 @@ Future<OpenedFamilyEnvelope> openFamilyEnvelope(
   } on SecretBoxAuthenticationError {
     throw const EnvelopeAuthException('clave equivocada o sobre manipulado');
   }
-  final plain = inflateWithLimit(Uint8List.fromList(body));
-  final FamilyDoc doc;
-  try {
-    final json = jsonDecode(utf8.decode(plain));
-    if (json is! Map<String, Object?>) {
-      throw const EnvelopeFormatException('documento no válido');
-    }
-    doc = FamilyDoc.fromJson(json);
-  } on FormatException {
-    throw const EnvelopeFormatException('documento no válido');
-  }
-  if (doc.listId != h.listId) {
-    throw const EnvelopeWrongListException('el documento es de otra lista');
-  }
+  final doc = decodeFamilyDocBody(body, expectedListId: h.listId);
   return OpenedFamilyEnvelope(header: h, doc: doc, candidate: candidate);
 }

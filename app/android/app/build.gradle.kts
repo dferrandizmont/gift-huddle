@@ -152,8 +152,10 @@ flutter {
     source = "../.."
 }
 
-// Pruebas JVM del código nativo (lecturas acotadas y selector, ADR 0008).
-// Solo para `testDebugUnitTest`: no entra en el APK.
 dependencies {
+    // Same artifact and version as flutter_secure_storage 11.2.0. Declared
+    // directly so the app channel can use Tink's raw Ed25519 primitives.
+    implementation("com.google.crypto.tink:tink-android:1.23.0")
+    // Pruebas JVM del código nativo. Solo para `testDebugUnitTest`.
     testImplementation("junit:junit:4.13.2")
 }

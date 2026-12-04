@@ -1,5 +1,5 @@
 import { ListStorageBudget } from "../src/list-storage-budget";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import worker from "../src/index";
@@ -27,6 +27,8 @@ import {
   V2_NEW_LISTS_PER_HOUR,
 } from "../src/limits";
 import { canonicalJson, slotIds, validateSnapshot } from "../src/v2-contract";
+import { recoveryReadVerifier } from "../src/recovery-contract";
+import rg1Vector from "../../docs/adr/0001-vector-de-prueba.json";
 import { b64u, call, envelope, json, newList, rand, randomIp } from "./helpers";
 
 type Setup = Awaited<ReturnType<typeof setup>>;
@@ -63,10 +65,10 @@ function sealed(personId: string, writer: string, { listId = "family", tail = SL
 }
 const slot = (n: number, deviceId = "aritz", data: string | null = sealed(`person${n}`, deviceId)) => ({ personId: `person${n}`, deviceId, data });
 
-const setup = async (deviceId = "aritz", inviteCopy = false) => {
+const setup = async (deviceId = "aritz", inviteCopy = false, content = snapshot()) => {
   const id = { ...newList(), deviceId };
   const path = `/v2/lists/${id.syncId}`;
-  const res = await call("PUT", path, { key: id.key, ip: id.ip, headers: { "If-Match": '"0"' }, body: { ...creation(deviceId), deviceId, ...(inviteCopy ? { inviteCopy } : {}) } });
+  const res = await call("PUT", path, { key: id.key, ip: id.ip, headers: { "If-Match": '"0"' }, body: { ...creation(deviceId, content), deviceId, ...(inviteCopy ? { inviteCopy } : {}) } });
   expect(res.status).toBe(201);
   expect(res.headers.get("ETag")).toBe('"1"');
   return { ...id, path };
@@ -113,6 +115,9 @@ async function answered(id: Setup, guest = "nora") {
 }
 const approve = (id: Setup, i: { privatePath: string }, version: number) =>
   call("POST", `${i.privatePath}/approve`, { key: id.key, headers: { "If-Match": `"${version}"` }, body: { package: { c: "opaque" } } });
+/** What the app computes (`pairingCheckpointHash`). */
+const checkpointHash = async (part: "common" | "registry", text: string) =>
+  encodeB64Url(await sha256(new TextEncoder().encode(`gift-huddle-pairing-checkpoint-${part}-v1\0${text}`)));
 async function pair(id: Setup, guest = "nora", version = 1) {
   const i = await answered(id, guest);
   expect((await approve(id, i, version)).status).toBe(200);
@@ -123,7 +128,10 @@ const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 type State = {
   lastAccess: number;
-  credentials: { deviceId: string; verifier: string | null; revoked: boolean; records: number[]; approvedBy?: string; createdAt?: number; slotsExpireAt?: number }[];
+  minCommonFormat?: number;
+  commonMode?: number;
+  incomingRenewal?: { sourceSyncId: string; sourceVersion: number; operationId: string; hash: string };
+  credentials: { deviceId: string; verifier: string | null; revoked: boolean; records: number[]; approvedBy?: string; createdAt?: number; slotsExpireAt?: number; checkpointPending?: boolean; checkpointUndelivered?: boolean; commonFormat?: number }[];
   knownRecords: string[];
   recordTimes: number[];
   approvals: number[];
@@ -2693,6 +2701,11 @@ describe("B3: key packages belong to their writer", () => {
 });
 
 describe("B4: common format cut-over", () => {
+  const setupRg1 = () => setup("aritz", false, { ...snapshot(), common: rg1Vector.envelopeBase64Url });
+  // Only protocol behavior around an already-covered migration is simulated.
+  // The actual coverage gate has its own tests with the production behavior.
+  const allowCoveredCut = () => vi.spyOn(ListV2Object.prototype as unknown as { migrationCoverageConfirmed(): boolean }, "migrationCoverageConfirmed").mockReturnValue(true);
+  afterEach(() => vi.restoreAllMocks());
   /** An "RG" envelope prefix with `format` and an opaque body. */
   const rg = (format: number, n = 32) => {
     const out = rand(n + 3);
@@ -2701,10 +2714,32 @@ describe("B4: common format cut-over", () => {
   };
   const snap = (format = 1) => ({ ...snapshot(), common: rg(format) });
   const state = async (id: Setup) =>
-    json<{ version: number; common: string; minCommonFormat?: number; devices: { deviceId: string; commonFormat?: number }[] }>(
+    json<{ version: number; common: string; commonMode?: number; minCommonFormat?: number; devices: { deviceId: string; commonFormat?: number; revoked: boolean }[] }>(
       await call("GET", id.path, { key: id.key }),
     );
   const announce = (id: Setup, key: string, body: unknown = { commonFormat: 2 }) => call("POST", `${id.path}/capability`, { key, body });
+  const announceFull = (id: Setup, key = id.key) => announce(id, key, { commonFormat: 4 });
+  const full = (id: { syncId: string }, mode = 0, patch = {}, encode = canonicalJson, tailBytes = (mode === 0 ? 32 : 96)) => {
+    const header = new TextEncoder().encode(encode({
+      l: "family", m: mode, r: 1, s: "family", sid: id.syncId, v: 4, w: "aritz",
+      ...(mode === 1 ? { ctx: "a".repeat(64), kid: "b".repeat(64), e: 1, wr: b64u(rand(32)) } : {}),
+      ...patch,
+    }));
+    const out = rand(5 + header.length + tailBytes);
+    out.set([0x52, 0x47, 4, header.length >> 8, header.length & 255]);
+    out.set(header, 5);
+    return b64u(out);
+  };
+  const cut = (id: Setup, version: number, common = full(id), key = id.key) =>
+    put(id, { ...snapshot(), common, minCommonFormat: 4 }, version, key);
+  const writeCommon = (id: Setup, version: number, common: string, key = id.key) =>
+    call("PUT", `${id.path}/common`, { key, headers: { "If-Match": `"${version}"` }, body: { common } });
+  const installed = (i: { publicPath: string; guestKey: string }) =>
+    call("DELETE", `${i.publicPath}/checkpoint`, { key: i.guestKey });
+  const error = async (r: Response, status: number, code: string) => {
+    expect(r.status).toBe(status);
+    expect(await json(r)).toEqual({ error: code });
+  };
 
   it("announces a capability per credential, monotonic and idempotent, also from webs (B5)", async () => {
     const id = await setup();
@@ -2755,7 +2790,7 @@ describe("B4: common format cut-over", () => {
   it("validates the format byte before the cut: a later format is 400 everywhere", async () => {
     const id = await setup();
     const web = await webPair(id, "nora", 1);
-    for (const f of [3, 4, 255]) {
+    for (const f of [0, 3, 255]) {
       const r = await put(id, snap(f), 2);
       expect(r.status, String(f)).toBe(400);
       expect(await json(r)).toEqual({ error: "common_format_unknown" });
@@ -2845,14 +2880,14 @@ describe("B4: common format cut-over", () => {
     expect(s.devices[0]!.commonFormat).toBe(2);
   });
 
-  it("the persisted minimum is part of the state row; a later one (rollback) refuses common writes without retiring", async () => {
+  it("keeps an unknown persisted floor readable and refuses common writes", async () => {
     const id = await setup();
     expect((await announce(id, id.key)).status).toBe(200);
     expect((await put(id, { ...snap(2), minCommonFormat: 2 }, 2)).status).toBe(200);
-    expect(((await readState(id)) as unknown as { minCommonFormat: number }).minCommonFormat).toBe(2);
+    expect((await readState(id)).minCommonFormat).toBe(2);
     // As a newer Worker would have left it, read by this older code.
     await editState(id, (m) => {
-      (m as unknown as { minCommonFormat: number }).minCommonFormat = 7;
+      m.minCommonFormat = 7;
       (m.credentials[0] as unknown as { commonFormat: number }).commonFormat = 7;
     });
     const s = await state(id);
@@ -2865,22 +2900,528 @@ describe("B4: common format cut-over", () => {
     expect((await call("GET", id.path, { key: id.key })).status).toBe(200);
     // Not an integer from 1: malformed, retired like any other field.
     await editState(id, (m) => {
-      (m as unknown as { minCommonFormat: number }).minCommonFormat = 0;
+      m.minCommonFormat = 0;
     });
     expect((await call("GET", id.path, { key: id.key })).status).toBe(404);
+  });
+
+  it("requires unanimity, installation and migration coverage under the current ETag", async () => {
+    const id = await setupRg1();
+    const web = await webPair(id, "nora");
+    const pending = await answered(id, "leo");
+    expect((await announceFull(id, pending.guestKey)).status).toBe(401);
+    await error(await cut(id, 2), 409, "common_format_unannounced");
+    expect((await approve(id, pending, 2)).status).toBe(200);
+    expect((await announceFull(id)).headers.get("ETag")).toBe('"4"');
+    expect((await announceFull(id, pending.guestKey)).headers.get("ETag")).toBe('"4"');
+    await error(await cut(id, 4), 409, "common_format_unannounced");
+    const large = await call("POST", `${id.path}/capability`, {
+      key: web.guestKey, rawBody: JSON.stringify({ commonFormat: 4 }).padEnd(1025), headers: { "Content-Type": "application/json" },
+    });
+    expect(large.status).toBe(413);
+    expect((await announceFull(id, web.guestKey)).headers.get("ETag")).toBe('"5"');
+    expect((await announceFull(id, web.guestKey)).headers.get("ETag")).toBe('"5"');
+    expect((await announce(id, web.guestKey)).headers.get("ETag")).toBe('"5"');
+    expect((await state(id)).devices.map((d) => d.commonFormat ?? 1)).toEqual([4, 4, 1]);
+    await error(await cut(id, 5, full(id), web.guestKey), 403, "forbidden_role");
+    await error(await cut(id, 5, full(id), pending.guestKey), 409, "common_format_unannounced");
+    expect((await installed(web)).status).toBe(204);
+    expect((await installed(pending)).status).toBe(204);
+    expect((await announceFull(id, pending.guestKey)).headers.get("ETag")).toBe('"6"');
+    const before = await state(id);
+    await error(await cut(id, 5), 412, "precondition_failed");
+    await error(await cut(id, 6, full(id), pending.guestKey), 409, "migration_coverage_pending");
+    expect(await state(id)).toEqual(before);
+    expect(before.common).toBe(rg1Vector.envelopeBase64Url);
+    expect(before.minCommonFormat).toBeUndefined();
+  });
+
+  it("accepts a repeated RG 4 announcement for an expired approval without delivery tracking", async () => {
+    const id = await setupRg1();
+    const guest = await answered(id);
+    const common = rg1Vector.envelopeBase64Url;
+    const checkpoint = { common: await checkpointHash("common", common), registry: await checkpointHash("registry", canonicalJson(creation(id.deviceId).registry)) };
+    expect((await call("POST", `${guest.privatePath}/approve`, { key: id.key, headers: { "If-Match": '"1"' },
+      body: { package: { c: "opaque" }, checkpoint },
+    })).status).toBe(200);
+    expect((await announceFull(id)).status).toBe(200);
+    // Exercise an approval written by the previous Worker before its expiry alarm.
+    await editState(id, (m) => {
+      delete m.credentials[1]!.checkpointPending;
+      delete m.credentials[1]!.checkpointUndelivered;
+      m.credentials[1]!.commonFormat = 4;
+    });
+    await runInDurableObject(listStub(id.syncId), (_o, s) => {
+      s.storage.sql.exec("UPDATE invite SET expires_at = ? WHERE id = ?", Date.now() - 1, guest.inviteId);
+    });
+    expect(await runDurableObjectAlarm(listStub(id.syncId))).toBe(true);
+    expect((await call("GET", `${guest.publicPath}/checkpoint`, { key: guest.guestKey })).status).toBe(404);
+    expect((await call("GET", id.path, { key: guest.guestKey })).status).toBe(200);
+    expect((await readState(id)).credentials[1]).toMatchObject({ checkpointPending: true, revoked: false });
+    expect((await state(id)).devices[1]!.commonFormat).toBe(2);
+    await error(await cut(id, 3), 409, "checkpoint_pending");
+    expect((await announceFull(id, guest.guestKey)).headers.get("ETag")).toBe('"4"');
+    expect((await readState(id)).credentials[1]).toMatchObject({ checkpointPending: false, revoked: false });
+    await error(await cut(id, 4), 409, "migration_coverage_pending");
+  });
+
+  it("rejects an opaque origin without changing the common, floor or mode", async () => {
+    allowCoveredCut();
+    const id = await setup();
+    expect((await announceFull(id)).status).toBe(200);
+    const before = await state(id);
+    expect(before.common).toBe(snapshot().common);
+    await error(await cut(id, 2), 400, "common_format_unknown");
+    expect(await state(id)).toEqual(before);
+    expect((await readState(id)).commonMode).toBeUndefined();
+    expect((await readState(id)).minCommonFormat).toBeUndefined();
+  });
+
+  it("requires the combined PUT and fixes epoch mode from the current RG 2 common", async () => {
+    allowCoveredCut();
+    const id = await setup();
+    const web = await webPair(id, "nora");
+    expect((await installed(web)).status).toBe(204);
+    expect((await announceFull(id)).status).toBe(200);
+    expect((await announceFull(id, web.guestKey)).status).toBe(200);
+    const candidate = full(id, 1);
+    await error(await put(id, { ...snapshot(), common: candidate }, 4), 409, "common_format_cutover_required");
+    await error(await writeCommon(id, 4, candidate, web.guestKey), 409, "common_format_cutover_required");
+    expect((await put(id, { ...snap(2), minCommonFormat: 2 }, 4)).status).toBe(200);
+    await error(await writeCommon(id, 5, candidate, web.guestKey), 409, "common_format_cutover_required");
+    await error(await cut(id, 5), 409, "common_mode_mismatch");
+    for (const bad of [rg(4), full(id, 1, { sid: newList().syncId }), full(id, 1, { r: 2 ** 53 }),
+      full(id, 1, {}, (header) => canonicalJson(header).replace('"v":4', '"v":4,"v":4')),
+      full(id, 1, {}, canonicalJson, 28), full(id, 1, { ctx: "a".repeat(1025) })]) {
+      await error(await cut(id, 5, bad), 400, "common_header_invalid");
+    }
+    expect((await state(id)).minCommonFormat).toBe(2);
+    expect((await cut(id, 5, candidate)).headers.get("ETag")).toBe('"6"');
+    expect(await state(id)).toMatchObject({ version: 6, minCommonFormat: 4, commonMode: 1, common: candidate });
+    await error(await writeCommon(id, 6, full(id), web.guestKey), 409, "common_mode_mismatch");
+    const next = full(id, 1, { w: "nora" });
+    expect((await writeCommon(id, 6, next, web.guestKey)).headers.get("ETag")).toBe('"7"');
+    expect(await state(id)).toMatchObject({ minCommonFormat: 4, commonMode: 1, common: next });
+  });
+
+  it("rejects slot changes at and after the cut and keeps the existing read and revocation retention", async () => {
+    allowCoveredCut();
+    const id = await setupRg1();
+    const phone = await pair(id, "leo");
+    const web = await webPair(id, "nora", 2);
+    for (const guest of [phone, web]) expect((await installed(guest)).status).toBe(204);
+    const inbox = (version: number, data: string | null, commonFormat?: number) =>
+      call("PUT", `${id.path}/slots/person2/nora`, {
+        key: web.guestKey, headers: { "If-Match": `"${version}"` }, body: { data, commonFormat },
+      });
+    const readSlot = (version: number, personId: string, deviceId: string, key = id.key) =>
+      call("GET", `${id.path}/slots/${personId}/${deviceId}`, { key, headers: { "If-Match": `"${version}"` } });
+    const mobileData = slot(1, "leo");
+    const webData = sealed("person2", "nora");
+    expect((await put(id, { ...snapshot([mobileData]), common: rg1Vector.envelopeBase64Url }, 3, phone.guestKey)).status).toBe(200);
+    expect((await inbox(4, webData, 1)).status).toBe(200);
+    for (const key of [id.key, phone.guestKey, web.guestKey]) expect((await announceFull(id, key)).status).toBe(200);
+    const common = full(id);
+    const before = await state(id);
+    for (const change of [slot(3), slot(3, "aritz", null)]) {
+      await error(await put(id, { ...snapshot([change]), common, minCommonFormat: 4 }, 8), 409, "legacy_slot_closed");
+    }
+    expect(await state(id)).toEqual(before);
+    expect((await cut(id, 8, common)).headers.get("ETag")).toBe('"9"');
+    await error(await put(id, { ...snap(1), slots: [slot(3)] }, 9), 409, "common_format_too_old");
+    await error(await put(id, { ...snapshot([slot(1, "leo", null)]), common }, 9, phone.guestKey), 409, "legacy_slot_closed");
+    await error(await put(id, { ...snap(2), minCommonFormat: 2 }, 9), 409, "common_format_too_old");
+    await error(await put(id, snap(3), 9), 400, "common_format_unknown");
+    await error(await writeCommon(id, 9, rg(2), web.guestKey), 409, "common_format_too_old");
+    await error(await writeCommon(id, 9, rg(3), web.guestKey), 400, "common_format_unknown");
+    for (const data of [null, webData]) {
+      for (const format of [undefined, 1, 2]) await error(await inbox(9, data, format), 409, "common_format_too_old");
+      await error(await inbox(9, data, 3), 400, "common_format_unknown");
+      await error(await inbox(9, data, 4), 409, "legacy_slot_closed");
+    }
+    expect(await json(await readSlot(9, "person1", "leo", web.guestKey))).toMatchObject({ data: mobileData.data, slotVersion: 4 });
+    expect(await json(await readSlot(9, "person2", "nora"))).toMatchObject({ data: webData, slotVersion: 5 });
+    expect(await state(id)).toMatchObject({ version: 9, minCommonFormat: 4, commonMode: 0, common });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const now = Date.now();
+      expect((await call("POST", `${id.path}/revoke`, { key: id.key, body: { deviceId: "nora" } })).status).toBe(200);
+      expect((await readSlot(10, "person2", "nora")).status).toBe(404);
+      expect((await call("POST", `${id.path}/revoke`, { key: id.key, body: { deviceId: "leo" } })).status).toBe(200);
+      vi.setSystemTime(now + 30 * DAY - 1);
+      expect((await readSlot(11, "person1", "leo")).status).toBe(200);
+      vi.setSystemTime(now + 30 * DAY);
+      await runDurableObjectAlarm(listStub(id.syncId));
+      expect((await readSlot((await state(id)).version, "person1", "leo")).status).toBe(404);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("orders a concurrent approval against the cut with the same ETag", async () => {
+    allowCoveredCut();
+    const id = await setupRg1();
+    const guest = await answered(id);
+    expect((await announceFull(id)).status).toBe(200);
+    const [approved, migrated] = await Promise.all([approve(id, guest, 2), cut(id, 2)]);
+    expect([approved.status, migrated.status].sort()).toEqual([200, 412]);
+    expect((approved.status === 412 ? approved : migrated).headers.get("ETag")).toBe('"3"');
+    if (approved.status === 200) {
+      await error(await cut(id, 3), 409, "common_format_unannounced");
+      expect((await state(id)).minCommonFormat).toBeUndefined();
+    } else {
+      await error(await approve(id, guest, 3), 409, "common_format_too_old");
+      expect((await state(id)).devices).toHaveLength(1);
+    }
+  });
+
+  it("orders revocation against the cut and excludes revoked credentials from unanimity", async () => {
+    allowCoveredCut();
+    const id = await setupRg1();
+    const nora = await pair(id);
+    const web = await webPair(id, "leo", 2);
+    for (const guest of [nora, web]) expect((await installed(guest)).status).toBe(204);
+    for (const key of [id.key, nora.guestKey]) expect((await announceFull(id, key)).status).toBe(200);
+    const revoke = (deviceId: string, version: number) => call("POST", `${id.path}/revoke`, {
+      key: id.key, headers: { "If-Match": `"${version}"` }, body: { deviceId },
+    });
+    expect((await revoke("leo", 5)).headers.get("ETag")).toBe('"6"');
+    const [revoked, migrated] = await Promise.all([revoke("nora", 6), cut(id, 6)]);
+    expect([revoked.status, migrated.status].sort()).toEqual([200, 412]);
+    expect((revoked.status === 412 ? revoked : migrated).headers.get("ETag")).toBe('"7"');
+    if (revoked.status === 200) {
+      await error(migrated, 412, "precondition_failed");
+      expect((await cut(id, 7)).headers.get("ETag")).toBe('"8"');
+    } else {
+      await error(revoked, 412, "precondition_failed");
+      expect((await revoke("nora", 7)).headers.get("ETag")).toBe('"8"');
+    }
+    await error(await cut(id, 8, full(id), nora.guestKey), 401, "unauthorized");
+    expect(await state(id)).toMatchObject({ version: 8, minCommonFormat: 4,
+      devices: [{ deviceId: "aritz", revoked: false }, { deviceId: "nora", revoked: true }, { deviceId: "leo", revoked: true }],
+    });
+  });
+
+  it("allows one finalizer per ETag and lets both recover the committed floor and envelope after a lost response", async () => {
+    allowCoveredCut();
+    const id = await setupRg1();
+    const nora = await pair(id);
+    expect((await installed(nora)).status).toBe(204);
+    expect((await announceFull(id)).status).toBe(200);
+    expect((await announceFull(id, nora.guestKey)).status).toBe(200);
+    const candidates = [full(id), full(id, 0, { w: "nora" })];
+    const missing = await call("PUT", id.path, { key: id.key, body: { ...snapshot(), common: candidates[0], minCommonFormat: 4 } });
+    await error(missing, 428, "precondition_required");
+    const outcomes = await Promise.all([cut(id, 4, candidates[0]), cut(id, 4, candidates[1], nora.guestKey)]);
+    expect(outcomes.map((r) => r.status).sort()).toEqual([200, 412]);
+    expect(outcomes.find((r) => r.status === 412)!.headers.get("ETag")).toBe('"5"');
+    const common = candidates[outcomes.findIndex((r) => r.status === 200)]!;
+    // Neither caller needs the successful PUT response body.
+    for (const key of [id.key, nora.guestKey]) {
+      const recovered = await call("GET", id.path, { key, headers: { "If-None-Match": '"4"' } });
+      expect(recovered.headers.get("ETag")).toBe('"5"');
+      expect(await json(recovered)).toMatchObject({ version: 5, minCommonFormat: 4, commonMode: 0, common });
+    }
+    expect(await readState(id)).toMatchObject({ minCommonFormat: 4, commonMode: 0 });
+    expect((await put(id, { ...snapshot(), common, minCommonFormat: 1 }, 5)).status).toBe(200);
+    expect(await readState(id)).toMatchObject({ minCommonFormat: 4, commonMode: 0 });
+  });
+
+  it("keeps common writes and the inbox fence on a converted family in Worker rollback mode", async () => {
+    const coverage = allowCoveredCut();
+    const id = await setupRg1();
+    const web = await webPair(id, "nora");
+    expect((await installed(web)).status).toBe(204);
+    const inbox = `${id.path}/slots/person2/nora`;
+    const data = sealed("person2", "nora");
+    expect((await call("PUT", inbox, { key: web.guestKey, headers: { "If-Match": '"2"' }, body: { data } })).status).toBe(200);
+    expect((await announceFull(id)).status).toBe(200);
+    expect((await announceFull(id, web.guestKey)).status).toBe(200);
+    expect((await cut(id, 5)).headers.get("ETag")).toBe('"6"');
+
+    const rollbackEnv = { ...env, RG4_ENTRY_DISABLED: "true" };
+    const rollbackPut = (path: string, key: string, version: number, body: unknown) => worker.fetch(new Request(`https://sync.test${path}`, {
+      method: "PUT", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "If-Match": `"${version}"`, "CF-Connecting-IP": randomIp() },
+      body: JSON.stringify(body),
+    }), rollbackEnv);
+    const other = await setupRg1();
+    expect((await announceFull(other)).status).toBe(200);
+    await error(await rollbackPut(other.path, other.key, 2, { ...snapshot(), common: full(other), minCommonFormat: 4 }), 409, "common_format_entry_disabled");
+    coverage.mockRestore();
+    const fresh = newList();
+    await error(await rollbackPut(`/v2/lists/${fresh.syncId}`, fresh.key, 0, { ...creation("aritz"), deviceId: "aritz", common: full(fresh), minCommonFormat: 4 }), 409, "common_format_entry_disabled");
+
+    const mobileCommon = full(id, 0, { r: 2 });
+    expect((await rollbackPut(id.path, id.key, 6, { ...snapshot(), common: mobileCommon, minCommonFormat: 4 })).headers.get("ETag")).toBe('"7"');
+    const webCommon = full(id, 0, { r: 3, w: "nora" });
+    expect((await rollbackPut(`${id.path}/common`, web.guestKey, 7, { common: webCommon })).headers.get("ETag")).toBe('"8"');
+    await error(await rollbackPut(id.path, id.key, 8, snap(2)), 409, "common_format_too_old");
+    for (const change of [data, null]) {
+      await error(await rollbackPut(inbox, web.guestKey, 8, { data: change }), 409, "common_format_too_old");
+      await error(await rollbackPut(inbox, web.guestKey, 8, { data: change, commonFormat: 4 }), 409, "legacy_slot_closed");
+    }
+    expect(await json(await call("GET", inbox, { key: id.key, headers: { "If-Match": '"8"' } }))).toMatchObject({ data, slotVersion: 3 });
+    expect(await state(id)).toMatchObject({ version: 8, minCommonFormat: 4, commonMode: 0, common: webCommon });
+  });
+
+  it("rejects claims prepared before a cut without rotating the credential or capsule", async () => {
+    allowCoveredCut();
+    const id = await setupRg1();
+    const rid = b64u(rand(32)), cap = b64u(rand(32)), freshKey = b64u(rand(32));
+    const publicPath = `/v2/recoveries/${rid}`;
+    const capsule = (revision: number) => {
+      const header = new TextEncoder().encode(canonicalJson({ k: "capsule", kdf: { a: "argon2id", m: 19456, p: 1, t: 2 }, rid, r: revision, s: b64u(rand(16)), v: 2 }));
+      const bin = rand(6 + header.length + 12 + 16);
+      bin.set([0x47, 0x48, 0x52, 2, header.length >> 8, header.length & 255]);
+      bin.set(header, 6);
+      return b64u(bin);
+    };
+    const original = capsule(1);
+    expect((await call("PUT", `${id.path}/recoveries/${rid}`, { key: id.key, headers: { "If-Match": '"0"', "X-Recovery-Operation": b64u(rand(16)) },
+      body: { v: 2, deviceId: id.deviceId, readVerifier: await recoveryReadVerifier(cap), capsule: original },
+    })).status).toBe(201);
+    const body = { v: 2, operationId: b64u(rand(16)), newCredentialVerifier: await digest(freshKey), capsule: capsule(2) };
+    const claim = (version?: string) => call("POST", `${publicPath}/claim`, { key: id.key, body,
+      headers: { "X-Recovery-Cap": cap, "If-Match": '"1"', ...(version === undefined ? {} : { "X-Recovery-List-Version": version }) },
+    });
+    const prior = (await announceFull(id)).headers.get("ETag")!;
+    const confirmed = await cut(id, Number(prior.slice(1, -1)));
+    expect(confirmed.status).toBe(200);
+    await error(await claim(), 409, "common_format_too_old");
+    const stale = await claim(prior);
+    await error(stale, 412, "precondition_failed");
+    expect(stale.headers.get("ETag")).toBe('"1"');
+    expect((await call("GET", id.path, { key: id.key })).status).toBe(200);
+    expect((await call("GET", id.path, { key: freshKey })).status).toBe(401);
+    expect(await json(await call("GET", publicPath, { headers: { "X-Recovery-Cap": cap } }))).toMatchObject({ revision: 1, capsule: original });
+
+    const verified = confirmed.headers.get("ETag")!;
+    const result = await claim(verified);
+    expect(result.status).toBe(200);
+    expect(result.headers.get("ETag")).toBe('"2"');
+    expect(await json(await claim(verified))).toEqual(await json(result));
+    await error(await claim(prior), 409, "recovery_operation_conflict");
+    expect((await call("GET", id.path, { key: freshKey })).status).toBe(200);
+    expect((await call("GET", id.path, { key: id.key })).status).toBe(403);
+  });
+
+  it("creates a fresh family directly at RG 4 in simple mode", async () => {
+    const id = { ...newList(), deviceId: "aritz" };
+    const path = `/v2/lists/${id.syncId}`;
+    const common = full(id);
+    const create = (fields: object) => call("PUT", path, { key: id.key, ip: id.ip, headers: { "If-Match": '"0"' },
+      body: { ...creation(id.deviceId), common, deviceId: id.deviceId, ...fields },
+    });
+    await error(await create({}), 409, "common_format_cutover_required");
+    await error(await create({ minCommonFormat: 4, common: full(id, 1) }), 409, "common_mode_mismatch");
+    await error(await create({ minCommonFormat: 4, slots: [slot(1)] }), 409, "legacy_slot_closed");
+    expect((await create({ minCommonFormat: 4 })).status).toBe(201);
+    expect(await state({ ...id, path })).toMatchObject({ minCommonFormat: 4, commonMode: 0, common, devices: [{ commonFormat: 4 }] });
+  });
+
+  it("closes admissions from a legacy invitation after the cut and lets its host cancel it", async () => {
+    allowCoveredCut();
+    const id = await setupRg1();
+    expect((await announceFull(id)).status).toBe(200);
+    const legacy = await answered(id, "leo");
+    const common = full(id);
+    expect((await cut(id, 2, common)).status).toBe(200);
+    await error(await call("GET", `${legacy.publicPath}/offer`), 409, "common_format_too_old");
+    await error(await call("POST", `${legacy.publicPath}/answer`, { body: legacy.answerBody }), 409, "common_format_too_old");
+    await error(await call("GET", `${legacy.publicPath}/result`, { key: legacy.guestKey }), 409, "common_format_too_old");
+    await error(await approve(id, legacy, 3), 409, "common_format_too_old");
+    await error(await call("POST", `${id.path}/invites`, {
+      key: id.key, body: { offer: { v: 3, host: { d: id.deviceId }, c: b64u(rand(32)) } },
+    }), 409, "common_format_too_old");
+    expect((await state(id)).devices).toHaveLength(1);
+    expect((await call("DELETE", legacy.privatePath, { key: id.key })).status).toBe(204);
+  });
+
+  it.each(["device", "web same person", "web different person", "stored offer", "stored answer"] as const)(
+    "validates the signed RG 4 checkpoint and capabilities at approval (%s)", async (scenario) => {
+    const message = (domain: string, value: object) => new TextEncoder().encode(`${domain}\0${canonicalJson(value)}`);
+    const makeDevice = async (name: string, person = name, web = false) => {
+      const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]) as CryptoKeyPair;
+      const e = b64u(new Uint8Array(await crypto.subtle.exportKey("raw", keys.publicKey) as ArrayBuffer));
+      const record = { v: 2, l: "family", d: name, p: person, n: 1, e, x: b64u(rand(32)), ...(web ? { k: "web" } : {}) };
+      const bytes = message("gift-huddle-device-v2", record);
+      const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", keys.privateKey, bytes));
+      return {
+        record: { ...record, sig: b64u(sig) },
+        digest: b64u(await sha256(Uint8Array.from([...bytes, ...sig]))),
+        sign: async (domain: string, value: object) =>
+          b64u(new Uint8Array(await crypto.subtle.sign("Ed25519", keys.privateKey, message(domain, value)))),
+      };
+    };
+    const host = await makeDevice("aritz");
+    const isWeb = scenario.startsWith("web");
+    const role = isWeb ? "web" : "device";
+    const person = scenario === "web same person" ? "aritz" : "nora";
+    const guest = await makeDevice("nora", person, isWeb);
+    const fresh = newList();
+    const id = { ...fresh, path: `/v2/lists/${fresh.syncId}`, deviceId: "aritz" };
+    const common = full(id);
+    const r = { ...registry(), records: [host.record] };
+    expect((await put(id, { ...creation(id.deviceId), common, deviceId: id.deviceId, registry: r, minCommonFormat: 4 }, 0)).status).toBe(201);
+    const offer = { v: 3, host: host.record, c: b64u(rand(32)), hp: 1, wp: 1,
+      commonFormat: 4, minCommonFormat: 4, syncId: id.syncId };
+    const offerSig = await host.sign("gift-huddle-pairing-common-offer-v4", offer);
+    const create = (fields: object) => call("POST", `${id.path}/invites`, {
+      key: id.key, body: { guestPerson: person, offer: { ...offer, commonSig: offerSig, ...fields } },
+    });
+    await error(await create({ c: b64u(rand(32)) }), 400, "bad_offer");
+    const { inviteId } = await json<{ inviteId: string }>(await create({}));
+    const publicPath = `/v2/invites/${inviteId}`;
+    const privatePath = `${id.path}/invites/${inviteId}`;
+    const reveal = { v: 2, n: b64u(rand(32)) };
+    const postReveal = () => call("POST", `${privatePath}/reveal`, { key: id.key, body: { reveal } });
+    const guestKey = b64u(rand(32));
+    const verifier = await digest(guestKey);
+    const answer = { v: 2, guest: guest.record, vouch: {}, gn: b64u(rand(32)), hp: 1, wp: 1, sv: verifier };
+    const postAnswer = (value: object) => call("POST", `${publicPath}/answer`, {
+      body: { answer: value, serviceCredentialVerifier: verifier },
+    });
+    expect((await postAnswer(answer)).status).toBe(201);
+    expect((await postReveal()).status).toBe(200);
+    await error(await call("POST", `${privatePath}/approve`, {
+      key: id.key, headers: { "If-Match": '"1"' }, body: { package: {}, role },
+    }), 409, "common_format_too_old");
+    expect((await state(id)).devices).toHaveLength(1);
+    expect((await call("DELETE", privatePath, { key: id.key })).status).toBe(204);
+
+    const reissued = await json<{ inviteId: string }>(await create({}));
+    const nextPublic = `/v2/invites/${reissued.inviteId}`;
+    const nextPrivate = `${id.path}/invites/${reissued.inviteId}`;
+    const capable = { ...answer, commonFormat: 4 };
+    const answerSig = await guest.sign("gift-huddle-pairing-common-answer-v4", {
+      ...capable, inviteId: reissued.inviteId, offerSignature: offerSig,
+    });
+    const answerNext = (commonSig: string) => call("POST", `${nextPublic}/answer`, {
+      body: { answer: { ...capable, commonSig }, serviceCredentialVerifier: verifier },
+    });
+    await error(await answerNext(b64u(rand(64))), 400, "bad_answer");
+    expect((await answerNext(answerSig)).status).toBe(201);
+    expect((await call("POST", `${nextPrivate}/reveal`, { key: id.key, body: { reveal } })).status).toBe(200);
+    const checkpoint = { common: await checkpointHash("common", common), registry: await checkpointHash("registry", canonicalJson(r)) };
+    const transcriptHash = b64u(await sha256(message("gift-huddle-pairing-transcript-v3", {
+      i: reissued.inviteId, l: "family", h: host.digest, c: offer.c,
+      g: guest.digest, gn: answer.gn, n: reveal.n,
+      wpo: 1, wpa: 1, cfo: offerSig, cfa: answerSig,
+    })));
+    const approval = {
+      v: 6, wp: 1, hp: person, personId: person, role, syncId: id.syncId, listId: "family",
+      inviteId: reissued.inviteId, hostRecord: host.digest, guestRecord: guest.digest, transcriptHash,
+      minVersion: 2, minCommonFormat: 4, commonMode: 0,
+      commonCheckpointHash: checkpoint.common, registryCheckpointHash: checkpoint.registry,
+      familyKeyPackages: [{ v: 3 }], slotFloors: {},
+    };
+    const approveNext = async (patch: object) => {
+      const fields = { ...approval, ...patch };
+      const sig = await host.sign("gift-huddle-pairing-approval-v6", fields);
+      return call("POST", `${nextPrivate}/approve`, { key: id.key, headers: { "If-Match": '"1"' },
+        body: { package: { ...fields, sig }, checkpoint, role },
+      });
+    };
+    if (scenario === "web different person") {
+      await error(await approveNext({}), 400, "bad_checkpoint");
+      expect((await state(id)).devices).toHaveLength(1);
+      expect((await call("GET", `${nextPublic}/checkpoint`, { key: guestKey })).status).toBe(404);
+      return;
+    }
+    if (scenario === "stored offer" || scenario === "stored answer") {
+      const field = scenario === "stored offer" ? "offer" : "answer";
+      await runInDurableObject(listStub(id.syncId), (_o, st) => {
+        st.storage.sql.exec("UPDATE invite SET data = json_set(data, ?, 0) WHERE id = ?", `$.${field}.hp`, reissued.inviteId);
+      });
+      await error(await approveNext({}), 400, `bad_${field}`);
+      expect((await state(id)).devices).toHaveLength(1);
+      return;
+    }
+    for (const patch of [{ commonMode: 1 }, { personId: "leo" }, { role: isWeb ? "device" : "web" }, { syncId: newList().syncId },
+      { minCommonFormat: 1 }, { commonCheckpointHash: b64u(rand(32)) }]) {
+      await error(await approveNext(patch), 400, "bad_checkpoint");
+      expect((await state(id)).devices).toHaveLength(1);
+    }
+    expect((await approveNext({})).headers.get("ETag")).toBe('"2"');
+    expect((await state(id)).devices).toMatchObject([{ deviceId: "aritz", commonFormat: 4 }, { deviceId: "nora", commonFormat: 4 }]);
+    const delivered = await call("GET", `${nextPublic}/checkpoint`, { key: guestKey });
+    expect(await json(delivered)).toEqual({ common, registry: canonicalJson(r) });
+  });
+
+  it.each(["abort", "confirm"] as const)("pins an open renewal at both ends and checks the destination for %s", async (resolution) => {
+    allowCoveredCut();
+    expect(env.RENEWAL_ENABLED).toBe("true");
+    const fresh = async (deviceId: string, format: 1 | 4) => {
+      const signing = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]) as CryptoKeyPair;
+      const signingKey = b64u(new Uint8Array(await crypto.subtle.exportKey("raw", signing.publicKey) as ArrayBuffer));
+      const id = { ...newList(), deviceId };
+      const path = `/v2/lists/${id.syncId}`;
+      const body = { ...snapshot(), deviceId, common: format === 4 ? full(id) : rg1Vector.envelopeBase64Url, minCommonFormat: format,
+        registry: { ...registry(), records: [{ d: deviceId, e: signingKey }] },
+      };
+      expect((await call("PUT", path, { key: id.key, ip: id.ip, headers: { "If-Match": '"0"' }, body })).status).toBe(201);
+      return { ...id, path, signingKey, privateKey: signing.privateKey };
+    };
+    type SignedSetup = Awaited<ReturnType<typeof fresh>>;
+    const send = async (source: SignedSetup, target: SignedSetup, action: string, sourceVersion: number, prev: string | null, operationId: string, extra = {}) => {
+      const command = { v: 1, action, operationId, sourceSyncId: source.syncId, targetSyncId: target.syncId,
+        revision: 1, sourceVersion, signerDeviceId: source.deviceId, prev, ...extra };
+      const message = new TextEncoder().encode("gift-huddle-renewal-control-v2\0" + canonicalJson(command));
+      const signature = b64u(new Uint8Array(await crypto.subtle.sign("Ed25519", source.privateKey, message)));
+      return call("PUT", `${source.path}/renewal`, { key: source.key, headers: { "If-Match": `"${sourceVersion}"` }, body: { ...command, signature } });
+    };
+    const identity = (target: SignedSetup) => ({ newDeviceId: target.deviceId, newSigningKey: target.signingKey });
+    const reserve = (source: SignedSetup, target: SignedSetup, sourceVersion: number, operationId = b64u(rand(16))) =>
+      send(source, target, "reserve", sourceVersion, null, operationId, { participants: [source.deviceId], ...identity(target), targetCommitment: b64u(rand(32)), inventoryCommitment: b64u(rand(32)) });
+    const id = await fresh("aritz", 1);
+    const target = await fresh("leo", 1);
+    const converted = await fresh("nora", 4);
+    expect((await announce(id, id.key, { commonFormat: 4, renewalProtocol: 1 })).headers.get("ETag")).toBe('"2"');
+    await error(await reserve(converted, target, 1), 409, "renewal_disabled");
+    await error(await call("PUT", `${converted.path}/renewal`, {
+      key: converted.key, headers: { "If-Match": '"1"' }, body: { action: "confirm" },
+    }), 409, "renewal_disabled");
+    await error(await reserve(id, converted, 2), 409, "renewal_destination_missing");
+    const operationId = b64u(rand(16));
+    const reserved = await reserve(id, target, 2, operationId);
+    expect(reserved.headers.get("ETag")).toBe('"3"');
+    const head = async (response: Response) => {
+      expect(response.status).toBe(200);
+      return (await json<{ renewal: { head: string } }>(response)).renewal.head;
+    };
+    let prev = await head(reserved);
+    const pin = { operationId, sourceSyncId: id.syncId, sourceVersion: 2, hash: prev };
+    expect((await readState(target)).incomingRenewal).toEqual(pin);
+    const before = await state(id);
+    await error(await cut(id, 3), 409, "renewal_in_progress");
+    expect(await state(id)).toEqual(before);
+    expect((await announceFull(target)).headers.get("ETag")).toBe('"2"');
+    const targetBefore = await state(target);
+    await error(await cut(target, 2), 409, "renewal_in_progress");
+    expect(await state(target)).toEqual(targetBefore);
+
+    if (resolution === "abort") {
+      expect((await send(id, target, "abort", 3, prev, operationId)).status).toBe(200);
+      expect((await cut(target, 2)).headers.get("ETag")).toBe('"3"');
+      expect((await readState(target)).incomingRenewal).toBeUndefined();
+    } else {
+      prev = await head(await send(id, target, "ready", 3, prev, operationId, { destinationVersion: 2 }));
+      prev = await head(await send(id, target, "ack", 4, prev, operationId, { ...identity(target), destinationVersion: 2, receipt: b64u(rand(32)) }));
+      const coverage = { pendingResources: 0, coverageCommitment: b64u(rand(32)) };
+      prev = await head(await send(id, target, "prepare", 5, prev, operationId, coverage));
+      // Reproduce a destination converted by a Worker that ignored the pin.
+      await editState(target, (m) => { delete m.incomingRenewal; });
+      expect((await cut(target, 2)).status).toBe(200);
+      await editState(target, (m) => { m.incomingRenewal = pin; });
+      await error(await send(id, target, "confirm", 6, prev, operationId, {
+        snapshotVersion: 6, ...coverage,
+      }), 409, "renewal_destination_missing");
+      expect(await state(id)).toMatchObject({ version: 6, common: before.common });
+    }
   });
 });
 
 describe("B7: pairing checkpoint", () => {
-  /** What the app computes (`pairingCheckpointHash`). */
-  const hash = async (part: string, text: string) => {
-    const d = new TextEncoder().encode(`gift-huddle-pairing-checkpoint-${part}-v1`);
-    const t = new TextEncoder().encode(text);
-    const m = new Uint8Array(d.length + 1 + t.length);
-    m.set(d);
-    m.set(t, d.length + 1);
-    return encodeB64Url(await sha256(m));
-  };
+  const hash = checkpointHash;
   const current = async (id: Setup) => {
     const s = await json<{ version: number; common: string; registry: unknown }>(await call("GET", id.path, { key: id.key }));
     const registry = canonicalJson(s.registry);
@@ -2959,7 +3500,7 @@ describe("B7: pairing checkpoint", () => {
     expect((await checkpoint(i)).status).toBe(404);
   });
 
-  it("goes away with its invitation: cancelled, owner revoked or expired", async () => {
+  it("keeps a committed checkpoint on host cancellation and removes it on expiry or host revocation", async () => {
     const id = await setup();
     const a = await answered(id, "nora");
     let s = await current(id);
@@ -2968,15 +3509,22 @@ describe("B7: pairing checkpoint", () => {
     s = await current(id);
     expect((await approveWith(id, b, s.version, s.claim)).status).toBe(200);
     expect(await rows(id)).toBe(4);
-    expect((await call("DELETE", a.privatePath, { key: id.key })).status).toBe(204);
-    expect((await checkpoint(a)).status).toBe(404);
+    const refused = await call("DELETE", a.privatePath, { key: id.key });
+    expect(refused.status).toBe(409);
+    expect(await json(refused)).toEqual({ error: "already_approved" });
+    expect((await checkpoint(a)).status).toBe(200);
+    expect((await readState(id)).credentials[1]).toMatchObject({ checkpointPending: true, revoked: false });
     expect((await checkpoint(b)).status).toBe(200);
-    expect(await rows(id)).toBe(2);
+    expect(await rows(id)).toBe(4);
     // Expiry: the alarm drops the rows of an invitation that is gone.
+    for (const guest of [a, b]) {
+      expect((await call("GET", `${guest.publicPath}/result`, { key: guest.guestKey })).status).toBe(200);
+    }
     await runInDurableObject(listStub(id.syncId), (_o, st) => {
       st.storage.sql.exec("UPDATE invite SET expires_at = ?", Date.now() - 1);
     });
     expect(await runDurableObjectAlarm(listStub(id.syncId))).toBe(true);
+    expect((await checkpoint(a)).status).toBe(404);
     expect((await checkpoint(b)).status).toBe(404);
     expect(await rows(id)).toBe(0);
     // Revoking the owner drops its invitations and their checkpoints.

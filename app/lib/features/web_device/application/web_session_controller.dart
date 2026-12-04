@@ -13,6 +13,10 @@ enum WebSessionState {
   otraPestana,
 }
 
+/// How long "use here" waits for the other tab to let go of the exclusive lock
+/// before giving up: a frozen tab can keep the Web Lock for ever.
+const Duration kWebTakeoverWait = Duration(seconds: 20);
+
 /// Idle time before an open web session locks.
 const Duration kWebIdleLock = Duration(minutes: 15);
 
@@ -46,12 +50,17 @@ class WebSessionController {
     required this.disposeContainer,
     required this.lockVault,
     required this.unlockVault,
+    required this.prepareTakeoverUnlock,
     required this.createContainer,
     SessionClock? clock,
     bool hasIdentity = true,
+    this.prepareStore,
     this.onStateChanged,
+    this.onTakeoverWait,
+    this.onTakeoverGranted,
     this.onVisible,
     this.onHidden,
+    this.onOnline,
     this.secretsOpen,
   }) : clock = clock ?? RealSessionClock(),
        state = hasIdentity
@@ -60,16 +69,28 @@ class WebSessionController {
     _hidden = platform.hidden;
     if (_hidden) _hiddenAt = this.clock.now();
     _lifecycle = platform.lifecycle.listen(_onLifecycle);
-    _takeovers = platform.takeoverRequests.listen((_) {
-      if (_lease != null) lock();
+    _takeovers = platform.takeoverRequests.listen((isPending) async {
+      final lease = _lease;
+      if (lease != null && await isPending() && identical(lease, _lease)) {
+        lock();
+      }
     });
   }
   final SessionPlatform platform;
+  final Future<void> Function()? prepareStore;
+  Future<void>? _preparingStore;
+  Future<void>? _releasingLease;
   final void Function()? onStateChanged;
+
+  /// Called when a takeover starts waiting for the other tab's lock, with the
+  /// longest it will wait.
+  final void Function(Duration limit)? onTakeoverWait;
+  final void Function()? onTakeoverGranted;
 
   /// Called after visibility deadlines have been checked, only if still open.
   final void Function()? onVisible;
   final void Function()? onHidden;
+  final void Function()? onOnline;
 
   /// Whether surprises are open in this session (1.0.6, ADR 0009): then the
   /// idle lock is [kWebSecretsIdleLock] instead of [kWebIdleLock].
@@ -84,12 +105,18 @@ class WebSessionController {
       lockVault,
       createContainer;
   final Future<void> Function(String pin) unlockVault;
+  final Future<Future<void> Function()> Function(String pin)
+  prepareTakeoverUnlock;
   WebSessionState state;
   int generation = 0;
   bool _disposed = false;
+
+  /// The last takeover gave up because the other tab never let go.
+  bool takeoverTimedOut = false;
+  void Function(bool timedOut)? _stopTakeover;
   SessionLease? _lease;
   late final StreamSubscription<SessionLifecycle> _lifecycle;
-  late final StreamSubscription<void> _takeovers;
+  late final StreamSubscription<Future<bool> Function()> _takeovers;
   void Function()? _timer;
   DateTime? _lastUse, _hiddenAt;
   bool _hidden = false;
@@ -111,6 +138,21 @@ class WebSessionController {
   /// Receiving a broadcast alone never grants access to the vault.
   Future<void> unlock(String pin, {bool useHere = false}) =>
       _open(pin, useHere: useHere);
+
+  /// Keeps the lease through an IndexedDB upgrade or its marker transaction,
+  /// including when a lifecycle event covers and locks the session mid-write.
+  Future<T> withVaultStoreLease<T>(Future<T> Function() action) async {
+    if (_lease == null) throw StateError('Vault store lease unavailable');
+    final work = action();
+    final completion = _preparingStore = work.then<void>(
+      (_) {}, onError: (Object _) {},
+    );
+    try {
+      return await work;
+    } finally {
+      if (identical(_preparingStore, completion)) _preparingStore = null;
+    }
+  }
 
   /// Enrollment must take the same exclusive lock as unlocking, before any
   /// guard or IndexedDB write. It remains cancelable by lifecycle deadlines.
@@ -134,11 +176,27 @@ class WebSessionController {
     state = WebSessionState.desbloqueando;
     final captured = ++generation;
     _lastUse = null;
+    takeoverTimedOut = false;
     if (_hidden) _hiddenAt ??= clock.now();
     _arm();
     try {
-      if (useHere) platform.requestTakeover();
-      final lease = await platform.acquire(wait: useHere);
+      SessionLease? lease;
+      var timedOut = false;
+      Future<void> Function() openVault = () =>
+          (enrollment ?? unlockVault)(pin);
+      if (useHere) {
+        openVault = await prepareTakeoverUnlock(pin);
+        if (_disposed || captured != generation) return;
+        if (_expired()) {
+          lock();
+          return;
+        }
+        final outcome = await _waitForLock();
+        lease = outcome.lease;
+        timedOut = outcome.timedOut;
+      } else {
+        lease = await platform.acquire();
+      }
       if (_disposed || captured != generation) {
         await lease?.release();
         return;
@@ -149,13 +207,21 @@ class WebSessionController {
         return;
       }
       if (lease == null) {
+        takeoverTimedOut = timedOut;
         state = WebSessionState.otraPestana;
         _timer?.call();
         onStateChanged?.call();
         return;
       }
       _lease = lease;
-      await (enrollment ?? unlockVault)(pin);
+      if (useHere) onTakeoverGranted?.call();
+      if (_disposed || captured != generation) return;
+      final prepare = prepareStore;
+      if (prepare != null) {
+        await withVaultStoreLease(prepare);
+        if (_disposed || captured != generation) return;
+      }
+      await openVault();
       if (_disposed || captured != generation) return;
       if (_expired()) {
         lock();
@@ -179,6 +245,48 @@ class WebSessionController {
       rethrow;
     }
   }
+
+  /// Waits for the exclusive lock, at most [kWebTakeoverWait] and until
+  /// [cancelTakeover]. A lock granted after giving up is released at once, so
+  /// it never leaves this tab holding the vault.
+  Future<({SessionLease? lease, bool timedOut})> _waitForLock() async {
+    final request = platform.requestTakeover(kWebTakeoverWait);
+    final stop = Completer<bool>();
+    final deadline = clock.now().add(kWebTakeoverWait);
+    void abort(bool timedOut) {
+      if (stop.isCompleted) return;
+      stop.complete(timedOut);
+      request.abort();
+    }
+
+    _stopTakeover = abort;
+    final cancelTimer = clock.schedule(kWebTakeoverWait, () => abort(true));
+    try {
+      onTakeoverWait?.call(kWebTakeoverWait);
+      final first = await Future.any<Object?>([
+        request.granted.then<Object?>((lease) => (lease,)),
+        stop.future,
+      ]);
+      if (!clock.now().isBefore(deadline)) abort(true);
+      if (!stop.isCompleted && first is (SessionLease?,)) {
+        return (lease: first.$1, timedOut: false);
+      }
+      unawaited(
+        request.granted.then<void>(
+          (lease) => lease?.release(),
+          onError: (_) {},
+        ),
+      );
+      return (lease: null, timedOut: await stop.future);
+    } finally {
+      cancelTimer();
+      if (identical(_stopTakeover, abort)) _stopTakeover = null;
+    }
+  }
+
+  /// Gives up a takeover that is still waiting for the other tab: this tab
+  /// goes back to "open in another tab" and no lock is kept.
+  void cancelTakeover() => _stopTakeover?.call(false);
 
   void activity() {
     if (state != WebSessionState.abierta || _hidden) return;
@@ -238,6 +346,8 @@ class WebSessionController {
 
   void _onLifecycle(SessionLifecycle event) {
     switch (event) {
+      case SessionLifecycle.online:
+        if (state == WebSessionState.abierta && visible) onOnline?.call();
       case SessionLifecycle.pagehide:
       case SessionLifecycle.pageshow:
       case SessionLifecycle.pageshowPersisted:
@@ -270,6 +380,7 @@ class WebSessionController {
   void lock({WebSessionState next = WebSessionState.bloqueada}) {
     if (_disposed) return;
     cover();
+    cancelTakeover();
     // All cleanup still runs if one integration hook fails.
     try {
       cancelWork();
@@ -285,7 +396,15 @@ class WebSessionController {
         } finally {
           final lease = _lease;
           _lease = null;
-          if (lease != null) unawaited(lease.release());
+          if (lease != null) {
+            final preparing = _preparingStore;
+            _releasingLease = preparing == null
+                ? lease.release()
+                : preparing
+                      .whenComplete(lease.release)
+                      .then<void>((_) {}, onError: (Object _) {});
+            unawaited(_releasingLease);
+          }
           if (state != WebSessionState.sinIdentidad &&
               state != WebSessionState.desconectada &&
               state != WebSessionState.suspendida) {
@@ -307,6 +426,7 @@ class WebSessionController {
     _disposed = true;
     await _lifecycle.cancel();
     await _takeovers.cancel();
+    await _releasingLease;
     await platform.dispose();
   }
 }

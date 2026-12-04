@@ -88,10 +88,9 @@ class GuardClient {
     final status = response.status;
     if (status == 200) return response.json();
     if (status == 429) {
-      final seconds = int.tryParse(response.headers['retry-after'] ?? '');
       throw GuardException(
         GuardFailure.rateLimited,
-        retryAfter: seconds == null ? null : Duration(seconds: seconds),
+        retryAfter: response.retryAfter,
       );
     }
     if (status == 403 && route == 'open') {
@@ -101,6 +100,13 @@ class GuardClient {
         throw GuardException(GuardFailure.wrongPin, left: left);
       }
     }
+    final workerError = switch (status) {
+      401 => 'unauthorized',
+      404 when route == 'open' => 'not_found',
+      410 => 'retired',
+      _ => null,
+    };
+    if (workerError != null) response.requireWorkerError(workerError);
     throw GuardException(switch (status) {
       401 => GuardFailure.unauthorized,
       403 => GuardFailure.forbidden,

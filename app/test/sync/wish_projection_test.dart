@@ -679,4 +679,128 @@ void main() {
       expect(identical(common.wishBoundary(), common), isTrue);
     });
   });
+
+  group('frontera RG 4 por finalidad', () {
+    test(
+      'conserva registros privados y depura deseos por el canal íntegro',
+      () {
+        final clock = clockOf(family.aritz.id, 100);
+        final doc = common
+            .merge(scopeFor([bike]))
+            .set(
+              clock,
+              Collections.surprises,
+              'g1',
+              giftFields('nora', 'Bufanda'),
+            )
+            .delete(clock, Collections.surprises, 'g2')
+            .delete(clock, Collections.wishPlans, 'p-gone')
+            .set(clock, Collections.wishes, book, {'giverNote': 'Reservado'})
+            .set(clock, 'futureCollection', 'x', giftFields('nora', 'Cometa'));
+        for (final purpose in [
+          FamilyDocPurpose.sync,
+          FamilyDocPurpose.checkpoint,
+          FamilyDocPurpose.restore,
+        ]) {
+          final out = doc.commonBoundary(format: 4, purpose: purpose);
+          for (final name in [Collections.surprises, Collections.wishPlans]) {
+            expect(out.collections[name], doc.collections[name]);
+          }
+          expect(
+            out.record('futureCollection', 'x'),
+            doc.record('futureCollection', 'x'),
+          );
+          expect(FamilyView.fromDoc(out, year: 2026).gifts, isEmpty);
+          expect(
+            out.record(Collections.wishes, book)!.field('giverNote'),
+            isNull,
+          );
+          expect(
+            out.record(Collections.wishes, book)!.field('title'),
+            doc.record(Collections.wishes, book)!.field('title'),
+          );
+        }
+        for (final version in [1, 2]) {
+          final old = doc.commonBoundary(
+            format: version,
+            purpose: FamilyDocPurpose.sync,
+          );
+          expect(old.sameContents(doc.wishBoundary()), isTrue);
+          expect(
+            old.collections.keys.toSet().intersection({
+              Collections.surprises,
+              Collections.wishPlans,
+            }),
+            isEmpty,
+          );
+        }
+      },
+    );
+
+    test(
+      'copia e intercambio quitan sorpresas, planes y regalos a trasladar',
+      () {
+        final c = clockOf(family.aritz.id, 110);
+        final doc =
+            writePublishedPolicy(common.merge(scopeFor([bike])), c, 'nora', on1)
+                .set(
+                  c,
+                  Collections.surprises,
+                  'secret',
+                  giftFields('nora', 'Bufanda'),
+                )
+                .delete(c, Collections.surprises, 'secret-deleted')
+                .delete(c, Collections.wishPlans, 'plan-deleted')
+                .set(c, Collections.gifts, 'late', {
+                  ...giftFields('nora', 'Puzzle'),
+                  'surprise': false,
+                })
+                .set(c, Collections.gifts, 'pending', {
+                  ...giftFields('leo', 'Puzle'),
+                  'surprise': false,
+                })
+                .set(c, Collections.gifts, 'ordinary', {
+                  ...giftFields('leo', 'Cometa'),
+                  'surprise': true,
+                })
+                .delete(c, Collections.gifts, 'secret')
+                .delete(c, Collections.wishes, game)
+                .set(c, 'futureCollection', 'x', giftFields('leo', 'Guitarra'));
+        for (final (format, purpose) in [
+          (4, FamilyDocPurpose.publicCopy),
+          (3, FamilyDocPurpose.publicCopy),
+          (2, FamilyDocPurpose.exchange),
+        ]) {
+          final copy = doc.commonBoundary(
+            format: format,
+            purpose: purpose,
+            pendingGiftTransfers: {'late', 'pending'},
+          );
+          expect(
+            copy.collections.keys.toSet().intersection({
+              Collections.surprises,
+              Collections.wishPlans,
+              'futureCollection',
+            }),
+            isEmpty,
+          );
+          expect(
+            copy.recordsIn(Collections.gifts).map((r) => r.id),
+            unorderedEquals(['ordinary', 'secret']),
+          );
+          expect(copy.record(Collections.gifts, 'secret')!.isDeleted, isTrue);
+          expect(
+            copy.record(Collections.gifts, 'ordinary')!.fields,
+            doc.record(Collections.gifts, 'ordinary')!.fields,
+          );
+          expect(copy.record(Collections.wishes, game)!.isDeleted, isTrue);
+          expect(
+            copy.wishesFor('nora').map((wish) => wish.id),
+            unorderedEquals([bike, book]),
+          );
+          expect(doc.record(Collections.gifts, 'late'), isNotNull);
+        }
+      },
+    );
+  });
 }

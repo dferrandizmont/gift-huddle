@@ -20,6 +20,12 @@ class FakeGate implements SelfPersonGateActions {
   }
 
   @override
+  Future<String> createSelfPerson(String name) async {
+    calls.add('createSelfPerson:$name');
+    return 'nueva';
+  }
+
+  @override
   Future<String> nobody(String name) async {
     calls.add('nobody:$name');
     return 'nueva';

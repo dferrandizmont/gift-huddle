@@ -8,4 +8,22 @@
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+# Workers Assets revalidates by default, including SPA routes and Flutter
+# output with stable names (main.dart.js, main.dart.wasm, CanvasKit, skwasm).
+# The web Worker sets immutable caching after verifying a versioned font response.
+
+/
+  Cache-Control: no-cache
+
+/*.html
+  Cache-Control: no-cache
+
+/flutter_bootstrap.js
+  Cache-Control: no-cache
+
+/version.json
+  Cache-Control: no-cache
+
+/build.json
   Cache-Control: no-cache

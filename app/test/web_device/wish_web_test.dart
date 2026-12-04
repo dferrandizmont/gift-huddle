@@ -2,11 +2,16 @@
 // deseos de P como cambios públicos y nunca ve planes; la web de otra persona
 // coge, edita y suelta los planes de los deseos de P por el buzón W5 y el
 // móvil los recoge. De punta a punta contra el Worker falso.
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:clock/clock.dart';
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/device_registry.dart';
-import 'package:regalos/core/sync/envelope.dart' show encodeBase64Url;
+import 'package:regalos/core/sync/envelope.dart'
+    show encodeBase64Url, encodeFamilyDocBody, kSimpleEnvelopeVersion;
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
@@ -448,7 +453,43 @@ void main() {
           'description': 'Con luces',
         })
         .delete(h.phone.clock, Collections.recipients, 'nora');
-    await h.publish(doc: old);
+    // Older v1 writers encoded raw records before the current wish boundary.
+    final header = utf8.encode(
+      jsonEncode({
+        'at': '2026-12-02T12:00:00Z',
+        'from': h.phone.identity.deviceId,
+        'kind': 'family',
+        'l': kV2List,
+        'v': kSimpleEnvelopeVersion,
+      }),
+    );
+    final aad = [
+      0x52,
+      0x47,
+      kSimpleEnvelopeVersion,
+      header.length >> 8,
+      header.length & 0xff,
+      ...header,
+    ];
+    final cipher = AesGcm.with256bits();
+    final sealed = await cipher.encrypt(
+      await encodeFamilyDocBody(old),
+      secretKey: SecretKey(h.phone.familyKey.bytes),
+      aad: aad,
+    );
+    expect(
+      await h.client.putCommon(
+        h.phone.auth,
+        version: h.worker.versionOf(kV2Sync)!,
+        common: Uint8List.fromList([
+          ...aad,
+          ...sealed.nonce,
+          ...sealed.cipherText,
+          ...sealed.mac.bytes,
+        ]),
+      ),
+      isA<V2WriteOk>(),
+    );
     expect(
       (await h.remote()).record(Collections.wishes, 'legacy-wish')!['title'],
       'Patinete',
@@ -1691,4 +1732,3 @@ void main() {
     expect(store.showsOwnSurprisesBlock, isTrue);
   });
 }
-

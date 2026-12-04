@@ -5,22 +5,30 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/platform/task_runner.dart';
-import 'package:regalos/core/sync/access_policy.dart' show requestProtection;
+import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/exchange_file.dart';
 import 'package:regalos/core/sync/family_candidate.dart' show sha256Hex;
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/family_envelope.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/person_view.dart';
+import 'package:regalos/core/sync/protected_doc.dart' show SlotSet;
+import 'package:regalos/core/sync/protected_envelope.dart' show SealedSlot;
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/common_v2_cutover.dart';
 import 'package:regalos/features/sync/application/exchange_v2.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/fake_worker_v2.dart';
+import 'protected_harness.dart' show giftFields;
 import 'v2_harness.dart';
 
 void main() {
@@ -156,18 +164,44 @@ void main() {
     expect(aritz.giftTitles, {'Libro', 'Puzle'});
   });
 
-  test('lote 6: el fichero no lleva los regalos públicos de una persona '
-      'protegida y el común local los conserva', () async {
+  test('RX respeta el slot autenticado cuando la política publicada muestra '
+      'los regalos', () async {
     await cut();
-    leo.addGift('g-leo', 'aritz', 'Puzle');
-    leo.addGift('g-late', 'nora', 'Tardío');
-    leo.doc = requestProtection(leo.doc, leo.clock, 'nora');
+    const hide = PolicyState(hideOwnGifts: true, rev: 1);
+    const show = PolicyState(hideOwnGifts: false, rev: 2);
+    final slot = await SealedSlot.seal(
+      writerKeys: aritz.keys,
+      writer: aritz.identity.deviceId,
+      revision: 1,
+      key: SurpriseKey.generate('nora', 1),
+      policy: hide,
+      doc: FamilyDoc.empty(kV2List),
+    );
+    final view = await leo.reg.viewFor(
+      me: leo.identity.deviceId,
+      mySigningKey: leo.keys.publicKeys.signing,
+      livePeople: livePeopleOf(leo.doc),
+    );
+    leo.slotSet = (await SlotSet.verified([slot], view: view)).$1;
+    leo.doc = writePublishedPolicy(leo.doc, leo.clock, 'nora', show)
+        .set(leo.clock, Collections.gifts, 'g-late', {
+          ...giftFields('nora', 'Tardío'),
+          'surprise': false,
+        })
+        .set(leo.clock, Collections.gifts, 'g-leo', {
+          ...giftFields('aritz', 'Puzle'),
+          'surprise': true,
+        });
+    expect(publishedPolicy(leo.doc, 'nora'), show);
+    expect(leo.slotSet.authenticatedPolicy('nora', view), hide);
     final bytes = await ExchangeV2(leo).export();
-    await import(aritz, bytes);
-    expect(aritz.giftTitles, contains('Puzle'));
-    expect(aritz.giftTitles, isNot(contains('Tardío')));
-    expect(latin1.decode(bytes), isNot(contains('Tardío')));
-    expect(leo.giftTitles, contains('Tardío'));
+    final opened = await ExchangeV2(aritz).receive(bytes, nowMillis: 1000);
+    expect(opened.doc.record(Collections.gifts, 'g-late'), isNull);
+    expect(leo.doc.record(Collections.gifts, 'g-late'), isNotNull);
+    expect(
+      opened.doc.record(Collections.gifts, 'g-leo')!.fields,
+      leo.doc.record(Collections.gifts, 'g-leo')!.fields,
+    );
   });
 
   test('deseos: el fichero lleva los deseos y las lápidas, nunca los planes '
@@ -190,6 +224,12 @@ void main() {
           'giverNote': 'Nota privada del plan',
           'store': 'Tienda privada',
         })
+        .set(
+          leo.clock,
+          Collections.surprises,
+          'secret',
+          giftFields('nora', 'Cometa'),
+        )
         .set(leo.clock, Collections.meta, 'm1', {'sourceWishId': 'w1'});
     final bytes = await ExchangeV2(leo).export();
     final opened = await ExchangeV2(aritz).receive(bytes, nowMillis: 1000);
@@ -200,6 +240,7 @@ void main() {
       isFalse,
     );
     expect(opened.doc.record(Collections.meta, 'm1'), isNull);
+    expect(opened.doc.record(Collections.surprises, 'secret'), isNull);
     for (final secret in [
       'Nota privada',
       'Tienda privada',
@@ -1028,5 +1069,505 @@ void main() {
       expect(calls, 2);
       expect(opened.doc, isNotNull);
     });
+  });
+
+  group('ADR 0011: RG 4, frontera exchange y detección por bytes', () {
+    Future<void> cutToRg4Epoch() async {
+      await cut();
+      for (final p in [aritz, leo, nora]) {
+        p
+          ..formatFloor = kCommonEnvelopeV4Version
+          ..keyMode = CommonKeyMode.epoch;
+      }
+    }
+
+    test(
+      'la copia RX exportada por Aritz (que ve sorpresas y planes de Nora) '
+      'excluye sorpresas, planes, lápidas privadas y campos privados, y '
+      'conserva deseos visibles y regalos ordinarios',
+      () async {
+        await cutToRg4Epoch();
+        // Persona sin dispositivo (p. ej. peque de la familia) y Nora protegida.
+        aritz.addPerson('peque', 'Peque');
+        aritz.doc = writePublishedPolicy(
+              aritz.doc,
+              aritz.clock,
+              'nora',
+              const PolicyState(hideOwnGifts: true, rev: 1),
+            )
+            .set(
+              aritz.clock,
+              Collections.gifts,
+              'g-peque',
+              giftFields('peque', 'Puzle visible'),
+            )
+            .set(
+              aritz.clock,
+              Collections.gifts,
+              'g-peque-borrado',
+              giftFields('peque', 'Regalo borrado'),
+            )
+            .delete(aritz.clock, Collections.gifts, 'g-peque-borrado')
+            .set(
+              aritz.clock,
+              Collections.gifts,
+              'g-late-nora',
+              giftFields('nora', 'Tardío para Nora'),
+            )
+            .set(
+              aritz.clock,
+              Collections.surprises,
+              's-nora',
+              giftFields('nora', 'Cometa secreta'),
+            )
+            .set(
+              aritz.clock,
+              Collections.surprises,
+              's-borrada',
+              giftFields('nora', 'Sorpresa borrada'),
+            )
+            .delete(aritz.clock, Collections.surprises, 's-borrada')
+            .set(aritz.clock, Collections.wishes, 'w-nora', {
+              'recipientId': 'nora',
+              'authorPersonId': 'nora',
+              'suggested': false,
+              'title': 'Bicicleta roja',
+              'year': 2026,
+              'store': 'Tienda privada colada',
+              'giverNote': 'Nota colada en deseo',
+            })
+            .set(aritz.clock, Collections.wishes, 'w-nora-borrado', {
+              'recipientId': 'nora',
+              'authorPersonId': 'nora',
+              'suggested': false,
+              'title': 'Patinete',
+              'year': 2026,
+            })
+            .delete(aritz.clock, Collections.wishes, 'w-nora-borrado')
+            .set(aritz.clock, Collections.wishPlans, 'p-nora', {
+              'recipientId': 'nora',
+              'sourceWishId': 'w-nora',
+              'claimantPersonId': 'aritz',
+              'title': 'Bicicleta roja',
+              'status': 'bought',
+              'plannedCents': 15000,
+              'actualCents': 14200,
+              'store': 'Tienda secreta del plan',
+              'purchaseUrl': 'https://tienda.example/bici',
+              'giverNote': 'Nota privada de Aritz',
+            })
+            .set(aritz.clock, Collections.wishPlans, 'p-borrado', {
+              'recipientId': 'nora',
+              'sourceWishId': 'w-nora',
+              'claimantPersonId': 'aritz',
+              'title': 'Otro',
+              'status': 'decided',
+            })
+            .delete(aritz.clock, Collections.wishPlans, 'p-borrado')
+            .set(aritz.clock, Collections.meta, 'm-privado', {
+              'sourceWishId': 'w-nora',
+            })
+            .set(aritz.clock, 'futurePrivate', 'x1', {'secret': 'oculto'});
+
+        // Confirmamos que la PersonView de Aritz SÍ ve la sorpresa y el plan de Nora.
+        final aritzPersonView = PersonView.fromDoc(
+          aritz.doc,
+          PersonViewIdentity.mobile(
+            registry: await aritz.view(),
+            localPersonId: 'aritz',
+          ),
+        );
+        expect(
+          aritzPersonView.doc.record(Collections.surprises, 's-nora'),
+          isNotNull,
+        );
+        expect(
+          aritzPersonView.doc.record(Collections.wishPlans, 'p-nora'),
+          isNotNull,
+        );
+
+        // Aritz exporta la copia RX en RG 4 modo por época.
+        final bytes = await ExchangeV2(aritz).export();
+        expect(
+          detectExchangeFileFormat(bytes),
+          ExchangeFileFormat.signedExchange,
+        );
+        final parsed = ExchangeFile.parse(bytes);
+        expect(isFamilyEnvelope(parsed.common), isTrue);
+
+        // Nora abre la copia de Aritz (y también verificamos abriendo el RG 2 interior).
+        final opened = await ExchangeV2(nora).receive(bytes, nowMillis: 2000);
+        final raw = jsonEncode(opened.doc.toJson());
+        expect(opened.doc.collections.containsKey(Collections.surprises), isFalse);
+        expect(opened.doc.collections.containsKey(Collections.wishPlans), isFalse);
+        expect(
+          opened.doc.collections.containsKey(Collections.surpriseConflicts),
+          isFalse,
+        );
+        expect(opened.doc.collections.containsKey('futurePrivate'), isFalse);
+        expect(opened.doc.record(Collections.gifts, 'g-late-nora'), isNull);
+        expect(opened.doc.record(Collections.meta, 'm-privado'), isNull);
+
+        // Conserva regalos ordinarios, lápidas de regalos y deseos visibles normalizados.
+        expect(
+          opened.doc.record(Collections.gifts, 'g-peque')?['title'],
+          'Puzle visible',
+        );
+        expect(
+          opened.doc.record(Collections.gifts, 'g-peque-borrado')?.isDeleted,
+          isTrue,
+        );
+        final wish = opened.doc.record(Collections.wishes, 'w-nora');
+        expect(wish, isNotNull);
+        expect(wish!['title'], 'Bicicleta roja');
+        expect(wish['store'], isNull);
+        expect(wish['giverNote'], isNull);
+        expect(
+          opened.doc.record(Collections.wishes, 'w-nora-borrado')?.isDeleted,
+          isTrue,
+        );
+
+        for (final leaked in [
+          'Cometa secreta',
+          'Sorpresa borrada',
+          'Tardío para Nora',
+          'Tienda secreta del plan',
+          'Tienda privada colada',
+          'Nota colada en deseo',
+          'Nota privada de Aritz',
+          'tienda.example',
+          'sourceWishId',
+          'claimantPersonId',
+          'purchaseUrl',
+          'giverNote',
+          's-nora',
+          's-borrada',
+          'p-nora',
+          'p-borrado',
+          'futurePrivate',
+        ]) {
+          expect(raw, isNot(contains(leaked)), reason: leaked);
+        }
+
+        // El documento íntegro local de Aritz conserva todo lo suyo intacto.
+        expect(aritz.doc.record(Collections.surprises, 's-nora'), isNotNull);
+        expect(aritz.doc.record(Collections.wishPlans, 'p-nora'), isNotNull);
+        expect(aritz.doc.record(Collections.gifts, 'g-late-nora'), isNotNull);
+      },
+    );
+
+    test(
+      'RG 4: respeta desactivación publicada aunque quede un slot heredado, '
+      'y excluye regalos ordinarios pendientes de personas con dispositivo',
+      () async {
+        await cutToRg4Epoch();
+        // Slot heredado antiguo con hideOwnGifts: true, rev: 1.
+        final staleSlot = await SealedSlot.seal(
+          writerKeys: aritz.keys,
+          writer: aritz.identity.deviceId,
+          revision: 1,
+          key: SurpriseKey.generate('nora', 1),
+          policy: const PolicyState(hideOwnGifts: true, rev: 1),
+          doc: FamilyDoc.empty(kV2List),
+        );
+        aritz.slotSet = (await SlotSet.verified([
+          staleSlot,
+        ], view: await aritz.view())).$1;
+
+        // En RG 4 se desactivó la protección de Nora (publishedPolicy false),
+        // mientras que Leo tiene dispositivo y ninguna política publicada.
+        aritz.doc = writePublishedPolicy(
+              aritz.doc,
+              aritz.clock,
+              'nora',
+              const PolicyState(hideOwnGifts: false, rev: 2),
+            )
+            .set(
+              aritz.clock,
+              Collections.gifts,
+              'g-nora-pub',
+              giftFields('nora', 'Libro ya visible'),
+            )
+            .set(
+              aritz.clock,
+              Collections.gifts,
+              'g-leo-pending',
+              giftFields('leo', 'Pendiente para Leo'),
+            );
+
+        final bytes = await ExchangeV2(aritz).export();
+        final opened = await ExchangeV2(leo).receive(bytes, nowMillis: 2000);
+        expect(
+          opened.doc.record(Collections.gifts, 'g-nora-pub')?['title'],
+          'Libro ya visible',
+        );
+        expect(opened.doc.record(Collections.gifts, 'g-leo-pending'), isNull);
+      },
+    );
+
+    test(
+      'RX 1 y RX 2 sanean sorpresas y planes colados al abrir, y validan '
+      'suelo de formato y detección por bytes (rechaza RG 4)',
+      () async {
+        await cutToRg4Epoch();
+        aritz.addPerson('peque', 'Peque');
+        leo.addPerson('peque', 'Peque');
+        final leoView = await leo.view();
+        final candidate = leo.commonKeys.keyring.forSealingIn(
+          leoView,
+          syncId: kV2Sync,
+        )!;
+        // Un escritor activo modificado mete sorpresas, planes, un regalo
+        // pendiente para una persona protegida y una colección desconocida
+        // directamente en el cuerpo deflate del RG 2 interior.
+        final smuggled = leo.doc
+            .set(
+              leo.clock,
+              Collections.gifts,
+              'g-ok',
+              giftFields('peque', 'Regalo válido'),
+            )
+            .set(
+              leo.clock,
+              Collections.gifts,
+              'g-pending-nora',
+              giftFields('nora', 'Tardío colado'),
+            )
+            .set(
+              leo.clock,
+              Collections.surprises,
+              's-colada',
+              giftFields('aritz', 'Sorpresa colada'),
+            )
+            .set(leo.clock, Collections.wishPlans, 'p-colado', {
+              'recipientId': 'aritz',
+              'sourceWishId': 'w1',
+              'claimantPersonId': 'leo',
+              'title': 'Plan colado',
+              'status': 'decided',
+              'giverNote': 'Secreta',
+            })
+            .set(leo.clock, 'extraUnknown', 'u1', {'k': 'v'});
+        final innerRg2 = await sealFamilyEnvelopeForTesting(
+          doc: FamilyDoc.empty(kV2List),
+          candidate: candidate,
+          writer: leoView.self.deviceId,
+          writerRecord: leoView.self.recordDigest,
+          revision: 42,
+          signer: leo.keys,
+          nonce: List<int>.filled(12, 11),
+          bodyForTesting: Deflate(utf8.encode(jsonEncode(smuggled.toJson())))
+              .getBytes(),
+        );
+        final rx2 = ExchangeFile(
+          listId: kV2List,
+          syncId: kV2Sync,
+          records: [for (final r in leo.reg.records) r.toJson()],
+          packages: const [],
+          common: innerRg2,
+        ).encode();
+        final rx1 = rewrite(rx2);
+
+        for (final bytes in [rx1, rx2]) {
+          expect(
+            detectExchangeFileFormat(bytes),
+            ExchangeFileFormat.signedExchange,
+          );
+          final opened = await ExchangeV2(aritz).receive(bytes, nowMillis: 100);
+          expect(
+            opened.doc.record(Collections.gifts, 'g-ok')?['title'],
+            'Regalo válido',
+          );
+          expect(opened.doc.record(Collections.gifts, 'g-pending-nora'), isNull);
+          expect(
+            opened.doc.collections.containsKey(Collections.surprises),
+            isFalse,
+          );
+          expect(
+            opened.doc.collections.containsKey(Collections.wishPlans),
+            isFalse,
+          );
+          expect(opened.doc.collections.containsKey('extraUnknown'), isFalse);
+        }
+
+        // Detección por bytes: acepta RG 1 y RG 3; rechaza RG 2, RG 4 (modos 0
+        // y 1) y RX que envuelve un RG 4.
+        final rg1 = await seal(
+          doc: aritz.doc.toJson(),
+          listId: kV2List,
+          fromNode: aritz.node,
+          at: '',
+          key: key,
+          version: kSimpleEnvelopeVersion,
+        );
+        final rg3 = await seal(
+          doc: aritz.doc.toJson(),
+          listId: kV2List,
+          fromNode: aritz.node,
+          at: '',
+          key: key,
+          version: kFileEnvelopeVersion,
+          pendingGiftTransfers: const {},
+        );
+        final rg4Simple = await sealCommonEnvelopeV4Simple(
+          doc: aritz.doc,
+          syncId: kV2Sync,
+          writer: aritz.identity.deviceId,
+          revision: 1,
+          familyKey: key,
+          purpose: FamilyDocPurpose.sync,
+        );
+        final rg4Epoch = await sealCommonEnvelopeV4Epoch(
+          doc: aritz.doc,
+          candidate: candidate,
+          writer: leoView.self,
+          revision: 1,
+          signer: leo.keys,
+          purpose: FamilyDocPurpose.sync,
+        );
+        expect(
+          detectExchangeFileFormat(rg1),
+          ExchangeFileFormat.legacySimple,
+        );
+        expect(detectExchangeFileFormat(rg3), ExchangeFileFormat.simpleCopy);
+        for (final rejected in [innerRg2, rg4Simple, rg4Epoch]) {
+          expect(
+            () => detectExchangeFileFormat(rejected),
+            throwsA(isA<EnvelopeFormatException>()),
+          );
+        }
+        final rxWithRg4 = Uint8List.fromList([
+          ...rx2.take(rx2.length - innerRg2.length),
+          ...rg4Epoch,
+        ]);
+        expect(
+          () => detectExchangeFileFormat(rxWithRg4),
+          throwsA(isA<EnvelopeFormatException>()),
+        );
+
+        // Suelo de formato: 3 y 5 se rechazan; RG 4 en modo simple rechaza RX
+        // sin mutar lo local.
+        final beforeDoc = aritz.doc.canonicalJson();
+        final beforeKeys = aritz.commonKeysJson;
+        for (final badFloor in [3, 5]) {
+          aritz.formatFloor = badFloor;
+          await expectLater(
+            ExchangeV2(aritz).receive(rx2, nowMillis: 100),
+            throwsA(isA<EnvelopeFormatException>()),
+          );
+          await expectLater(
+            ExchangeV2(aritz).export(),
+            throwsA(isA<EnvelopeFormatException>()),
+          );
+        }
+        // Modo 0 persistido con indicios heredados de modo 1 rechaza RX;
+        // modo desconocido (null) también bloquea; modo 1 persistido sin
+        // indicios heredados sigue aceptando RX.
+        aritz
+          ..formatFloor = kCommonEnvelopeV4Version
+          ..keyMode = CommonKeyMode.simple
+          ..state = aritz.state.copyWith(commonFormatV2: true)
+          ..commonKeysMarker = true;
+        expect(await usesEpochExchangeFor(aritz), isFalse);
+        await expectLater(
+          ExchangeV2(aritz).receive(rx2, nowMillis: 100),
+          throwsA(isA<ExchangeNotReadyException>()),
+        );
+        await expectLater(
+          ExchangeV2(aritz).export(),
+          throwsA(isA<ExchangeNotReadyException>()),
+        );
+        aritz.keyMode = null;
+        await expectLater(
+          usesEpochExchangeFor(aritz),
+          throwsA(isA<ExchangeNotReadyException>()),
+        );
+        await expectLater(
+          ExchangeV2(aritz).receive(rx2, nowMillis: 100),
+          throwsA(isA<ExchangeNotReadyException>()),
+        );
+        await expectLater(
+          ExchangeV2(aritz).export(),
+          throwsA(isA<ExchangeNotReadyException>()),
+        );
+        aritz
+          ..keyMode = CommonKeyMode.epoch
+          ..state = aritz.state.copyWith(commonFormatV2: false)
+          ..commonKeysMarker = false;
+        expect(await usesEpochExchangeFor(aritz), isTrue);
+        final openedContradictory = await ExchangeV2(
+          aritz,
+        ).receive(rx2, nowMillis: 100);
+        expect(
+          openedContradictory.doc.record(Collections.gifts, 'g-ok')?['title'],
+          'Regalo válido',
+        );
+        expect(aritz.doc.canonicalJson(), beforeDoc);
+        expect(beforeKeys, isNotNull);
+      },
+    );
+
+    test(
+      'RG 2: al importar RX descarta regalos pendientes para una persona '
+      'protegida por slot autenticado aunque la política del fichero esté '
+      'desactualizada',
+      () async {
+        await cut();
+        const hide = PolicyState(hideOwnGifts: true, rev: 1);
+        const show = PolicyState(hideOwnGifts: false, rev: 2);
+        final slot = await SealedSlot.seal(
+          writerKeys: leo.keys,
+          writer: leo.identity.deviceId,
+          revision: 1,
+          key: SurpriseKey.generate('nora', 1),
+          policy: hide,
+          doc: FamilyDoc.empty(kV2List),
+        );
+        aritz.slotSet = (await SlotSet.verified([
+          slot,
+        ], view: await aritz.view())).$1;
+
+        final leoView = await leo.view();
+        final candidate = leo.commonKeys.keyring.forSealingIn(
+          leoView,
+          syncId: kV2Sync,
+        )!;
+        final incomingDoc = writePublishedPolicy(leo.doc, leo.clock, 'nora', show)
+            .set(
+              leo.clock,
+              Collections.gifts,
+              'g-nora-bypass',
+              giftFields('nora', 'Regalo bloqueado por slot'),
+            )
+            .set(
+              leo.clock,
+              Collections.gifts,
+              'g-aritz-ok',
+              giftFields('aritz', 'Regalo válido para Aritz'),
+            );
+        final rx = ExchangeFile(
+          listId: kV2List,
+          syncId: kV2Sync,
+          records: [for (final r in leo.reg.records) r.toJson()],
+          packages: const [],
+          common: await sealFamilyEnvelope(
+            doc: incomingDoc,
+            candidate: candidate,
+            writer: leoView.self,
+            revision: 9,
+            signer: leo.keys,
+            purpose: FamilyDocPurpose.exchange,
+            pendingGiftTransfers: const {},
+          ),
+        ).encode();
+
+        final opened = await ExchangeV2(aritz).receive(rx, nowMillis: 2000);
+        expect(opened.doc.record(Collections.gifts, 'g-nora-bypass'), isNull);
+        expect(
+          opened.doc.record(Collections.gifts, 'g-aritz-ok')?['title'],
+          'Regalo válido para Aritz',
+        );
+      },
+    );
   });
 }

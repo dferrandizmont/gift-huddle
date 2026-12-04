@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/hlc.dart';
@@ -6,6 +8,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/web_device/data/guard_client.dart';
 import 'package:regalos/features/web_device/application/web_session_platform.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
@@ -79,6 +82,47 @@ void main() {
     await gate.checkPairing();
     expect(gate.view, isA<WebGateChoosePin>());
   }
+
+  test('online lifecycle event retries a network failure', () async {
+    await gate.close();
+    var offline = false;
+    var reads = 0;
+    final retried = Completer<void>();
+    final socket = StreamController<SyncEvent>();
+    final client = SyncV2Client(
+      base: h.client.base,
+      sendRequest: (method, uri, {body, headers = const {}}) {
+        if (method == 'GET') {
+          reads++;
+          if (offline) {
+            throw const SyncTransportException(SyncFailure.network, 'offline');
+          }
+          if (reads > 2 && !retried.isCompleted) retried.complete();
+        }
+        return h.worker.send(method, uri, body: body, headers: headers);
+      },
+      openSocket: (_, _) => socket.stream,
+    );
+    gate = WebGateController(
+      vault: h.vault,
+      platform: FakeSessionPlatform(locks),
+      transport: () => client,
+      createContainer: (_) {},
+      disposeContainer: () {},
+    );
+    await gate.initialize();
+    await gate.submitPin('123456');
+    offline = true;
+    await gate.engine!.requestSync();
+    expect(reads, 2);
+    offline = false;
+    locks.platforms.last.life.add(SessionLifecycle.online);
+    await retried.future.timeout(const Duration(seconds: 2));
+    expect(reads, 3);
+    expect(socket.hasListener, isTrue);
+    gate.engine!.stop();
+    await socket.close();
+  });
 
   test(
     'returning to a visible session catches up a silently stale socket',
@@ -235,30 +279,27 @@ void main() {
     expect(gate.enrollmentPending, isFalse, reason: 'identity written');
   });
 
-  test(
-    'still pending when another tab holds the lock and the screen is "other tab"',
-    () async {
-      await gate.eraseComputer();
-      await reachPin();
-      // Another tab has the exclusive lock: the enrollment cannot start.
-      final holder = FakeSessionPlatform(locks);
-      final lease = await holder.acquire(wait: false);
-      expect(lease, isNotNull);
-      await gate.choosePin('123456');
-      expect(gate.view, isA<WebGateOtherTab>());
-      expect(
-        gate.enrollmentPending,
-        isTrue,
-        reason: 'approved but not written: a reload would lose it',
-      );
-      expect((await h.store.read()).pending, isNull);
-      expect((await h.store.read()).current, isNull);
-      await lease!.release();
-      // Cancelling the pairing ends the protection.
-      await gate.restartPairing();
-      expect(gate.enrollmentPending, isFalse);
-    },
-  );
+  test('still pending when another tab holds the lock and the screen is "other tab"', () async {
+    await gate.eraseComputer();
+    await reachPin();
+    // Another tab has the exclusive lock: the enrollment cannot start.
+    final holder = FakeSessionPlatform(locks);
+    final lease = await holder.acquire();
+    expect(lease, isNotNull);
+    await gate.choosePin('123456');
+    expect(gate.view, isA<WebGateOtherTab>());
+    expect(
+      gate.enrollmentPending,
+      isTrue,
+      reason: 'approved but not written: a reload would lose it',
+    );
+    expect((await h.store.read()).pending, isNull);
+    expect((await h.store.read()).current, isNull);
+    await lease!.release();
+    // Cancelling the pairing ends the protection.
+    await gate.restartPairing();
+    expect(gate.enrollmentPending, isFalse);
+  });
 
   test(
     'pagehide during prepare before local write leaves an aborted enrollment',
@@ -553,6 +594,272 @@ void main() {
     },
   );
 
+  Future<WebGateController> secondTab(
+    FakeSessionClock clock, {
+    SyncV2Client? client,
+  }) async {
+    final vault2 = VaultService(
+      store: h.store,
+      guard: h.vault.guard,
+      crypto: FastTestCrypto(),
+      persist: () async => false,
+    );
+    final other = WebGateController(
+      vault: vault2,
+      platform: FakeSessionPlatform(locks),
+      transport: () => client ?? h.client,
+      createContainer: (_) {},
+      disposeContainer: () {},
+      clock: clock,
+    );
+    addTearDown(other.close);
+    await other.initialize();
+    await other.submitPin('123456');
+    expect(other.view, isA<WebGateOtherTab>());
+    return other;
+  }
+
+  test('use here warns first and closes the owner after a valid PIN', () async {
+    await gate.submitPin('123456');
+    final other = await secondTab(FakeSessionClock());
+    await other.useHere();
+    expect(
+      other.view,
+      isA<WebGateUnlock>().having((v) => v.takeover, 'warns', true),
+    );
+    // Showing the PIN field did not close the first tab or its editor.
+    expect(gate.view, isA<WebGateOpen>());
+    expect(gate.session.state, WebSessionState.abierta);
+    cooldown();
+    await other.submitPin('123456');
+    expect(gate.view, isA<WebGateUnlock>());
+    expect(other.view, isA<WebGateOpen>());
+  });
+
+  test('takeover during PIN commit preserves the vault and queue', () async {
+    await gate.close();
+    final beforeCommit = Completer<void>();
+    final allowCommit = Completer<void>();
+    final afterCommit = Completer<void>();
+    final deliverCommit = Completer<void>();
+    addTearDown(() {
+      if (!allowCommit.isCompleted) allowCommit.complete();
+      if (!deliverCommit.isCompleted) deliverCommit.complete();
+    });
+    final vault = VaultService(
+      store: h.store,
+      guard: GuardClient(
+        base: h.vault.guard.base,
+        send: (method, uri, {body, headers = const {}}) async {
+          final committing = uri.path.endsWith('/commit');
+          if (committing) {
+            beforeCommit.complete();
+            await allowCommit.future;
+          }
+          final response = await h.worker.send(
+            method,
+            uri,
+            body: body,
+            headers: headers,
+          );
+          if (committing) {
+            afterCommit.complete();
+            await deliverCommit.future;
+          }
+          return response;
+        },
+      ),
+      crypto: FastTestCrypto(),
+    );
+    gate = controller(vault);
+    await gate.initialize();
+    await gate.submitPin('123456');
+    expect(gate.view, isA<WebGateOpen>());
+    gate.engine!.stop();
+
+    final delta = webDelta(
+      h.phone.doc,
+      h.phone.doc.delete(h.phone.clock, Collections.gifts, 'gift'),
+    );
+    final id = await gate.queue.add(
+      delta,
+      undoGiftId: 'gift',
+      publishAfter: DateTime.now().add(const Duration(minutes: 5)),
+    );
+    final box = vault.opened.data;
+    final other = await secondTab(FakeSessionClock());
+    final waiting = Completer<void>();
+    void onWaiting() {
+      if (other.view is WebGateTakeoverWait) {
+        other.removeListener(onWaiting);
+        waiting.complete();
+      }
+    }
+
+    other.addListener(onWaiting);
+    locks.freezeTakeovers = true;
+    cooldown();
+    final changing = gate.changePin('123456', '654321');
+    await beforeCommit.future;
+    final both = await h.store.read();
+    expect(both.current!.header['guardVersion'], 1);
+    expect(both.pending!.header['guardVersion'], 2);
+
+    await other.useHere();
+    cooldown();
+    final takingOver = other.submitPin('123456');
+    await waiting.future; // The guard accepted version 1 while both sets exist.
+    final remote = h.worker.guard.guards.values.single;
+    expect(remote.current!.version, 1);
+    expect(remote.pending!.version, 2);
+
+    allowCommit.complete();
+    await afterCommit.future;
+    expect(remote.current!.version, 2);
+    expect(
+      equals(both.toJson()).matches((await h.store.read()).toJson(), {}),
+      isTrue,
+      reason: 'the first tab has yet to promote the pending set',
+    );
+    locks.delayedTakeovers.single();
+    await takingOver;
+    deliverCommit.complete();
+    expect(await changing, WebPinChangeResult.failed);
+    expect(
+      equals(both.toJson()).matches((await h.store.read()).toJson(), {}),
+      isTrue,
+      reason: 'the stale authorization must preserve both sets',
+    );
+    expect(other.view, isA<WebGateUnlock>());
+    expect(locks.owner, isNull);
+
+    cooldown();
+    await other.submitPin('654321');
+    expect(other.view, isA<WebGateOpen>());
+    expect(other.vault.opened.header.guardVersion, 2);
+    expect(equals(box).matches(other.vault.opened.data, {}), isTrue);
+    expect((await h.store.read()).pending, isNull);
+    final entry = (await other.queue.entries()).single;
+    expect(entry.id, id);
+    expect(entry.delta.toJson(), delta.toJson());
+  });
+
+  test(
+    'a wrong takeover PIN leaves the first tab and its editor open',
+    () async {
+      await gate.submitPin('123456');
+      final other = await secondTab(FakeSessionClock());
+      final editorSession = gate.engine;
+      final owner = locks.owner;
+      events.clear();
+      await other.useHere();
+      cooldown();
+      await other.submitPin('654321');
+      expect(
+        other.view,
+        isA<WebGateUnlock>()
+            .having((v) => v.wrongPin, 'wrong PIN', true)
+            .having((v) => v.takeover, 'takeover', true),
+      );
+      expect(locks.queuedTakeovers, 0);
+      expect(locks.owner, same(owner));
+      expect(gate.view, isA<WebGateOpen>());
+      expect(gate.engine, same(editorSession));
+      expect(other.vault.status, VaultStatus.locked);
+      expect(events, isEmpty);
+    },
+  );
+
+  for (final timeout in [false, true]) {
+    test('a frozen owner stays open after takeover timeout=$timeout', () async {
+      await gate.submitPin('123456');
+      final owner = locks.owner;
+      final clock = FakeSessionClock();
+      final other = await secondTab(clock);
+      locks.freezeTakeovers = true;
+      final waiting = Completer<void>();
+      other.addListener(() {
+        if (other.view is WebGateTakeoverWait) waiting.complete();
+      });
+      await other.useHere();
+      cooldown();
+      final submitting = other.submitPin('123456');
+      await waiting.future;
+      expect(
+        other.view,
+        isA<WebGateTakeoverWait>().having(
+          (v) => v.limit,
+          'limit',
+          kWebTakeoverWait,
+        ),
+      );
+      if (timeout) {
+        clock.elapse(kWebTakeoverWait);
+      } else {
+        await other.cancelTakeover();
+      }
+      await submitting;
+      expect(locks.abortedTakeovers, 1);
+      expect(
+        other.view,
+        isA<WebGateOtherTab>().having((v) => v.timedOut, 'timedOut', timeout),
+      );
+      events.clear();
+      locks.delayedTakeovers.single();
+      await Future<void>.delayed(Duration.zero);
+      expect(gate.view, isA<WebGateOpen>());
+      expect(locks.owner, same(owner));
+      expect(events, isEmpty);
+      gate.session.lock();
+      await Future<void>.delayed(Duration.zero);
+      expect(locks.owner, isNull);
+    });
+  }
+
+  test(
+    'takeover leaves the wait while the first sync is still in flight',
+    () async {
+      await gate.submitPin('123456');
+      final reading = Completer<void>();
+      final respond = Completer<void>();
+      final client = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          if (method == 'GET' && !reading.isCompleted) {
+            reading.complete();
+            await respond.future;
+          }
+          return h.worker.send(method, uri, body: body, headers: headers);
+        },
+        openSocket: h.worker.socket,
+      );
+      final clock = FakeSessionClock();
+      final other = await secondTab(clock, client: client);
+      locks.releaseGate = Completer<void>();
+      final waiting = Completer<void>();
+      other.addListener(() {
+        if (other.view is WebGateTakeoverWait) waiting.complete();
+      });
+      await other.useHere();
+      cooldown();
+      final submitting = other.submitPin('123456');
+      await waiting.future;
+      expect(other.view, isA<WebGateTakeoverWait>());
+      locks.releaseGate!.complete();
+      try {
+        await reading.future;
+        expect(locks.owner, same(other.session.platform));
+        expect(other.view, isA<WebGateLocked>());
+        clock.elapse(kWebTakeoverWait);
+        expect(other.view, isA<WebGateLocked>());
+      } finally {
+        respond.complete();
+      }
+      await submitting;
+      expect(other.view, isA<WebGateOpen>());
+    },
+  );
+
   test(
     'revocation keeps encrypted actions; reconnect requires explicit erase',
     () async {
@@ -591,6 +898,31 @@ void main() {
       expect((await h.store.read()).current, isNull);
     },
   );
+
+  test('an ambiguous guard response leaves the web paired', () async {
+    var status = 404;
+    h.worker.tamper = (method, uri, r) => uri.path.endsWith('/open')
+        ? SyncResponse(
+            status,
+            const {},
+            Uint8List.fromList(utf8.encode('<html>Not found</html>')),
+          )
+        : r;
+    final before = (await h.store.read()).current!;
+    for (final ambiguousStatus in [404, 410]) {
+      status = ambiguousStatus;
+      cooldown();
+      await gate.submitPin('123456');
+      expect(gate.view, isA<WebGateUnlock>());
+      expect(h.vault.status, VaultStatus.locked);
+      expect((await h.store.read()).current!.toJson(), before.toJson());
+    }
+
+    h.worker.tamper = null;
+    cooldown();
+    await gate.submitPin('123456');
+    expect(gate.view, isA<WebGateOpen>());
+  });
 
   test('resume with mobile credential unlocks a suspended web without replacing its guard', () async {
     final state = h.worker.guard.guards.values.single;

@@ -114,6 +114,7 @@ const knownRecoveryServerCodes = {
   'invalid_recovery',
   'precondition_required',
   'precondition_failed',
+  'common_format_too_old',
   'unauthorized',
   'revoked',
   'credential_replaced',

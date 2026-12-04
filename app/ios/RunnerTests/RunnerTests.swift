@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import Runner
@@ -13,6 +14,20 @@ class RunnerTests: XCTestCase {
       0x19, 0xfc, 0xea, 0x03, 0x5b, 0x54, 0x1b, 0x28,
     ])
     XCTAssertEqual(AppDelegate.derivePin("000042", salt: salt, rounds: 200_000), expected)
+  }
+
+  func testEd25519RejectsInvalidPublicKey() throws {
+    let key = Curve25519.Signing.PrivateKey()
+    let message = Data([0x72])
+    let signature = try key.signature(for: message)
+    let publicKey = key.publicKey.rawRepresentation
+    var results: [Bool?] = []
+    for candidate in [publicKey, Data(publicKey.dropLast())] {
+      AppDelegate.verifyEd25519(publicKey: candidate, signature: signature, message: message) {
+        results.append($0 as? Bool)
+      }
+    }
+    XCTAssertEqual(results, [true, false])
   }
 
 }

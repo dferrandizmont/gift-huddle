@@ -3,60 +3,100 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
+import '../../sync/application/sync_controller.dart'
+    show localRegistryReadProvider;
 import 'family_controller.dart';
 import 'family_providers.dart';
+import 'person_view_provider.dart';
 
 /// «Yo» (ADR 0004): el id estable de la persona dueña de este móvil, o `null`
 /// si no se ha elegido.
 ///
-/// Es local: sale de la identidad guardada de este móvil
-/// (`FamilyIdentity.selfRecipientId`), nunca del documento compartido, y no
-/// da permisos. Si la persona elegida se elimina (aquí o desde otro móvil),
-/// vale `null` enseguida y la elección guardada se quita sola. Una persona
-/// archivada sigue siendo «Yo».
+/// En RG 4 prevalece la identidad firmada. Una lápida oculta la persona sin
+/// liberar su elección. En RG 1/2 se limpia la elección local al borrarla.
 class SelfRecipient extends Notifier<String?> {
   @override
   String? build() {
     final family = ref.watch(familyStateProvider);
-    final stored = family?.identity?.selfRecipientId;
-    if (family == null || stored == null) {
-      return null;
+    final identity = family?.identity;
+    if (family == null || identity == null) return null;
+    void reconcile(String? next) {
+      unawaited(
+        Future<void>.microtask(() async {
+          if (!ref.mounted ||
+              !identical(
+                ref.read(familyControllerProvider).value?.identity,
+                identity,
+              )) {
+            return;
+          }
+          try {
+            await ref
+                .read(familyControllerProvider.notifier)
+                .setSelfRecipient(next);
+          } on Object {
+            // La vista sigue usando la ficha verificada o la lápida.
+          }
+        }),
+      );
     }
+
+    var stored = identity.selfRecipientId;
+    final common4 = ref
+        .read(familyControllerProvider.notifier)
+        .usesCommon4IdentityRules;
+    if (common4) {
+      final snapshot = ref.watch(personViewProvider).value?.snapshot;
+      if (snapshot != null && snapshot.viewer == viewerKeyOf(identity)) {
+        stored = snapshot.view.personId;
+        if (snapshot.view.hasApprovedIdentity &&
+            stored != identity.selfRecipientId) {
+          reconcile(stored);
+        }
+      }
+    }
+    if (stored == null) return null;
     final record = family.doc.record(Collections.recipients, stored);
     if (record != null && !record.isDeleted) {
       return stored;
     }
+    if (common4) return null;
     // La persona ya no existe y una lápida no vuelve: se limpia lo guardado.
     // Si falla el guardado no pasa nada: sigue valiendo `null` y se
     // reintenta la próxima vez que cambie la familia.
-    unawaited(
-      Future<void>.microtask(() async {
-        if (!ref.mounted) {
-          return;
-        }
-        try {
-          await ref
-              .read(familyControllerProvider.notifier)
-              .setSelfRecipient(null);
-        } on Object {
-          // Ver arriba.
-        }
-      }),
-    );
+    reconcile(null);
     return null;
   }
 
-  /// Elige de quién es este móvil; `null` lo deja sin nadie.
+  /// Elige de quién es este móvil.
   ///
-  /// Pasa por `changeSelfPerson`: en una familia v2 el cambio publica una
-  /// ficha nueva y este móvil espera a que otro lo apruebe
-  /// ([ChangeSelfPersonResult.pendingApproval]); sin familia v2 solo cambia
-  /// la identidad local. Al elegir a alguien se quitan del llavero de este
-  /// móvil sus claves de sorpresa. Lanza [SelfPersonSequenceExhaustedException]
-  /// si ya no puede cambiar de persona, y lo que lance el guardado.
+  /// La primera elección RG 4 se acepta y queda fija. En RG 1/2 sigue
+  /// pasando por el cambio de identidad y el aval heredados.
   Future<ChangeSelfPersonResult> choose(String? recipientId) =>
       ref.read(familyControllerProvider.notifier).changeSelfPerson(recipientId);
 }
+
+/// La elección disponible cuando se ha leído la identidad de la familia.
+final selfPersonSelectionProvider =
+    FutureProvider<({bool canChoose, bool fixed})>((ref) async {
+      final family = ref.watch(familyControllerProvider.future);
+      final registry = ref.watch(localRegistryReadProvider.future);
+      await family;
+      return ref
+          .read(familyControllerProvider.notifier)
+          .readSelfPersonSelection(registryRead: await registry);
+    });
+
+/// Si este móvil puede elegir por primera vez su persona.
+final canChooseSelfPersonProvider = Provider<bool>((ref) {
+  return ref.watch(selfPersonSelectionProvider).asData?.value.canChoose ??
+      false;
+});
+
+/// Si este móvil RG 4 ya tiene una persona fijada.
+final selfPersonFixedProvider = Provider<bool>((ref) {
+  return ref.watch(selfPersonSelectionProvider).asData?.value.fixed ?? false;
+});
 
 /// El id de «Yo», o `null`. Para marcar a esa persona (Reparto) basta con
 /// compararlo con el id de cada una.
