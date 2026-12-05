@@ -110,10 +110,18 @@ String? syncIssueText(AppLocalizations l10n, SyncStatus status) {
   }
 }
 
+/// Espera máxima que anuncia el relay en `Retry-After`.
+const _relayMaxRetryAfter = Duration(hours: 1);
+
 /// Indica cuánto esperar antes de volver a crear una invitación.
 String pairingRateLimitText(AppLocalizations l10n, Duration? retryAfter) {
   final millis = retryAfter?.inMilliseconds ?? 0;
-  return millis <= 0
-      ? l10n.pairingRateLimitWait
-      : l10n.pairingRateLimitMinutes((millis + 59999) ~/ 60000);
+  if (millis <= 0) return l10n.pairingRateLimitWait;
+  // El cupo de listas nuevas recorta su `Retry-After` a justo una hora aunque
+  // el cupo diario dure más: con ese valor exacto no se promete un plazo. Las
+  // esperas reales (más cortas o más largas) siguen diciendo los minutos.
+  if (millis == _relayMaxRetryAfter.inMilliseconds) {
+    return l10n.pairingRateLimitLong;
+  }
+  return l10n.pairingRateLimitMinutes((millis + 59999) ~/ 60000);
 }

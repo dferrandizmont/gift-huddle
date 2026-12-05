@@ -60,6 +60,7 @@ class _Rg4FakeTransport implements SyncV2Transport {
 
   final Map<String, Uint8List> slotBytes = {};
   Future<void> Function()? beforeGetSlot;
+  void Function()? afterAnnounceCommonFormat;
   final List<int> announcedFormats = [];
   int putCommonCalls = 0;
   int putWebSlotCalls = 0;
@@ -185,6 +186,7 @@ class _Rg4FakeTransport implements SyncV2Transport {
           d,
     ];
     version++;
+    afterAnnounceCommonFormat?.call();
     return version;
   }
 
@@ -2285,6 +2287,154 @@ void main() {
       // Re-syncing never double-counts discardedSecretCount (reconciled once!).
       await f.engine.sync();
       expect(f.engine.discardedSecretCount, 1);
+    },
+  );
+
+  test(
+    'RG 4 epoch: a retirement survives the capability announcement and reopen',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: true, mode: CommonKeyMode.epoch);
+      const otherWeb = V2Device(
+        deviceId: 'web-aritz',
+        revoked: false,
+        role: 'web',
+        approvedBy: 'aritz-phone',
+        commonFormat: 4,
+      );
+      final otherRecord = await DeviceRecord.create(
+        keys: await DeviceKeys.generate(),
+        listId: _kListId,
+        deviceId: otherWeb.deviceId,
+        personId: 'aritz',
+        kind: DeviceKind.web,
+      );
+      final registry = await f.registry.withDeclarations(
+        records: [otherRecord],
+        vouches: [
+          await Vouch.create(
+            keys: f.aritzPhoneKeys,
+            voucher: f.aritzPhoneRec,
+            record: otherRecord,
+          ),
+        ],
+      );
+      final doc = await f.engine.savedCommon();
+      Future<FamilyCandidate> publishCandidate({
+        Set<String> retired = const {},
+      }) async {
+        final view = await registry.viewFor(
+          me: f.noraPhoneRec.deviceId,
+          mySigningKey: f.noraPhoneKeys.publicKeys.signing,
+          livePeople: const {'aritz', 'nora', 'leo'},
+          rules: IdentityRules.common4,
+          retiredWebCredentials: retired,
+        );
+        final candidate = await FamilyCandidate.generate(
+          view,
+          keys: f.noraPhoneKeys,
+          syncId: _kSyncId,
+        );
+        final packages = [
+          for (final id in view.members)
+            if (id != view.me)
+              (await FamilyKeyBundle.seal(
+                sender: f.noraPhoneKeys,
+                view: view,
+                syncId: _kSyncId,
+                toDevice: id,
+                candidate: candidate,
+              )).toJson(),
+        ];
+        f.transport
+          ..keyPackages = packages
+          ..common = await sealCommonEnvelopeV4Epoch(
+            doc: doc,
+            candidate: candidate,
+            writer: view.self,
+            revision: f.transport.version + 1,
+            signer: f.noraPhoneKeys,
+            purpose: FamilyDocPurpose.sync,
+          );
+        f.transport.version++;
+        return candidate;
+      }
+
+      final activeDevices = [...f.transport.devices, otherWeb];
+      f.transport
+        ..registry = registry.toJson()
+        ..devices = activeDevices;
+      final old = await publishCandidate();
+      expect(old.audienceOf(otherWeb.deviceId), isNotNull);
+      await f.engine.sync();
+      expect(f.engine.commonHeld, isFalse);
+
+      // The relay reports the result of "Forget this computer" while
+      // it still serves the common encrypted for both computers. It then
+      // clears the retirement on the read after the capability announcement.
+      final announced = f.transport.announcedFormats.length;
+      f.transport.devices = [
+        for (final device in activeDevices)
+          if (device.deviceId == f.webNoraRec.deviceId)
+            V2Device(
+              deviceId: device.deviceId,
+              revoked: false,
+              role: 'web',
+              approvedBy: device.approvedBy,
+              commonFormat: 2,
+            )
+          else if (device.deviceId == otherWeb.deviceId)
+            V2Device(deviceId: otherWeb.deviceId, revoked: true, role: 'web')
+          else
+            device,
+      ];
+      f.transport.afterAnnounceCommonFormat = () {
+        f.transport.devices = [
+          for (final device in f.transport.devices)
+            if (device.deviceId == otherWeb.deviceId) otherWeb else device,
+        ];
+        f.transport.afterAnnounceCommonFormat = null;
+      };
+      f.transport.version++;
+      final before = f.engine.candidate!;
+      await f.familyStore.saveDoc(
+        before.set(f.engine.newPublicClock(), Collections.gifts, 's-epoch', {
+          'recipientId': 'leo',
+          'title': 'Microscopio',
+          'status': 'idea',
+          'year': 2026,
+          'archived': false,
+          'surprise': true,
+        }),
+      );
+      await f.engine.sync();
+      expect(f.transport.putCommonCalls, 0);
+      expect(f.engine.commonHeld, isTrue);
+      expect(f.transport.announcedFormats.skip(announced), [4]);
+      expect(await f.queue.entries(), hasLength(1));
+
+      f.engine.stop();
+      f.vault.lock();
+      await f.vault.unlock('123456');
+      f.openEngine();
+      f.transport.version++;
+      await f.engine.sync();
+      expect(f.engine.commonHeld, isTrue);
+      expect(f.transport.putCommonCalls, 0);
+
+      final rotated = await publishCandidate(retired: {otherWeb.deviceId});
+      expect(rotated.audienceOf(otherWeb.deviceId), isNull);
+      await f.engine.sync();
+      expect(f.engine.commonHeld, isFalse);
+      expect(f.transport.putCommonCalls, 1);
+      expect(await f.queue.entries(), isEmpty);
+      final header = peekCommonEnvelopeV4(
+        f.transport.common,
+        expectedMode: CommonKeyMode.epoch,
+      );
+      expect(header.writer, f.webNoraRec.deviceId);
+      expect(header.epoch!.kid, rotated.kid);
+      f.engine.stop();
     },
   );
 

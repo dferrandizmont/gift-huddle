@@ -356,10 +356,14 @@ void main() {
           .reloadStoredCandidate();
 
       expect(h.engine.screenHiddenPeople, contains('nora'));
-      final syncedPlans = phone.container
-          .read(wishPlanStateRowsProvider('nora'))
-          .expand((row) => row.plans);
-      expect(syncedPlans.single.actualCents, 4000);
+      final syncedPlan = h.engine.secrets.opened['nora']?.doc.record(
+        ScopeCollections.wishPlans,
+        _budgetPlanId,
+      );
+      expect(syncedPlan?.isDeleted, isFalse);
+      expect(syncedPlan?['sourceWishId'], 'w1');
+      expect(syncedPlan?['actualCents'], 4000);
+      expect(phone.container.read(wishPlanStateRowsProvider('nora')), isEmpty);
       final after = phone.container.read(budgetProvider);
       expect(after.total, before.total);
       expect(after.budgeted, before.budgeted);

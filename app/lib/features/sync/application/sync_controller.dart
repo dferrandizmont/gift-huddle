@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/platform/task_runner.dart';
 import '../../../core/prefs/shared_preferences_provider.dart';
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_keys.dart' show constantTimeEquals;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -30,12 +31,13 @@ import '../data/sync_transport_v2.dart';
 import '../domain/sync_keys.dart';
 import '../domain/sync_status.dart';
 import 'app_sync_v2_local.dart';
+import 'common_v2.dart' show commonReadable;
 import 'common_v2_cutover.dart' show kCommonFormatLatest;
 import 'surprise_migration.dart';
 import 'family_device_actions.dart' as device_actions;
 import 'family_devices.dart' show devicePersonIds;
 import 'family_devices.dart' as family_devices
-    show leaveFamily, queueDeviceRemoval;
+    show leaveFamily, localView, queueDeviceRemoval;
 import 'family_snapshot.dart';
 import 'generation_v2.dart';
 import 'identity_rules_provider.dart' show identityRulesProvider;
@@ -143,6 +145,7 @@ class SyncController extends Notifier<SyncStatus> {
 
   bool _foreground = true;
   Future<void>? _running;
+  Future<void>? _stopping;
   bool _again = false;
   bool _claimingRecovery = false;
 
@@ -314,26 +317,40 @@ class SyncController extends Notifier<SyncStatus> {
       deviceId: local.identity.deviceId,
       credential: local.keys.serviceCredential,
     );
+    final engine = SyncV2Engine(
+      transport: transport,
+      local: local,
+      readOnly: true,
+    );
     for (var attempt = 0; attempt < 3; attempt++) {
       final got = await transport.getList(auth);
       if (got is V2GetOk) {
-        if (got.snapshot.devices.any(
+        final snapshot = got.snapshot;
+        if (snapshot.devices.any(
           (d) => !d.revoked && d.deviceId != auth.deviceId,
         )) {
           await store.disableRemoteSync();
           await store.setRecoveryRemovalPending(false);
           return false;
         }
+        if (!await engine.mergeSnapshotForRetirement(snapshot)) continue;
         final deleted = await transport.deleteList(
           auth,
-          version: got.snapshot.version,
+          version: snapshot.version,
         );
         if (deleted is V2WriteStale) continue;
       }
       // A lost DELETE response is resolved by the next GET returning missing.
+      final wasEpoch =
+          await local.commonFormatFloor() == kCommonEnvelopeV4Version &&
+          await local.commonKeyMode() == CommonKeyMode.epoch;
       _resetSession();
       _v2Auth = null;
-      await startNewGenerationV2(ref);
+      await startNewGenerationV2(
+        ref,
+        continueFamily: wasEpoch,
+        useSimpleCommonKey: wasEpoch,
+      );
       if (ref.mounted) {
         ref.invalidate(localRegistryReadProvider);
         state = SyncStatus(
@@ -356,7 +373,10 @@ class SyncController extends Notifier<SyncStatus> {
     AppSyncV2Local local,
     V2SyncOutcome outcome,
   ) async {
+    // A round can publish registry or slot changes while the common is blocked.
+    final commonStatus = outcome.commonStatus;
     if (outcome.published == null ||
+        (commonStatus != null && !commonReadable(commonStatus)) ||
         outcome.hasOtherActiveCredential ||
         outcome.rejectedSlots > 0 ||
         outcome.frozenPeople.isNotEmpty) {
@@ -365,7 +385,11 @@ class SyncController extends Notifier<SyncStatus> {
     try {
       final store = ref.read(familyStoreProvider);
       final pending = await local.readState();
+      // Reusing the authenticated epoch copy lets the remaining phone invite
+      // again. A new RG 4 generation can only be uploaded in simple mode.
       if (_v2Pairing ||
+          _stopping != null ||
+          await local.commonKeyMode() == CommonKeyMode.epoch ||
           !pending.created ||
           pending.version == null ||
           pending.pendingRevocations.isNotEmpty ||
@@ -401,37 +425,41 @@ class SyncController extends Notifier<SyncStatus> {
         credential: local.keys.serviceCredential,
       );
       final got = await transport.getList(auth);
-      if (got is V2GetOk) {
-        // Do not delete updates we have not merged, or a newly approved peer.
-        if (got.snapshot.version != outcome.version ||
-            got.snapshot.devices.any(
-              (d) => !d.revoked && d.deviceId != auth.deviceId,
-            )) {
-          return false;
-        }
-        if (_v2Pairing) return false;
-        final deleted = await transport.deleteList(
-          auth,
-          version: got.snapshot.version,
-          automaticRetirement: true,
-        );
-        if (deleted is! V2WriteOk) return false;
-      } else if (got is! V2GetNotFound) {
+      if (_v2Pairing || _stopping != null || !_isEnabled(local.identity.listId)) {
         return false;
       }
-      // A lost DELETE response is retried from persisted sync state; a missing
-      // old copy completes the same transition without creating it again.
-      _resetSession();
-      _v2Auth = null;
-      await startNewGenerationV2(ref, continueFamily: true);
-      if (ref.mounted) {
-        ref.invalidate(localRegistryReadProvider);
-        state = SyncStatus(
-          SyncPhase.waitingForPeer,
-          lastSyncAt: state.lastSyncAt,
-        );
+      if (got is V2GetNotFound) return await _finishGoneV2WithinLock(local);
+      // Do not delete updates we have not merged, or a newly approved peer.
+      if (got is! V2GetOk ||
+          got.snapshot.version != outcome.version ||
+          got.snapshot.devices.any(
+            (d) => !d.revoked && d.deviceId != auth.deviceId,
+          )) {
+        return false;
       }
-      return true;
+      await store.savePendingAutomaticRetirement(
+        syncId: auth.syncId,
+        version: outcome.version,
+      );
+      if (_v2Pairing || _stopping != null || !_isEnabled(local.identity.listId)) {
+        await store.savePendingAutomaticRetirement(syncId: auth.syncId);
+        return false;
+      }
+      try {
+        final deleted = await transport.deleteList(
+          auth,
+          version: outcome.version,
+          automaticRetirement: true,
+        );
+        if (deleted is V2WriteStale) {
+          await store.savePendingAutomaticRetirement(syncId: auth.syncId);
+          return false;
+        }
+      } on V2AutomaticRetirementRejected {
+        await store.savePendingAutomaticRetirement(syncId: auth.syncId);
+        return false;
+      }
+      return await _finishGoneV2WithinLock(local);
     } on Object {
       // Cleanup must not change the result of a completed sync or revocation.
       // Keep persisted state so the next round can reconcile a lost response.
@@ -472,7 +500,10 @@ class SyncController extends Notifier<SyncStatus> {
   /// otros dentro los dejaba sin salida, porque su syncId no vuelve). Después
   /// este móvil estrena una generación propia sin otros móviles
   /// ([startNewGenerationV2]): para volver hay que conectarlo otra vez.
-  Future<void> stopSyncing() async {
+  Future<void> stopSyncing() =>
+      _stopping ??= _stopSyncing().whenComplete(() => _stopping = null);
+
+  Future<void> _stopSyncing() async {
     final transport = _transport;
     if (transport == null) {
       return;
@@ -510,6 +541,9 @@ class SyncController extends Notifier<SyncStatus> {
       state = SyncStatus(SyncPhase.disabled, lastSyncAt: before.lastSyncAt);
       var retireLegacy = false;
       try {
+        await _withLoadedFamilyLock(() async {
+          await store.savePendingAutomaticRetirement(syncId: v2.identity.syncId);
+        });
         retireLegacy = await _stopV2(v2, v2Transport);
       } on Object catch (error, stack) {
         if (error is V2ForbiddenException &&
@@ -546,8 +580,15 @@ class SyncController extends Notifier<SyncStatus> {
           V2RenewalConflictException(
             :final code,
           ) => SyncTransportException(SyncFailure.server, code),
-          SyncTransportException() => error,
-          _ => Error.throwWithStackTrace(error, stack),
+          V2ListGoneException() => const SyncTransportException(
+            SyncFailure.protocol,
+            'list gone during departure',
+          ),
+          V2RollbackException() => const SyncTransportException(
+            SyncFailure.protocol,
+            'list rolled back during departure',
+          ),
+          _ => error,
         };
         if (failure != null) {
           if (wasOn && ref.mounted) {
@@ -977,7 +1018,9 @@ class SyncController extends Notifier<SyncStatus> {
         if (_v2Pairing || !ref.mounted) return;
         final local = await AppSyncV2Local.load(ref);
         final marked = prefs.getString(_v2InviteCopyKey);
-        if (local == null || (onlyMarked && marked != local.identity.syncId)) {
+        if (local == null ||
+            (onlyMarked && marked != local.identity.syncId) ||
+            await local.commonKeyMode() == CommonKeyMode.epoch) {
           await prefs.remove(_v2InviteCopyKey);
           return;
         }
@@ -1657,6 +1700,20 @@ class SyncController extends Notifier<SyncStatus> {
           await _markRemoved(local);
           return null;
         }
+        final retirementVersion = await store
+            .pendingAutomaticRetirementVersion(auth.syncId);
+        if (retirementVersion != null) {
+          final got = await transport.getList(
+            auth,
+            ifNoneMatch: retirementVersion,
+          );
+          if (got is V2GetNotFound) throw const V2ListGoneException();
+          // A newer version prevents a delayed conditional DELETE from
+          // applying. With the same version, keep the intent through retries.
+          if (got is V2GetOk && got.snapshot.version > retirementVersion) {
+            await store.savePendingAutomaticRetirement(syncId: auth.syncId);
+          }
+        }
         if (!view.paired &&
             !await ref.read(familyStoreProvider).remoteSyncEnabled() &&
             !await ref.read(familyStoreProvider).recoveryActivationPending() &&
@@ -1827,25 +1884,12 @@ class SyncController extends Notifier<SyncStatus> {
       await _markRemoved(local);
       return true;
     } on V2ListGoneException {
-      // La lista ya no está en el servidor (la borró el último móvil o
-      // caducó): este móvil estrena una
-      // generación propia, sin otros móviles, y se queda esperando a volver
-      // a conectar uno en persona (hallazgo 2). No se pierde nada local.
-      _closeWatch();
-      _v2Auth = null;
       try {
-        await startNewGenerationV2(ref);
+        return await _finishGoneV2WithinLock(local);
       } on Object {
         _fail(SyncIssue.unknown, retry: true);
         return false;
       }
-      if (!ref.mounted) return true;
-      ref.invalidate(localRegistryReadProvider);
-      state = SyncStatus(
-        SyncPhase.waitingForPeer,
-        lastSyncAt: state.lastSyncAt,
-      );
-      return true;
     } on V2RollbackException {
       _fail(SyncIssue.server, retry: true);
     } on V2GenerationFullException {
@@ -1897,6 +1941,24 @@ class SyncController extends Notifier<SyncStatus> {
       _fail(SyncIssue.unknown, retry: true);
     }
     return false;
+  }
+
+  /// La lista ya no existe. Solo una retirada automática iniciada por este
+  /// móvil conserva la identidad fija y la aceptación del aviso de sorpresas.
+  Future<bool> _finishGoneV2WithinLock(AppSyncV2Local local) async {
+    final retirementVersion = await ref
+        .read(familyStoreProvider)
+        .pendingAutomaticRetirementVersion(local.identity.syncId);
+    // Explicit departure waits for this round and handles the missing list.
+    if (_stopping != null) return true;
+    _resetSession();
+    _v2Auth = null;
+    await startNewGenerationV2(ref, continueFamily: retirementVersion != null);
+    if (ref.mounted) {
+      ref.invalidate(localRegistryReadProvider);
+      state = SyncStatus(SyncPhase.waitingForPeer, lastSyncAt: state.lastSyncAt);
+    }
+    return true;
   }
 
   Future<void> _maintainRecoveryWithinLock() async {
@@ -2072,13 +2134,22 @@ class SyncController extends Notifier<SyncStatus> {
     for (var attempt = 0; attempt < 3; attempt++) {
       final got = await transport.getList(auth, requireWorkerError: true);
       if (got is V2GetOk) {
-        if (got.snapshot.devices.any(
+        var hasOthers = got.snapshot.devices.any(
           (d) => !d.revoked && d.deviceId != auth.deviceId,
-        )) {
+        );
+        if (!hasOthers &&
+            (got.snapshot.minCommonFormat == kCommonEnvelopeV4Version ||
+                await local.commonFormatFloor() == kCommonEnvelopeV4Version)) {
+          hasOthers = hasKnownRemainingMobile(
+            await family_devices.localView(local),
+          );
+        }
+        if (hasOthers) {
           await family_devices.leaveFamily(
             transport: transport,
             local: local,
             snapshot: got.snapshot,
+            withinRoundLock: _withLoadedFamilyLock,
           );
           return false;
         }
@@ -2443,9 +2514,22 @@ class SyncController extends Notifier<SyncStatus> {
               await _markRemoved(local);
             }
           });
-        } else if (event is SyncGoneEvent && isV2) {
+        } else if (event is SyncGoneEvent && v2Auth != null) {
           _closeWatch();
-          state = SyncStatus(SyncPhase.disabled, lastSyncAt: state.lastSyncAt);
+          final retirementVersion = await ref
+              .read(familyStoreProvider)
+              .pendingAutomaticRetirementVersion(v2Auth.syncId);
+          if (!ref.mounted ||
+              _v2Auth?.syncId != v2Auth.syncId ||
+              _v2Auth?.deviceId != v2Auth.deviceId) {
+            return;
+          }
+          if (retirementVersion != null) {
+            // Confirm the removal over HTTP. Sync retries if the network is down.
+            unawaited(syncNow());
+          } else {
+            state = SyncStatus(SyncPhase.disabled, lastSyncAt: state.lastSyncAt);
+          }
         } else if (event is SyncGoneEvent && state.active) {
           // La lista ya no está en el servidor: se vuelve a subir.
           _version = null;

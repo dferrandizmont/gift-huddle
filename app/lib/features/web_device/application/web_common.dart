@@ -39,6 +39,15 @@ import 'vault_service.dart';
 /// Installation acknowledgement committed with the encrypted identity.
 const webPendingCheckpointField = 'pendingCheckpoint';
 
+/// Identidad y personas anteriores del móvil que emparejó esta caja.
+const kWebPairingPeopleField = 'pairingPeople';
+
+Iterable<String> webPairingHistory(VaultJson data) {
+  final people = data[kWebPairingPeopleField];
+  final history = people is Map ? people['history'] : null;
+  return history is List ? history.whereType<String>() : const [];
+}
+
 Future<void> acknowledgeWebCheckpoint(
   VaultService vault,
   SyncV2Transport transport, {

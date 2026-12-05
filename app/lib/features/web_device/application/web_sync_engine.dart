@@ -44,7 +44,7 @@ const String kWebInboxField = 'webInbox';
 /// before announcing `commonFormat: 4` (ADR 0011). Independent of surprises.
 const String kWebRg4PrivacyAcceptedField = 'rg4PrivacyNoticeAccepted';
 
-const String _webPairingPeopleField = 'pairingPeople';
+const String _retiredWebsField = 'retiredWebs';
 
 /// Monotonic revision of the signed pre-cutover [LegacyInventory] uploaded by
 /// this web.
@@ -372,6 +372,7 @@ class WebSyncEngine {
             selfRecipientId: vault.opened.data['personId'] as String?,
             paired: true,
           ),
+          ...webPairingHistory(vault.opened.data),
           ...phonePeople,
         };
 
@@ -1298,6 +1299,58 @@ class WebSyncEngine {
         'la familia usa un formato posterior del común: hay que actualizar',
       );
     }
+    // Followed by the mark, not by the switch: once set, an older format is
+    // never opened from the network again.
+    if (format4 && !isCommonEnvelopeV4(s.common)) {
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el servidor pide el formato 4 con un común que no lo es',
+      );
+    }
+    final format2 =
+        !format4 &&
+        (formatFloor >= kCommonFormatLatest ||
+            s.minCommonFormat >= kCommonFormatLatest);
+    if (format2 && !isFamilyEnvelope(s.common)) {
+      // The Worker never allows it: a lying server.
+      throw const SyncTransportException(
+        SyncFailure.protocol,
+        'el servidor pide el formato 2 con un común que no lo es',
+      );
+    }
+    final retiredWebCredentials = <String>{};
+    if (format4) {
+      if (data[_retiredWebsField] case final List stored) {
+        retiredWebCredentials.addAll(stored.whereType<String>());
+      }
+      final before = retiredWebCredentials.length;
+      // Older vaults can still have a retirement in their saved snapshot.
+      if (previous?['devices'] case final List devices) {
+        for (final device in devices.whereType<Map>()) {
+          if (device case {
+            'role': 'web',
+            'revoked': true,
+            'deviceId': final String id,
+          }) {
+            retiredWebCredentials.add(id);
+          }
+        }
+      }
+      retiredWebCredentials.addAll(
+        s.devices
+            .where((d) => d.role == 'web' && d.revoked)
+            .map((d) => d.deviceId),
+      );
+      if (retiredWebCredentials.length != before) {
+        data = {
+          ...data,
+          _retiredWebsField: retiredWebCredentials.toList()..sort(),
+        };
+        // The capability announcement can trigger a read without this mark.
+        await vault.saveData(data);
+        _check(g);
+      }
+    }
     final mine = activeCredential(s.devices, auth.deviceId);
     final desiredFormat = rg4Ready && rg4PrivacyNoticeAccepted
         ? kCommonEnvelopeV4Version
@@ -1336,25 +1389,6 @@ class WebSyncEngine {
       _check(g);
       if (sent) return _read(g, announced: true);
     }
-    // Followed by the mark, not by the switch: once set, an older format is
-    // never opened from the network again.
-    if (format4 && !isCommonEnvelopeV4(s.common)) {
-      throw const SyncTransportException(
-        SyncFailure.protocol,
-        'el servidor pide el formato 4 con un común que no lo es',
-      );
-    }
-    final format2 =
-        !format4 &&
-        (formatFloor >= kCommonFormatLatest ||
-            s.minCommonFormat >= kCommonFormatLatest);
-    if (format2 && !isFamilyEnvelope(s.common)) {
-      // The Worker never allows it: a lying server.
-      throw const SyncTransportException(
-        SyncFailure.protocol,
-        'el servidor pide el formato 2 con un común que no lo es',
-      );
-    }
     final roots = pinnedRoots(data['roots']);
     final rules = identityRulesForCommonFormat(
       format4 ? kCommonEnvelopeV4Version : formatFloor,
@@ -1392,6 +1426,7 @@ class WebSyncEngine {
           mySigningKey: root.signingKey,
           livePeople: const {},
           rules: rules,
+          retiredWebCredentials: retiredWebCredentials,
         );
         if (v.self.kind != DeviceKind.mobile) continue;
         if (v.revokedByOthers) {
@@ -1411,7 +1446,8 @@ class WebSyncEngine {
               (selected ?? revokedRootView)?.explicitlyRevoked.contains(
                     auth.deviceId,
                   ) ==
-                  true
+                  true ||
+              retiredWebCredentials.contains(auth.deviceId)
         : selected != null &&
               webStatusIn(selected, auth.deviceId) == WebDeviceStatus.revoked) {
       _disconnect();
@@ -1465,6 +1501,7 @@ class WebSyncEngine {
         registry: registry,
         formatFloor: formatFloor,
         revokedRootView: revokedRootView,
+        retiredWebCredentials: retiredWebCredentials,
       );
     }
     if (format2) {
@@ -1785,6 +1822,7 @@ class WebSyncEngine {
     required DeviceRegistry? registry,
     required int formatFloor,
     required RegistryView? revokedRootView,
+    required Set<String> retiredWebCredentials,
   }) async {
     final syncId = auth.syncId;
     final expectedMode = webCommonMode(data);
@@ -1841,6 +1879,7 @@ class WebSyncEngine {
           mySigningKey: current.self.signingKey,
           livePeople: livePeopleOf(remote),
           rules: IdentityRules.common4,
+          retiredWebCredentials: retiredWebCredentials,
         );
         _check(g);
       }
@@ -1851,6 +1890,7 @@ class WebSyncEngine {
         current ?? revokedRootView,
         keys,
         remote,
+        retiredWebCredentials: retiredWebCredentials,
       );
       _check(g);
       final newRoots = current == null
@@ -1869,7 +1909,7 @@ class WebSyncEngine {
         kWebCommonFloorField: kCommonEnvelopeV4Version,
         kWebCommonModeField: CommonKeyMode.simple.wireValue,
         kWebSeenVersionField: s.version,
-        _webPairingPeopleField: ?pairingPeople,
+        kWebPairingPeopleField: ?pairingPeople,
         if (encodedOutcomes.isNotEmpty) kWebInboxOutcomesField: encodedOutcomes,
         if (current != null) 'roots': newRoots.map(rootJson).toList(),
         'snapshot': snapshotJson(s),
@@ -2017,6 +2057,7 @@ class WebSyncEngine {
         mySigningKey: current.self.signingKey,
         livePeople: livePeopleOf(basisDoc),
         rules: IdentityRules.common4,
+        retiredWebCredentials: retiredWebCredentials,
       );
       _check(g);
     }
@@ -2027,6 +2068,7 @@ class WebSyncEngine {
       current ?? revokedRootView,
       keys,
       basisDoc,
+      retiredWebCredentials: retiredWebCredentials,
       hasCommon:
           opened ||
           (!raise &&
@@ -2057,7 +2099,7 @@ class WebSyncEngine {
       if (raise) kWebCommonFloorField: kCommonEnvelopeV4Version,
       kWebCommonModeField: CommonKeyMode.epoch.wireValue,
       if (verified) kWebSeenVersionField: s.version,
-      _webPairingPeopleField: ?pairingPeople,
+      kWebPairingPeopleField: ?pairingPeople,
       if (encodedOutcomes.isNotEmpty) kWebInboxOutcomesField: encodedOutcomes,
       if (current != null) 'roots': newRoots.map(rootJson).toList(),
       if (opened)
@@ -2097,14 +2139,16 @@ class WebSyncEngine {
   Future<RegistryView?> _verifiedScreenView(
     DeviceRegistry registry,
     RegistryView root,
-    DeviceKeys keys,
-  ) async {
+    DeviceKeys keys, {
+    Set<String> retiredWebCredentials = const {},
+  }) async {
     try {
       return await registry.viewFor(
         me: auth.deviceId,
         mySigningKey: keys.publicKeys.signing,
         livePeople: root.livePeople,
         rules: root.rules,
+        retiredWebCredentials: retiredWebCredentials,
       );
     } on RegistryException {
       return null;
@@ -2213,6 +2257,7 @@ class WebSyncEngine {
     RegistryView? verified,
     DeviceKeys keys,
     FamilyDoc doc, {
+    required Set<String> retiredWebCredentials,
     bool hasCommon = true,
   }) async {
     final pin = _pairingMobile(data);
@@ -2254,6 +2299,7 @@ class WebSyncEngine {
               mySigningKey: pin.signingKey,
               livePeople: live,
               rules: IdentityRules.common4,
+              retiredWebCredentials: retiredWebCredentials,
             );
     } on RegistryException {
       _closeRg4Identity(WebFamilyAccess.rePair);
@@ -2277,11 +2323,10 @@ class WebSyncEngine {
     }
 
     final mine = root.myPerson;
-    final previous = data[_webPairingPeopleField];
+    final previous = data[kWebPairingPeopleField];
     final previousPerson = previous is Map ? previous['personId'] : null;
     final former = {
-      if (previous is Map && previous['history'] is List)
-        ...(previous['history'] as List).whereType<String>(),
+      ...webPairingHistory(data),
       if (previousPerson case final String id when id != mine) id,
       if (data['personId'] case final String id when id != mine) id,
       if (web.personId case final String id when id != mine) id,
@@ -2315,7 +2360,12 @@ class WebSyncEngine {
       _closeRg4Identity(WebFamilyAccess.rePair);
       return null;
     }
-    final screen = await _verifiedScreenView(registry, root, keys);
+    final screen = await _verifiedScreenView(
+      registry,
+      root,
+      keys,
+      retiredWebCredentials: retiredWebCredentials,
+    );
     _check(g);
     if (screen == null || screen.revokedByOthers) {
       _closeRg4Identity(WebFamilyAccess.rePair);
@@ -2718,17 +2768,19 @@ class WebSyncEngine {
     RegistryView? root,
     DeviceKeys keys,
   ) async {
+    final inherited = webPairingHistory(vault.opened.data);
     if (registry == null || root == null) {
       screenView = null;
-      phonePeople = const {};
+      phonePeople = inherited.toSet();
       secrets.clear();
       return;
     }
     final screen = await _verifiedScreenView(registry, root, keys);
     _check(g);
-    final history = screen == null
-        ? const <String>{}
-        : webPhonePeople(registry, screen);
+    final history = {
+      ...inherited,
+      if (screen != null) ...webPhonePeople(registry, screen),
+    };
     if (status != WebSyncStatus.confirmed) {
       secrets.clear();
       if (screen != null &&
@@ -2842,7 +2894,7 @@ class WebSyncEngine {
   /// wrote plus the web's own changes waiting for its inbox (gifts and wish
   /// plans). In RG 4, returns the [PersonView] document when [personId] is a
   /// visible non-own person. Null unless that person's surprises are open.
-  /// Never exists for the web's own person.
+  /// Never exists for people hidden by the web's pairing identity.
   FamilyDoc? scopeDocFor(String personId) {
     if (_isCommonV4) {
       final pv = personView;
@@ -2854,8 +2906,8 @@ class WebSyncEngine {
       }
       return pv.doc;
     }
-    if (_commonDoc?.record(Collections.recipients, personId)?.isDeleted ==
-        true) {
+    final recipient = _commonDoc?.record(Collections.recipients, personId);
+    if (phonePeople.contains(personId) || recipient?.isDeleted == true) {
       return null;
     }
     final opened = secrets.opened[personId];

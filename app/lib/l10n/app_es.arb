@@ -3258,6 +3258,10 @@
     "description": "Error genérico en el móvil que invita."
   },
   "pairingRateLimitWait": "Demasiados intentos. Espera un poco.",
+  "pairingRateLimitLong": "Demasiados intentos. Vuelve a intentarlo dentro de una hora o más tarde.",
+  "@pairingRateLimitLong": {
+    "description": "Aviso de espera cuando el servidor pide esperar su máximo (una hora) y puede que haga falta más, como el cupo diario de listas nuevas."
+  },
   "pairingRateLimitMinutes": "{minutes, plural, one{Demasiados intentos. Espera 1 minuto.} other{Demasiados intentos. Espera {minutes} minutos.}}",
   "@pairingRateLimitMinutes": {
     "placeholders": {

@@ -15,8 +15,10 @@ import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:regalos/core/sync/access_policy.dart'
     show SurpriseKeyring, livePeopleOf;
 import 'package:regalos/core/sync/common_envelope_v4.dart';
+import 'package:regalos/core/sync/device_keys.dart' show DeviceKeys;
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/exchange_file.dart';
 import 'package:regalos/core/sync/family_candidate.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/family_envelope.dart';
@@ -39,6 +41,7 @@ import 'package:regalos/features/family/presentation/pending_gifts_sheet.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
+import 'package:regalos/features/sync/application/exchange_v2.dart';
 import 'package:regalos/features/sync/application/family_devices.dart';
 import 'package:regalos/features/sync/application/stored_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
@@ -65,6 +68,8 @@ import 'protected_harness.dart' show registryOf;
 import 'sync_harness.dart' show eventually;
 
 typedef _Legacy = Family1010Migration;
+
+final _migrationTestNow = DateTime.utc(2026, 12, 4, 1);
 
 class _MigrationFiles extends MemoryFileStore {
   Future<void> Function()? onReadJournal;
@@ -152,7 +157,7 @@ void main() {
   late DeviceRegistry registry;
 
   setUpAll(() async {
-    family = await _Legacy.create();
+    family = await _Legacy.create(now: _migrationTestNow);
     common = FamilyDoc.fromJson(
       (await open(
         family.commonV1,
@@ -490,6 +495,9 @@ void main() {
   test(
     'iOS 56: three legacy phones stay within the daily row budget',
     () async {
+      var now = _migrationTestNow;
+      final until = now.add(const Duration(hours: 1));
+      await withClock(Clock(() => now), () async {
       final webId = family.web.phone.id;
       final mobiles = await DeviceRegistry.empty(_Legacy.listId)
           .withDeclarations(
@@ -540,9 +548,6 @@ void main() {
       );
       await acceptAll();
 
-      var now = DateTime.utc(2026, 12, 4, 1);
-      final until = now.add(const Duration(hours: 1));
-      await withClock(Clock(() => now), () async {
         final engines = [
           for (final phone in phones)
             SyncV2Engine(
@@ -652,14 +657,14 @@ void main() {
       final watching = _WatchingWorker();
       worker = watching;
       addTearDown(watching.events.close);
-      await start(withWeb: false);
       final timers = <_MigrationPollTimer>[];
       const interval = Duration(seconds: 20);
-      var now = DateTime.utc(2026, 12, 4, 1);
+      var now = _migrationTestNow;
       await withClock(
         Clock(() => now),
         () => runZoned(
           () async {
+            await start(withWeb: false);
             final controllers = <SyncController>[];
             late AppSyncV2Local leoLocal;
             for (final source in [leo, nora]) {
@@ -757,6 +762,61 @@ void main() {
     },
   );
 
+  test(
+    'H1: a pending withdrawal cannot readmit a web vouched by a revoked phone',
+    () async {
+      await start();
+      final oldRegistry = registry;
+      final oldRevocation = await Revocation.create(
+        keys: nora.keys,
+        by: nora.record,
+        deviceId: aritz.node,
+      );
+      nora
+        ..reg = await oldRegistry.withRevocation(oldRevocation)
+        ..formatFloor = 4
+        ..keyMode = CommonKeyMode.epoch;
+      worker
+        ..floor = 4
+        ..mode = CommonKeyMode.epoch.wireValue
+        ..approvedBy[family.web.phone.id] = aritz.node;
+      // The relay serves the signed declarations from before Aritz's removal.
+      final queued = await queueDeviceRemoval(local: nora, deviceId: leo.node);
+      await nora.saveRegistry(queued.registry);
+      final oldView = await localView(nora);
+      expect(oldView.explicitlyRevoked, containsAll([aritz.node, leo.node]));
+      worker.onRequest = (_, write) {
+        if (write) {
+          throw const SyncTransportException(SyncFailure.network, 'offline');
+        }
+      };
+      await expectLater(
+        nora.engine(worker).sync(),
+        throwsA(isA<SyncTransportException>()),
+      );
+      expect(
+        (await nora.readState()).webRecoveryKeys,
+        isNot(contains(family.web.phone.id)),
+      );
+    },
+  );
+
+  test(
+    '1.0.11: a closed web remains retired after revokedWebs was cleared',
+    () {
+      final webId = family.web.phone.id;
+      final original = V2SyncState.fromJson({
+        'wrk': {webId: null},
+        'revokedWebs': [],
+      });
+      expect(original.revokedWebCredentials, {webId});
+      expect(original.webRecoveriesAwaitingUpload, isNull);
+      final reloaded = V2SyncState.fromJson(original.toJson());
+      expect(reloaded.revokedWebCredentials, {webId});
+      expect(reloaded.webRecoveryKeys, containsPair(webId, null));
+    },
+  );
+
   for (final mode in CommonKeyMode.values) {
     for (final retirement in [
       'web forget',
@@ -764,6 +824,19 @@ void main() {
       'offline removal',
       'concurrent web write',
       'mobile leaves',
+      'mobile leaves with the remaining phones omitted',
+      if (mode == CommonKeyMode.simple) 'another mobile leaves',
+      if (mode == CommonKeyMode.simple)
+        'another mobile leaves as the web writer changes',
+      if (mode == CommonKeyMode.simple) ...[
+        'leave confirmation returns 404',
+        'leave handoff detects a rollback',
+        'leave handoff throws an unmapped exception',
+      ],
+      if (mode == CommonKeyMode.epoch) 'relay clears the web retirement',
+      'relay omits the web from an active snapshot',
+      if (mode == CommonKeyMode.epoch)
+        'web retirement arrives before its vouch',
     ]) {
       test(
         'RG 4 ${mode.name}: recovers the last web edit after $retirement',
@@ -885,32 +958,34 @@ void main() {
                 web.id,
               );
               final retiredCommon = worker.common!;
-              worker.beforePut = () async {
-                worker.onRequest = (_, write) {
-                  if (!write) {
-                    worker.onRequest = null;
-                    throw const SyncTransportException(
-                      SyncFailure.network,
-                      'offline after publishing',
-                    );
-                  }
-                };
-              };
-              await expectLater(
-                retry(),
-                throwsA(isA<SyncTransportException>()),
+              final injected = await seal(
+                committed.set(edits, Collections.recipients, 'aritz', {
+                  'colorIndex': 5,
+                }),
               );
-              final resealed = worker.common!;
+              worker.beforePut = (_) async {
+                // Force a 412 after the first recovery has been installed.
+                worker.common = injected;
+                worker.version++;
+              };
+              await expectLater(retry(), throwsA(isA<EnvelopeAuthException>()));
               final beforeReadback = await recovered.readState();
+              expect(
+                beforeReadback.webRecoveryKeys,
+                containsPair(web.id, null),
+              );
+              expect(beforeReadback.retiredWebCommon?.hash, isNotNull);
               await recovered.saveState(
                 V2SyncState.fromJson(beforeReadback.toJson()),
               );
+              // The exact recovered bytes remain usable even if the relay
+              // omits the web while the replacement common is installed.
+              worker.capabilities.remove(web.id);
               worker.common = retiredCommon;
               worker.version++;
-              await expectLater(retry(), throwsA(isA<EnvelopeAuthException>()));
-              worker.common = resealed;
-              worker.version++;
               await retry();
+              worker.capabilities[web.id] = 4;
+              expect((await recovered.readState()).retiredWebCommon, isNull);
             case 'complete departure':
               // A mobile which left using the previous version only revoked itself.
               await worker.revoke(leo.auth, leo.node);
@@ -974,13 +1049,317 @@ void main() {
               );
               expect(raced, isTrue);
             case 'mobile leaves':
+            case 'mobile leaves with the remaining phones omitted':
+              // The other phones have never seen this web. The relay also
+              // omits the web's signed admission from its next snapshot.
+              nora.reg = aritz.reg = phones;
+              await nora.saveCommonKeys(CommonKeyState());
+              await aritz.saveCommonKeys(CommonKeyState());
+              worker.registry = phones.toJson();
+              final omitted = retirement.endsWith('phones omitted');
+              if (omitted) {
+                worker.capabilities.remove(nora.node);
+                worker.capabilities.remove(aritz.node);
+                worker.approvedBy.remove(web.id);
+              }
+              var rejectedReseal = false;
+              Future<void> rejectReseal(V2SnapshotUpload body) async {
+                final writer = peekCommonEnvelopeV4(
+                  body.common,
+                  expectedMode: mode,
+                ).writer;
+                if (writer == web.id) {
+                  worker.beforePut = rejectReseal;
+                  return;
+                }
+                expect(writer, leo.node);
+                rejectedReseal = true;
+                throw const SyncTransportException(
+                  SyncFailure.protocol,
+                  're-seal refused',
+                );
+              }
+
+              worker.beforePut = rejectReseal;
+              await expectLater(
+                leaveFamily(transport: worker, local: leo),
+                throwsA(isA<SyncTransportException>()),
+              );
+              expect(rejectedReseal, isTrue);
+              expect(worker.retired, isEmpty);
+              if (omitted) {
+                final writes = worker.fullWrites;
+                worker.onRequest = (_, write) {
+                  if (write || worker.fullWrites == writes) return;
+                  worker.approvedBy[web.id] = owner.id;
+                  worker.onRequest = null;
+                };
+              }
               await leaveFamily(transport: worker, local: leo);
+              expect(
+                peekCommonEnvelopeV4(worker.common!, expectedMode: mode).writer,
+                leo.node,
+              );
+              if (omitted) {
+                worker.capabilities[nora.node] = 4;
+                worker.capabilities[aritz.node] = 4;
+              }
               await retry();
+              expect(
+                (await recovered.common()).record(
+                  Collections.recipients,
+                  'aritz',
+                )?['colorIndex'],
+                4,
+              );
               await removeDevice(
                 transport: worker,
                 local: nora,
                 deviceId: owner.id,
               );
+            case 'another mobile leaves':
+            case 'another mobile leaves as the web writer changes':
+              final race = retirement.endsWith('writer changes');
+              const departingWeb = 'nora-web';
+              final (app, local) = await appPhone(
+                floor: 4,
+                withController: true,
+                source: nora,
+              );
+              await local.saveRegistry(paired);
+              await local.saveCommonKeyMode(mode);
+              final otherCommon = worker.common!;
+              if (race) {
+                final noraRecord = await family.nora.phone.record();
+                final departingRecord = await DeviceRecord.create(
+                  keys: await DeviceKeys.generate(),
+                  listId: _Legacy.listId,
+                  deviceId: departingWeb,
+                  personId: 'nora',
+                  kind: DeviceKind.web,
+                );
+                final extended = await paired.withDeclarations(
+                  records: [departingRecord],
+                  vouches: [
+                    await Vouch.create(
+                      keys: nora.keys,
+                      voucher: noraRecord,
+                      record: departingRecord,
+                    ),
+                  ],
+                );
+                await local.saveRegistry(extended);
+                worker
+                  ..registry = extended.toJson()
+                  ..capabilities[departingWeb] = 4
+                  ..approvedBy[departingWeb] = nora.node
+                  ..common = await seal(committed, writer: departingWeb);
+              }
+              final store = app.container.read(familyStoreProvider);
+              await store.enableRemoteSync();
+              final sync = app.container.read(syncControllerProvider.notifier);
+              await sync.syncNow();
+              final writes = worker.fullWrites;
+              if (race) {
+                var reads = 0;
+                worker.onRequest = (_, write) {
+                  if (write || ++reads != 2) return;
+                  worker.onRequest = null;
+                  worker.common = otherCommon;
+                  worker.version++;
+                };
+              }
+              await sync.leaveFamily();
+              expect(worker.fullWrites, writes);
+              expect(worker.retired.keys, [if (race) departingWeb, nora.node]);
+              expect(
+                peekCommonEnvelopeV4(worker.common!, expectedMode: mode).writer,
+                web.id,
+              );
+              return;
+            case 'leave confirmation returns 404':
+            case 'leave handoff detects a rollback':
+            case 'leave handoff throws an unmapped exception':
+              final (app, local) = await appPhone(
+                floor: 4,
+                withController: true,
+              );
+              await local.saveRegistry(paired);
+              await local.saveCommonKeyMode(mode);
+              final store = app.container.read(familyStoreProvider);
+              await store.enableRemoteSync();
+              final sync = app.container.read(syncControllerProvider.notifier);
+              await sync.syncNow();
+              await SurpriseMigration.accept(local);
+              final before = app.container.read(syncControllerProvider);
+              final writes = worker.fullWrites;
+              if (retirement == 'leave handoff throws an unmapped exception') {
+                const failure = V2RecoveryIncompleteException(
+                  'registry_union_full',
+                );
+                worker.beforePut = (_) async => throw failure;
+                await expectLater(sync.leaveFamily(), throwsA(same(failure)));
+                expect(worker.retired, isEmpty);
+                expect(app.container.read(syncControllerProvider), before);
+                final reads = worker.unchangedReads + worker.snapshotReads;
+                await sync.syncNow();
+                expect(
+                  worker.unchangedReads + worker.snapshotReads,
+                  greaterThan(reads),
+                );
+                return;
+              }
+              final version = worker.version;
+              final rollback = retirement.endsWith('rollback');
+              if (rollback) {
+                final saved = await local.readState();
+                await local.saveState(saved.copyWith(version: version));
+              }
+              Uint8List? resealed;
+              var reads = 0;
+              worker.onRequest = (_, write) {
+                if (write || (!rollback && worker.fullWrites == writes)) {
+                  return;
+                }
+                if (++reads != 2) return;
+                worker.onRequest = null;
+                if (rollback) {
+                  // Serve an older version to the handoff's first sync read.
+                  worker.version = version - 1;
+                } else {
+                  // Fail the departure confirmation after the PUT readback.
+                  resealed = worker.common;
+                  worker.common = null;
+                }
+              };
+              await expectLater(
+                sync.leaveFamily(),
+                throwsA(
+                  isA<SyncTransportException>().having(
+                    (error) => error.message,
+                    'message',
+                    rollback
+                        ? 'list rolled back during departure'
+                        : 'list gone during departure',
+                  ),
+                ),
+              );
+              if (rollback) {
+                expect(worker.fullWrites, writes);
+                worker.version = version;
+              } else {
+                expect(
+                  peekCommonEnvelopeV4(resealed!, expectedMode: mode).writer,
+                  leo.node,
+                );
+                expect(worker.fullWrites, writes + 1);
+                worker.common = resealed;
+              }
+              expect(worker.retired, isEmpty);
+              expect(await store.remoteSyncEnabled(), isTrue);
+              expect(app.container.read(syncControllerProvider), before);
+              await sync.syncNow();
+              return;
+            case 'relay clears the web retirement':
+              worker.common = await seal(common, writer: nora.node);
+              await worker.revoke(nora.auth, web.id);
+              worker.rejectFull = true;
+              await retry();
+              final observed = await nora.readState();
+              expect(
+                V2SyncState.fromJson({
+                  'wru': [
+                    worker.version,
+                    [web.id],
+                  ],
+                }).revokedWebCredentials,
+                contains(web.id),
+              );
+              await nora.saveState(V2SyncState.fromJson(observed.toJson()));
+              worker
+                ..rejectFull = false
+                ..retired.remove(web.id);
+              worker.version++;
+              final exchange = ExchangeFile.parse(
+                await ExchangeV2(nora).export(),
+              );
+              expect(
+                exchange.packages.map((p) => p['to']),
+                isNot(contains(web.id)),
+              );
+              await retry();
+              final written = peekCommonEnvelopeV4(
+                worker.common!,
+                expectedMode: mode,
+              );
+              final keys = (await nora.readCommonKeys())!.keyring;
+              expect(
+                keys.entry(written.epoch!.kid)!.candidate.audienceOf(web.id),
+                isNull,
+              );
+              expect(
+                (await nora.readState()).revokedWebCredentials,
+                contains(web.id),
+              );
+              return;
+            case 'relay omits the web from an active snapshot':
+              worker.common = await seal(common, writer: nora.node);
+              await retry();
+              expect(
+                (await nora.readState()).webRecoveryKeys![web.id],
+                isNotNull,
+              );
+              worker.capabilities.remove(web.id);
+              worker.version++;
+              await retry();
+              expect(
+                (await nora.readState()).webRecoveryKeys,
+                containsPair(web.id, null),
+              );
+              await nora.saveState(
+                V2SyncState.fromJson((await nora.readState()).toJson()),
+              );
+              expect(
+                (await nora.readState()).revokedWebCredentials,
+                isNot(contains(web.id)),
+              );
+              worker.capabilities[web.id] = 4;
+              if (mode == CommonKeyMode.simple) {
+                worker.version++;
+                worker.common = await seal(committed);
+                await retry();
+                expect(
+                  nora.doc.record(
+                    Collections.recipients,
+                    'aritz',
+                  )?['colorIndex'],
+                  4,
+                );
+                expect(
+                  (await nora.readState()).webRecoveryKeys,
+                  containsPair(web.id, null),
+                );
+              }
+              worker.retired[web.id] = ++worker.version;
+              worker.common = await seal(committed);
+              await expectLater(retry(), throwsA(isA<EnvelopeAuthException>()));
+              return;
+            case 'web retirement arrives before its vouch':
+              nora.reg = phones;
+              worker
+                ..registry = phones.toJson()
+                ..common = await seal(common, writer: nora.node)
+                ..retired[web.id] = ++worker.version;
+              await retry();
+              final saved = await nora.readState();
+              expect(saved.webRecoveryKeys, containsPair(web.id, null));
+              await nora.saveState(V2SyncState.fromJson(saved.toJson()));
+              worker
+                ..registry = paired.toJson()
+                ..common = await seal(committed);
+              worker.version++;
+              await expectLater(retry(), throwsA(isA<EnvelopeAuthException>()));
+              return;
           }
 
           expect(
@@ -1229,7 +1608,7 @@ void main() {
     final watching = _WatchingWorker();
     worker = watching;
     addTearDown(watching.events.close);
-    final now = DateTime.utc(2026, 12, 4);
+    final now = _migrationTestNow;
     await withClock(Clock.fixed(now), () async {
       final (phone, local) = await driveAsync(tester, () async {
         await start();
@@ -1678,7 +2057,7 @@ void main() {
       final record = (await common4View(nora)).self.recordDigest;
       final writesBeforeUpdate = worker.fullWrites;
       late Uint8List concurrentlyWritten;
-      worker.beforePut = () async {
+      worker.beforePut = (_) async {
         aritz.addGift('concurrent-gift', 'leo', 'Libro');
         await aritz.engine(worker).sync();
         concurrentlyWritten = worker.common!;
@@ -1890,7 +2269,7 @@ void main() {
       addTearDown(() {
         if (!finishRetry.isCompleted) finishRetry.complete();
       });
-      worker.beforePut = () async {
+      worker.beforePut = (_) async {
         expect(await store.readCommonFormatFloor(), 4);
         expect(await store.readOverflow('nora'), hasLength(1));
         expect(
@@ -1898,7 +2277,7 @@ void main() {
           isNotEmpty,
         );
         rateLimited = true;
-        worker.beforePut = () async {
+        worker.beforePut = (_) async {
           retryStarted.complete();
           await finishRetry.future;
         };

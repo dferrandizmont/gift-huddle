@@ -51,10 +51,12 @@ Future<bool> rotateServiceCredential(Ref ref, {List<int>? used}) async {
 /// Estrena una generación v2 en este móvil: `syncId`, clave de la familia y
 /// registro nuevos, sin otros móviles. No hace nada si la familia no está en
 /// v2. [continueFamily] conserva la identidad RG 4 al retirar solo la copia
-/// remota.
+/// remota. [useSimpleCommonKey] permite publicar la nueva generación RG 4
+/// con su propia clave tras borrar la copia asociada al código de recuperación.
 Future<void> startNewGenerationV2(
   Ref ref, {
   bool continueFamily = false,
+  bool useSimpleCommonKey = false,
 }) async {
   final store = ref.read(familyStoreProvider);
   final current = await store.readSyncV2();
@@ -63,7 +65,10 @@ Future<void> startNewGenerationV2(
   final family = ref.read(familyControllerProvider.notifier);
   if (await store.readCommonFormatFloor() == kCommonEnvelopeV4Version) {
     await family.switchStoredGenerationWithinLock(
-      () => generations.startLocalGeneration(continueFamily: continueFamily),
+      () => generations.startLocalGeneration(
+        continueFamily: continueFamily,
+        useSimpleCommonKey: useSimpleCommonKey,
+      ),
     );
     return;
   }

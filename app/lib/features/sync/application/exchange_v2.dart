@@ -175,7 +175,10 @@ Set<String> _incomingPendingGiftTransfers({
       continue;
     }
     if (record['recipientId'] == null) {
-      final localPerson = localDoc.record(Collections.gifts, id)?['recipientId'];
+      final localPerson = localDoc.record(
+        Collections.gifts,
+        id,
+      )?['recipientId'];
       if (localPerson is String && hidesGifts(localPerson)) {
         pending.add(id);
       }
@@ -361,6 +364,7 @@ class ExchangeV2 {
         me: local.identity.deviceId,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: livePeopleOf(await local.common()),
+        retiredWebCredentials: (await local.readState()).revokedWebCredentials,
       );
 
   /// El fichero con lo de este móvil. Lanza [ExchangeNotAllowedException] si

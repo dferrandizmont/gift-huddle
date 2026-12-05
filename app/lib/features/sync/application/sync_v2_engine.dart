@@ -20,6 +20,7 @@ import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
+import '../../../core/sync/family_candidate.dart' show sha256Hex;
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/family_envelope.dart'
     show EnvelopeMissingKeyException, isFamilyEnvelope, kFamilyEnvelopeVersion;
@@ -104,7 +105,6 @@ class V2SyncState {
     this.webRecoveryKeys,
     this.revokedWebCredentials = const {},
     this.webRecoveriesAwaitingUpload,
-    this._webRecoveriesOnInstall = const {},
     this.preservedDiskSlots,
     this.keyPackageOutbox = const <Map<String, Object?>>[],
     this.health,
@@ -202,22 +202,18 @@ class V2SyncState {
   /// Revocaciones pendientes de cortar en el servidor, antes de publicar.
   final Set<String> pendingRevocations;
 
-  /// Fingerprint written by earlier builds, for an interrupted retirement.
+  /// Exact recovered common allowed to finish an interrupted re-seal.
   final ({String hash, String signingKey})? retiredWebCommon;
 
   /// Verified signing keys by web ID. A null value permanently closes the
   /// recovery for that web. A null map predates this history.
   final Map<String, String?>? webRecoveryKeys;
 
-  /// Web credentials revoked in the last observed RG 4 snapshot.
+  /// Web credentials observed revoked in this RG 4 generation.
   final Set<String> revokedWebCredentials;
 
-  /// Retirements present in the installed snapshot used for the next PUT.
+  /// Retirements awaiting a PUT in 1.0.11.
   final ({int version, Set<String> webs})? webRecoveriesAwaitingUpload;
-
-  // Applied by the full-common install's state write, after the document is
-  // durable. An active writer closes these IDs in that same write.
-  final Set<String> _webRecoveriesOnInstall;
 
   /// Resoluciones condicionales: cada intento debe volver a leer y verificar
   /// el registro remoto. Un respaldo sobrevenido cancela la intención.
@@ -281,7 +277,6 @@ class V2SyncState {
     Map<String, String?>? webRecoveryKeys,
     Set<String>? revokedWebCredentials,
     bool clearWebRecoveriesAwaitingUpload = false,
-    Set<String> webRecoveriesOnInstall = const {},
     Map<String, String>? preservedDiskSlots,
     List<Map<String, Object?>>? keyPackageOutbox,
     V2Health? health,
@@ -312,21 +307,13 @@ class V2SyncState {
     retiredWebCommon: clearRetiredWebCommon
         ? null
         : retiredWebCommon ?? this.retiredWebCommon,
-    webRecoveryKeys: clearRetiredWebCommon && _webRecoveriesOnInstall.isNotEmpty
-        ? {
-            ...?this.webRecoveryKeys,
-            for (final id in _webRecoveriesOnInstall) id: null,
-          }
-        : webRecoveryKeys ?? this.webRecoveryKeys,
-    revokedWebCredentials: revokedWebCredentials ?? this.revokedWebCredentials,
-    webRecoveriesAwaitingUpload: _webRecoveriesOnInstall.isNotEmpty
-        ? clearRetiredWebCommon || version == null
-              ? null
-              : (version: version, webs: _webRecoveriesOnInstall)
-        : clearWebRecoveriesAwaitingUpload
+    webRecoveryKeys: webRecoveryKeys ?? this.webRecoveryKeys,
+    revokedWebCredentials: revokedWebCredentials == null
+        ? this.revokedWebCredentials
+        : {...this.revokedWebCredentials, ...revokedWebCredentials},
+    webRecoveriesAwaitingUpload: clearWebRecoveriesAwaitingUpload
         ? null
         : webRecoveriesAwaitingUpload,
-    webRecoveriesOnInstall: webRecoveriesOnInstall,
     preservedDiskSlots: preservedDiskSlots ?? this.preservedDiskSlots,
     keyPackageOutbox: keyPackageOutbox ?? this.keyPackageOutbox,
     health: health ?? this.health,
@@ -366,8 +353,8 @@ class V2SyncState {
     if (retiredWebCommon case final pinned?)
       'rw': [pinned.hash, pinned.signingKey],
     'wrk': ?webRecoveryKeys,
-    if (revokedWebCredentials.isNotEmpty)
-      'revokedWebs': (revokedWebCredentials.toList()..sort()),
+    if (webRecoveryKeys != null || revokedWebCredentials.isNotEmpty)
+      'retiredWebs': (revokedWebCredentials.toList()..sort()),
     if (webRecoveriesAwaitingUpload case final awaiting?)
       'wru': [awaiting.version, (awaiting.webs.toList()..sort())],
     'ps': ?preservedDiskSlots,
@@ -415,6 +402,21 @@ class V2SyncState {
     final v = json['v'];
     final p = json['p'];
     final wt = json['wt'];
+    final awaiting = switch (json['wru']) {
+      [final int version, final List webs] => (
+        version: version,
+        webs: webs.whereType<String>().toSet(),
+      ),
+      _ => null,
+    };
+    final webRecoveryKeys = switch (json['wrk']) {
+      final Map keys => {
+        for (final e in keys.entries)
+          if (e.key is String && (e.value == null || e.value is String))
+            e.key as String: e.value as String?,
+      },
+      _ => null,
+    };
     final preserved = json['ps'];
     return V2SyncState(
       preservedDiskSlots: preserved is Map
@@ -461,25 +463,21 @@ class V2SyncState {
         [final String hash, final String key] => (hash: hash, signingKey: key),
         _ => null,
       },
-      webRecoveryKeys: switch (json['wrk']) {
-        final Map keys => {
-          for (final e in keys.entries)
-            if (e.key is String && (e.value == null || e.value is String))
-              e.key as String: e.value as String?,
+      webRecoveryKeys: webRecoveryKeys,
+      revokedWebCredentials: {
+        if (json['retiredWebs'] case final List ids)
+          ...ids.whereType<String>()
+        else ...{
+          if (json['revokedWebs'] case final List ids)
+            ...ids.whereType<String>(),
+          // In 1.0.11 only a known retirement could close an entry in wrk.
+          for (final entry
+              in (webRecoveryKeys ?? const <String, String?>{}).entries)
+            if (entry.value == null) entry.key,
         },
-        _ => null,
+        ...?awaiting?.webs,
       },
-      revokedWebCredentials: switch (json['revokedWebs']) {
-        final List ids => ids.whereType<String>().toSet(),
-        _ => const {},
-      },
-      webRecoveriesAwaitingUpload: switch (json['wru']) {
-        [final int version, final List webs] => (
-          version: version,
-          webs: webs.whereType<String>().toSet(),
-        ),
-        _ => null,
-      },
+      webRecoveriesAwaitingUpload: awaiting,
       slotVersions: ints(json['s']),
       ignoredSlots: {
         if (json['ig'] is Map)
@@ -1074,9 +1072,16 @@ Future<void> _retryPendingRevocations({
     }
     // The local removal can already be installed after an offline attempt.
     // The verified remote registry still records the admission before the cut.
+    final localRemovals = state.pendingRevocations.intersection(
+      state.revocationOperations.keys.toSet(),
+    );
     final admission =
-        before.explicitlyRevoked.any(state.pendingRevocations.contains)
-        ? await viewOf(remote)
+        before.explicitlyRevoked.any(localRemovals.contains)
+        ? await viewOf(
+            remote.withoutVouchesByDevices(
+              before.explicitlyRevoked.difference(localRemovals),
+            ),
+          )
         : await viewOf(registry);
     final history = await _snapshotWebHistory(
       state.webRecoveryKeys!,
@@ -1086,6 +1091,10 @@ Future<void> _retryPendingRevocations({
     state = state.copyWith(
       pendingRevocations: {...state.pendingRevocations, ...webs},
       webRecoveryKeys: history,
+      revokedWebCredentials: {
+        for (final d in snap.devices)
+          if (d.role == 'web' && d.revoked) d.deviceId,
+      },
     );
     await local.saveState(state);
     if (webs.isNotEmpty && snap.commonMode == CommonKeyMode.epoch.wireValue) {
@@ -1151,6 +1160,7 @@ Future<void> _retryPendingRevocations({
     state = state.copyWith(
       version: version,
       pendingRevocations: {...state.pendingRevocations}..remove(id),
+      revokedWebCredentials: {if (version != null && webs.contains(id)) id},
     );
     await local.saveState(state);
   }
@@ -1197,6 +1207,7 @@ class SyncV2Engine {
     this.maxRestarts = 3,
     this.commonV2Ready = kCommonV2Ready,
     this.readOnly = false,
+    this.handoffWebCommon = false,
     this.onRegistryChange,
     this.onRevoked,
     this.withinLock,
@@ -1220,9 +1231,12 @@ class SyncV2Engine {
   /// corte que ya está hecho no depende de esto.
   final bool commonV2Ready;
 
-  /// Recovery runs the same signature/key/slot checks on isolated stores,
+  /// Recovery and retirement use the same signature/key/slot checks,
   /// stopping before revocations, rotation, reconciliation or publication.
   final bool readOnly;
+
+  /// Publishes an authenticated mobile common before this phone leaves.
+  final bool handoffWebCommon;
 
   /// Signals a registry content change before it is saved.
   final void Function()? onRegistryChange;
@@ -1651,6 +1665,18 @@ class SyncV2Engine {
   Future<V2SyncOutcome> sync() =>
       _syncInFlight ??= _sync().whenComplete(() => _syncInFlight = null);
 
+  /// Authenticates and saves this snapshot before its conditional deletion.
+  /// Call under the family lock. False means the manifest changed mid-merge.
+  Future<bool> mergeSnapshotForRetirement(V2Snapshot snapshot) async {
+    assert(readOnly);
+    try {
+      await _once(encodeBase64Url(secureRandomBytes(12)), snapshot: snapshot);
+      return true;
+    } on _Restart {
+      return false;
+    }
+  }
+
   Future<V2SyncOutcome> _sync() async {
     // Una vuelta para el bloqueo del común (B3): los reintentos tras `412`
     // no cuentan como vueltas nuevas.
@@ -1967,7 +1993,7 @@ class SyncV2Engine {
     await local.saveState(state.copyWith(preservedDiskSlots: preserved));
   }
 
-  Future<V2SyncOutcome> _once(String round) async {
+  Future<V2SyncOutcome> _once(String round, {V2Snapshot? snapshot}) async {
     final auth = _auth;
     final initial = await _runLocked(() async {
       if (local case final RecoverySyncLocal recovery when !readOnly) {
@@ -2011,19 +2037,20 @@ class SyncV2Engine {
       }
       return (state, await local.common(), await local.slots());
     });
-    final got = await transport.getList(auth);
     // Expresión, no `final snap;` asignado en un switch: Dart 3.14.0 se
     // cae al compilar en AOT si una clausura captura esa variable
     // (dart-lang/sdk#64917).
-    final V2Snapshot snap = switch (got) {
-      V2GetOk(:final snapshot) => snapshot,
-      // Sin If-None-Match no puede pasar.
-      V2GetNotModified() => throw const SyncTransportException(
-        SyncFailure.protocol,
-        '304',
-      ),
-      V2GetNotFound() => throw const V2ListGoneException(),
-    };
+    final V2Snapshot snap =
+        snapshot ??
+        switch (await transport.getList(auth)) {
+          V2GetOk(:final snapshot) => snapshot,
+          // Sin If-None-Match no puede pasar.
+          V2GetNotModified() => throw const SyncTransportException(
+            SyncFailure.protocol,
+            '304',
+          ),
+          V2GetNotFound() => throw const V2ListGoneException(),
+        };
     _checkSnapshotVersion(initial.$1, snap);
     _requireSnapshotFormat(snap.minCommonFormat);
 
@@ -2062,6 +2089,7 @@ class SyncV2Engine {
         me: auth.deviceId,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: livePeopleOf(common),
+        retiredWebCredentials: state.revokedWebCredentials,
       );
       if (currentView.revokedByOthers) throw const V2RevokedException();
       // Another local operation may have advanced the version during the
@@ -2397,6 +2425,7 @@ class SyncV2Engine {
       livePeople: livePeopleOf(common),
     );
     final retiredWebs = {
+      if (full) ...state.revokedWebCredentials,
       if (full)
         for (final d in snap.devices)
           if (d.role == 'web' && d.revoked) d.deviceId,
@@ -2439,7 +2468,7 @@ class SyncV2Engine {
       try {
         verifiedFull = await _FullSyncMigration(
           verified: null,
-          webRecoveryKeys: state.webRecoveryKeys,
+          state: state,
           local: migrationLocal,
           transport: transport,
           auth: auth,
@@ -2559,7 +2588,7 @@ class SyncV2Engine {
     final migration = migrationLocal is SurpriseMigrationLocal
         ? _FullSyncMigration(
             verified: verifiedFull,
-            webRecoveryKeys: state.webRecoveryKeys,
+            state: state,
             local: migrationLocal,
             transport: transport,
             auth: auth,
@@ -2571,17 +2600,11 @@ class SyncV2Engine {
     if (full) {
       if (migration == null) throw _laterFloor;
       final outcome = await migration.synchronizeFull(
-        state.copyWith(
-          webRecoveriesOnInstall: {
-            for (final id in retiredWebs)
-              if (!state.webRecoveryKeys!.containsKey(id) ||
-                  state.webRecoveryKeys![id] != null)
-                id,
-          },
-        ),
+        state,
         common,
         remoteRegistry: remoteRegistry,
         readOnly: readOnly,
+        handoffWebCommon: handoffWebCommon,
       );
       return () async => outcome;
     }
@@ -3924,7 +3947,7 @@ class SyncV2Engine {
 class _FullSyncMigration extends SurpriseMigration {
   _FullSyncMigration({
     required this.verified,
-    required this.webRecoveryKeys,
+    required this.state,
     required super.local,
     required super.transport,
     required super.auth,
@@ -3934,7 +3957,7 @@ class _FullSyncMigration extends SurpriseMigration {
   });
 
   final OpenedCommonEnvelopeV4? verified;
-  final Map<String, String?>? webRecoveryKeys;
+  final V2SyncState state;
 
   @override
   Future<OpenedCommonEnvelopeV4> openConfirmed({
@@ -3946,7 +3969,7 @@ class _FullSyncMigration extends SurpriseMigration {
       return opened;
     }
     var resolvedMode = expected;
-    final history = webRecoveryKeys;
+    final history = state.webRecoveryKeys;
     if (history != null &&
         (history.isNotEmpty || snapshot.devices.any((d) => d.role == 'web'))) {
       final declared = snapshot.commonMode;
@@ -3968,31 +3991,43 @@ class _FullSyncMigration extends SurpriseMigration {
         );
       }
       final header = peekCommonEnvelopeV4(snapshot.common, expectedMode: mode);
+      if (state.retiredWebCommon case final pinned?
+          when pinned.hash == sha256Hex(snapshot.common)) {
+        return super.openConfirmed(expected: mode);
+      }
       final knownWeb = history.containsKey(header.writer);
-      final key = history[header.writer];
+      final recoveryKey = history[header.writer];
+      if (state.revokedWebCredentials.contains(header.writer)) {
+        if (recoveryKey == null) {
+          throw const EnvelopeAuthException(
+            'Common writer has no live approval',
+          );
+        }
+        return CommonV2Cycle(local).openFull(
+          snapshot.common,
+          mode: mode,
+          packages: snapshot.keyPackages,
+          registry: registry,
+          view: view,
+          retiredWebSigningKey: decodeBase64Url(recoveryKey),
+        );
+      }
       if (knownWeb &&
-          (key == null ||
-              !snapshot.devices.any(
-                (d) => d.deviceId == header.writer && d.role == 'web',
-              ))) {
+          !snapshot.devices.any(
+            (d) => d.deviceId == header.writer && d.role == 'web',
+          )) {
         throw const EnvelopeAuthException('Common writer has no live approval');
       }
       for (final d in snapshot.devices) {
         if (d.role != 'web' || d.deviceId != header.writer) continue;
-        if (d.revoked && key != null) {
-          return CommonV2Cycle(local).openFull(
-            snapshot.common,
-            mode: mode,
-            packages: snapshot.keyPackages,
-            registry: registry,
-            view: view,
-            retiredWebSigningKey: decodeBase64Url(key),
-          );
-        }
-        // A pre-upgrade fingerprint can finish an interrupted retirement.
-        if (d.revoked && !knownWeb) break;
         final member = view.member(d.deviceId);
-        if (key == null ||
+        // A closed recovery can still be followed by an ordinary active
+        // write. Revalidate its approval without reopening the history entry.
+        final key =
+            recoveryKey ??
+            (await _snapshotWebHistory(const {}, view, snapshot))[d.deviceId];
+        if (d.revoked ||
+            key == null ||
             member?.kind != DeviceKind.web ||
             !constantTimeEquals(member!.signingKey, decodeBase64Url(key))) {
           throw const EnvelopeAuthException(

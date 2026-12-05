@@ -803,6 +803,16 @@ final class V2UploadReadTimeout extends SyncTransportException {
     : super(SyncFailure.server, 'upload body read deadline');
 }
 
+/// The relay confirmed that it rejected an automatic retirement request.
+final class V2AutomaticRetirementRejected implements Exception {
+  const V2AutomaticRetirementRejected(this.code);
+
+  final String code;
+
+  @override
+  String toString() => 'V2AutomaticRetirementRejected($code)';
+}
+
 // --------------------------------------------------------------- interfaz
 
 /// Lo que la app necesita de la API v2.
@@ -1863,6 +1873,16 @@ class SyncV2Client implements SyncV2Transport {
       }),
     );
     if (r.status == 204) return V2WriteOk(version);
+    if (automaticRetirement &&
+        r.status >= 400 &&
+        r.status < 500 &&
+        !const {404, 408, 410, 412}.contains(r.status)) {
+      final code = _code(r);
+      if (code != null) {
+        r.requireWorkerError(code);
+        throw V2AutomaticRetirementRejected(code);
+      }
+    }
     return _write(r, requireWorkerError: requireWorkerError);
   }
 

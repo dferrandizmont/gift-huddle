@@ -173,6 +173,11 @@ List<int> _approvalBytes(Map<String, Object?> package) => [
 
 final _hash43 = RegExp(r'^[A-Za-z0-9_-]{43}$');
 
+// La aprobación de 1.0.11 exige las claves de primer nivel exactas y
+// autentica todo `slotFloors`. Su lector web solo convierte en slots
+// las claves con `/`, así que las entradas con este prefijo se ignoran.
+const _hostFormerSelfPrefix = 'formerSelf:';
+
 /// El común que se iba a aprobar no tiene en secreto los regalos de la
 /// persona del móvil nuevo (1.0.6): no se aprueba.
 class PairingCheckpointUnprotectedException extends PairingException {
@@ -418,6 +423,7 @@ class PairingV2Host {
   /// se aprueba. [onPending] se llama antes de guardar la ficha del invitado
   /// y [onSettled] borra la marca de revocación local antes de que el
   /// Worker pueda registrar la credencial, o después de revocar el aval.
+  /// [readFormerSelf] lee el historial local bajo el cerrojo al aprobar una web.
   ///
   /// Si algo falla antes de que el servidor acepte la aprobación, el
   /// invitado queda revocado en el registro de este móvil (falla en
@@ -427,6 +433,7 @@ class PairingV2Host {
     String? confirmedPersonId,
     Future<void> Function()? beforePublish,
     Future<bool> Function(FamilyDoc common)? verifyCheckpoint,
+    Future<Set<String>> Function()? readFormerSelf,
     Future<void> Function(String guestDeviceId)? onPending,
     Future<void> Function()? onSettled,
   }) async {
@@ -497,6 +504,7 @@ class PairingV2Host {
             out,
             guest,
             published,
+            readFormerSelf: readFormerSelf,
           );
           if (verifyCheckpoint != null && !await verifyCheckpoint(common)) {
             throw const PairingCheckpointUnprotectedException();
@@ -633,8 +641,9 @@ class PairingV2Host {
   Future<(Map<String, Object?>, V2CheckpointClaim, FamilyDoc)> _package(
     V2SyncOutcome out,
     String guest,
-    V2Published published,
-  ) async {
+    V2Published published, {
+    required Future<Set<String>> Function()? readFormerSelf,
+  }) async {
     final view = out.view;
     final syncId = _local.identity.syncId;
     final answer = _session.answer!;
@@ -734,6 +743,17 @@ class PairingV2Host {
       canonicalJsonText(published.registry),
     );
     final slots = full ? null : await _local.slots();
+    final host = _session.offer.host;
+    final hostFormerSelf = _session.expectWeb
+        ? {
+            ...?await readFormerSelf?.call(),
+            for (final record in view.registry.records)
+              if (record.deviceId == host.deviceId &&
+                  record.kind == DeviceKind.mobile &&
+                  constantTimeEquals(record.keys.signing, host.keys.signing))
+                ?record.personId,
+          }.difference({?host.personId})
+        : const <String>{};
     final package = <String, Object?>{
       'v': negotiated ? kPairingCommonPackageVersion : kPairingPackageVersion,
       'listId': view.listId,
@@ -743,7 +763,7 @@ class PairingV2Host {
         inviteId,
         bindCommon: negotiated,
       ),
-      'hostRecord': _session.offer.host.digest,
+      'hostRecord': host.digest,
       'guestRecord': answer.guest.digest,
       // La versión que deja la aprobación (la credencial sube una).
       'minVersion': out.version + 1,
@@ -755,6 +775,7 @@ class PairingV2Host {
         if (slots != null)
           for (final s in slots.all)
             '${s.header.personId}/${s.header.writer}': s.header.revision,
+        for (final person in hostFormerSelf) '$_hostFormerSelfPrefix$person': 0,
       },
       if (negotiated) ...{
         'commonMode': mode.wireValue,
@@ -805,6 +826,7 @@ class PairingV2Joined {
     this.commonMode,
     this.commonKeys,
     this.personId,
+    this.hostFormerSelf = const {},
   });
 
   /// El documento común del checkpoint que aprobó el anfitrión (la base,
@@ -821,6 +843,9 @@ class PairingV2Joined {
 
   /// Persona de la ficha del invitado que autentica la aprobación.
   final String? personId;
+
+  /// Personas anteriores del móvil, autenticadas en la aprobación web.
+  final Set<String> hostFormerSelf;
 
   /// En modo por época, el llavero común con la candidata del checkpoint
   /// (abierta del paquete v4 y referenciada como la del común). Se guarda
@@ -1386,6 +1411,7 @@ class PairingV2Guest {
       commonMode: full ? approval.commonMode : null,
       commonKeys: commonKeys,
       personId: personId,
+      hostFormerSelf: approval.hostFormerSelf,
     );
   }
 
@@ -1506,6 +1532,23 @@ class PairingV2Guest {
             (full && join.answer.guest.personId != assignedPerson))) {
       throw const PairingV2VersionMismatchException();
     }
+    final slotFloors = <String, int>{};
+    final hostFormerSelf = <String>{};
+    for (final entry in floors.entries) {
+      final key = entry.key as String;
+      final value = entry.value as int;
+      if (key.startsWith(_hostFormerSelfPrefix)) {
+        final person = key.substring(_hostFormerSelfPrefix.length);
+        if (kind != DeviceKind.web ||
+            value != 0 ||
+            !kSyncIdPattern.hasMatch(person)) {
+          throw bad;
+        }
+        hostFormerSelf.add(person);
+      } else {
+        slotFloors[key] = value;
+      }
+    }
     return _Approval(
       minVersion: minVersion,
       commonFormat: format,
@@ -1513,9 +1556,8 @@ class PairingV2Guest {
       commonHash: cc,
       registryHash: rc,
       packages: [for (final p in packages) Map<String, Object?>.from(p as Map)],
-      slotFloors: {
-        for (final e in floors.entries) e.key as String: e.value as int,
-      },
+      slotFloors: slotFloors,
+      hostFormerSelf: Set.unmodifiable(hostFormerSelf),
     );
   }
 
@@ -1634,6 +1676,7 @@ class _Approval {
     required this.registryHash,
     required this.packages,
     required this.slotFloors,
+    required this.hostFormerSelf,
   });
 
   final int minVersion;
@@ -1643,6 +1686,7 @@ class _Approval {
   final String registryHash;
   final List<Map<String, Object?>> packages;
   final Map<String, int> slotFloors;
+  final Set<String> hostFormerSelf;
 }
 
 /// B1: tras el corte una web no se empareja hasta B5 ([kWebPairingCommonV2]);

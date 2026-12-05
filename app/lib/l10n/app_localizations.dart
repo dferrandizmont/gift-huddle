@@ -4042,6 +4042,12 @@ abstract class AppLocalizations {
   /// **'Demasiados intentos. Espera un poco.'**
   String get pairingRateLimitWait;
 
+  /// Aviso de espera cuando el servidor pide esperar su máximo (una hora) y puede que haga falta más, como el cupo diario de listas nuevas.
+  ///
+  /// In es, this message translates to:
+  /// **'Demasiados intentos. Vuelve a intentarlo dentro de una hora o más tarde.'**
+  String get pairingRateLimitLong;
+
   /// No description provided for @pairingRateLimitMinutes.
   ///
   /// In es, this message translates to:

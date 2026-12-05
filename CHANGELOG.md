@@ -4,6 +4,16 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.12 · 2026-12-05
+
+- A newly connected browser also hides surprises for anyone who previously used the phone that paired it.
+- When you leave a family after a computer you connected saved the latest changes, your phone passes those changes on to the phones that stay before removing its access.
+- If leaving a family fails halfway, your phone keeps syncing as before instead of staying switched off.
+- A computer keeps sharing changes after another computer leaves the family or briefly disappears from the device list.
+- After you remove the last other phone, your phone keeps who you are in the family and your answer to the surprises notice, even if the connection drops at that moment.
+- A family can always invite phones and webs again after removing the last other device or the recovery code, without losing the latest changes.
+- When too many new lists have been created from the same connection, the message no longer promises a wait of exactly 60 minutes: it says to try again in an hour or later.
+
 ## 1.0.11 · 2026-12-04
 
 - Fixed a crash on some Android phones a few minutes after moving to the new format. The app now uses a newer version of Flutter that fixes a memory bug.

@@ -656,6 +656,7 @@
   "pairingV2HostCancelled": "La invitació s'ha cancel·lat i ja no serveix. Pots tornar a començar.",
   "pairingV2HostFailed": "No s'ha pogut connectar l'altre mòbil. Torna-ho a provar.",
   "pairingRateLimitWait": "Massa intents. Espera una mica.",
+  "pairingRateLimitLong": "Massa intents. Torna-ho a provar d’aquí a una hora o més tard.",
   "pairingRateLimitMinutes": "{minutes, plural, one{Massa intents. Espera 1 minut.} other{Massa intents. Espera {minutes} minuts.}}",
   "pairingV2NotReady": "Per continuar, cal connexió a internet i tenir la sincronització encesa.",
   "pairingV2ChooseContinue": "Continuar",

@@ -2444,6 +2444,10 @@ class AppLocalizationsCa extends AppLocalizations {
   String get pairingRateLimitWait => 'Massa intents. Espera una mica.';
 
   @override
+  String get pairingRateLimitLong =>
+      'Massa intents. Torna-ho a provar d’aquí a una hora o més tard.';
+
+  @override
   String pairingRateLimitMinutes(int minutes) {
     String _temp0 = intl.Intl.pluralLogic(
       minutes,

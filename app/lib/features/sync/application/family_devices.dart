@@ -4,12 +4,19 @@
 library;
 
 import '../../../core/sync/access_policy.dart' show livePeopleOf;
-import '../../../core/sync/envelope.dart' show kCommonEnvelopeV4Version;
+import '../../../core/sync/common_envelope_v4.dart';
+import '../../../core/sync/device_keys.dart' show constantTimeEquals;
+import '../../../core/sync/envelope.dart'
+    show EnvelopeException, kCommonEnvelopeV4Version;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/device_names.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/family_envelope.dart'
+    show EnvelopeMissingKeyException, kFamilyEnvelopeVersion;
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
+import 'common_v2.dart';
+import 'surprise_migration.dart' show needsWebCommonHandoff;
 import 'sync_v2_engine.dart';
 
 /// Las personas que tienen un móvil activo en la familia según [view]
@@ -209,16 +216,25 @@ Future<RegistryChange> queueDeviceRemoval({
 /// ([V2SyncOutcome.departedDevices]) y lo revocan en el registro (fase 3),
 /// que rota las claves que conocía; un móvil no puede firmar su propia
 /// revocación.
+/// Con [handoffWebCommon] desactivado solo se hacen las revocaciones remotas,
+/// para que una salida con timeout pueda acabar tras sustituir la familia.
 Future<void> leaveFamily({
   required SyncV2Transport transport,
   required SyncV2Local local,
   V2Snapshot? snapshot,
+  Future<T> Function<T>(Future<T> Function())? withinRoundLock,
+  bool handoffWebCommon = true,
 }) async {
   final auth = _auth(local);
-  if ((snapshot?.minCommonFormat ?? await local.commonFormatFloor()) <
-      kCommonEnvelopeV4Version) {
+  final floor = await local.commonFormatFloor();
+  if (floor < kCommonEnvelopeV4Version &&
+      (snapshot?.minCommonFormat ?? floor) < kCommonEnvelopeV4Version) {
     await transport.revoke(auth, auth.deviceId);
   } else {
+    const handoffIncomplete = SyncTransportException(
+      SyncFailure.protocol,
+      'common handoff incomplete',
+    );
     for (var attempt = 0; ; attempt++) {
       if (snapshot == null) {
         final got = await transport.getList(auth);
@@ -227,6 +243,95 @@ Future<void> leaveFamily({
           throw const SyncTransportException(SyncFailure.protocol, '304');
         }
         snapshot = got.snapshot;
+      }
+      if (handoffWebCommon) {
+        try {
+          final mode =
+              await local.commonKeyMode() ??
+              (snapshot.commonMode == CommonKeyMode.epoch.wireValue ||
+                      floor == kFamilyEnvelopeVersion ||
+                      (await local.readState()).commonFormatV2
+                  ? CommonKeyMode.epoch
+                  : CommonKeyMode.simple);
+          if (snapshot.commonMode != null &&
+              snapshot.commonMode != mode.wireValue) {
+            throw const SyncTransportException(
+              SyncFailure.protocol,
+              'common mode conflicts with the generation',
+            );
+          }
+          final header = peekCommonEnvelopeV4(
+            snapshot.common,
+            expectedMode: mode,
+          );
+          final registry = await local.registry();
+          final view = await localView(local);
+          final signingKey = view.linkedSigningKey(header.writer);
+          final records = header.epoch == null
+              ? registry.records
+              : [?registry.recordByDigest(header.epoch!.writerRecord)];
+          final knownMobile =
+              signingKey != null &&
+              records.any(
+                (record) =>
+                    record.deviceId == header.writer &&
+                    record.kind == DeviceKind.mobile &&
+                    constantTimeEquals(signingKey, record.keys.signing),
+              );
+          if (knownMobile && mode == CommonKeyMode.epoch) {
+            try {
+              await CommonV2Cycle(local).openFull(
+                snapshot.common,
+                packages: snapshot.keyPackages,
+                registry: registry,
+                view: view,
+                mode: mode,
+                remember: false,
+                allowRetiredWriter: true,
+              );
+            } on EnvelopeMissingKeyException {
+              // RG 4 verifies the mobile's signature before resolving the key.
+            }
+          } else if (!knownMobile &&
+              needsWebCommonHandoff(
+                snapshot,
+                view: view,
+                writer: header.writer,
+              )) {
+            // A phone that has never seen the web's admission won't be able to
+            // recover its common after this phone's credential is cut.
+            final outcome = await SyncV2Engine(
+              transport: transport,
+              local: local,
+              withinRoundLock: withinRoundLock,
+              handoffWebCommon: true,
+            ).sync();
+            final common = outcome.published?.common;
+            if (common == null) throw handoffIncomplete;
+            final got = await transport.getList(auth);
+            if (got is V2GetNotFound) throw const V2ListGoneException();
+            if (got is! V2GetOk ||
+                got.snapshot.version != outcome.version ||
+                !constantTimeEquals(got.snapshot.common, common)) {
+              if (attempt >= 2) throw handoffIncomplete;
+              snapshot = null;
+              continue;
+            }
+            final confirmed = peekCommonEnvelopeV4(common, expectedMode: mode);
+            if (outcome.view.member(confirmed.writer)?.kind !=
+                    DeviceKind.mobile &&
+                needsWebCommonHandoff(
+                  got.snapshot,
+                  view: outcome.view,
+                  writer: confirmed.writer,
+                )) {
+              throw handoffIncomplete;
+            }
+            snapshot = got.snapshot;
+          }
+        } on EnvelopeException {
+          throw handoffIncomplete;
+        }
       }
       var version = snapshot.version;
       try {
@@ -249,5 +354,5 @@ Future<void> leaveFamily({
       }
     }
   }
-  await retireDeviceNames(local, [auth.deviceId]);
+  if (handoffWebCommon) await retireDeviceNames(local, [auth.deviceId]);
 }

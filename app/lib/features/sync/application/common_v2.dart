@@ -2120,6 +2120,7 @@ class CommonV2Cycle {
     required RegistryView view,
     required DeviceRegistry registry,
     bool fullFormat = false,
+    bool forceReseal = false,
   }) async {
     var ks = await _read();
     final me = view.me;
@@ -2149,7 +2150,8 @@ class CommonV2Cycle {
         canReplace &&
         canShare &&
         sealing != null &&
-        (got.status != RemoteCommonStatus.opened ||
+        (forceReseal ||
+            got.status != RemoteCommonStatus.opened ||
             got.kid != sealing.kid ||
             docChanged);
     final remoteKid =

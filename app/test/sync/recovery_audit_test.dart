@@ -2,8 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/widgets.dart';
+import 'package:regalos/core/sync/access_policy.dart' show livePeopleOf;
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
@@ -11,14 +14,19 @@ import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/recovery.dart';
+import 'package:regalos/core/sync/recovery_locator.dart';
+import 'package:regalos/core/sync/wish_boundary.dart' show FamilyDocPurpose;
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/recovery_store.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
+import 'package:regalos/features/sync/application/app_sync_v2_local.dart'
+    show AppSyncV2Local, v2FamilyLockProvider;
 import 'package:regalos/features/sync/application/recovery_providers.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
+import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/application/migration_v2.dart';
@@ -796,6 +804,271 @@ void main() {
       SyncPhase.waitingForPeer,
     );
   });
+
+  Future<AppSyncV2Local> migrateToRg4Epoch(FakePhone p) async {
+    final store = p.container.read(familyStoreProvider);
+    final local = await p.container.read(FutureProvider(ensureV2Family).future);
+    final lock = p.container.read(v2FamilyLockProvider);
+    final engine = SyncV2Engine(
+      transport: w.client,
+      local: local,
+      withinRoundLock: lock.run,
+    );
+    final old = local.identity.syncId;
+    // The test relay has no migration inventory endpoint. Serve the result
+    // of an RG 2 to RG 4 cutover signed with the original epoch key.
+    await lock.run(() async {
+      await store.raiseCommonFormatFloor(2);
+      await engine.ensureCreated();
+      await SurpriseMigration.accept(local);
+      final common = await local.common();
+      final doc = common.set(
+        HlcClock(node: local.identity.deviceId, last: common.maxStamp),
+        Collections.surprises,
+        'aritz-gift',
+        {
+          'title': 'Bufanda',
+          'recipientId': 'aritz',
+          'status': 'idea',
+          'surprise': true,
+          'year': 2026,
+        },
+      );
+      final view = await (await local.registry()).viewFor(
+        me: local.identity.deviceId,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: livePeopleOf(common),
+      );
+      final keys = (await local.readCommonKeys())!;
+      w.worker.setCommonForTesting(
+        old,
+        await sealCommonEnvelopeV4Epoch(
+          doc: doc,
+          candidate: keys.keyring.entry(keys.lastKid!)!.candidate,
+          writer: view.self,
+          revision: keys.revision + 1,
+          signer: local.keys,
+          purpose: FamilyDocPurpose.sync,
+        ),
+        minCommonFormat: kCommonEnvelopeV4Version,
+      );
+    });
+    await engine.sync();
+    expect(await store.readCommonKeyMode(), CommonKeyMode.epoch);
+    return local;
+  }
+
+  test(
+    'removing the only recovery code allows a new RG 4 invitation',
+    () async {
+      useLegacyFamilyFormat();
+      final p = await phone();
+      await create(p);
+      await hostWithPerson(p);
+      final local = await migrateToRg4Epoch(p);
+      final old = local.identity.syncId;
+      final store = p.container.read(familyStoreProvider);
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      final display = await app.createCode();
+      final locator = await deriveRecoveryLocator(
+        RecoveryCode.fromQrText(display.qrText),
+      );
+      final readCode = RecoveryRequest(
+        'GET',
+        '/v2/recoveries/${locator.recoveryId}',
+        headers: {'X-Recovery-Cap': locator.readCap},
+      );
+      expect((await w.send(readCode)).status, 200);
+      final before = (await store.load())!;
+      expect(before.doc.record(Collections.surprises, 'aritz-gift'), isNotNull);
+      expect(await app.removalStopsRemoteSync(), isTrue);
+
+      await app.retireCode();
+
+      expect(w.worker.hasList(old), isFalse);
+      expect((await w.send(readCode)).status, 404);
+      final fresh = (await store.readSyncV2())!.syncId;
+      expect(fresh, isNot(old));
+      expect(w.worker.hasList(fresh), isFalse);
+      expect(await store.remoteSyncEnabled(), isFalse);
+      expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
+      expect(await store.readCommonKeyMode(), CommonKeyMode.simple);
+      final after = (await store.load())!;
+      expect(after.key.toBase64Url() == before.key.toBase64Url(), isFalse);
+      expect(after.doc.toJson(), before.doc.toJson());
+      expect(after.identity.selfRecipientId, 'aritz');
+      await p.container
+          .read(syncControllerProvider.notifier)
+          .waitForCurrentSync();
+      final view = (await p.container
+          .read(familyControllerProvider.notifier)
+          .currentPersonView())!;
+      expect(view.canWrite, isTrue);
+      expect(view.ownPeople, contains('aritz'));
+      expect(view.giftRecord('aritz-gift'), isNull);
+
+      final host = p.container.read(pairingV2HostProvider.notifier);
+      await host.start(guestPerson: kGuestGiver);
+      expect(
+        p.container.read(pairingV2HostProvider).phase,
+        PairingV2HostPhase.waiting,
+      );
+      expect(w.worker.hasList(fresh), isTrue);
+      expect(w.worker.hasList(old), isFalse);
+      await host.cancel();
+    },
+  );
+
+  for (final staleDelete in [false, true]) {
+    test('pending recovery removal preserves the gift from the departing phone '
+        '${staleDelete ? 'after a 412' : 'on the first attempt'}', () async {
+      useLegacyFamilyFormat();
+      final aritz = await phone();
+      await create(aritz);
+      await hostWithPerson(aritz);
+      final family = aritz.container.read(familyControllerProvider.notifier);
+      await family.upsertRecipient(
+        const Recipient(
+          id: 'nora',
+          name: 'Nora',
+          colorIndex: 1,
+          archived: false,
+        ),
+      );
+      final store = aritz.container.read(familyStoreProvider);
+      final local = await migrateToRg4Epoch(aritz);
+      final old = local.identity.syncId;
+      final recovery = aritz.container.read(
+        recoveryApplicationProvider.notifier,
+      );
+      await recovery.createCode();
+
+      final nora = await phone();
+      final host = aritz.container.read(pairingV2HostProvider.notifier);
+      final guest = nora.container.read(pairingV2GuestProvider.notifier);
+      await host.start(guestPerson: 'nora');
+      final link = aritz.container.read(pairingV2HostProvider).link!;
+      await guest.begin(link.substring(link.indexOf('#') + 1));
+      await guest.choosePerson(null);
+      await eventually(
+        () =>
+            aritz.container.read(pairingV2HostProvider).phase ==
+                PairingV2HostPhase.compare &&
+            nora.container.read(pairingV2GuestProvider).phase ==
+                PairingV2GuestPhase.compare,
+        reason: 'both phones compare the pairing code',
+      );
+      guest.confirmCode();
+      await host.confirm();
+      await eventually(
+        () =>
+            nora.container.read(pairingV2GuestProvider).phase ==
+            PairingV2GuestPhase.done,
+        reason: 'Nora’s phone has joined',
+      );
+      await acceptRg4PrivacyNotice(nora);
+
+      final sync = aritz.container.read(syncControllerProvider.notifier);
+      await sync.setEnabled(false);
+      w.offline = true;
+      await expectLater(
+        recovery.retireCode(),
+        throwsA(isA<RecoveryApplicationException>()),
+      );
+      expect(await store.recoveryRemovalPending(), isTrue);
+      w.offline = false;
+
+      const gift = Gift(
+        id: 'nora-gift',
+        recipientId: 'aritz',
+        title: 'Libro',
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: true,
+        year: 2026,
+      );
+      expect(
+        await nora.container
+            .read(familyControllerProvider.notifier)
+            .upsertGift(gift),
+        isTrue,
+      );
+      final noraSync = nora.container.read(syncControllerProvider.notifier);
+      await noraSync.syncNow();
+      final noraLocal = await nora.container.read(
+        FutureProvider(ensureV2Family).future,
+      );
+      final published = peekCommonEnvelopeV4(
+        w.worker.commonOf(old),
+        expectedMode: CommonKeyMode.epoch,
+      );
+      expect(published.writer, noraLocal.identity.deviceId);
+      Uint8List? concurrentCommon;
+      if (staleDelete) {
+        final common = await noraLocal.common();
+        final updated = common.set(
+          HlcClock(node: noraLocal.node, last: common.maxStamp),
+          Collections.surprises,
+          gift.id,
+          {'title': 'Cuaderno'},
+        );
+        final view = await (await noraLocal.registry()).viewFor(
+          rules: IdentityRules.common4,
+          me: noraLocal.identity.deviceId,
+          mySigningKey: noraLocal.keys.publicKeys.signing,
+          livePeople: livePeopleOf(common),
+        );
+        final keys = (await noraLocal.readCommonKeys())!;
+        concurrentCommon = await sealCommonEnvelopeV4Epoch(
+          doc: updated,
+          candidate: keys.keyring.entry(published.epoch!.kid)!.candidate,
+          writer: view.self,
+          revision: published.revision + 1,
+          signer: noraLocal.keys,
+          purpose: FamilyDocPurpose.sync,
+        );
+      }
+      await noraSync.leaveFamily();
+      expect(w.worker.devicesOf(old)[noraLocal.identity.deviceId], isTrue);
+      expect(
+        (await store.load())!.doc.record(Collections.surprises, gift.id),
+        isNull,
+      );
+
+      var deletes = 0;
+      final titlesBeforeDelete = <Object?>[];
+      w.beforeSyncRequest = (method, uri) async {
+        if (method != 'DELETE' || uri.path != '/v2/lists/$old') return;
+        titlesBeforeDelete.add(
+          (await store.load())!.doc.record(
+            Collections.surprises,
+            gift.id,
+          )?['title'],
+        );
+        if (++deletes == 1 && concurrentCommon != null) {
+          // Advance the actual relay version so the conditional DELETE fails.
+          w.worker.setCommonForTesting(old, concurrentCommon);
+        }
+      };
+      await sync.setEnabled(true);
+
+      expect(
+        titlesBeforeDelete,
+        staleDelete ? ['Libro', 'Cuaderno'] : ['Libro'],
+      );
+      expect(w.worker.hasList(old), isFalse);
+      expect(await store.recoveryRemovalPending(), isFalse);
+      expect(await store.readCommonKeyMode(), CommonKeyMode.simple);
+      expect((await store.readSyncV2())!.syncId, isNot(old));
+      expect(
+        (await store.load())!.doc.record(
+          Collections.surprises,
+          gift.id,
+        )?['title'],
+        staleDelete ? 'Cuaderno' : 'Libro',
+      );
+    });
+  }
 
   test(
     'A3 terminal refusal releases intent and a new create delivers words',

@@ -39,6 +39,7 @@ const _surpriseMigrationFilesKey = 'family.surpriseMigrationFiles';
 const _scopePeopleKey = 'family.scopePeople';
 const _syncV2Key = 'family.syncV2';
 const _syncV2StateKey = 'family.syncV2State';
+const _pendingAutomaticRetirementKey = 'family.pendingAutomaticRetirement';
 const _legacyV1Key = 'family.legacyV1';
 const _v1ProofKey = 'family.v1ProofKey';
 const _pendingV2Key = 'family.pendingV2';
@@ -1274,6 +1275,30 @@ class FamilyStore {
     await _secrets.delete('family.remoteSyncEnabled');
   });
 
+  /// Source version of an automatic DELETE that may still need confirmation.
+  Future<int?> pendingAutomaticRetirementVersion(String syncId) =>
+      _inGeneration(() async {
+        final value = await _secrets.read(_pendingAutomaticRetirementKey);
+        final prefix = '$syncId:';
+        return value != null && value.startsWith(prefix)
+            ? int.tryParse(value.substring(prefix.length))
+            : null;
+      });
+
+  Future<void> savePendingAutomaticRetirement({
+    required String syncId,
+    int? version,
+  }) => _inGeneration(() async {
+    if (version == null) {
+      final pending = await _secrets.read(_pendingAutomaticRetirementKey);
+      if (pending != null && pending.startsWith('$syncId:')) {
+        await _secrets.delete(_pendingAutomaticRetirementKey);
+      }
+    } else {
+      await _secrets.write(_pendingAutomaticRetirementKey, '$syncId:$version');
+    }
+  });
+
   Future<bool> recoveryRemovalPending() => _inGeneration(
     () async => await _secrets.read('family.recoveryRemovalPending') == 'true',
   );
@@ -1827,6 +1852,13 @@ class FamilyStore {
         throw const FamilyStoreException('identidad de otra generación');
       }
     }
+    if (directory == null) {
+      // An unadopted generation is replaced in the same storage namespace.
+      final retirement = await _secrets.read(_pendingAutomaticRetirementKey);
+      if (retirement != null && !retirement.startsWith('${identity.syncId}:')) {
+        await _secrets.delete(_pendingAutomaticRetirementKey);
+      }
+    }
     await _secrets.write(_syncV2Key, jsonEncode(identity.toJson()));
   });
 
@@ -2223,6 +2255,7 @@ class FamilyStore {
     await _secrets.delete(_retainedPendingKey);
     for (final key in [
       _pairingPendingGuestKey,
+      _pendingAutomaticRetirementKey,
       'family.remoteSyncEnabled',
       'family.recoveryRemovalPending',
       'family.pendingInviteAcknowledgement',
@@ -2304,6 +2337,7 @@ class FamilyStore {
           _orphansKey,
           _selfPersonChangeKey,
           _pairingPendingGuestKey,
+          _pendingAutomaticRetirementKey,
           _commonKeysMarkerKey,
           _commonFormatFloorKey,
           _commonKeyModeKey,

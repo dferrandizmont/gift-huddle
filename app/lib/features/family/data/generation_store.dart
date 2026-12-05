@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -416,8 +417,11 @@ class GenerationStore {
   /// preparation as renewal, but never publishes or attests a remote transfer.
   /// The caller holds the controller write queue through activation and reload.
   /// [continueFamily] carries the RG 4 identity and privacy acknowledgement.
+  /// [useSimpleCommonKey] starts the fresh RG 4 generation with its new
+  /// family key after the user removed the old online copy.
   Future<void> startLocalGeneration({
     bool continueFamily = false,
+    bool useSimpleCommonKey = false,
   }) => _queue.run(() async {
     var existing = await journal.read();
     if (existing != null && existing.data['localReset'] != true) {
@@ -432,6 +436,7 @@ class GenerationStore {
       operationId: sourceId,
       localOnly: true,
       continueFamily: continueFamily,
+      useSimpleCommonKey: useSimpleCommonKey,
     );
     await _finishLocalGeneration(
       (await journal.read())!,
@@ -498,7 +503,9 @@ class GenerationStore {
         await target.family.saveScope(entry.key, entry.value);
       }
       if (full) {
-        final mode = await source.family.readCommonKeyMode();
+        final mode = pending.data['useSimpleCommonKey'] == true
+            ? CommonKeyMode.simple
+            : await source.family.readCommonKeyMode();
         if (mode != null) await target.family.saveCommonKeyMode(mode);
         await target.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
         if (continueFamily) {
@@ -530,6 +537,10 @@ class GenerationStore {
       }
       await _switch(pending);
     }
+    final source = await open(pending.sourceSyncId);
+    await source.family.savePendingAutomaticRetirement(
+      syncId: pending.sourceSyncId,
+    );
     await journal.archive(pending.operationId);
   }
 
@@ -664,6 +675,7 @@ class GenerationStore {
     bool replace = false,
     bool localOnly = false,
     bool continueFamily = false,
+    bool useSimpleCommonKey = false,
   }) async {
     final adopted = await _adoptCurrent();
     var pending = await journal.read();
@@ -749,6 +761,7 @@ class GenerationStore {
       data: {
         if (localOnly) 'localReset': true,
         if (fullLocal && continueFamily) 'continueFamily': true,
+        if (fullLocal && useSimpleCommonKey) 'useSimpleCommonKey': true,
         'preparedGeneration': prepared.toJson(),
         'preparationInstalled': false,
         if (previous != null) ...{
@@ -857,7 +870,9 @@ class GenerationStore {
     await target.family.saveFamily(prepared.family);
     if (prepared.commonFormatFloor == kCommonEnvelopeV4Version) {
       final source = _context(pending.sourceSyncId);
-      final mode = await source.family.readCommonKeyMode();
+      final mode = pending.data['useSimpleCommonKey'] == true
+          ? CommonKeyMode.simple
+          : await source.family.readCommonKeyMode();
       if (mode != null) await target.family.saveCommonKeyMode(mode);
     }
     await target.family.raiseCommonFormatFloor(prepared.commonFormatFloor);

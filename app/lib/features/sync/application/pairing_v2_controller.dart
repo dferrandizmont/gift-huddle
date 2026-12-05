@@ -977,6 +977,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
             : protect != null && protect != fam.identity?.selfRecipientId
             ? (common) async => nothingToProtectFor(common, protect)
             : null,
+        readFormerSelf: store.readFormerSelf,
         onPending: store.savePairingPendingGuest,
         onSettled: () => store.savePairingPendingGuest(null),
       );
@@ -1683,7 +1684,11 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       // solo, borra su lista: no queda nadie que la use.
       Future<void> leave() async {
         if (await othersHaveAccess(transport: transport, local: old)) {
-          await leaveFamily(transport: transport, local: old);
+          await leaveFamily(
+            transport: transport,
+            local: old,
+            handoffWebCommon: false,
+          );
           return;
         }
         final auth = V2Auth(

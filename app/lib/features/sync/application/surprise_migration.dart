@@ -88,6 +88,45 @@ class SurpriseMigrationRetry implements Exception {
 const kV2MaxPutBodyBytes = 5 * 1024 * 1024;
 const kV2MaxCreateBodyBytes = 400 * 1024;
 
+/// A phone linked by the signed register can still be present when the relay
+/// omits its credential. Only a signed revocation rules it out here.
+bool hasKnownRemainingMobile(RegistryView view) => view.registry.records.any(
+  (record) =>
+      record.kind == DeviceKind.mobile &&
+      record.deviceId != view.me &&
+      view.everMembers.contains(record.deviceId) &&
+      !view.explicitlyRevoked.contains(record.deviceId),
+);
+
+/// The departing mobile cuts its own webs. Leave a common that the
+/// remaining mobiles can open even if they missed the web's admission.
+bool needsWebCommonHandoff(
+  V2Snapshot snapshot, {
+  required RegistryView view,
+  required String writer,
+}) {
+  final registry = view.registry;
+  final pairedHere =
+      snapshot.devices.any(
+        (d) =>
+            d.deviceId == writer && d.role == 'web' && d.approvedBy == view.me,
+      ) ||
+      registry.vouches.any((vouch) {
+        final signingKey = registry.recordByDigest(vouch.byRecord)?.keys.signing;
+        return vouch.deviceId == writer &&
+            vouch.by == view.me &&
+            registry.recordByDigest(vouch.recordDigest)?.kind ==
+                DeviceKind.web &&
+            signingKey != null &&
+            constantTimeEquals(signingKey, view.self.signingKey);
+      });
+  return pairedHere &&
+      (snapshot.devices.any(
+            (d) => d.deviceId != view.me && d.role == 'device' && !d.revoked,
+          ) ||
+          hasKnownRemainingMobile(view));
+}
+
 Uint8List migrationWireBytes(V2SnapshotUpload body, {String? deviceId}) =>
     utf8.encode(jsonEncode(body.toJson(deviceId: deviceId)));
 
@@ -321,12 +360,7 @@ class SurpriseMigration {
             view.explicitlyRevoked.contains(header.writer));
     // A web can be the last writer when its pairing mobile is removed.
     // Recover only the bytes and key captured before the relay revocation.
-    final pinned =
-        snapshot.devices.any(
-          (d) => d.deviceId == header.writer && d.revoked && d.role == 'web',
-        )
-        ? (await local.readState()).retiredWebCommon
-        : null;
+    final pinned = (await local.readState()).retiredWebCommon;
     final detachedWeb =
         pinned != null &&
         pinned.hash == await _work(snapshot.common, sha256Hex);
@@ -2329,12 +2363,14 @@ class SurpriseMigration {
     required CommonKeyMode mode,
     OpenedCommonEnvelopeV4? remote,
     int? coverage,
+    bool forceReseal = false,
   }) async {
     final Uint8List bytes;
     final List<Map<String, Object?>> packages;
     if (mode == CommonKeyMode.simple) {
       bytes =
-          remote != null &&
+          !forceReseal &&
+              remote != null &&
               _active.contains(remote.header.writer) &&
               view.member(remote.header.writer) != null &&
               doc.sameContents(remote.doc)
@@ -2356,8 +2392,10 @@ class SurpriseMigration {
         view: view,
         registry: registry,
         fullFormat: true,
+        forceReseal: forceReseal,
       );
-      if (!plan.resealed && (remote == null || !doc.sameContents(remote.doc))) {
+      if (!plan.resealed &&
+          (forceReseal || remote == null || !doc.sameContents(remote.doc))) {
         throw const EnvelopeMissingKeyException('Common candidate unavailable');
       }
       final required = [
@@ -2432,6 +2470,7 @@ class SurpriseMigration {
     FamilyDoc current, {
     required DeviceRegistry remoteRegistry,
     required bool readOnly,
+    bool handoffWebCommon = false,
   }) async {
     if (!readOnly && _hasMobileCredential) {
       Map<String, Object?> declarations;
@@ -2530,6 +2569,8 @@ class SurpriseMigration {
         me: _me,
         mySigningKey: local.keys.publicKeys.signing,
         livePeople: livePeopleOf(remote.doc),
+        rules: IdentityRules.common4,
+        retiredWebCredentials: state.revokedWebCredentials,
       );
       return SurpriseMigration(
         local: local,
@@ -2541,7 +2582,13 @@ class SurpriseMigration {
         run: run,
       )._installOpenedFull(state, current, remote, readOnly: true);
     }
-    return _installOpenedFull(state, current, remote, readOnly: false);
+    return _installOpenedFull(
+      state,
+      current,
+      remote,
+      readOnly: false,
+      handoffWebCommon: handoffWebCommon,
+    );
   }
 
   Future<V2SyncOutcome> _installOpenedFull(
@@ -2549,6 +2596,7 @@ class SurpriseMigration {
     FamilyDoc current,
     OpenedCommonEnvelopeV4 remote, {
     required bool readOnly,
+    bool handoffWebCommon = false,
   }) async {
     var journal = await local.readMigrationJournal();
     final legacy =
@@ -2755,6 +2803,39 @@ class SurpriseMigration {
       if (releasedWrites) journal = await local.readMigrationJournal();
     }
 
+    final writer = remote.header.writer;
+    final activeWriter =
+        _active.contains(writer) &&
+        view.member(writer) != null &&
+        !state.revokedWebCredentials.contains(writer);
+    final history = state.webRecoveryKeys;
+    final signingKey = history?[writer];
+    final closing = {
+      if (!activeWriter && signingKey != null) writer,
+      if (activeWriter) ...{
+        for (final id in state.revokedWebCredentials)
+          if (history?.containsKey(id) != true || history![id] != null) id,
+        for (final entry in (history ?? const <String, String?>{}).entries)
+          if (entry.value != null &&
+              (!_active.contains(entry.key) || view.member(entry.key) == null))
+            entry.key,
+      },
+    };
+    if (closing.isNotEmpty) {
+      // Persist the closure before merging. Recovery can retry the same bytes
+      // after an interruption.
+      state = state.copyWith(
+        retiredWebCommon: !activeWriter && signingKey != null
+            ? (
+                hash: await _work(snapshot.common, sha256Hex),
+                signingKey: signingKey,
+              )
+            : null,
+        webRecoveryKeys: {...?history, for (final id in closing) id: null},
+      );
+      await local.saveState(state);
+    }
+
     if (legacy) {
       final installed = await local.installFullCommon(
         next,
@@ -2803,9 +2884,8 @@ class SurpriseMigration {
       state.copyWith(
         created: true,
         version: snapshot.version,
-        clearRetiredWebCommon:
-            _active.contains(remote.header.writer) &&
-            view.member(remote.header.writer) != null,
+        clearRetiredWebCommon: activeWriter,
+        clearWebRecoveriesAwaitingUpload: activeWriter,
         knownMembers: {...state.knownMembers, ...view.everMembers},
         health: _fullHealth(
           sharedOwnStamp:
@@ -2853,9 +2933,13 @@ class SurpriseMigration {
       }
       throw const SurpriseMigrationRetry(progress: true);
     }
+    final forceReseal =
+        handoffWebCommon &&
+        view.member(writer)?.kind != DeviceKind.mobile &&
+        needsWebCommonHandoff(snapshot, view: view, writer: writer);
     final needsRotation =
-        !_active.contains(remote.header.writer) ||
-        view.member(remote.header.writer) == null ||
+        forceReseal ||
+        !activeWriter ||
         (remote.candidate != null &&
             !remote.candidate!.sealableIn(view, syncId: auth.syncId));
     if (!changed && !needsRotation) {
@@ -2869,13 +2953,18 @@ class SurpriseMigration {
     }
     try {
       final key = _key(await _commonRef(installed));
-      final id = 'full/${snapshot.version}/${key.sha256}';
+      final retired = state.revokedWebCredentials.toList()..sort();
+      final context = retired.isEmpty && !forceReseal
+          ? ''
+          : '/${legacyMigrationDigest([retired, forceReseal])}';
+      final id = 'full/${snapshot.version}/${key.sha256}$context';
       final previous = journal.attempts[id];
       final upload = previous == null
           ? await fullUpload(
               installed,
               mode: remote.header.mode,
               remote: remote,
+              forceReseal: forceReseal,
             )
           : await _work(previous.bytes, _readUpload);
       final check = await CommonV2Cycle(local).openFull(

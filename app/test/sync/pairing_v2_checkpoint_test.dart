@@ -325,7 +325,25 @@ void main() {
       expect(await host.poll(), isNotNull);
       await web.poll();
       web.confirmCode();
-      await host.confirm(confirmedPersonId: 'aritz');
+      await host.confirm(
+        confirmedPersonId: 'aritz',
+        readFormerSelf: () async => {'nora'},
+      );
+
+      for (final floors in [<String, int>{}, {'formerSelf:leo': 0}]) {
+        worker.tamper = (method, uri, r) {
+          if (!uri.path.endsWith('/result') || r.status != 200) return r;
+          final result = r.json();
+          final package = result['package'] as Map;
+          expect(package['slotFloors'], {'formerSelf:nora': 0});
+          return _json(200, {
+            ...result,
+            'package': {...package, 'slotFloors': floors},
+          });
+        };
+        await expectLater(web.poll(), _pairing('aprobación sin autenticar'));
+        expect(web.joined, isNull);
+      }
 
       worker.tamper = (method, uri, r) => isCheckpoint(uri) && r.status == 200
           ? _json(200, {...r.json(), 'registry': '{}'})
@@ -334,6 +352,8 @@ void main() {
       expect(web.joined, isNull);
       worker.tamper = null;
       await web.poll();
+      expect(web.joined!.hostFormerSelf, {'nora'});
+      expect(web.joined!.snapshot.slots, isEmpty);
       final webVault = VaultService(
         store: MemoryVaultStore(),
         guard: GuardClient(
@@ -883,6 +903,7 @@ void main() {
       ['nora/aritz-phone'],
     );
     expect((got.package['slotFloors'] as Map).keys, ['nora/aritz-phone']);
+    expect(joined.hostFormerSelf, isEmpty);
     expect(joined.snapshot.devices, isEmpty);
   });
 

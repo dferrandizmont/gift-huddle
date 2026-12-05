@@ -656,6 +656,7 @@
   "pairingV2HostCancelled": "The invitation was cancelled and no longer works. You can start again.",
   "pairingV2HostFailed": "The other phone could not be connected. Try again.",
   "pairingRateLimitWait": "Too many attempts. Please wait a while.",
+  "pairingRateLimitLong": "Too many attempts. Try again in an hour or later.",
   "pairingRateLimitMinutes": "{minutes, plural, one{Too many attempts. Wait 1 minute.} other{Too many attempts. Wait {minutes} minutes.}}",
   "pairingV2NotReady": "To continue, you need an internet connection and sync must be on.",
   "pairingV2ChooseContinue": "Continue",

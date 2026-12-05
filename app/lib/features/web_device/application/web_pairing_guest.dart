@@ -12,7 +12,11 @@ import '../../sync/data/sync_transport.dart';
 import '../../sync/data/sync_transport_v2.dart';
 import 'vault_service.dart';
 import 'web_common.dart'
-    show acknowledgeWebCheckpoint, webCommonInstall, webPendingCheckpointField;
+    show
+        acknowledgeWebCheckpoint,
+        kWebPairingPeopleField,
+        webCommonInstall,
+        webPendingCheckpointField;
 import 'web_sync_engine.dart';
 
 /// In-memory identity until the user chooses a PIN after approval. Polling is
@@ -258,6 +262,11 @@ class WebPairingGuest {
         {
           'listId': result.identity.listId,
           'personId': result.personId,
+          if (result.hostFormerSelf.isNotEmpty)
+            kWebPairingPeopleField: {
+              'personId': result.personId,
+              'history': result.hostFormerSelf.toList()..sort(),
+            },
           webPendingCheckpointField: qr.inviteId,
           'credential': encodeBase64Url(keys.serviceCredential),
           'deviceKeys': keys.toJson(),

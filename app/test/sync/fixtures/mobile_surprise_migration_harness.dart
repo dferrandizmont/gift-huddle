@@ -153,7 +153,7 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
   bool rejectFull = false;
   bool enforceCutCoverage = false;
   Future<void> Function(V2SnapshotUpload)? beforeCut;
-  Future<void> Function()? beforePut;
+  Future<void> Function(V2SnapshotUpload)? beforePut;
   Future<void> Function(String deviceId)? beforeRevoke;
   void Function(V2Auth, bool write)? onRequest;
   final writeAttempts = <(String, String), int>{};
@@ -293,7 +293,7 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
     );
     final hook = beforePut;
     beforePut = null;
-    if (hook != null) await hook();
+    if (hook != null) await hook(body);
     if (version != this.version) {
       staleWrites++;
       return V2WriteStale(this.version);

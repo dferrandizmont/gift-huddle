@@ -2432,6 +2432,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pairingRateLimitWait => 'Too many attempts. Please wait a while.';
 
   @override
+  String get pairingRateLimitLong =>
+      'Too many attempts. Try again in an hour or later.';
+
+  @override
   String pairingRateLimitMinutes(int minutes) {
     String _temp0 = intl.Intl.pluralLogic(
       minutes,
