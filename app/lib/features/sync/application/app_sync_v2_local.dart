@@ -86,6 +86,29 @@ class AppSyncV2Local
     return local;
   }
 
+  /// Carga solo la identidad y las claves locales que hacen falta para guardar
+  /// el aviso de privacidad. El diario de la migración tiene su propia cola de
+  /// lectura y escritura, así que no hace falta el candado de la familia (que
+  /// una ronda retiene mientras espera al servidor).
+  static Future<AppSyncV2Local?> loadForNoticeAcceptance(Ref ref) async {
+    final store = ref.read(familyStoreProvider);
+    final v2 = await store.readSyncV2();
+    if (v2 == null) return null;
+    final fam = await familySnapshot(ref);
+    final key = ref.read(familyControllerProvider.notifier).familyKey;
+    final keys = await ref.read(deviceKeysStoreProvider).readWithRevision();
+    final identity = fam.identity;
+    if (identity == null ||
+        key == null ||
+        keys == null ||
+        identity.listId != v2.listId ||
+        identity.node != v2.deviceId ||
+        v2.syncId.isEmpty) {
+      return null;
+    }
+    return AppSyncV2Local._(ref, v2, keys, identity.node, key);
+  }
+
   final Ref _ref;
   final void Function({bool preservesProjection})? _onProjectionChange;
 

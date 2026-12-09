@@ -6920,6 +6920,38 @@
   "@surprisesV4NoticeFailed": {
     "description": "Error del aviso de sorpresas cuando no se pudo registrar la aceptación; la hoja sigue abierta."
   },
+  "surprisesV4NoticePoint1Title": "Lista cifrada",
+  "@surprisesV4NoticePoint1Title": {
+    "description": "Heading of the first point in the surprise notice sheet (encrypted list)."
+  },
+  "surprisesV4NoticePoint1Body": "Los dispositivos de tu familia reciben la lista completa, cifrada con la clave familiar.",
+  "@surprisesV4NoticePoint1Body": {
+    "description": "Body of the first point in the surprise notice sheet: what family devices receive."
+  },
+  "surprisesV4NoticePoint2Title": "La app oculta tus sorpresas",
+  "@surprisesV4NoticePoint2Title": {
+    "description": "Heading of the second point in the surprise notice sheet (what the app hides)."
+  },
+  "surprisesV4NoticePoint2Body": "En tu móvil y en la web, la app oculta tus sorpresas y los planes de compra de tus deseos.",
+  "@surprisesV4NoticePoint2Body": {
+    "description": "Body of the second point in the surprise notice sheet: what the app hides on the phone and the web."
+  },
+  "surprisesV4NoticePoint3Title": "Una app modificada",
+  "@surprisesV4NoticePoint3Title": {
+    "description": "Heading of the third point in the surprise notice sheet (risk of a modified app)."
+  },
+  "surprisesV4NoticePoint3Body": "Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría ver tus sorpresas y tus planes de compra.",
+  "@surprisesV4NoticePoint3Body": {
+    "description": "Body of the third point in the surprise notice sheet: the risk with a modified app or internal data."
+  },
+  "surprisesV4NoticePoint4Title": "El servidor no la lee",
+  "@surprisesV4NoticePoint4Title": {
+    "description": "Heading of the fourth point in the surprise notice sheet (the server)."
+  },
+  "surprisesV4NoticePoint4Body": "El servidor no puede leer la lista.",
+  "@surprisesV4NoticePoint4Body": {
+    "description": "Body of the fourth point in the surprise notice sheet: the server cannot read the list."
+  },
   "pairingV2NoticeNeeded": "Antes de conectar otro dispositivo hay que leer el aviso sobre cómo se guardan las sorpresas.",
   "@pairingV2NoticeNeeded": {
     "description": "Fallo del emparejamiento cuando falta aceptar el aviso de sorpresas (RG 4)."

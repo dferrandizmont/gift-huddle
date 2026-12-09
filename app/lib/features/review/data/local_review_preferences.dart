@@ -1,20 +1,19 @@
 import 'dart:convert';
 
 import '../../family/data/storage.dart';
+import '../domain/review_policy.dart';
 import '../domain/review_ports.dart';
 
 class LocalReviewPreferences implements ReviewPreferences {
   LocalReviewPreferences(this._files);
 
   static const _fileName = 'review.json';
-  static const _emptyHistory = (count: 0, lastRequestedAt: null);
-
   final FileStore _files;
 
   @override
-  Future<ReviewHistory> readHistory() async {
+  Future<ReviewState> readState() async {
     final bytes = await _files.read(_fileName);
-    if (bytes == null) return _emptyHistory;
+    if (bytes == null) return const ReviewState();
 
     final json = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
     final count = json['count'] as int;
@@ -23,16 +22,31 @@ class LocalReviewPreferences implements ReviewPreferences {
     if (count < 0 || (count > 0 && date == null)) {
       throw const FormatException('Invalid review history');
     }
-    return count == 0 ? _emptyHistory : (count: count, lastRequestedAt: date);
+    final state = ReviewState(
+      count: count,
+      lastRequestedAt: date?.toUtc(),
+      lastRequestedVersion:
+          (json.containsKey('lastRequestedVersion')
+                  ? json['lastRequestedVersion']
+                  : json['lastRequestVersion'])
+              as String?,
+    );
+    if (json.containsKey('firstOpenDay') ||
+        json.containsKey('lastOpenDay') ||
+        json.containsKey('openDays')) {
+      await writeState(state);
+    }
+    return state;
   }
 
   @override
-  Future<void> writeHistory(ReviewHistory history) => _files.writeAtomic(
+  Future<void> writeState(ReviewState state) => _files.writeAtomic(
     _fileName,
     utf8.encode(
       jsonEncode({
-        'count': history.count,
-        'lastRequestedAt': history.lastRequestedAt?.toUtc().toIso8601String(),
+        'count': state.count,
+        'lastRequestedAt': state.lastRequestedAt?.toUtc().toIso8601String(),
+        'lastRequestedVersion': state.lastRequestedVersion,
       }),
     ),
   );

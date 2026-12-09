@@ -8560,6 +8560,54 @@ abstract class AppLocalizations {
   /// **'No se ha podido guardar. Inténtalo de nuevo.'**
   String get surprisesV4NoticeFailed;
 
+  /// Heading of the first point in the surprise notice sheet (encrypted list).
+  ///
+  /// In es, this message translates to:
+  /// **'Lista cifrada'**
+  String get surprisesV4NoticePoint1Title;
+
+  /// Body of the first point in the surprise notice sheet: what family devices receive.
+  ///
+  /// In es, this message translates to:
+  /// **'Los dispositivos de tu familia reciben la lista completa, cifrada con la clave familiar.'**
+  String get surprisesV4NoticePoint1Body;
+
+  /// Heading of the second point in the surprise notice sheet (what the app hides).
+  ///
+  /// In es, this message translates to:
+  /// **'La app oculta tus sorpresas'**
+  String get surprisesV4NoticePoint2Title;
+
+  /// Body of the second point in the surprise notice sheet: what the app hides on the phone and the web.
+  ///
+  /// In es, this message translates to:
+  /// **'En tu móvil y en la web, la app oculta tus sorpresas y los planes de compra de tus deseos.'**
+  String get surprisesV4NoticePoint2Body;
+
+  /// Heading of the third point in the surprise notice sheet (risk of a modified app).
+  ///
+  /// In es, this message translates to:
+  /// **'Una app modificada'**
+  String get surprisesV4NoticePoint3Title;
+
+  /// Body of the third point in the surprise notice sheet: the risk with a modified app or internal data.
+  ///
+  /// In es, this message translates to:
+  /// **'Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría ver tus sorpresas y tus planes de compra.'**
+  String get surprisesV4NoticePoint3Body;
+
+  /// Heading of the fourth point in the surprise notice sheet (the server).
+  ///
+  /// In es, this message translates to:
+  /// **'El servidor no la lee'**
+  String get surprisesV4NoticePoint4Title;
+
+  /// Body of the fourth point in the surprise notice sheet: the server cannot read the list.
+  ///
+  /// In es, this message translates to:
+  /// **'El servidor no puede leer la lista.'**
+  String get surprisesV4NoticePoint4Body;
+
   /// Fallo del emparejamiento cuando falta aceptar el aviso de sorpresas (RG 4).
   ///
   /// In es, this message translates to:

@@ -18,6 +18,7 @@ import 'package:regalos/features/family/data/secure_wipe.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/review/application/review_providers.dart';
 import 'package:regalos/features/review/application/review_service.dart';
+import 'package:regalos/features/review/domain/review_policy.dart';
 import 'package:regalos/features/settings/application/appearance_provider.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
 import 'package:regalos/features/settings/application/locale_provider.dart';
@@ -1028,8 +1029,9 @@ void main() {
   );
 
   for (final (count, daysSinceLastRequest, limit) in [
-    (1, 0, 'el plazo de 120 días'),
-    (3, 121, 'el máximo de tres peticiones'),
+    (1, 89, 'el plazo de 90 días'),
+    (3, 91, 'el máximo de tres peticiones'),
+    (1, 91, 'la versión de la última petición'),
   ]) {
     test('borrar todo conserva $limit al crear otra familia', () async {
       final files = _ReviewTrackingFiles();
@@ -1038,12 +1040,18 @@ void main() {
       final lastRequestedAt = now.subtract(
         Duration(days: daysSinceLastRequest),
       );
-      final history = (count: count, lastRequestedAt: lastRequestedAt);
+      final reviewState = ReviewState(
+        count: count,
+        lastRequestedAt: lastRequestedAt,
+        lastRequestedVersion: count == 1 && daysSinceLastRequest == 91
+            ? '1.0.13'
+            : '1.0.12',
+      );
       await fill(p);
       final oldList = (await p.container.read(familyControllerProvider.future))
           .listId!;
       final preferences = p.container.read(localReviewPreferencesProvider);
-      await preferences.writeHistory(history);
+      await preferences.writeState(reviewState);
       final original = files.files['review.json'];
       expect(original, isNotNull);
       files.reviewAccesses.clear();
@@ -1068,12 +1076,12 @@ void main() {
         store: store,
         isWeb: false,
         isStoreBuild: true,
-        canPresent: (id) => id == fresh.listId,
+        version: '1.0.13',
         clock: Clock.fixed(now),
-      ).deliverySaved(familyId: fresh.listId!, before: 4, after: 5);
+      ).checkOpportunity(canPresent: () => true);
 
-      expect(store.requests, 0);
-      expect(await restartedPreferences.readHistory(), history);
+      expect(store.checks, 0);
+      expect(files.files['review.json'], same(original));
     });
   }
 

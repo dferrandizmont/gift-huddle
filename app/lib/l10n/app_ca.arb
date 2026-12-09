@@ -1476,6 +1476,38 @@
   "@surprisesV4NoticeFailed": {
     "description": "Error de l'avís de sorpreses quan no s'ha pogut registrar l'acceptació; el full continua obert."
   },
+  "surprisesV4NoticePoint1Title": "Llista xifrada",
+  "@surprisesV4NoticePoint1Title": {
+    "description": "Heading of the first point in the surprise notice sheet (encrypted list)."
+  },
+  "surprisesV4NoticePoint1Body": "Els dispositius de la família reben la llista completa, xifrada amb la clau familiar.",
+  "@surprisesV4NoticePoint1Body": {
+    "description": "Body of the first point in the surprise notice sheet: what family devices receive."
+  },
+  "surprisesV4NoticePoint2Title": "L'app amaga les teves sorpreses",
+  "@surprisesV4NoticePoint2Title": {
+    "description": "Heading of the second point in the surprise notice sheet (what the app hides)."
+  },
+  "surprisesV4NoticePoint2Body": "Al teu mòbil i a la web, l'app amaga les teves sorpreses i els plans de compra dels teus desigs.",
+  "@surprisesV4NoticePoint2Body": {
+    "description": "Body of the second point in the surprise notice sheet: what the app hides on the phone and the web."
+  },
+  "surprisesV4NoticePoint3Title": "Una app modificada",
+  "@surprisesV4NoticePoint3Title": {
+    "description": "Heading of the third point in the surprise notice sheet (risk of a modified app)."
+  },
+  "surprisesV4NoticePoint3Body": "Si algú modifica l'app o en llegeix les dades internes en un dispositiu de la família, podria veure les teves sorpreses i els teus plans de compra.",
+  "@surprisesV4NoticePoint3Body": {
+    "description": "Body of the third point in the surprise notice sheet: the risk with a modified app or internal data."
+  },
+  "surprisesV4NoticePoint4Title": "El servidor no la llegeix",
+  "@surprisesV4NoticePoint4Title": {
+    "description": "Heading of the fourth point in the surprise notice sheet (the server)."
+  },
+  "surprisesV4NoticePoint4Body": "El servidor no pot llegir la llista.",
+  "@surprisesV4NoticePoint4Body": {
+    "description": "Body of the fourth point in the surprise notice sheet: the server cannot read the list."
+  },
   "pairingV2NoticeNeeded": "Abans de connectar un altre dispositiu cal llegir l'avís sobre com es guarden les sorpreses.",
   "@pairingV2NoticeNeeded": {
     "description": "Error de l'aparellament quan falta acceptar l'avís de sorpreses (RG 4)."

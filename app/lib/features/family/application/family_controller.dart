@@ -29,7 +29,6 @@ import '../../../core/sync/wish_plan.dart';
 import '../../../core/sync/pairing_v2.dart'
     show SyncIdentityV2, keepProtocolV2, kSyncProtocolV2, syncProtocolOf;
 import '../../review/application/review_providers.dart';
-import '../../review/domain/review_ports.dart';
 import '../data/family_store.dart';
 import '../data/device_keys_store.dart';
 import '../data/gift_delete_store.dart';
@@ -81,8 +80,6 @@ class GiftDeleteFailure extends Notifier<int> {
 class GiftDeletionPendingException implements Exception {
   const GiftDeletionPendingException();
 }
-
-typedef _GiftWriteOutcome = ({GiftWriteResult result, String? savedId});
 
 /// Los errores de datos locales se resuelven al cambiar el guardado, las
 /// claves o el registro. Los proveedores vuelven a leer al invalidarse.
@@ -1737,6 +1734,33 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   // ------------------------------------------------------ altas y cambios
 
+  int? get _reviewGeneration => ref.read(reviewEnabledProvider)
+      ? ref.read(reviewOpportunityProvider).generation
+      : null;
+
+  Future<void> _armReviewAfterSave(int? generation, String familyId) async {
+    if (generation == null || !ref.mounted) return;
+    final opportunity = ref.read(reviewOpportunityProvider);
+    final family = state.asData?.value;
+    if (family?.listId != familyId || generation != opportunity.generation) {
+      return;
+    }
+    try {
+      final view = await _authorizedView(family!.doc);
+      if (!ref.mounted || state.asData?.value.listId != familyId) return;
+      final gifts = view.allGifts.where(
+        (gift) =>
+            !family.hiddenGiftIds.contains(gift.id) &&
+            !view.planGiftIds.contains(gift.id),
+      );
+      if (gifts.length + view.allVisibleWishes.length >= 5) {
+        opportunity.arm(familyId, generation);
+      }
+    } on Object {
+      // An unavailable review count must not turn a saved edit into an error.
+    }
+  }
+
   /// Escribe en el documento y guarda. [change] devuelve el mismo documento
   /// si no hay nada que cambiar.
   Future<bool> _commit(
@@ -2015,7 +2039,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   /// Like [upsertGift], but says why a save was rejected.
   Future<GiftWriteResult> upsertGiftResult(Gift gift, {Gift? original}) =>
-      _upsertGift(gift, original: original);
+      _upsertGift(
+        gift,
+        original: original,
+        reviewGeneration: _reviewGeneration,
+      );
 
   /// Saves a form and confirms its People choice in the same protected edit.
   /// Throws [GiverPersonNeedsPublicAdd] if a protected gift needs a public
@@ -2024,12 +2052,18 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     Gift gift,
     String giverPersonId, {
     Gift? original,
-  }) => _upsertGift(gift, original: original, giverPersonId: giverPersonId);
+  }) => _upsertGift(
+    gift,
+    original: original,
+    giverPersonId: giverPersonId,
+    reviewGeneration: _reviewGeneration,
+  );
 
   Future<GiftWriteResult> _upsertGift(
     Gift gift, {
     Gift? original,
     String? giverPersonId,
+    required int? reviewGeneration,
   }) {
     assert(original == null || original.id == gift.id);
     final fields = gift.toFields();
@@ -2046,13 +2080,16 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         fields,
         original,
         giverPersonId: giverPersonId,
+        reviewGeneration: reviewGeneration,
       );
     });
   }
 
   /// Updates only the gift's `giverId` field. Null leaves it unassigned.
   Future<GiftWriteResult> setGiftGiver(String giftId, String? giverId) =>
-      _assignGiftGiver(giftId, {'giverId': giverId});
+      _assignGiftGiver(giftId, {
+        'giverId': giverId,
+      }, reviewGeneration: _reviewGeneration);
 
   /// Resolves the person's giver against the current gift and protection
   /// state and updates only the gift's `giverId` field. A public gift can
@@ -2061,12 +2098,18 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<GiftWriteResult> assignPersonAsGiver(
     String giftId,
     String recipientId,
-  ) => _assignGiftGiver(giftId, {}, giverPersonId: recipientId);
+  ) => _assignGiftGiver(
+    giftId,
+    {},
+    giverPersonId: recipientId,
+    reviewGeneration: _reviewGeneration,
+  );
 
   Future<GiftWriteResult> _assignGiftGiver(
     String giftId,
     Map<String, Object?> fields, {
     String? giverPersonId,
+    required int? reviewGeneration,
   }) => _protectionSerial(() async {
     final current = await _requireFamily();
     if (await _giftEditBlocked(current, giftId) ||
@@ -2089,6 +2132,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       fields,
       gift,
       giverPersonId: giverPersonId,
+      reviewGeneration: reviewGeneration,
     );
   });
 
@@ -2098,6 +2142,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     Map<String, Object?> fields,
     Gift? original, {
     String? giverPersonId,
+    required int? reviewGeneration,
   }) async {
     if (await _giftEditBlocked(current, gift.id)) {
       return GiftWriteResult.giftUnavailable;
@@ -2109,6 +2154,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         fields,
         original,
         giverPersonId: giverPersonId,
+        reviewGeneration: reviewGeneration,
       );
     }
     // Quien solo regala no recibe regalos (1.0.6): ni nuevos ni movidos a
@@ -2120,45 +2166,33 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       return GiftWriteResult.recipientUnavailable;
     }
     final context = await _protectionContext(current.doc);
-    final checkReview =
-        isStoreReviewEnabled &&
-        fields['status'] == GiftStatus.delivered.name &&
-        await _matchesDeliveredCount(
-          current,
-          context,
-          gift.id,
-          kReviewDeliveryTarget - 1,
-          targetDelivered: false,
-        );
-    final outcome = context != null
-        ? await _upsertProtectedAware(
+    return context != null
+        ? _upsertProtectedAware(
             current,
             context,
             gift,
             fields,
             original,
             giverPersonId: giverPersonId,
+            reviewGeneration: reviewGeneration,
           )
-        : await _upsertCommonGift(
+        : _upsertCommonGift(
             current,
             gift,
             fields,
             original,
             giverPersonId: giverPersonId,
+            reviewGeneration: reviewGeneration,
           );
-    final savedId = outcome.savedId;
-    if (checkReview && savedId != null) {
-      await _reviewDeliverySaved(current.listId!, savedId, context != null);
-    }
-    return outcome.result;
   }
 
-  Future<_GiftWriteOutcome> _upsertCommonGift(
+  Future<GiftWriteResult> _upsertCommonGift(
     FamilyState current,
     Gift gift,
     Map<String, Object?> fields,
     Gift? original, {
     required String? giverPersonId,
+    required int? reviewGeneration,
   }) async {
     final doc = current.doc;
     final previous = doc.record(Collections.gifts, gift.id);
@@ -2167,13 +2201,13 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         previous?['recipientId'] as String? ??
         gift.recipientId;
     if (previous?.isDeleted == true) {
-      return (result: GiftWriteResult.giftDeleted, savedId: null);
+      return GiftWriteResult.giftDeleted;
     }
     if (original != null && previous == null) {
-      return (result: GiftWriteResult.giftUnavailable, savedId: null);
+      return GiftWriteResult.giftUnavailable;
     }
     if (_isDeletedRecord(doc, Collections.recipients, recipientId)) {
-      return (result: GiftWriteResult.recipientUnavailable, savedId: null);
+      return GiftWriteResult.recipientUnavailable;
     }
     // Even without v2 credentials a requested policy fails closed.
     if (_store.supportsSecretScopes) {
@@ -2201,7 +2235,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       giverPersonId: giverPersonId,
       protected: false,
     );
-    if (result != GiftWriteResult.saved) return (result: result, savedId: null);
+    if (result != GiftWriteResult.saved) return result;
     final next = prepared.setChanged(
       _clock!,
       Collections.gifts,
@@ -2211,8 +2245,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     if (!identical(next, doc)) {
       await _store.saveDoc(next);
       state = AsyncData(current._withPublicChanges(doc: _store.savedDoc(next)));
+      if (!identical(next, prepared)) {
+        await _armReviewAfterSave(reviewGeneration, doc.listId);
+      }
     }
-    return (result: GiftWriteResult.saved, savedId: gift.id);
+    return GiftWriteResult.saved;
   }
 
   /// Runs inside the protection queue after resolving the real recipient.
@@ -2301,100 +2338,6 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     return result;
   }
 
-  Future<bool> _matchesDeliveredCount(
-    FamilyState family,
-    _ProtectionContext? context,
-    String giftId,
-    int expectedCount, {
-    required bool targetDelivered,
-  }) async {
-    final commonV4 = await _usesCommonV4();
-    if (!commonV4 &&
-        context == null &&
-        syncProtocolOf(family.doc) == kSyncProtocolV2) {
-      return false;
-    }
-    try {
-      final view = commonV4
-          ? (await _personView(family.doc, applyPending: true)).toFamilyView()
-          : family.view;
-      final delivered = context == null
-          ? view.allGifts
-                .where((gift) => gift.status == GiftStatus.delivered)
-                .map((gift) => gift.id)
-          : _deliveredGiftIds(
-              (await _projectAuthorized(family.doc, context)).doc,
-              family.hiddenGiftIds,
-            );
-      var count = 0;
-      var foundGift = false;
-      for (final id in delivered) {
-        if (++count > expectedCount) return false;
-        if (id == giftId) {
-          if (!targetDelivered) return false;
-          foundGift = true;
-        }
-      }
-      return count == expectedCount && foundGift == targetDelivered;
-    } on Object {
-      return false;
-    }
-  }
-
-  static Iterable<String> _deliveredGiftIds(
-    FamilyDoc doc,
-    Set<String> hiddenGiftIds,
-  ) sync* {
-    for (final record
-        in doc.collections[Collections.gifts]?.values ?? const <SyncRecord>[]) {
-      if (record['status'] != GiftStatus.delivered.name ||
-          hiddenGiftIds.contains(record.id)) {
-        continue;
-      }
-      final gift = Gift.fromRecord(record);
-      if (gift != null &&
-          !_isDeletedRecord(doc, Collections.recipients, gift.recipientId)) {
-        yield gift.id;
-      }
-    }
-  }
-
-  Future<void> _reviewDeliverySaved(
-    String familyId,
-    String giftId,
-    bool hasProtectionContext,
-  ) async {
-    try {
-      final current = state.asData?.value;
-      if (current == null || current.listId != familyId) return;
-      final context = hasProtectionContext
-          ? await _protectionContext(current.doc)
-          : null;
-      if ((hasProtectionContext && context == null) ||
-          !await _matchesDeliveredCount(
-            current,
-            context,
-            giftId,
-            kReviewDeliveryTarget,
-            targetDelivered: true,
-          ) ||
-          !ref.mounted) {
-        return;
-      }
-      unawaited(
-        ref
-            .read(reviewServiceProvider)
-            .deliverySaved(
-              familyId: familyId,
-              before: kReviewDeliveryTarget - 1,
-              after: kReviewDeliveryTarget,
-            ),
-      );
-    } on Object {
-      // Rating is optional even after the gift has been saved.
-    }
-  }
-
   /// Cambia el estado de un regalo. Devuelve `false` (y no escribe nada) si
   /// el regalo no existe o ya está eliminado. [recipientId] permite indicar
   /// que falta acceso cuando un regalo que se veía deja de estar disponible.
@@ -2416,6 +2359,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       });
       return exists;
     }
+    final reviewGeneration = _reviewGeneration;
     final record = await _protectionSerial<SyncRecord?>(() async {
       final current = await _requireFamily();
       if (await _giftEditBlocked(current, id)) return null;
@@ -2449,7 +2393,12 @@ class FamilyController extends AsyncNotifier<FamilyState> {
           },
         ),
       )!;
-      return upsertGift(updated, original: original);
+      return await _upsertGift(
+            updated,
+            original: original,
+            reviewGeneration: reviewGeneration,
+          ) ==
+          GiftWriteResult.saved;
     }
     return false;
   }

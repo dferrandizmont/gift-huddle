@@ -36,7 +36,8 @@ import 'common_v2_cutover.dart' show kCommonFormatLatest;
 import 'surprise_migration.dart';
 import 'family_device_actions.dart' as device_actions;
 import 'family_devices.dart' show devicePersonIds;
-import 'family_devices.dart' as family_devices
+import 'family_devices.dart'
+    as family_devices
     show leaveFamily, localView, queueDeviceRemoval;
 import 'family_snapshot.dart';
 import 'generation_v2.dart';
@@ -425,7 +426,9 @@ class SyncController extends Notifier<SyncStatus> {
         credential: local.keys.serviceCredential,
       );
       final got = await transport.getList(auth);
-      if (_v2Pairing || _stopping != null || !_isEnabled(local.identity.listId)) {
+      if (_v2Pairing ||
+          _stopping != null ||
+          !_isEnabled(local.identity.listId)) {
         return false;
       }
       if (got is V2GetNotFound) return await _finishGoneV2WithinLock(local);
@@ -441,7 +444,9 @@ class SyncController extends Notifier<SyncStatus> {
         syncId: auth.syncId,
         version: outcome.version,
       );
-      if (_v2Pairing || _stopping != null || !_isEnabled(local.identity.listId)) {
+      if (_v2Pairing ||
+          _stopping != null ||
+          !_isEnabled(local.identity.listId)) {
         await store.savePendingAutomaticRetirement(syncId: auth.syncId);
         return false;
       }
@@ -542,7 +547,9 @@ class SyncController extends Notifier<SyncStatus> {
       var retireLegacy = false;
       try {
         await _withLoadedFamilyLock(() async {
-          await store.savePendingAutomaticRetirement(syncId: v2.identity.syncId);
+          await store.savePendingAutomaticRetirement(
+            syncId: v2.identity.syncId,
+          );
         });
         retireLegacy = await _stopV2(v2, v2Transport);
       } on Object catch (error, stack) {
@@ -1300,13 +1307,19 @@ class SyncController extends Notifier<SyncStatus> {
 
   /// Call after displaying the RG 4 privacy notice.
   Future<void> acceptSurpriseMigrationNotice() async {
-    await _withLoadedFamilyLock(() async {
-      final local = await AppSyncV2Local.load(ref);
-      if (local != null) await SurpriseMigration.accept(local);
-    });
+    final local = await AppSyncV2Local.loadForNoticeAcceptance(ref);
+    if (local == null) {
+      // Con identidad v2 pero sin poder cargarla (p. ej. a mitad de un cambio
+      // de generación), no consta la aceptación: la hoja enseña el error.
+      if (await ref.read(familyStoreProvider).readSyncV2() != null) {
+        throw StateError('Surprise notice acceptance could not be recorded');
+      }
+    } else {
+      await SurpriseMigration.accept(local);
+    }
     if (ref.mounted) {
       ref.invalidate(surpriseMigrationStatusProvider);
-      await syncNow();
+      unawaited(syncNow());
     }
   }
 
@@ -1700,8 +1713,9 @@ class SyncController extends Notifier<SyncStatus> {
           await _markRemoved(local);
           return null;
         }
-        final retirementVersion = await store
-            .pendingAutomaticRetirementVersion(auth.syncId);
+        final retirementVersion = await store.pendingAutomaticRetirementVersion(
+          auth.syncId,
+        );
         if (retirementVersion != null) {
           final got = await transport.getList(
             auth,
@@ -1956,7 +1970,10 @@ class SyncController extends Notifier<SyncStatus> {
     await startNewGenerationV2(ref, continueFamily: retirementVersion != null);
     if (ref.mounted) {
       ref.invalidate(localRegistryReadProvider);
-      state = SyncStatus(SyncPhase.waitingForPeer, lastSyncAt: state.lastSyncAt);
+      state = SyncStatus(
+        SyncPhase.waitingForPeer,
+        lastSyncAt: state.lastSyncAt,
+      );
     }
     return true;
   }
@@ -2528,7 +2545,10 @@ class SyncController extends Notifier<SyncStatus> {
             // Confirm the removal over HTTP. Sync retries if the network is down.
             unawaited(syncNow());
           } else {
-            state = SyncStatus(SyncPhase.disabled, lastSyncAt: state.lastSyncAt);
+            state = SyncStatus(
+              SyncPhase.disabled,
+              lastSyncAt: state.lastSyncAt,
+            );
           }
         } else if (event is SyncGoneEvent && state.active) {
           // La lista ya no está en el servidor: se vuelve a subir.
@@ -2757,28 +2777,27 @@ final syncProjectionRevokedProvider = FutureProvider<bool>((ref) async {
 /// Se vuelve a leer cuando cambia la autorización de la familia o se invalida
 /// a mano al cambiar las entradas en una vuelta v2, quitar un móvil, salir o
 /// terminar un emparejamiento.
-final localRegistryReadProvider = FutureProvider<LocalRegistryRead>(
-  (ref) async {
-    await ref.watch(
-      familyControllerProvider.selectAsync(
-        (family) => family.authorizationRevision,
-      ),
-    );
-    final store = ref.read(familyStoreProvider);
-    // Como AppSyncV2Local.load: sin identidad v2 no hay operación de
-    // protección que recuperar, y entrar en la cola de la familia aquí
-    // bloquea a quien ya la tiene (createFamily en v1).
-    if (await store.readSyncV2() == null) {
-      return (hasV2Identity: false, snapshot: null, viewError: null);
-    }
-    await ref
-        .read(familyControllerProvider.notifier)
-        .recoverProtectionWithinLock();
-    final family = await familySnapshot(ref);
-    return store.readLocalRegistry(family.doc);
-  },
-  retry: familyRetry,
-);
+final localRegistryReadProvider = FutureProvider<LocalRegistryRead>((
+  ref,
+) async {
+  await ref.watch(
+    familyControllerProvider.selectAsync(
+      (family) => family.authorizationRevision,
+    ),
+  );
+  final store = ref.read(familyStoreProvider);
+  // Como AppSyncV2Local.load: sin identidad v2 no hay operación de
+  // protección que recuperar, y entrar en la cola de la familia aquí
+  // bloquea a quien ya la tiene (createFamily en v1).
+  if (await store.readSyncV2() == null) {
+    return (hasV2Identity: false, snapshot: null, viewError: null);
+  }
+  await ref
+      .read(familyControllerProvider.notifier)
+      .recoverProtectionWithinLock();
+  final family = await familySnapshot(ref);
+  return store.readLocalRegistry(family.doc);
+}, retry: familyRetry);
 
 /// Vista local usada para los datos de móviles y la proyección autorizada.
 final localRegistryViewProvider = FutureProvider<RegistryView?>((ref) async {
@@ -2826,12 +2845,10 @@ class ChangesUnconfirmedController extends Notifier<bool> {
   @override
   bool build() {
     ref.watch(
-      familyControllerProvider.select(
-        (family) {
-          final identity = family.value?.identity;
-          return (identity?.listId, identity?.node, identity?.selfRecipientId);
-        },
-      ),
+      familyControllerProvider.select((family) {
+        final identity = family.value?.identity;
+        return (identity?.listId, identity?.node, identity?.selfRecipientId);
+      }),
     );
     return false;
   }

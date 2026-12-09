@@ -1,6 +1,8 @@
 // La interfaz de las sorpresas en RG 4 (ADR 0011): el aviso previo al primer
 // envío con la clave familiar y el bloque fijo «Sorpresas» de la propia
 // persona, que no cambia con cero o con veinte sorpresas.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,6 +26,7 @@ import '../sync/v4_phone_harness.dart';
 class _FakeSync extends SyncController {
   static int accepted = 0;
   static bool failNext = false;
+  static bool hangNext = false;
 
   @override
   SyncStatus build() => const SyncStatus(SyncPhase.idle);
@@ -33,6 +36,11 @@ class _FakeSync extends SyncController {
     if (failNext) {
       failNext = false;
       throw StateError('no se pudo guardar');
+    }
+    if (hangNext) {
+      hangNext = false;
+      // No termina nunca: el servidor o el disco no contestan.
+      await Completer<void>().future;
     }
     accepted++;
   }
@@ -48,6 +56,7 @@ void main() {
   setUp(() {
     _FakeSync.accepted = 0;
     _FakeSync.failNext = false;
+    _FakeSync.hangNext = false;
   });
 
   group('aviso previo (surprisesV4Notice)', () {
@@ -110,7 +119,18 @@ void main() {
         tester.element(find.byType(Scaffold).first),
       );
       expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
-      expect(find.text(l10n.surprisesV4NoticeBody), findsOneWidget);
+      for (final text in [
+        l10n.surprisesV4NoticePoint1Title,
+        l10n.surprisesV4NoticePoint1Body,
+        l10n.surprisesV4NoticePoint2Title,
+        l10n.surprisesV4NoticePoint2Body,
+        l10n.surprisesV4NoticePoint3Title,
+        l10n.surprisesV4NoticePoint3Body,
+        l10n.surprisesV4NoticePoint4Title,
+        l10n.surprisesV4NoticePoint4Body,
+      ]) {
+        expect(find.text(text), findsOneWidget);
+      }
       expect(find.text(l10n.surprisesV4NoticeAccept), findsOneWidget);
       // Sin emojis, cifras ni nombres: el mismo texto para todos.
       expect(
@@ -123,7 +143,7 @@ void main() {
       expect(find.text(l10n.surprisesV4NoticeAccept), findsNothing);
       await tester.tap(find.text(l10n.actionBack));
       await tester.pumpAndSettle();
-      expect(find.text(l10n.surprisesV4NoticeBody), findsOneWidget);
+      expect(find.text(l10n.surprisesV4NoticePoint1Body), findsOneWidget);
       await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
       await tester.pumpAndSettle();
       expect(_FakeSync.accepted, 1);
@@ -176,6 +196,50 @@ void main() {
       await tester.pumpAndSettle();
       expect(_FakeSync.accepted, 1);
       expect(find.text(l10n.surprisesV4NoticeTitle), findsNothing);
+    });
+
+    testWidgets('si guardar la aceptación no termina nunca, la hoja enseña '
+        'el progreso, deja leer «Más información» y, pasado el tiempo máximo, '
+        'enseña el error y deja reintentar', (tester) async {
+      final c = await pumpHost(tester);
+      ask(c);
+      await tester.pumpAndSettle();
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(Scaffold).first),
+      );
+      final progress = find.byKey(
+        const ValueKey<String>('surprise-notice-progress'),
+      );
+      expect(progress, findsNothing);
+      _FakeSync.hangNext = true;
+      await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
+      await tester.pump(const Duration(milliseconds: 200));
+      // Ocupada: indicador de progreso, sin error, y «Más información» sigue
+      // disponible.
+      expect(progress, findsOneWidget);
+      expect(find.text(l10n.surprisesV4NoticeFailed), findsNothing);
+      final more = tester.widget<TextButton>(
+        find.byKey(const ValueKey<String>('surprise-notice-more')),
+      );
+      expect(more.onPressed, isNotNull);
+      await tester.pump(kSurpriseAcceptTimeout - const Duration(seconds: 1));
+      expect(progress, findsOneWidget, reason: 'aún dentro del tiempo máximo');
+      expect(find.text(l10n.surprisesV4NoticeFailed), findsNothing);
+      // Pasado el tiempo máximo: error, sin progreso y con el botón libre.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(progress, findsNothing);
+      expect(find.text(l10n.surprisesV4NoticeTitle), findsOneWidget);
+      expect(find.text(l10n.surprisesV4NoticeFailed), findsOneWidget);
+      final accept = tester.widget<FilledButton>(
+        find.byKey(const ValueKey<String>('surprise-notice-accept')),
+      );
+      expect(accept.onPressed, isNotNull);
+      await tester.tap(find.text(l10n.surprisesV4NoticeAccept));
+      await tester.pumpAndSettle();
+      expect(_FakeSync.accepted, 1);
+      expect(find.text(l10n.surprisesV4NoticeTitle), findsNothing);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('el motor lo vuelve a pedir tras aceptar: sale otra vez', (

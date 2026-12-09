@@ -5293,6 +5293,33 @@ class AppLocalizationsEn extends AppLocalizations {
   String get surprisesV4NoticeFailed => 'Couldn\'t save that. Try again.';
 
   @override
+  String get surprisesV4NoticePoint1Title => 'Encrypted list';
+
+  @override
+  String get surprisesV4NoticePoint1Body =>
+      'Your family\'s devices receive the whole list, encrypted with the family key.';
+
+  @override
+  String get surprisesV4NoticePoint2Title => 'Gift Huddle hides your surprises';
+
+  @override
+  String get surprisesV4NoticePoint2Body =>
+      'On your phone and in the web app, Gift Huddle hides your surprises and the purchase plans for your wishes.';
+
+  @override
+  String get surprisesV4NoticePoint3Title => 'A modified app';
+
+  @override
+  String get surprisesV4NoticePoint3Body =>
+      'Someone who modifies the app or reads its internal data on a family device could see your surprises and your purchase plans.';
+
+  @override
+  String get surprisesV4NoticePoint4Title => 'The server can\'t read it';
+
+  @override
+  String get surprisesV4NoticePoint4Body => 'The server can\'t read the list.';
+
+  @override
   String get pairingV2NoticeNeeded =>
       'Before connecting another device, you need to read the notice about how surprises are stored.';
 

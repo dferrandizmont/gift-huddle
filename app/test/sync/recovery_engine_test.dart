@@ -1236,6 +1236,8 @@ void main() {
       await origin
           .read(syncControllerProvider.notifier)
           .acceptSurpriseMigrationNotice();
+      // Accepting no longer waits for the sync that publishes the code.
+      await origin.read(syncControllerProvider.notifier).waitForCurrentSync();
       final display = (await recovery.takeCreatedCode())!;
       expect(display.words, hasLength(24));
       final identity = (await store.readSyncV2())!;
@@ -1280,6 +1282,10 @@ void main() {
       await restored.container
           .read(syncControllerProvider.notifier)
           .acceptSurpriseMigrationNotice();
+      // Accepting no longer waits for the sync that raises the capability.
+      await restored.container
+          .read(syncControllerProvider.notifier)
+          .waitForCurrentSync();
       expect(capability(), 4);
       expect(fullWorker.capabilityCredentials.length, 1);
       expect(
@@ -1333,6 +1339,8 @@ void main() {
     await origin
         .read(syncControllerProvider.notifier)
         .acceptSurpriseMigrationNotice();
+    // Accepting no longer waits for the sync that publishes the code.
+    await origin.read(syncControllerProvider.notifier).waitForCurrentSync();
     final code = (await recovery.takeCreatedCode())!;
     final words = code.words.join(' ');
     final file = sealOpenRecoveryFile(RecoveryCode.fromQrText(code.qrText));
@@ -1442,7 +1450,8 @@ void main() {
       final doc = _withFullRecoveryRecords(await owner.common(), owner.node);
       final ownerKeys = (await owner.readCommonKeys())!;
       final ownerView = (await phones.first.family.readLocalRegistry(doc))
-          .snapshot!.view;
+          .snapshot!
+          .view;
       fullWorker.cut(
         sid,
         await sealCommonEnvelopeV4Epoch(
@@ -1505,7 +1514,9 @@ void main() {
         guest.reader(fullWorker),
       );
       final capsule = await exporter.capture(sid);
-      final restored = await StoredPhone().reader(fullWorker).verify(capsule, null);
+      final restored = await StoredPhone()
+          .reader(fullWorker)
+          .verify(capsule, null);
       expect(restored.commonFormatFloor, kCommonEnvelopeV4Version);
       expect(restored.personId, 'leo');
     },

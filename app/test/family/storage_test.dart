@@ -2,10 +2,121 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/features/family/data/generation_storage.dart';
+import 'package:regalos/features/family/data/secure_wipe_native.dart';
 import 'package:regalos/features/family/data/storage_native.dart';
 
+import '../helpers/fake_keychain.dart';
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('native handles invalidate cached hits and misses on write, delete and wipe', () async {
+    final keychain = FakeKeychain();
+    final otherHandle = FlutterSecretStore();
+    const key = 'family.key';
+    const otherKey = 'device.keys';
+    keychain.values[otherKey] = 'device';
+
+    expect(await keychain.read(key), isNull);
+    expect(await otherHandle.read(key), isNull);
+    expect(keychain.reads[key], 1);
+    expect(await keychain.read(otherKey), 'device');
+
+    await otherHandle.write(key, 'initial');
+    expect(await keychain.read(key), 'initial');
+    await otherHandle.write(key, 'rotated');
+    expect(await keychain.read(key), 'rotated');
+    await otherHandle.delete(key);
+    expect(await keychain.read(key), isNull);
+    expect(await keychain.read(otherKey), 'device');
+    expect(keychain.reads, {key: 4, otherKey: 1});
+
+    await otherHandle.write(key, 'replaced');
+    expect(await keychain.read(key), 'replaced');
+    await wipeSecureStorage();
+    expect(await keychain.read(key), isNull);
+    expect(await keychain.read(otherKey), isNull);
+    expect(keychain.reads, {key: 6, otherKey: 2});
+  });
+
+  test('pending native reads and mutations complete in order', () async {
+    final keychain = FakeKeychain();
+    final otherHandle = FlutterSecretStore();
+    const key = 'family.key';
+    keychain.values[key] = 'old';
+    final started = Completer<void>();
+    final release = Completer<void>();
+    keychain.beforeCall = (call) async {
+      if (call.method != 'read' || started.isCompleted) return;
+      started.complete();
+      await release.future;
+    };
+
+    final initial = keychain.read(key);
+    await started.future;
+    final write = otherHandle.write(key, 'new');
+    final updated = keychain.read(key);
+    final wipe = wipeSecureStorage();
+    final erased = keychain.read(key);
+    release.complete();
+
+    expect(await initial, 'old');
+    await write;
+    expect(await updated, 'new');
+    await wipe;
+    expect(await erased, isNull);
+  });
+
+  test(
+    'a failed native mutation invalidates the previous cached value',
+    () async {
+      final keychain = FakeKeychain();
+      const key = 'family.key';
+      await keychain.write(key, 'old');
+      expect(await keychain.read(key), 'old');
+      keychain.beforeCall = (call) async {
+        if (call.method != 'write') return;
+        // The backend changed the value but failed to report success.
+        keychain.values[key] = 'new';
+        throw PlatformException(code: 'interrupted');
+      };
+      await expectLater(
+        keychain.write(key, 'new'),
+        throwsA(isA<PlatformException>()),
+      );
+      expect(await keychain.read(key), 'new');
+    },
+  );
+
+  test(
+    'generation activation changes which cached physical key is read',
+    () async {
+      final keychain = FakeKeychain();
+      final root = FlutterSecretStore();
+      final active = GenerationSecretStore(root);
+      const legacy = 'aaaaaaaaaaaaaaaaaaaaaa';
+      const next = 'bbbbbbbbbbbbbbbbbbbbbb';
+      const entries = {
+        legacy: (listId: 'legacy', legacy: true),
+        next: (listId: 'next', legacy: false),
+      };
+      const key = 'family.key';
+      await GenerationDirectory(active: legacy, entries: entries).save(root);
+      await root.write(key, 'legacy key');
+      await root.write('generation.$next.$key', 'new key');
+      expect(await active.read(key), 'legacy key');
+      final pinned = GenerationSecretStore(root, syncId: next);
+      expect(await pinned.read(key), 'new key');
+
+      await GenerationDirectory(active: next, entries: entries).save(root);
+      expect(await active.read(key), 'new key');
+      expect(keychain.reads[generationDirectoryKey], 2);
+    },
+  );
+
   test('dos escritores, una lectura y un borrado del mismo fichero '
       'conservan el orden y no comparten el temporal', () async {
     final dir = await Directory.systemTemp.createTemp('regalos_storage_race');

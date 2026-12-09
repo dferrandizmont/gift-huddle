@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../../core/platform/task_runner_native.dart' show isTaskWorker;
 import 'storage.dart';
 
 /// Opciones del almacén seguro.
@@ -30,18 +31,70 @@ class FlutterSecretStore implements ErasableSecretStore {
     : _storage = storage ?? kSecureStorage;
 
   final FlutterSecureStorage _storage;
-  @override
-  Future<void> eraseAllSecrets() => _storage.deleteAll();
+
+  // The app isolate owns the secure store. The task worker receives data to
+  // process and never writes to the keychain. Use full physical keys so each
+  // generation has independent entries, even during activation or recovery.
+  static const _cacheLimit = 64;
+  static final _reads = <String, String?>{};
+  static Future<void>? _pending;
+
+  // All handles, including the full wipe, share the queue. An in-flight read
+  // cannot refill the cache after a mutation, and a later read waits for it.
+  static Future<T> _serial<T>(Future<T> Function() task) {
+    final previous = _pending;
+    final result = previous == null
+        ? Future<T>.microtask(task)
+        : previous.then((_) => task());
+    late final Future<void> tail;
+    void release() {
+      if (identical(_pending, tail)) _pending = null;
+    }
+
+    tail = result.then<void>(
+      (_) => release(),
+      onError: (Object _) => release(),
+    );
+    _pending = tail;
+    return result;
+  }
 
   @override
-  Future<String?> read(String key) => _storage.read(key: key);
+  Future<void> eraseAllSecrets() => _serial(() {
+    _reads.clear();
+    return _storage.deleteAll();
+  });
 
   @override
-  Future<void> write(String key, String value) =>
-      _storage.write(key: key, value: value);
+  Future<String?> read(String key) => _serial(() async {
+    // Never in the task worker: its static cache would not see the app
+    // isolate's writes.
+    final cache =
+        !isTaskWorker &&
+        identical(_storage, kSecureStorage) &&
+        (key.startsWith('family.') ||
+            key.startsWith('device.') ||
+            key.startsWith('generation.'));
+    if (cache && _reads.containsKey(key)) return _reads[key];
+    final value = await _storage.read(key: key);
+    if (cache) {
+      if (_reads.length == _cacheLimit) _reads.remove(_reads.keys.first);
+      _reads[key] = value;
+    }
+    return value;
+  });
 
   @override
-  Future<void> delete(String key) => _storage.delete(key: key);
+  Future<void> write(String key, String value) => _serial(() {
+    _reads.remove(key);
+    return _storage.write(key: key, value: value);
+  });
+
+  @override
+  Future<void> delete(String key) => _serial(() {
+    _reads.remove(key);
+    return _storage.delete(key: key);
+  });
 }
 
 /// Canal nativo (el mismo que recibe los ficheros `.regalos`). En iOS tiene

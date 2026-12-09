@@ -50,6 +50,8 @@ import '../../gifts/presentation/add_gift_button.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
 import '../../gifts/presentation/gift_search.dart';
 import '../../gifts/presentation/person_list_screen.dart';
+import '../../review/application/review_providers.dart';
+import '../../review/presentation/review_on_people_return.dart';
 import 'countdown_carousel.dart';
 
 /// Pestaña Personas: la cuenta atrás de las próximas ocasiones (un carrusel
@@ -376,6 +378,11 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
     // Sin regalos no hay nada que buscar: sin lupa.
     // Los deseos también se buscan (ADR 0010).
     final hasGifts = view.gifts.isNotEmpty || view.visibleWishes.isNotEmpty;
+    final searching =
+        people.isNotEmpty &&
+        hasGifts &&
+        _searchOpen &&
+        _query.text.trim().isNotEmpty;
     final searchButton = HeaderIconButton(
       key: const ValueKey<String>('people-gift-search-button'),
       icon: AppIcons.search,
@@ -397,7 +404,7 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
     // En tablet, una columna de 640 centrada en el panel: la lista lleva el
     // margen como relleno (se sigue desplazando al arrastrar por los lados).
     // En el móvil el margen es cero.
-    return AddGiftFabScope(
+    final pane = AddGiftFabScope(
       child: Scaffold(
         // Apuntar un regalo sin ir antes a la persona: con nadie a quien
         // regalar no hay nada que apuntar (queda «Añadir persona»). Con dos
@@ -453,6 +460,7 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                         : _withSearch(
                             context,
                             hasGifts: hasGifts,
+                            searching: searching,
                             child: ContentListView(
                               maxWidth: RegalosLayout.listColumn,
                               storageKey: const PageStorageKey<String>(
@@ -582,6 +590,9 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         ),
       ),
     );
+    return ref.watch(reviewEnabledProvider)
+        ? ReviewPeopleList(showingList: !searching, child: pane)
+        : pane;
   }
 
   /// Pone sobre [child] (la lista de personas) el buscador de regalos, que se
@@ -591,12 +602,12 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
   Widget _withSearch(
     BuildContext context, {
     required bool hasGifts,
+    required bool searching,
     required Widget child,
   }) {
     if (!hasGifts) {
       return child;
     }
-    final searching = _searchOpen && _query.text.trim().isNotEmpty;
     return Column(
       children: [
         // El campo se despliega con el muelle de las hojas y se pliega al

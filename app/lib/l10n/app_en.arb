@@ -1476,6 +1476,38 @@
   "@surprisesV4NoticeFailed": {
     "description": "Surprise notice error when the acceptance could not be recorded; the sheet stays open."
   },
+  "surprisesV4NoticePoint1Title": "Encrypted list",
+  "@surprisesV4NoticePoint1Title": {
+    "description": "Heading of the first point in the surprise notice sheet (encrypted list)."
+  },
+  "surprisesV4NoticePoint1Body": "Your family's devices receive the whole list, encrypted with the family key.",
+  "@surprisesV4NoticePoint1Body": {
+    "description": "Body of the first point in the surprise notice sheet: what family devices receive."
+  },
+  "surprisesV4NoticePoint2Title": "Gift Huddle hides your surprises",
+  "@surprisesV4NoticePoint2Title": {
+    "description": "Heading of the second point in the surprise notice sheet (what the app hides)."
+  },
+  "surprisesV4NoticePoint2Body": "On your phone and in the web app, Gift Huddle hides your surprises and the purchase plans for your wishes.",
+  "@surprisesV4NoticePoint2Body": {
+    "description": "Body of the second point in the surprise notice sheet: what the app hides on the phone and the web."
+  },
+  "surprisesV4NoticePoint3Title": "A modified app",
+  "@surprisesV4NoticePoint3Title": {
+    "description": "Heading of the third point in the surprise notice sheet (risk of a modified app)."
+  },
+  "surprisesV4NoticePoint3Body": "Someone who modifies the app or reads its internal data on a family device could see your surprises and your purchase plans.",
+  "@surprisesV4NoticePoint3Body": {
+    "description": "Body of the third point in the surprise notice sheet: the risk with a modified app or internal data."
+  },
+  "surprisesV4NoticePoint4Title": "The server can't read it",
+  "@surprisesV4NoticePoint4Title": {
+    "description": "Heading of the fourth point in the surprise notice sheet (the server)."
+  },
+  "surprisesV4NoticePoint4Body": "The server can't read the list.",
+  "@surprisesV4NoticePoint4Body": {
+    "description": "Body of the fourth point in the surprise notice sheet: the server cannot read the list."
+  },
   "pairingV2NoticeNeeded": "Before connecting another device, you need to read the notice about how surprises are stored.",
   "@pairingV2NoticeNeeded": {
     "description": "Pairing failure when the surprise notice (RG 4) has not been accepted yet."

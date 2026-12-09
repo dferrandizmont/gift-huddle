@@ -5328,6 +5328,34 @@ class AppLocalizationsEs extends AppLocalizations {
       'No se ha podido guardar. Inténtalo de nuevo.';
 
   @override
+  String get surprisesV4NoticePoint1Title => 'Lista cifrada';
+
+  @override
+  String get surprisesV4NoticePoint1Body =>
+      'Los dispositivos de tu familia reciben la lista completa, cifrada con la clave familiar.';
+
+  @override
+  String get surprisesV4NoticePoint2Title => 'La app oculta tus sorpresas';
+
+  @override
+  String get surprisesV4NoticePoint2Body =>
+      'En tu móvil y en la web, la app oculta tus sorpresas y los planes de compra de tus deseos.';
+
+  @override
+  String get surprisesV4NoticePoint3Title => 'Una app modificada';
+
+  @override
+  String get surprisesV4NoticePoint3Body =>
+      'Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría ver tus sorpresas y tus planes de compra.';
+
+  @override
+  String get surprisesV4NoticePoint4Title => 'El servidor no la lee';
+
+  @override
+  String get surprisesV4NoticePoint4Body =>
+      'El servidor no puede leer la lista.';
+
+  @override
   String get pairingV2NoticeNeeded =>
       'Antes de conectar otro dispositivo hay que leer el aviso sobre cómo se guardan las sorpresas.';
 

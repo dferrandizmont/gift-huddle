@@ -4,6 +4,14 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.13 · 2026-12-09
+
+- The first sync after updating is much faster on phones with many gifts.
+- The privacy policy explains when the app may ask for a rating on returning to the list of people after you save a new or edited gift or wish on this phone and can see at least five gifts or wishes in that family. Only the attempt count and the date, time and app version of the last attempt are stored, just before the request.
+- In the store versions, the app may ask for a rating when you go back to the list of people after saving a gift or wish, if you can see at least five in that family. It asks at most three times, once per version and never more than once every 90 days.
+- The surprises notice is clearer, with more space and four short points.
+- Accepting the surprises notice no longer freezes the app when the connection is slow; if saving takes too long, it shows an error and lets you try again.
+
 ## 1.0.12 · 2026-12-05
 
 - A newly connected browser also hides surprises for anyone who previously used the phone that paired it.

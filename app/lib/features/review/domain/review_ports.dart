@@ -1,10 +1,8 @@
-typedef ReviewHistory = ({int count, DateTime? lastRequestedAt});
-
-const kReviewDeliveryTarget = 5;
+import 'review_policy.dart';
 
 abstract interface class ReviewPreferences {
-  Future<ReviewHistory> readHistory();
-  Future<void> writeHistory(ReviewHistory history);
+  Future<ReviewState> readState();
+  Future<void> writeState(ReviewState state);
 }
 
 abstract interface class StoreReview {

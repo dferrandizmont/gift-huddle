@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 
 /// Navegador raíz: lo que se abre por encima de la barra inferior (primer
@@ -25,10 +27,54 @@ bool rootNavigatorHasPopup() {
 /// Los receptores externos reintentan tras ese fotograma, sin sondear ni
 /// mantener fotogramas en marcha mientras el navegador no está montado.
 final rootNavigatorObserver = RootNavigatorObserver();
+final peopleNavigatorObserver = RouteClosingObserver();
 
-class RootNavigatorObserver extends NavigatorObserver with ChangeNotifier {
+class RouteClosingObserver extends NavigatorObserver with ChangeNotifier {
+  final _closingRoutes = <TransitionRoute<dynamic>>{};
+  int _completedClosures = 0;
+
+  int get completedClosures => _completedClosures;
+  bool get isClosingRoute => _closingRoutes.isNotEmpty;
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _trackClosure(route);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _trackClosure(route);
+
+  void _trackClosure(Route<dynamic> route) {
+    // go_router also forwards changes from the tab navigators.
+    final closingNavigator = navigator;
+    if (closingNavigator == null || route.navigator != closingNavigator) return;
+    if (route is! TransitionRoute<dynamic>) {
+      _completeClosure();
+      return;
+    }
+    _closingRoutes.add(route);
+    unawaited(
+      route.completed.then((_) {
+        _closingRoutes.remove(route);
+        if (navigator == closingNavigator) _completeClosure();
+      }),
+    );
+  }
+
+  void _completeClosure() {
+    _completedClosures++;
+    notifyListeners();
+  }
+}
+
+class RootNavigatorObserver extends RouteClosingObserver {
+  Route<dynamic>? _topRoute;
+
+  Route<dynamic>? get topRoute => _topRoute;
+
   @override
   void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
+    if (topRoute.navigator == navigator) _topRoute = topRoute;
     notifyListeners();
   }
 }

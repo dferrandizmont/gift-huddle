@@ -205,6 +205,7 @@ GoRouter buildRouter({
             ),
         branches: [
           StatefulShellBranch(
+            observers: [peopleNavigatorObserver],
             routes: [
               GoRoute(
                 path: AppRoutes.people,

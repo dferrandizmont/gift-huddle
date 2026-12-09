@@ -12,6 +12,8 @@ import '../features/family/presentation/reopened_gift_delete_notice.dart';
 import '../features/lock/presentation/lock_gate.dart';
 import '../features/recovery/presentation/recovery_file_listener.dart';
 import '../features/recovery/presentation/transferred_gate.dart';
+import '../features/review/application/review_providers.dart';
+import '../features/review/presentation/review_on_people_return.dart';
 import '../features/settings/application/appearance_provider.dart';
 import '../features/settings/application/locale_provider.dart';
 import '../features/sharing/presentation/share_dialogs.dart';
@@ -76,6 +78,7 @@ class RegalosApp extends ConsumerWidget {
       // hojas, los diálogos y los avisos.
       builder: (context, child) {
         final check = versionCheck;
+        final navigator = child ?? const SizedBox();
         Widget notice(Widget content) => check == null
             ? content
             : WebUpdateNoticeLayer(check: check, child: content);
@@ -83,7 +86,7 @@ class RegalosApp extends ConsumerWidget {
           child: notice(
             WebOperationGuard(
               child: webSession
-                  ? child ?? const SizedBox()
+                  ? navigator
                   : LockGate(
                       child: TransferredGate(
                         child: IncomingShareListener(
@@ -99,7 +102,11 @@ class RegalosApp extends ConsumerWidget {
                                   child: OwnGiftsNoticeListener(
                                     navigatorKey: rootNavigatorKey,
                                     child: ReopenedGiftDeleteNotice(
-                                      child: child ?? const SizedBox(),
+                                      child: isStoreReviewEnabled
+                                          ? ReviewOnPeopleReturn(
+                                              child: navigator,
+                                            )
+                                          : navigator,
                                     ),
                                   ),
                                 ),

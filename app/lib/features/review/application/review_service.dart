@@ -1,5 +1,6 @@
 import 'package:clock/clock.dart';
 
+import '../domain/review_policy.dart';
 import '../domain/review_ports.dart';
 
 class ReviewService {
@@ -8,48 +9,41 @@ class ReviewService {
     required this._store,
     required bool isWeb,
     required bool isStoreBuild,
-    required this._canPresent,
+    required this._version,
     required this._clock,
   }) : _enabled = !isWeb && isStoreBuild;
-
-  static const _cooldown = Duration(days: 120);
-  static const _maxRequests = 3;
 
   final ReviewPreferences _preferences;
   final StoreReview _store;
   final bool _enabled;
-  final bool Function(String familyId) _canPresent;
+  final String _version;
   final Clock _clock;
   Future<void> _pending = Future<void>.value();
 
-  /// Called only after a local transition to delivered is saved.
-  Future<void> deliverySaved({
-    required String familyId,
-    required int before,
-    required int after,
-  }) => _run(() async {
-    if (before != kReviewDeliveryTarget - 1 ||
-        after != kReviewDeliveryTarget ||
-        !_canPresent(familyId)) {
-      return;
-    }
-    final history = await _preferences.readHistory();
-    final last = history.lastRequestedAt;
-    final requestedAt = _clock.now();
-    if (history.count >= _maxRequests ||
-        (last != null && requestedAt.difference(last) < _cooldown)) {
-      return;
-    }
-    if (!await _store.isAvailable() || !_canPresent(familyId)) {
-      return;
-    }
-    await _preferences.writeHistory((
-      count: history.count + 1,
-      lastRequestedAt: requestedAt,
-    ));
-    if (!_canPresent(familyId)) return;
-    await _store.requestReview(canPresent: () => _canPresent(familyId));
-  });
+  Future<void> checkOpportunity({required bool Function() canPresent}) => _run(
+    () async {
+      if (!canPresent()) return;
+      final state = await _preferences.readState();
+      if (!canPresent() ||
+          !ReviewPolicy.shouldAsk(
+            state: state,
+            now: _clock.now(),
+            version: _version,
+          ) ||
+          !await _store.isAvailable() ||
+          !canPresent()) {
+        return;
+      }
+
+      await _preferences.writeState(state.requestedAt(_clock.now(), _version));
+      if (!canPresent()) {
+        // The write can outlast the foreground screen. No attempt was sent.
+        await _preferences.writeState(state);
+        return;
+      }
+      await _store.requestReview(canPresent: canPresent);
+    },
+  );
 
   Future<void> _run(Future<void> Function() action) {
     if (!_enabled) return Future<void>.value();
@@ -57,7 +51,7 @@ class ReviewService {
       try {
         await action();
       } on Object {
-        // A preference or store failure must not affect the gift or app.
+        // A preference or store failure must not affect app use.
       }
     });
   }

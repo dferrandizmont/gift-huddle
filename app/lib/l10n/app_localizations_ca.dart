@@ -5328,6 +5328,34 @@ class AppLocalizationsCa extends AppLocalizations {
       'No s\'ha pogut desar. Torna-ho a provar.';
 
   @override
+  String get surprisesV4NoticePoint1Title => 'Llista xifrada';
+
+  @override
+  String get surprisesV4NoticePoint1Body =>
+      'Els dispositius de la família reben la llista completa, xifrada amb la clau familiar.';
+
+  @override
+  String get surprisesV4NoticePoint2Title => 'L\'app amaga les teves sorpreses';
+
+  @override
+  String get surprisesV4NoticePoint2Body =>
+      'Al teu mòbil i a la web, l\'app amaga les teves sorpreses i els plans de compra dels teus desigs.';
+
+  @override
+  String get surprisesV4NoticePoint3Title => 'Una app modificada';
+
+  @override
+  String get surprisesV4NoticePoint3Body =>
+      'Si algú modifica l\'app o en llegeix les dades internes en un dispositiu de la família, podria veure les teves sorpreses i els teus plans de compra.';
+
+  @override
+  String get surprisesV4NoticePoint4Title => 'El servidor no la llegeix';
+
+  @override
+  String get surprisesV4NoticePoint4Body =>
+      'El servidor no pot llegir la llista.';
+
+  @override
   String get pairingV2NoticeNeeded =>
       'Abans de connectar un altre dispositiu cal llegir l\'avís sobre com es guarden les sorpreses.';
 

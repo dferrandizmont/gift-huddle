@@ -59,6 +59,7 @@ import 'package:regalos/l10n/app_localizations_es.dart';
 
 import 'fixtures/family_1010_migration.dart';
 import 'fixtures/mobile_surprise_migration_harness.dart';
+import '../helpers/fake_keychain.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart' show mockPrefs;
@@ -90,6 +91,20 @@ class _WatchingWorker extends MigrationTestWorker {
 
   @override
   Stream<SyncEvent> watch(V2Auth auth) => events.stream;
+}
+
+class _NeverRespondingWorker extends MigrationTestWorker {
+  final requestStarted = Completer<void>();
+
+  @override
+  Future<V2GetResult> getList(
+    V2Auth auth, {
+    int? ifNoneMatch,
+    bool requireWorkerError = true,
+  }) async {
+    if (!requestStarted.isCompleted) requestStarted.complete();
+    return Completer<V2GetResult>().future;
+  }
 }
 
 class _MigrationPollTimer implements Timer {
@@ -241,13 +256,16 @@ void main() {
   Future<(FakePhone, AppSyncV2Local)> appPhone({
     int floor = 1,
     MemoryFileStore? files,
+    MemorySecretStore? secrets,
     FamilyDoc? initial,
+    DeviceRegistry? initialRegistry,
     bool withController = false,
     SyncTiming timing = const SyncTiming(debounce: Duration(hours: 1)),
     MigrationTestPhone? source,
   }) async {
     final phone = FakePhone(
       files: files,
+      secrets: secrets,
       prefs: withController ? await mockPrefs() : null,
       extraOverrides: [
         if (withController) ...[
@@ -280,7 +298,7 @@ void main() {
     );
     await phone.container.read(deviceKeysStoreProvider).restore(mobile.keys);
     await store.saveSyncV2(identity);
-    await store.saveRegistry(registry);
+    await store.saveRegistry(initialRegistry ?? registry);
     await store.raiseCommonFormatFloor(floor);
     final local = (await phone.container.read(
       FutureProvider(AppSyncV2Local.load).future,
@@ -294,6 +312,67 @@ void main() {
     withinLock: phone.container.read(v2FamilyLockProvider).run,
     delayMigration: (_) async {},
   );
+
+  test('the first RG 4 round bounds secure storage reads', () async {
+    final linked = await registryOf([family.nora.phone, family.leo.phone]);
+    nora.reg = leo.reg = linked;
+    await start(active: {nora.node, leo.node}, withWeb: false);
+    worker.registry = linked.toJson();
+    await SurpriseMigration.accept(nora);
+    await SurpriseMigration.accept(leo);
+    await converge(phones: [nora, leo]);
+    expect(worker.floor, 4);
+
+    final secrets = FakeKeychain();
+    final (phone, local) = await appPhone(
+      source: leo,
+      secrets: secrets,
+      initialRegistry: linked,
+    );
+    final store = phone.container.read(familyStoreProvider);
+    final record = family.aritz.overflowNora.single;
+    final longNote = 'a' * 3000;
+    final queued = FamilyDoc(
+      listId: _Legacy.listId,
+      collections: {
+        Collections.gifts: {record.id: record},
+      },
+    ).set(leo.clock, Collections.gifts, record.id, {'note': longNote});
+    await store.saveOverflow('nora', [
+      queued.record(Collections.gifts, record.id)!,
+    ]);
+    await SurpriseMigration.accept(local);
+
+    // Keep the installed data and start the measured round with a cold cache.
+    final installed = Map.of(secrets.values);
+    await secrets.eraseAllSecrets();
+    secrets.values.addAll(installed);
+    secrets.reads.clear();
+    final result = await appEngine(phone, local).sync();
+    final total = secrets.reads.values.fold<int>(
+      0,
+      (sum, count) => sum + count,
+    );
+    printOnFailure('Secret reads: $total ${secrets.reads}');
+
+    expect(result.remoteConfirmed, isTrue);
+    expect(await store.readCommonFormatFloor(), 4);
+    expect(await store.readOverflow('nora'), isEmpty);
+    final published = await openCommonEnvelopeV4Simple(
+      worker.common!,
+      familyKey: nora.familyKey,
+      expectedListId: _Legacy.listId,
+      expectedSyncId: _Legacy.syncId,
+      purpose: FamilyDocPurpose.sync,
+    );
+    expect(
+      published.doc.record(Collections.surprises, record.id)?['note'],
+      longNote,
+    );
+    final visible = await nora.migrationPersonView(published.doc);
+    expect(visible.doc.record(Collections.surprises, record.id), isNull);
+    expect(total, lessThanOrEqualTo(48));
+  });
 
   Future<SurpriseMigration> migrationFor(MigrationTestPhone phone) async =>
       SurpriseMigration(
@@ -492,12 +571,10 @@ void main() {
     },
   );
 
-  test(
-    'iOS 56: three legacy phones stay within the daily row budget',
-    () async {
-      var now = _migrationTestNow;
-      final until = now.add(const Duration(hours: 1));
-      await withClock(Clock(() => now), () async {
+  test('iOS 56: three legacy phones stay within the daily row budget', () async {
+    var now = _migrationTestNow;
+    final until = now.add(const Duration(hours: 1));
+    await withClock(Clock(() => now), () async {
       final webId = family.web.phone.id;
       final mobiles = await DeviceRegistry.empty(_Legacy.listId)
           .withDeclarations(
@@ -548,22 +625,23 @@ void main() {
       );
       await acceptAll();
 
-        final engines = [
-          for (final phone in phones)
-            SyncV2Engine(
-              transport: worker,
-              local: phone,
-              maxRestarts: 10,
-              delayMigration: (wait) async {
-                now = now.add(Duration(
-                  microseconds: wait.inMicroseconds ~/ phones.length,
-                ));
-                await Future<void>.delayed(Duration.zero);
-              },
-            ),
-        ];
-        bool installed() => phones.every((phone) => phone.formatFloor == 4);
-        Future<void> cycle() => Future.wait(engines.map((engine) async {
+      final engines = [
+        for (final phone in phones)
+          SyncV2Engine(
+            transport: worker,
+            local: phone,
+            maxRestarts: 10,
+            delayMigration: (wait) async {
+              now = now.add(
+                Duration(microseconds: wait.inMicroseconds ~/ phones.length),
+              );
+              await Future<void>.delayed(Duration.zero);
+            },
+          ),
+      ];
+      bool installed() => phones.every((phone) => phone.formatFloor == 4);
+      Future<void> cycle() => Future.wait(
+        engines.map((engine) async {
           try {
             await engine.sync();
           } on SyncTransportException catch (error) {
@@ -572,48 +650,48 @@ void main() {
               rethrow;
             }
           }
-        }));
+        }),
+      );
 
-        while (!installed() && now.isBefore(until)) {
-          await cycle();
-          now = now.add(const Duration(seconds: 20));
+      while (!installed() && now.isBefore(until)) {
+        await cycle();
+        now = now.add(const Duration(seconds: 20));
+      }
+      final writes = Map.of(worker.writeAttempts);
+      expect(installed(), isTrue, reason: '$writes');
+      expect(worker.cutWrites, 1);
+      debugPrint(
+        'iOS 56 write attempts $writes; estimated rows ${worker.estimatedRows}',
+      );
+      expect(
+        writes.values.fold(0, (a, b) => a + b),
+        lessThanOrEqualTo(70),
+        reason: '$writes',
+      );
+      expect(
+        writes.entries
+            .where((entry) => entry.key.$2 == 'PUT contribution')
+            .fold(0, (total, entry) => total + entry.value),
+        lessThanOrEqualTo(20),
+        reason: '$writes',
+      );
+      expect(worker.estimatedRows, lessThanOrEqualTo(300), reason: '$writes');
+      for (final phone in phones) {
+        expect(phone.overflow, isEmpty);
+        for (final (_, _, id, note) in gifts) {
+          expect(phone.doc.record(Collections.surprises, id)?['note'], note);
         }
-        final writes = Map.of(worker.writeAttempts);
-        expect(installed(), isTrue, reason: '$writes');
-        expect(worker.cutWrites, 1);
-        debugPrint(
-          'iOS 56 write attempts $writes; estimated rows ${worker.estimatedRows}',
-        );
-        expect(
-          writes.values.fold(0, (a, b) => a + b),
-          lessThanOrEqualTo(70),
-          reason: '$writes',
-        );
-        expect(
-          writes.entries
-              .where((entry) => entry.key.$2 == 'PUT contribution')
-              .fold(0, (total, entry) => total + entry.value),
-          lessThanOrEqualTo(20),
-          reason: '$writes',
-        );
-        expect(worker.estimatedRows, lessThanOrEqualTo(300), reason: '$writes');
-        for (final phone in phones) {
-          expect(phone.overflow, isEmpty);
-          for (final (_, _, id, note) in gifts) {
-            expect(phone.doc.record(Collections.surprises, id)?['note'], note);
-          }
-        }
-        while (!now.isAfter(until)) {
-          await cycle();
-          expect(worker.writeAttempts, writes);
-          now = now.add(const Duration(minutes: 5));
-        }
-        now = until;
+      }
+      while (!now.isAfter(until)) {
         await cycle();
         expect(worker.writeAttempts, writes);
-      });
-    },
-  );
+        now = now.add(const Duration(minutes: 5));
+      }
+      now = until;
+      await cycle();
+      expect(worker.writeAttempts, writes);
+    });
+  });
 
   test(
     'the default migration delay lets another family transaction run',
@@ -651,116 +729,114 @@ void main() {
     },
   );
 
-  test(
-    'iOS 56 daily row budget: an hour of cut polls with one phone offline',
-    () async {
-      final watching = _WatchingWorker();
-      worker = watching;
-      addTearDown(watching.events.close);
-      final timers = <_MigrationPollTimer>[];
-      const interval = Duration(seconds: 20);
-      var now = _migrationTestNow;
-      await withClock(
-        Clock(() => now),
-        () => runZoned(
-          () async {
-            await start(withWeb: false);
-            final controllers = <SyncController>[];
-            late AppSyncV2Local leoLocal;
-            for (final source in [leo, nora]) {
-              final (phone, local) = await appPhone(
-                withController: true,
-                source: source,
-              );
-              if (source == leo) leoLocal = local;
-              await phone.container
-                  .read(familyStoreProvider)
-                  .enableRemoteSync();
-              await SurpriseMigration.accept(local);
-              final waiting = await appEngine(phone, local).sync();
-              expect(waiting.migrationStatus, SurpriseMigrationStatus.waiting);
-              final controller = phone.container.read(
-                syncControllerProvider.notifier,
-              );
-              await controller.syncNow();
-              expect(
-                phone.container.read(surpriseMigrationStatusProvider),
-                SurpriseMigrationStatus.waiting,
-                reason: '${source.node}: ${phone.container.read(syncControllerProvider)}',
-              );
-              controllers.add(controller);
-            }
-            // Both foreground phones have seen the version after setup. Aritz
-            // never announces RG 4 and its controller stays offline.
-            for (final controller in controllers) {
-              await controller.syncNow();
-            }
-            Future<void> poll() async {
-              now = now.add(interval);
-              final due = timers.where((timer) => timer.isActive).toList();
-              timers.clear();
-              expect(due, hasLength(controllers.length));
-              for (final timer in due) {
-                timer.fire();
-              }
-              await Future.wait(controllers.map((c) => c.waitForCurrentSync()));
-            }
-
-            // Flush any debounce left by the setup merges before the idle hour.
-            await poll();
-            final reads = (
-              unchanged: worker.unchangedReads,
-              snapshots: worker.snapshotReads,
-              manifests: worker.manifestReads,
+  test('iOS 56 daily row budget: an hour of cut polls with one phone offline', () async {
+    final watching = _WatchingWorker();
+    worker = watching;
+    addTearDown(watching.events.close);
+    final timers = <_MigrationPollTimer>[];
+    const interval = Duration(seconds: 20);
+    var now = _migrationTestNow;
+    await withClock(
+      Clock(() => now),
+      () => runZoned(
+        () async {
+          await start(withWeb: false);
+          final controllers = <SyncController>[];
+          late AppSyncV2Local leoLocal;
+          for (final source in [leo, nora]) {
+            final (phone, local) = await appPhone(
+              withController: true,
+              source: source,
             );
-            final writes = Map.of(worker.writeAttempts);
-            final rows = worker.estimatedRows;
-            for (var i = 0; i < 180; i++) {
-              await poll();
+            if (source == leo) leoLocal = local;
+            await phone.container.read(familyStoreProvider).enableRemoteSync();
+            await SurpriseMigration.accept(local);
+            final waiting = await appEngine(phone, local).sync();
+            expect(waiting.migrationStatus, SurpriseMigrationStatus.waiting);
+            final controller = phone.container.read(
+              syncControllerProvider.notifier,
+            );
+            await controller.syncNow();
+            expect(
+              phone.container.read(surpriseMigrationStatusProvider),
+              SurpriseMigrationStatus.waiting,
+              reason:
+                  '${source.node}: ${phone.container.read(syncControllerProvider)}',
+            );
+            controllers.add(controller);
+          }
+          // Both foreground phones have seen the version after setup. Aritz
+          // never announces RG 4 and its controller stays offline.
+          for (final controller in controllers) {
+            await controller.syncNow();
+          }
+          Future<void> poll() async {
+            now = now.add(interval);
+            final due = timers.where((timer) => timer.isActive).toList();
+            timers.clear();
+            expect(due, hasLength(controllers.length));
+            for (final timer in due) {
+              timer.fire();
             }
-            expect(worker.unchangedReads - reads.unchanged, 360);
-            expect(worker.snapshotReads, reads.snapshots);
-            expect(worker.manifestReads, reads.manifests);
-            expect(worker.writeAttempts, writes);
-            expect(worker.estimatedRows, rows);
-            expect(worker.floor, 1);
+            await Future.wait(controllers.map((c) => c.waitForCurrentSync()));
+          }
 
-            final beforeInbox = worker.snapshotReads;
-            final saved = await leoLocal.readState();
-            final inbox = family.webInbox.header;
-            final started = now.subtract(kWebInboxRetry).add(interval * 2);
-            await leoLocal.saveState(
-              saved.copyWith(webInboxWait: {
+          // Flush any debounce left by the setup merges before the idle hour.
+          await poll();
+          final reads = (
+            unchanged: worker.unchangedReads,
+            snapshots: worker.snapshotReads,
+            manifests: worker.manifestReads,
+          );
+          final writes = Map.of(worker.writeAttempts);
+          final rows = worker.estimatedRows;
+          for (var i = 0; i < 180; i++) {
+            await poll();
+          }
+          expect(worker.unchangedReads - reads.unchanged, 360);
+          expect(worker.snapshotReads, reads.snapshots);
+          expect(worker.manifestReads, reads.manifests);
+          expect(worker.writeAttempts, writes);
+          expect(worker.estimatedRows, rows);
+          expect(worker.floor, 1);
+
+          final beforeInbox = worker.snapshotReads;
+          final saved = await leoLocal.readState();
+          final inbox = family.webInbox.header;
+          final started = now.subtract(kWebInboxRetry).add(interval * 2);
+          await leoLocal.saveState(
+            saved.copyWith(
+              webInboxWait: {
                 '${inbox.personId}/${inbox.writer}': [
                   worker.version,
                   started.millisecondsSinceEpoch,
                 ],
-              }),
-            );
-            await poll();
-            expect(worker.snapshotReads, beforeInbox);
-            await poll();
-            expect(worker.snapshotReads, greaterThan(beforeInbox));
-            expect((await leoLocal.readState()).webInboxWait, isEmpty);
+              },
+            ),
+          );
+          await poll();
+          expect(worker.snapshotReads, beforeInbox);
+          await poll();
+          expect(worker.snapshotReads, greaterThan(beforeInbox));
+          expect((await leoLocal.readState()).webInboxWait, isEmpty);
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (_, parent, zone, delay, callback) {
+            if (delay >= const Duration(seconds: 4) &&
+                delay <= const Duration(milliseconds: 4500)) {
+              return parent.createTimer(zone, Duration.zero, callback);
+            }
+            if (delay != interval) {
+              return parent.createTimer(zone, delay, callback);
+            }
+            final timer = _MigrationPollTimer(callback);
+            timers.add(timer);
+            return timer;
           },
-          zoneSpecification: ZoneSpecification(
-            createTimer: (_, parent, zone, delay, callback) {
-              if (delay >= const Duration(seconds: 4) &&
-                  delay <= const Duration(milliseconds: 4500)) {
-                return parent.createTimer(zone, Duration.zero, callback);
-              }
-              if (delay != interval) {
-                return parent.createTimer(zone, delay, callback);
-              }
-              final timer = _MigrationPollTimer(callback);
-              timers.add(timer);
-              return timer;
-            },
-          ),
         ),
-      );
-    },
-  );
+      ),
+    );
+  });
 
   test(
     'H1: a pending withdrawal cannot readmit a web vouched by a revoked phone',
@@ -1533,7 +1609,9 @@ void main() {
             timing: const SyncTiming(debounce: Duration(seconds: 1)),
           );
           await SurpriseMigration.accept(local);
-          await local.saveState(V2SyncState(created: true, version: worker.version));
+          await local.saveState(
+            V2SyncState(created: true, version: worker.version),
+          );
           return phone;
         });
 
@@ -1585,7 +1663,11 @@ void main() {
             );
             localFloor = await store.readCommonFormatFloor();
           }
-          expect(worker.floor, 4, reason: '${worker.writeAttempts}; ${status()}');
+          expect(
+            worker.floor,
+            4,
+            reason: '${worker.writeAttempts}; ${status()}',
+          );
           expect(
             localFloor,
             4,
@@ -2205,6 +2287,8 @@ void main() {
       final controller = phone.container.read(syncControllerProvider.notifier);
       await eventually(() => watching.events.hasListener);
       await controller.acceptSurpriseMigrationNotice();
+      // The sync after accepting no longer blocks the notice.
+      await controller.waitForCurrentSync();
       expect((await store.readOverflow('nora')).single['note'], longNote);
       expect(worker.fullWrites, 0);
       expect(
@@ -2231,6 +2315,28 @@ void main() {
       expect(published.doc.record(Collections.gifts, id)?.isDeleted, isTrue);
       final visible = await nora.migrationPersonView(published.doc);
       expect(visible.doc.record(Collections.surprises, id), isNull);
+    },
+  );
+
+  test(
+    'accepting the notice saves locally while a sync request never responds',
+    () async {
+      final blocked = _NeverRespondingWorker();
+      worker = blocked;
+      await start();
+      final (phone, local) = await appPhone(withController: true);
+      final controller = phone.container.read(syncControllerProvider.notifier);
+
+      unawaited(controller.syncNow());
+      await blocked.requestStarted.future.timeout(const Duration(seconds: 5));
+      await controller.acceptSurpriseMigrationNotice().timeout(
+        const Duration(seconds: 2),
+      );
+
+      expect(
+        SurpriseMigration.accepted(local, await local.readMigrationJournal()),
+        isTrue,
+      );
     },
   );
 
@@ -2290,6 +2396,8 @@ void main() {
       final controller = phone.container.read(syncControllerProvider.notifier);
       await eventually(() => watching.events.hasListener);
       await controller.acceptSurpriseMigrationNotice();
+      // The sync after accepting no longer blocks the notice.
+      await controller.waitForCurrentSync();
       expect(rateLimited, isTrue);
       final pending = (await phone.container.read(
         pendingProtectedGiftsProvider.future,
@@ -2505,85 +2613,89 @@ void main() {
     expect(find.text('Copia propia'), findsNothing);
   });
 
-  testWidgets('an open pending sheet keeps its gifts through an RG 4 record update', (
-    tester,
-  ) async {
-    final (phone, store, record, updatedRegistry) = (await tester.runAsync(
-      () async {
-        final (phone, _) = await appPhone(floor: 4);
-        final store = phone.container.read(familyStoreProvider);
-        final record = family.aritz.overflowNora.single;
-        await store.saveOverflow('nora', [record]);
-        expect(
-          (await phone.container.read(pendingProtectedGiftsProvider.future))
-              .gifts,
-          hasLength(1),
-        );
-        final updated = await changePerson(
-          registry: registry,
-          view: await common4View(leo),
-          myKeys: leo.keys,
-          personId: 'aritz',
-        );
-        return (phone, store, record, updated.registry);
-      },
-    ))!;
-    await tester.pumpWidget(
-      screenApp(
-        phone.container,
-        const Scaffold(
-          body: Column(
-            children: [
-              PendingGiftsNotice(),
-              Expanded(child: PendingGiftsSheet()),
-            ],
+  testWidgets(
+    'an open pending sheet keeps its gifts through an RG 4 record update',
+    (tester) async {
+      final (phone, store, record, updatedRegistry) = (await tester.runAsync(
+        () async {
+          final (phone, _) = await appPhone(floor: 4);
+          final store = phone.container.read(familyStoreProvider);
+          final record = family.aritz.overflowNora.single;
+          await store.saveOverflow('nora', [record]);
+          expect(
+            (await phone.container.read(pendingProtectedGiftsProvider.future))
+                .gifts,
+            hasLength(1),
+          );
+          final updated = await changePerson(
+            registry: registry,
+            view: await common4View(leo),
+            myKeys: leo.keys,
+            personId: 'aritz',
+          );
+          return (phone, store, record, updated.registry);
+        },
+      ))!;
+      await tester.pumpWidget(
+        screenApp(
+          phone.container,
+          const Scaffold(
+            body: Column(
+              children: [
+                PendingGiftsNotice(),
+                Expanded(child: PendingGiftsSheet()),
+              ],
+            ),
           ),
         ),
-      ),
-    );
-    await driveAsync(
-      tester,
-      () => phone.container.read(pendingProtectedGiftsProvider.future),
-    );
-    await tester.pumpAndSettle();
-    final title = find.text(record['title']! as String);
-    final count = find.text('1 regalo pendiente de compartir');
-    final awaitingApproval = find.text('Esperando aprobación de otro móvil');
-    final done = find.text('Todo guardado');
-    expect(title, findsOneWidget);
-    expect(count, findsOneWidget);
-    expect(done, findsNothing);
+      );
+      await driveAsync(
+        tester,
+        () => phone.container.read(pendingProtectedGiftsProvider.future),
+      );
+      await tester.pumpAndSettle();
+      final title = find.text(record['title']! as String);
+      final count = find.text('1 regalo pendiente de compartir');
+      final awaitingApproval = find.text('Esperando aprobación de otro móvil');
+      final done = find.text('Todo guardado');
+      expect(title, findsOneWidget);
+      expect(count, findsOneWidget);
+      expect(done, findsNothing);
 
-    Future<PendingProtectedGiftsRead> readAfterRegistry(
-      DeviceRegistry next,
-    ) async {
-      await store.saveRegistry(next);
-      phone.container.invalidate(localRegistryReadProvider);
-      return phone.container.read(pendingProtectedGiftsProvider.future);
-    }
+      Future<PendingProtectedGiftsRead> readAfterRegistry(
+        DeviceRegistry next,
+      ) async {
+        await store.saveRegistry(next);
+        phone.container.invalidate(localRegistryReadProvider);
+        return phone.container.read(pendingProtectedGiftsProvider.future);
+      }
 
-    final pending = await driveAsync(
-      tester,
-      () => readAfterRegistry(updatedRegistry),
-    );
-    expect(pending.awaitingApproval, isFalse);
-    expect(pending.gifts, hasLength(1));
-    expect(await driveAsync(tester, () => store.readOverflow('nora')), hasLength(1));
-    await tester.pumpAndSettle();
-    expect(awaitingApproval, findsNothing);
-    expect(title, findsOneWidget);
-    expect(count, findsOneWidget);
-    expect(done, findsNothing);
+      final pending = await driveAsync(
+        tester,
+        () => readAfterRegistry(updatedRegistry),
+      );
+      expect(pending.awaitingApproval, isFalse);
+      expect(pending.gifts, hasLength(1));
+      expect(
+        await driveAsync(tester, () => store.readOverflow('nora')),
+        hasLength(1),
+      );
+      await tester.pumpAndSettle();
+      expect(awaitingApproval, findsNothing);
+      expect(title, findsOneWidget);
+      expect(count, findsOneWidget);
+      expect(done, findsNothing);
 
-    final confirmed = await driveAsync(tester, () async {
-      await store.replaceOverflow('nora', const []);
-      return readAfterRegistry(updatedRegistry);
-    });
-    expect(confirmed.confirmedEmpty(null), isTrue);
-    await tester.pumpAndSettle();
-    expect(awaitingApproval, findsNothing);
-    expect(done, findsOneWidget);
-  });
+      final confirmed = await driveAsync(tester, () async {
+        await store.replaceOverflow('nora', const []);
+        return readAfterRegistry(updatedRegistry);
+      });
+      expect(confirmed.confirmedEmpty(null), isTrue);
+      await tester.pumpAndSettle();
+      expect(awaitingApproval, findsNothing);
+      expect(done, findsOneWidget);
+    },
+  );
 
   for (final sameVersion in [false, true]) {
     test('late overflow can use space held by an RG 4 attempt with '
@@ -3349,14 +3461,10 @@ void main() {
     );
     expect((await local.readState()).health?.sharedOwnStamp, isNull);
     await local.saveRegistry(linked);
-    await local.saveState(
-      V2SyncState(created: true, version: worker.version),
-    );
+    await local.saveState(V2SyncState(created: true, version: worker.version));
     await phone.container.read(familyStoreProvider).enableRemoteSync();
     await SurpriseMigration.accept(local);
-    final indicator = phone.container.read(
-      changesUnconfirmedProvider.notifier,
-    );
+    final indicator = phone.container.read(changesUnconfirmedProvider.notifier);
     indicator.set(true);
     await phone.container.read(syncControllerProvider.notifier).syncNow();
     expect(phone.container.read(changesUnconfirmedProvider), isTrue);

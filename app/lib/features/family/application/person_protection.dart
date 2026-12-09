@@ -1114,6 +1114,7 @@ extension PersonProtectionActions on FamilyController {
     Map<String, Object?> fields,
     Gift? original, {
     required String? giverPersonId,
+    required int? reviewGeneration,
   }) async {
     final doc = current.doc;
     final view = await _personView(doc);
@@ -1165,18 +1166,7 @@ extension PersonProtectionActions on FamilyController {
     );
     if (result != GiftWriteResult.saved) return result;
 
-    final checkReview =
-        isStoreReviewEnabled &&
-        fields['status'] == GiftStatus.delivered.name &&
-        await _matchesDeliveredCount(
-          current,
-          null,
-          gift.id,
-          kReviewDeliveryTarget - 1,
-          targetDelivered: false,
-        );
     var next = prepared;
-    var savedId = gift.id;
     if (previous == null ||
         (source == target &&
             !(source == Collections.surprises && person != oldPerson))) {
@@ -1204,7 +1194,6 @@ extension PersonProtectionActions on FamilyController {
           (id != gift.id && doc.collections[source]?.containsKey(id) == true)) {
         return GiftWriteResult.giftUnavailable;
       }
-      savedId = id;
       next = next.delete(_clock!, source!, gift.id);
       if (target == Collections.surprises) {
         next = _placeGift(
@@ -1227,7 +1216,9 @@ extension PersonProtectionActions on FamilyController {
       }
     }
     await _saveCommonV4(current, next);
-    if (checkReview) await _reviewDeliverySaved(doc.listId, savedId, false);
+    if (!identical(next, prepared)) {
+      await _armReviewAfterSave(reviewGeneration, doc.listId);
+    }
     return GiftWriteResult.saved;
   }
 
@@ -1343,7 +1334,7 @@ extension PersonProtectionActions on FamilyController {
     return reason;
   }
 
-  Future<_GiftWriteOutcome> _upsertProtectedAware(
+  Future<GiftWriteResult> _upsertProtectedAware(
     FamilyState current,
     _ProtectionContext ctx,
     Gift gift,
@@ -1351,6 +1342,7 @@ extension PersonProtectionActions on FamilyController {
     Gift? original, {
     Set<String> confirmed = const {},
     String? giverPersonId,
+    required int? reviewGeneration,
   }) async {
     var doc = current.doc;
     final previous = doc.record(Collections.gifts, gift.id);
@@ -1379,10 +1371,10 @@ extension PersonProtectionActions on FamilyController {
       }
     }
     if ((secret ?? previous)?.isDeleted == true) {
-      return (result: GiftWriteResult.giftDeleted, savedId: null);
+      return GiftWriteResult.giftDeleted;
     }
     if (secret == null && original != null && previous == null) {
-      return (result: GiftWriteResult.giftUnavailable, savedId: null);
+      return GiftWriteResult.giftUnavailable;
     }
     // An editor that did not change recipientId must preserve a remote move.
     // Authorization follows the record being written, never the stale form.
@@ -1392,7 +1384,7 @@ extension PersonProtectionActions on FamilyController {
         previous?['recipientId'] as String? ??
         gift.recipientId;
     if (_isDeletedRecord(doc, Collections.recipients, person)) {
-      return (result: GiftWriteResult.recipientUnavailable, savedId: null);
+      return GiftWriteResult.recipientUnavailable;
     }
     final previousPerson = previous?['recipientId'];
     // Capa de pantalla (1.0.6): este móvil no escribe regalos para su
@@ -1425,7 +1417,7 @@ extension PersonProtectionActions on FamilyController {
       giverPersonId: giverPersonId,
       protected: source != null || blocked.isNotEmpty,
     );
-    if (result != GiftWriteResult.saved) return (result: result, savedId: null);
+    if (result != GiftWriteResult.saved) return result;
     for (final involved in blocked) {
       if (!confirmed.contains(involved) &&
           ctx.slots.authenticatedPolicy(involved, ctx.view)?.hideOwnGifts !=
@@ -1444,6 +1436,7 @@ extension PersonProtectionActions on FamilyController {
           original,
           confirmed: {...confirmed, involved},
           giverPersonId: giverPersonId,
+          reviewGeneration: reviewGeneration,
         );
       }
     }
@@ -1456,6 +1449,7 @@ extension PersonProtectionActions on FamilyController {
         person,
         fields,
         secret!,
+        reviewGeneration: reviewGeneration,
       );
     }
     if (previousPerson is String &&
@@ -1469,14 +1463,15 @@ extension PersonProtectionActions on FamilyController {
         person,
         fields,
         previous!,
+        reviewGeneration: reviewGeneration,
       );
     }
     if (!ctx.blocked(doc, person)) {
       if (previous?.isDeleted == true) {
-        return (result: GiftWriteResult.giftDeleted, savedId: null);
+        return GiftWriteResult.giftDeleted;
       }
       if (original != null && previous == null) {
-        return (result: GiftWriteResult.giftUnavailable, savedId: null);
+        return GiftWriteResult.giftUnavailable;
       }
       final next = addPublicGift(
         common: doc,
@@ -1491,8 +1486,11 @@ extension PersonProtectionActions on FamilyController {
       if (!identical(next, current.doc)) {
         await _store.saveDoc(next);
         _protectionState = AsyncData(current.copyWith(doc: next));
+        if (!identical(next, prepared)) {
+          await _armReviewAfterSave(reviewGeneration, doc.listId);
+        }
       }
-      return (result: GiftWriteResult.saved, savedId: gift.id);
+      return GiftWriteResult.saved;
     }
     ctx.requireKey(person);
     final opened = await ctx.open(person);
@@ -1503,13 +1501,13 @@ extension PersonProtectionActions on FamilyController {
     if (secret == null &&
         previous?.isDeleted == true &&
         pendingRecord == null) {
-      return (result: GiftWriteResult.giftDeleted, savedId: null);
+      return GiftWriteResult.giftDeleted;
     }
     if (original != null &&
         secret == null &&
         previous == null &&
         pendingRecord == null) {
-      return (result: GiftWriteResult.giftUnavailable, savedId: null);
+      return GiftWriteResult.giftUnavailable;
     }
     final beforeEdit = scope;
     final secretClock = HlcClock(
@@ -1558,6 +1556,9 @@ extension PersonProtectionActions on FamilyController {
         opened.effective(publishedPolicy(doc, person)),
         [...pending.where((r) => r.id != gift.id), record],
       );
+      if (!identical(candidate, scope)) {
+        await _armReviewAfterSave(reviewGeneration, doc.listId);
+      }
       throw ProtectedPersonException(
         person,
         reason: failure,
@@ -1572,25 +1573,28 @@ extension PersonProtectionActions on FamilyController {
       opened.effective(publishedPolicy(doc, person)),
       pending.where((r) => r.id != gift.id).toList(),
     );
+    if (!identical(candidate, scope)) {
+      await _armReviewAfterSave(reviewGeneration, doc.listId);
+    }
     if (reason != null) {
-      // Una entrega guardada solo en local no pide valoración.
       throw ProtectedPersonException(
         person,
         reason: reason,
         savedLocally: true,
       );
     }
-    return (result: GiftWriteResult.saved, savedId: gift.id);
+    return GiftWriteResult.saved;
   }
 
-  Future<_GiftWriteOutcome> _relocateProtectedGift(
+  Future<GiftWriteResult> _relocateProtectedGift(
     FamilyState current,
     _ProtectionContext ctx,
     String source,
     String recipientId,
     Map<String, Object?> fields,
-    SyncRecord record,
-  ) async {
+    SyncRecord record, {
+    required int? reviewGeneration,
+  }) async {
     final opened = await ctx.open(source);
     var scope = (await _store.readScope(source) ?? opened.doc).merge(
       opened.doc,
@@ -1604,7 +1608,7 @@ extension PersonProtectionActions on FamilyController {
       ),
     );
     if (scope.record(Collections.gifts, record.id)!.isDeleted) {
-      return (result: GiftWriteResult.giftDeleted, savedId: null);
+      return GiftWriteResult.giftDeleted;
     }
     final clock = HlcClock(
       node: ctx.view.me,
@@ -1682,7 +1686,7 @@ extension PersonProtectionActions on FamilyController {
       final stamp = common.maxStamp;
       if (stamp != null) _clock!.receive(stamp);
     }
-    final reason = await _saveProtected(
+    await _saveProtected(
       ctx,
       source,
       common,
@@ -1692,6 +1696,7 @@ extension PersonProtectionActions on FamilyController {
       preparedSlots: slots,
       additionalScopes: additional,
     );
+    await _armReviewAfterSave(reviewGeneration, common.listId);
     if (failure != null) {
       throw ProtectedPersonException(
         recipientId,
@@ -1699,9 +1704,7 @@ extension PersonProtectionActions on FamilyController {
         savedLocally: true,
       );
     }
-    // Keep a local move successful without using it to request a review
-    // when there is no capacity to publish the source scope.
-    return (result: GiftWriteResult.saved, savedId: reason == null ? id : null);
+    return GiftWriteResult.saved;
   }
 
   /// Capacity leftovers stay local; retry never falls back to the common.
@@ -2255,6 +2258,7 @@ extension PersonProtectionActions on FamilyController {
   Future<WishWrite> createOwnWish(VisibleWishPatch patch, {String? id}) =>
       _wishWrite(
         (doc, clock, ctx) => doc.createOwnWish(clock, ctx, patch, id: id),
+        reviewGeneration: _reviewGeneration,
       );
 
   /// Sugiere un deseo visible para [recipientId] («Visible para ...»): lo
@@ -2266,6 +2270,7 @@ extension PersonProtectionActions on FamilyController {
   }) => _wishWrite(
     (doc, clock, ctx) =>
         doc.suggestVisibleWish(clock, ctx, recipientId, patch, id: id),
+    reviewGeneration: _reviewGeneration,
   );
 
   /// Cambia el contenido visible de un deseo. Solo su persona; otra recibe
@@ -2273,6 +2278,7 @@ extension PersonProtectionActions on FamilyController {
   Future<WishWrite> editVisibleWish(String wishId, VisibleWishPatch patch) =>
       _wishWrite(
         (doc, clock, ctx) => doc.editVisibleWish(clock, ctx, wishId, patch),
+        reviewGeneration: _reviewGeneration,
       );
 
   /// Quita un deseo de la lista de su persona. Los planes de otros siguen
@@ -2281,22 +2287,33 @@ extension PersonProtectionActions on FamilyController {
       _wishWrite((doc, clock, ctx) => doc.removeWish(clock, ctx, wishId));
 
   Future<WishWrite> _wishWrite(
-    WishWrite Function(FamilyDoc doc, HlcClock clock, WishContext ctx) op,
-  ) => _protectionSerial(() async {
+    WishWrite Function(FamilyDoc doc, HlcClock clock, WishContext ctx) op, {
+    int? reviewGeneration,
+  }) => _protectionSerial(() async {
     final current = await _requireFamily();
     final doc = current.doc;
     final ctx = await _wishContext(current);
     final write = op(doc, _clock!, ctx);
-    if (await _usesCommonV4()) {
-      if (write.ok) await _saveCommonV4(current, write.doc);
-      return write.withDoc((await _personView(write.doc)).doc);
+    final commonV4 = await _usesCommonV4();
+    if (write.ok && !identical(write.doc, doc)) {
+      if (commonV4) {
+        await _saveCommonV4(current, write.doc);
+      } else {
+        await _store.saveDoc(write.doc);
+        _protectionState = AsyncData(
+          current.copyWith(doc: _store.savedDoc(write.doc)),
+        );
+      }
+      final id = write.wishId;
+      if (reviewGeneration != null && id != null) {
+        final record = write.doc.record(Collections.wishes, id);
+        final wish = record == null ? null : Wish.fromRecord(record);
+        if (wish != null) {
+          await _armReviewAfterSave(reviewGeneration, doc.listId);
+        }
+      }
     }
-    if (!write.ok || identical(write.doc, doc)) return write;
-    await _store.saveDoc(write.doc);
-    _protectionState = AsyncData(
-      current.copyWith(doc: _store.savedDoc(write.doc)),
-    );
-    return write;
+    return commonV4 ? write.withDoc((await _personView(write.doc)).doc) : write;
   });
 
   /// El contexto de autor de este móvil, construido en el momento de escribir
@@ -2487,6 +2504,7 @@ extension PersonProtectionActions on FamilyController {
     String? giftId,
   }) {
     final id = giftId ?? newPlanGiftId();
+    final reviewGeneration = _reviewGeneration;
     return _protectionSerial(
       () => _wishPlanWrite(
         person,
@@ -2502,6 +2520,7 @@ extension PersonProtectionActions on FamilyController {
           commonFormat: v4,
         ),
         existingPlanId: planId,
+        reviewGeneration: reviewGeneration,
       ),
     );
   }
@@ -2550,6 +2569,7 @@ extension PersonProtectionActions on FamilyController {
     op, {
     String? existingPlanId,
     String? newPlanId,
+    int? reviewGeneration,
   }) async {
     _store.requireMobileOperation('wishPlans');
     final current = await _requireFamily();
@@ -2578,6 +2598,9 @@ extension PersonProtectionActions on FamilyController {
       final write = op(doc, _clock!, registry, const SlotLimits(), doc, true);
       if (!write.ok) return _planFailure(doc, write.error!);
       await _saveCommonV4(current, write.scope);
+      if (!identical(doc, write.scope)) {
+        await _armReviewAfterSave(reviewGeneration, doc.listId);
+      }
       return WishPlanOutcome(
         write.withScope((await _personView(write.scope)).doc),
       );
@@ -2663,6 +2686,7 @@ extension PersonProtectionActions on FamilyController {
       opened.effective(publishedPolicy(current.doc, person)),
       await _store.readOverflow(person),
     );
+    await _armReviewAfterSave(reviewGeneration, current.doc.listId);
     return WishPlanOutcome(write, pendingReason: reason);
   }
 
