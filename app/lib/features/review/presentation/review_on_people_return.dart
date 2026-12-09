@@ -43,16 +43,24 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   Route<dynamic>? _coverAtSave;
   bool _scheduled = false;
   int _peopleVisit = 0;
+  Set<Animation<double>?> _noticeAnimations = {};
+  Route<dynamic>? _peopleRouteWhileWaiting;
+
+  bool get _waitingForNotice =>
+      _noticeAnimations.isNotEmpty || _returnedWhileConfirming;
+  // The first return happened while Add gift was still deciding its notice.
+  bool _returnedWhileConfirming = false;
 
   @override
   void initState() {
     super.initState();
     _binding.addObserver(this);
     _opportunity.addListener(_onArmed);
+    _opportunity.confirmationChanges.addListener(_schedule);
     _router.addListener(_onRouteChanged);
     _visibility.addListener(_onPeopleListChanged);
-    rootNavigatorObserver.addListener(_schedule);
-    peopleNavigatorObserver.addListener(_schedule);
+    rootNavigatorObserver.addListener(_onNavigatorChanged);
+    peopleNavigatorObserver.addListener(_onNavigatorChanged);
     _wasOnPeople = _isPeopleRoute();
   }
 
@@ -60,10 +68,12 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   void dispose() {
     _binding.removeObserver(this);
     _opportunity.removeListener(_onArmed);
+    _opportunity.confirmationChanges.removeListener(_schedule);
     _router.removeListener(_onRouteChanged);
     _visibility.removeListener(_onPeopleListChanged);
-    rootNavigatorObserver.removeListener(_schedule);
-    peopleNavigatorObserver.removeListener(_schedule);
+    rootNavigatorObserver.removeListener(_onNavigatorChanged);
+    peopleNavigatorObserver.removeListener(_onNavigatorChanged);
+    _clearNoticeWait();
     super.dispose();
   }
 
@@ -82,6 +92,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   }
 
   void _discard() {
+    _clearNoticeWait();
     _coverAtSave = null;
     _waitForListDeparture = false;
     _opportunity.discard();
@@ -108,13 +119,26 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
       _peopleVisit++;
       _coverAtSave = null;
       _waitForListDeparture = false;
+      if (_waitingForNotice) _discard();
     }
     _wasOnPeople = onPeople;
     _schedule();
   }
 
   void _onPeopleListChanged() {
-    if (!_visibility.hasCurrentPeopleList) _peopleVisit++;
+    if (!_visibility.hasCurrentPeopleList) {
+      _peopleVisit++;
+      if (_waitingForNotice) _discard();
+    }
+    _schedule();
+  }
+
+  void _onNavigatorChanged() {
+    if (_waitingForNotice &&
+        (rootNavigatorKey.currentState?.canPop() != false ||
+            peopleNavigatorObserver.topRoute != _peopleRouteWhileWaiting)) {
+      _discard();
+    }
     _schedule();
   }
 
@@ -147,10 +171,26 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
     }
     if (_coverAtSave?.isActive == true) return;
     _coverAtSave = null;
+    if (_opportunity.isWaitingForConfirmation) {
+      // Leaving this first return before the notice is decided spends it.
+      if (!navigator.canPop()) {
+        _returnedWhileConfirming = true;
+        _peopleRouteWhileWaiting ??= peopleNavigatorObserver.topRoute;
+      }
+      return;
+    }
     final listId = _opportunity.pendingFamilyId;
     if (listId == null) return;
-    final canPresent = _canPresent(listId);
-    // The first return spends the opportunity even if a notice blocks it.
+    final canPresent = _canPresentApartFromNotices(listId);
+    if (canPresent) {
+      final notices = _visibleNoticeAnimations();
+      if (notices.isNotEmpty) {
+        _waitForNotices(notices);
+        return;
+      }
+    }
+    _clearNoticeWait();
+    // Other blockers still spend the opportunity on the first return.
     _opportunity.take();
     if (!canPresent) return;
     final generation = _opportunity.generation;
@@ -163,7 +203,8 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
                 mounted &&
                 generation == _opportunity.generation &&
                 visit == _peopleVisit &&
-                _canPresent(listId),
+                _canPresentApartFromNotices(listId) &&
+                _visibleNoticeAnimations().isEmpty,
           ),
     );
   }
@@ -182,7 +223,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
       rootNavigatorObserver.isClosingRoute ||
       peopleNavigatorObserver.isClosingRoute;
 
-  bool _canPresent(String listId) {
+  bool _canPresentApartFromNotices(String listId) {
     if (!_visibility.canPresent ||
         _binding.lifecycleState != AppLifecycleState.resumed ||
         rootNavigatorKey.currentState?.canPop() != false ||
@@ -202,27 +243,52 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
         recovery.readiness != RecoveryReadiness.transferred &&
         !ref.read(selfPersonRequiredProvider) &&
         ref.read(surpriseMigrationStatusProvider) !=
-            SurpriseMigrationStatus.noticeRequired &&
-        !_hasVisibleNotice();
+            SurpriseMigrationStatus.noticeRequired;
   }
 
-  // ScaffoldMessenger has no getter for the current notice. Inspect the
-  // mounted foreground subtree only when a review could be presented.
-  bool _hasVisibleNotice() {
-    var found = false;
+  void _waitForNotices(Set<Animation<double>?> animations) {
+    _clearNoticeWait();
+    _peopleRouteWhileWaiting = peopleNavigatorObserver.topRoute;
+    _noticeAnimations = animations;
+    for (final animation in animations) {
+      animation?.addStatusListener(_onNoticeStatusChanged);
+    }
+  }
+
+  void _clearNoticeWait() {
+    for (final animation in _noticeAnimations) {
+      animation?.removeStatusListener(_onNoticeStatusChanged);
+    }
+    _noticeAnimations = {};
+    _returnedWhileConfirming = false;
+    _peopleRouteWhileWaiting = null;
+  }
+
+  void _onNoticeStatusChanged(AnimationStatus status) {
+    if (status != AnimationStatus.dismissed) return;
+    // Let Scaffold remove the notice and display any queued one before checking.
+    _binding.scheduleFrameCallback((_) {
+      if (mounted && _waitingForNotice) _schedule();
+    });
+  }
+
+  // ScaffoldMessenger has no getter for current notices. Their rendered
+  // widgets expose the animations that signal dismissal.
+  Set<Animation<double>?> _visibleNoticeAnimations() {
+    final animations = <Animation<double>?>{};
     void visit(Element element) {
-      if (found) return;
       final widget = element.widget;
       if (widget is Offstage && widget.offstage) return;
-      if (widget is SnackBar || widget is MaterialBanner) {
-        found = true;
-        return;
+      switch (widget) {
+        case SnackBar(:final animation) || MaterialBanner(:final animation):
+          animations.add(animation);
+        default:
+          element.visitChildElements(visit);
       }
-      element.visitChildElements(visit);
     }
 
     context.visitChildElements(visit);
-    return found;
+    return animations;
   }
 
   @override

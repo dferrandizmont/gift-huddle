@@ -26,15 +26,23 @@ bool rootNavigatorHasPopup() {
 /// Señala el montaje del navegador (primera ruta) y los cambios de su pila.
 /// Los receptores externos reintentan tras ese fotograma, sin sondear ni
 /// mantener fotogramas en marcha mientras el navegador no está montado.
-final rootNavigatorObserver = RootNavigatorObserver();
+final rootNavigatorObserver = RouteClosingObserver();
 final peopleNavigatorObserver = RouteClosingObserver();
 
 class RouteClosingObserver extends NavigatorObserver with ChangeNotifier {
   final _closingRoutes = <TransitionRoute<dynamic>>{};
   int _completedClosures = 0;
+  Route<dynamic>? _topRoute;
 
   int get completedClosures => _completedClosures;
   bool get isClosingRoute => _closingRoutes.isNotEmpty;
+  Route<dynamic>? get topRoute => _topRoute;
+
+  @override
+  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
+    if (topRoute.navigator == navigator) _topRoute = topRoute;
+    notifyListeners();
+  }
 
   @override
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
@@ -63,18 +71,6 @@ class RouteClosingObserver extends NavigatorObserver with ChangeNotifier {
 
   void _completeClosure() {
     _completedClosures++;
-    notifyListeners();
-  }
-}
-
-class RootNavigatorObserver extends RouteClosingObserver {
-  Route<dynamic>? _topRoute;
-
-  Route<dynamic>? get topRoute => _topRoute;
-
-  @override
-  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
-    if (topRoute.navigator == navigator) _topRoute = topRoute;
     notifyListeners();
   }
 }

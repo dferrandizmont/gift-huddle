@@ -29,12 +29,24 @@ final reviewOpportunityProvider = Provider<ReviewOpportunity>((ref) {
 
 /// One pending return to People, scoped to the current uninterrupted session.
 class ReviewOpportunity extends ChangeNotifier {
+  final _confirmations = ValueNotifier<int>(0);
   int _generation = 0;
   String? _familyId;
+  bool _disposed = false;
 
   int get generation => _generation;
   bool get isArmed => _familyId != null;
   String? get pendingFamilyId => _familyId;
+  bool get isWaitingForConfirmation => _confirmations.value > 0;
+  Listenable get confirmationChanges => _confirmations;
+
+  /// Holds review checks until Add gift has decided whether to show a notice.
+  VoidCallback waitForConfirmation() {
+    _confirmations.value++;
+    return () {
+      if (!_disposed) _confirmations.value--;
+    };
+  }
 
   void arm(String familyId, int generation) {
     if (generation != _generation || _familyId == familyId) return;
@@ -51,6 +63,13 @@ class ReviewOpportunity extends ChangeNotifier {
   void discard() {
     _generation++;
     _familyId = null;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _confirmations.dispose();
+    super.dispose();
   }
 }
 

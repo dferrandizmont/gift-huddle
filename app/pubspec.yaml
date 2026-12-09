@@ -1,7 +1,7 @@
 name: regalos
 description: "Regalos: quién regala qué a cada niño, sin cuentas."
 publish_to: 'none'
-version: 1.0.13+60
+version: 1.0.14+61
 
 environment:
   sdk: ^3.13.5

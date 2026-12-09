@@ -14,6 +14,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
+import '../../review/application/review_providers.dart';
 import 'gift_editor_screen.dart';
 
 /// Lo que hay que dejar libre al pie de una lista para que el botón (de 56 de
@@ -136,34 +137,44 @@ class AddGiftButton extends ConsumerWidget {
 
   Future<void> _open(BuildContext context, WidgetRef ref) async {
     ref.read(hapticsProvider).light();
-    final id = await openGiftEditor(context, chooseRecipient: true);
-    if (id == null || !context.mounted) {
-      return;
-    }
-    final personView = await ref
-        .read(familyControllerProvider.notifier)
-        .currentPersonView();
-    if (!context.mounted) return;
-    final l10n = AppLocalizations.of(context);
-    final view = personView?.toFamilyView() ?? ref.read(familyFullViewProvider);
-    if (view == null) return;
-    final gift = view.gifts.where((g) => g.id == id).firstOrNull;
-    final person = gift == null ? null : view.recipientsById[gift.recipientId];
-    if (person == null) {
-      return;
-    }
-    // El aviso lleva a la lista de esa persona: ahí se ve el regalo.
-    showRegalosSnackBar(
-      context,
-      SnackBar(
-        persist: false,
-        content: Text(l10n.giftAddedNotice(person.name)),
-        action: SnackBarAction(
-          label: l10n.giftAddedView,
-          onPressed: () => context.go('/people/${person.id}'),
+    final finishConfirmation = ref.read(reviewEnabledProvider)
+        ? ref.read(reviewOpportunityProvider).waitForConfirmation()
+        : null;
+    try {
+      final id = await openGiftEditor(context, chooseRecipient: true);
+      if (id == null || !context.mounted) {
+        return;
+      }
+      final personView = await ref
+          .read(familyControllerProvider.notifier)
+          .currentPersonView();
+      if (!context.mounted) return;
+      final l10n = AppLocalizations.of(context);
+      final view =
+          personView?.toFamilyView() ?? ref.read(familyFullViewProvider);
+      if (view == null) return;
+      final gift = view.gifts.where((g) => g.id == id).firstOrNull;
+      final person = gift == null
+          ? null
+          : view.recipientsById[gift.recipientId];
+      if (person == null) {
+        return;
+      }
+      // El aviso lleva a la lista de esa persona: ahí se ve el regalo.
+      showRegalosSnackBar(
+        context,
+        SnackBar(
+          persist: false,
+          content: Text(l10n.giftAddedNotice(person.name)),
+          action: SnackBarAction(
+            label: l10n.giftAddedView,
+            onPressed: () => context.go('/people/${person.id}'),
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      finishConfirmation?.call();
+    }
   }
 
   @override

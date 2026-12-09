@@ -10,9 +10,14 @@ import 'package:regalos/core/platform/secure_screen.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/regalos_nav_rail.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
+import 'package:regalos/features/family/application/own_gifts_notice.dart';
+import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/storage_providers.dart';
 import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 import 'package:regalos/features/gifts/presentation/gift_search.dart';
 import 'package:regalos/features/gifts/presentation/person_list_screen.dart';
+import 'package:regalos/features/gifts/presentation/wish_editor.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/review/application/review_providers.dart';
 import 'package:regalos/features/settings/presentation/pin_verify_screen.dart';
@@ -325,7 +330,181 @@ void main() {
     });
   }
 
-  for (final overlay in ['PIN', 'dialog', 'snackbar', 'surprise notice']) {
+  for (final interruption in ['none', 'navigation', 'dialog']) {
+    screenTest('Add gift waits for the confirmation ($interruption)', (
+      tester,
+      phone,
+    ) async {
+      final notice = find.text('Regalo añadido a la lista de Aritz');
+      final calls = monitorStore(
+        tester,
+        onCall: () {
+          expect(notice, findsNothing);
+        },
+      );
+      await start(tester, phone);
+      await addGiftFromPeople(tester);
+      expect(notice, findsOneWidget);
+      expect(opportunity(phone).isArmed, isTrue);
+      expect(calls, isEmpty);
+
+      switch (interruption) {
+        case 'navigation':
+          await tapText(tester, 'Ver');
+          expect(find.byType(PersonListScreen), findsOneWidget);
+          expect(opportunity(phone).isArmed, isFalse);
+        case 'dialog':
+          unawaited(
+            showDialog<void>(
+              context: rootNavigatorKey.currentContext!,
+              builder: (_) => const AlertDialog(content: Text('Aritz')),
+            ),
+          );
+          await settle(tester);
+          expect(opportunity(phone).isArmed, isFalse);
+          rootNavigatorKey.currentState!.pop();
+      }
+
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(notice, findsNothing);
+      expect(opportunity(phone).isArmed, isFalse);
+      if (interruption == 'none') {
+        expect(calls, ['isAvailable', 'requestReview']);
+      } else {
+        await navigate(tester, phone, AppRoutes.people);
+        expect(calls, isEmpty);
+      }
+    });
+  }
+
+  screenTest(
+    'Add gift waits for a confirmation that arrives after closing',
+    (tester, phone) async {
+      final notice = find.text('Regalo añadido a la lista de Aritz');
+      final calls = monitorStore(
+        tester,
+        onCall: () {
+          expect(notice, findsNothing);
+        },
+      );
+      await start(tester, phone);
+      final store =
+          phone.container.read(familyStoreProvider) as _DelayedViewStore;
+      final lookup = Completer<void>();
+      store.confirmationRead = lookup.future;
+      await addGiftFromPeople(tester);
+      expect(rootNavigatorObserver.isClosingRoute, isFalse);
+      expect(store.delayedRead, isTrue);
+      expect(notice, findsNothing);
+      expect(calls, isEmpty);
+      expect(opportunity(phone).isArmed, isTrue);
+
+      lookup.complete();
+      await settle(tester);
+      expect(notice, findsOneWidget);
+      expect(calls, isEmpty);
+
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(notice, findsNothing);
+      expect(calls, ['isAvailable', 'requestReview']);
+      expect(opportunity(phone).isArmed, isFalse);
+    },
+    overrides: [
+      familyStoreProvider.overrideWith(
+        (ref) => _DelayedViewStore(
+          secrets: ref.read(secretStoreProvider),
+          files: ref.read(fileStoreProvider),
+          deviceKeys: ref.read(deviceKeysStoreProvider),
+        ),
+      ),
+    ],
+  );
+
+  screenTest(
+    'leaving People while Add gift decides its confirmation spends it',
+    (tester, phone) async {
+      final calls = monitorStore(tester);
+      await start(tester, phone);
+      final store =
+          phone.container.read(familyStoreProvider) as _DelayedViewStore;
+      final lookup = Completer<void>();
+      store.confirmationRead = lookup.future;
+      await addGiftFromPeople(tester);
+      expect(store.delayedRead, isTrue);
+      expect(opportunity(phone).isArmed, isTrue);
+
+      await navigate(tester, phone, AppRoutes.occasions);
+      lookup.complete();
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      await navigate(tester, phone, AppRoutes.people);
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(calls, isEmpty);
+      expect(opportunity(phone).isArmed, isFalse);
+    },
+    overrides: [
+      familyStoreProvider.overrideWith(
+        (ref) => _DelayedViewStore(
+          secrets: ref.read(secretStoreProvider),
+          files: ref.read(fileStoreProvider),
+          deviceKeys: ref.read(deviceKeysStoreProvider),
+        ),
+      ),
+    ],
+  );
+
+  screenTest('waits for a snackbar after creating a wish', (
+    tester,
+    phone,
+  ) async {
+    const confirmation = 'Deseo guardado';
+    final notice = find.text(confirmation);
+    final calls = monitorStore(
+      tester,
+      onCall: () {
+        expect(notice, findsNothing);
+      },
+    );
+    await start(tester, phone, selfRecipient: 'leo');
+    expect(rootNavigatorKey.currentState!.canPop(), isFalse);
+    final context = rootNavigatorKey.currentContext!;
+    final messenger = ScaffoldMessenger.of(context);
+    // Supply a confirmation after the real wish editor saves and returns.
+    final edit = openWishEditor(context, recipientId: 'leo').then((id) {
+      if (id != null) {
+        messenger.showSnackBar(const SnackBar(content: Text(confirmation)));
+      }
+      return id;
+    });
+    await settle(tester);
+    final editor = find.byType(WishEditor);
+    await tester.enterText(
+      find.descendant(
+        of: editor,
+        matching: find.widgetWithText(TextField, 'Regalo'),
+      ),
+      'Cometa',
+    );
+    await tester.tap(
+      find.descendant(of: editor, matching: find.text('Guardar')),
+    );
+    await settle(tester);
+    expect(await edit, isNotNull);
+    expect(notice, findsOneWidget);
+    expect(opportunity(phone).isArmed, isTrue);
+    expect(calls, isEmpty);
+
+    messenger.removeCurrentSnackBar();
+    await settle(tester);
+    expect(opportunity(phone).isArmed, isFalse);
+    expect(calls, ['isAvailable', 'requestReview']);
+  }, prefs: const {kOwnGiftsHiddenSeenKey: true});
+
+  for (final overlay in ['PIN', 'dialog', 'surprise notice']) {
     screenTest('skips the first return with a $overlay visible', (
       tester,
       phone,
@@ -355,13 +534,6 @@ void main() {
               builder: (_) => const AlertDialog(content: Text('Aritz')),
             ),
           );
-        case 'snackbar':
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Aritz'),
-              duration: Duration(seconds: 10),
-            ),
-          );
         case 'surprise notice':
           unawaited(showSurpriseNotice(context));
       }
@@ -372,10 +544,31 @@ void main() {
       if (rootNavigatorKey.currentState!.canPop()) {
         rootNavigatorKey.currentState!.pop();
       }
-      ScaffoldMessenger.of(context).removeCurrentSnackBar();
       await settle(tester);
       expect(calls, isEmpty);
     });
+  }
+}
+
+class _DelayedViewStore extends FamilyStore {
+  _DelayedViewStore({
+    required super.secrets,
+    required super.files,
+    required super.deviceKeys,
+  });
+
+  Future<void>? confirmationRead;
+  bool delayedRead = false;
+
+  @override
+  Future<int> readCommonFormatFloor() async {
+    final read = confirmationRead;
+    // Let the save finish and delay currentPersonView as the editor closes.
+    if (read != null && rootNavigatorObserver.isClosingRoute) {
+      delayedRead = true;
+      await read;
+    }
+    return super.readCommonFormatFloor();
   }
 }
 
@@ -386,11 +579,40 @@ Future<void> start(
   WidgetTester tester,
   FakePhone phone, {
   bool pin = false,
+  String? selfRecipient,
 }) async {
   await seedSample(tester, phone, pin: pin);
+  if (selfRecipient != null) {
+    await driveAsync(
+      tester,
+      () => familyOf(phone).setSelfRecipient(selfRecipient),
+    );
+  }
   opportunity(phone).take();
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
   await pumpRegalos(tester, phone);
+}
+
+Future<void> addGiftFromPeople(WidgetTester tester) async {
+  await tester.tap(find.widgetWithText(FloatingActionButton, 'Añadir regalo'));
+  await settle(tester);
+  await tester.tap(find.bySemanticsLabel(RegExp(r'^Para quién')));
+  await settle(tester);
+  await tester.tap(
+    find.descendant(of: find.byType(BottomSheet), matching: find.text('Aritz')),
+  );
+  await settle(tester);
+  final editor = find.byType(GiftEditorScreen);
+  await tester.enterText(
+    find.descendant(
+      of: editor,
+      matching: find.widgetWithText(TextField, 'Regalo'),
+    ),
+    'Cometa',
+  );
+  await tester.tap(find.descendant(of: editor, matching: find.text('Guardar')));
+  await settle(tester);
+  expect(editor, findsNothing);
 }
 
 Future<void> navigate(

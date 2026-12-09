@@ -4,6 +4,10 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.14 · 2026-12-09
+
+- In the store versions, the rating request now also appears after you add a gift with the Add gift button, once its confirmation disappears.
+
 ## 1.0.13 · 2026-12-09
 
 - The first sync after updating is much faster on phones with many gifts.
