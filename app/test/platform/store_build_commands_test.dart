@@ -46,7 +46,11 @@ void main() {
       isTrue,
     );
     expect(offenders, isEmpty);
-  });
+  },
+      // The public repository does not carry the store guides.
+      skip: !File('../docs/tienda/play.md').existsSync()
+          ? 'needs docs/tienda (not in this repository)'
+          : false);
 
   test('sin servidor fijado, el principal lleva su reserva', () {
     expect(
