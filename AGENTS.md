@@ -2,7 +2,7 @@
 
 Gift Huddle is GPL-3.0-or-later; see LICENSE and CONTRIBUTING.md.
 
-- `app/`: Flutter 3.47.7 application and tests.
+- `app/`: Flutter 3.50.1 application and tests.
 - `server/`: Cloudflare Worker and TypeScript tests.
 - `docs/adr/`: architecture decisions, including the sync model.
 

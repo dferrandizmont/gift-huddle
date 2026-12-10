@@ -8,7 +8,7 @@ Comunica problemas de seguridad según [SECURITY.md](SECURITY.md).
 
 ## Compilar y probar
 
-Usa Flutter 3.47.7, con Android SDK o macOS y Xcode para iOS.
+Usa Flutter 3.50.1, con Android SDK o macOS y Xcode para iOS.
 
 ```sh
 cd app && flutter pub get && flutter gen-l10n && dart run build_runner build -d && flutter test
