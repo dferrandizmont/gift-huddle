@@ -9,8 +9,14 @@ permissions:
 
 jobs:
   app:
+    # The suite is split in four parts that run at the same time.
+    name: app (part ${{ matrix.shard }} of 0-3)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     defaults:
       run:
         working-directory: app
@@ -22,11 +28,13 @@ jobs:
         with:
           flutter-version: 3.50.1
           channel: stable
+          cache: true
       - run: flutter pub get
       - run: flutter gen-l10n
       - run: dart run build_runner build -d
-      - run: flutter analyze
-      - run: flutter test
+      - if: matrix.shard == 0
+        run: flutter analyze
+      - run: flutter test --total-shards 4 --shard-index ${{ matrix.shard }}
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 10
