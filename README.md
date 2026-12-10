@@ -8,7 +8,7 @@
 
 [![Code: GPL-3.0](https://img.shields.io/badge/Code-GPL--3.0-C9245F)](LICENSE)
 [![Version](https://img.shields.io/github/v/release/dferrandizmont/gift-huddle?include_prereleases&label=version&color=C9245F)](https://github.com/dferrandizmont/gift-huddle/releases)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy_me_a_coffee-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/danielmfdev)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/danielmf.dev)
 
 Gift Huddle is the family's gift notebook. Note what each person wants, who is giving it and for which occasion, and see at a glance what is still to buy or to wrap. It is made for homes where Christmas, Three Kings and birthdays are shared out among several people.
 

@@ -1,42 +1,42 @@
-Migración Ko-fi a BMC bloqueada por la plantilla fuente
-
-## Estado
-
-No se hicieron cambios de migración. La plantilla indicada en `C:/Users/dferr/wt-bmc-agents/skills/readme-app/template.md` todavía contiene el badge Ko-fi y `https://ko-fi.com/danielmfdev`. Según el brief, esto obliga a parar; no se inventó un formato BMC ni se modificaron los README.
+Migración de financiación a Buy Me a Coffee en los README
 
 ## Ficheros cambiados
 
-- `report.md`: informe de bloqueo y clasificación de la auditoría.
+- `README.md`: actualicé el badge inglés en su posición original, con formato y texto de la plantilla fuente.
+- `README.es.md`: actualicé el badge en español, conservando el texto localizado definido en `i18n.json`.
+- `README.ca.md`: actualicé el badge en catalán, conservando el texto localizado definido en `i18n.json`.
+- `report.md`: documenté cambios, coincidencias residuales y verificaciones.
+
+Los tres badges enlazan a `https://buymeacoffee.com/danielmf.dev`. No alteré otros badges, sus posiciones, las declaraciones de gratuidad, privacidad o los iconos de la aplicación. No añadí enlaces de financiación donde no existían.
 
 ## Coincidencias restantes
 
-Salida de `git grep -n -i -E 'ko[-_ ]?fi|ko--fi|danielmfdev'` tras la revisión:
+La búsqueda inicial halló los tres badges migrados y las siguientes seis coincidencias, que también aparecen en la búsqueda final:
 
-- `README.ca.md:11` — FASE 1 pendiente, bloqueada por la plantilla; badge y URL propios por migrar.
-- `README.es.md:11` — FASE 1 pendiente, bloqueada por la plantilla; badge y URL propios por migrar.
-- `README.md:11` — FASE 1 pendiente, bloqueada por la plantilla; badge y URL propios por migrar.
-- `app/test/platform/external_link_test.dart:51` — FASE 2 (test/código); referencia de URL de prueba.
-- `app/test/screens/settings_test.dart:194` — FASE 2, TEST NEGATIVO; comprueba que la etiqueta Ko-fi no aparece.
-- `app/test/web_device/presentation/web_app_ui_test.dart:283` — FASE 2 (comentario de test).
-- `app/test/web_device/presentation/web_app_ui_test.dart:284` — FASE 2, TEST NEGATIVO; comprueba que el texto Ko-fi no aparece.
-- `app/test/widgets/coherence_f1_test.dart:215` — FASE 2 (fixture de test).
-- `app/test/widgets/coherence_f1_test.dart:220` — FASE 2 (fixture de test de disposición con etiqueta/URL largas).
+- `app/test/platform/external_link_test.dart:51` — FASE 2; URL usada por un test.
+- `app/test/screens/settings_test.dart:194` — FASE 2, TEST NEGATIVO; comprueba que la etiqueta anterior no aparece.
+- `app/test/web_device/presentation/web_app_ui_test.dart:283` — FASE 2, TEST NEGATIVO; comentario del test de ausencia.
+- `app/test/web_device/presentation/web_app_ui_test.dart:284` — FASE 2, TEST NEGATIVO; comprobación de ausencia en la interfaz web.
+- `app/test/widgets/coherence_f1_test.dart:215` — FASE 2; URL larga de ejemplo para un test de disposición.
+- `app/test/widgets/coherence_f1_test.dart:220` — FASE 2; etiqueta y URL de ejemplo para el mismo test de disposición.
 
-No se encontraron coincidencias en las categorías LEGAL/HISTÓRICO o TERCERO. No se editaron archivos de esas categorías.
+No quedan coincidencias en README, documentación, financiación ni webs de FASE 1. No hubo coincidencias LEGAL/HISTÓRICO ni enlaces de terceros en la búsqueda. No modifiqué código, tests, traducciones de la app ni históricos.
 
 ## Gemelo
 
-No se comparó el gemelo: la migración se detuvo al detectar Ko-fi en la plantilla fuente y no se realizaron cambios que sincronizar.
+No comparé el gemelo: la instrucción aplicable limita el trabajo a este worktree y no permite salir a otros repositorios. No sincronicé ficheros.
 
 ## Comprobaciones
 
-- Lectura de `AGENTS.md`; `CLAUDE.md` no existe en la raíz.
-- Revisadas `template.md`, `i18n.json` y la ayuda de `check_readme.py`. La plantilla aún usa Ko-fi; por la condición explícita de parada, no se ejecutó el validador de README.
-- Auditoría `git grep` inicial y repetida: resultados listados arriba.
-- `git diff --check`: correcto (sin errores).
-- `git diff --stat`: sin cambios de migración (antes de crear este informe).
-- No se verificaron enlaces BMC nuevos: la migración no pudo empezar sin el formato fuente autorizado.
+- Leí `AGENTS.md`; `CLAUDE.md` no existe en la raíz.
+- Leí la plantilla y `i18n.json`. La plantilla ya contenía el formato BMC esperado y los textos de badge por idioma.
+- Consulté la ayuda del validador y ejecuté `python C:\Users\dferr\wt-bmc-agents\skills\readme-app\scripts\check_readme.py F:\Users\dferrandizmont\Documents\Projects\mobile\wt-bmc-gift-huddle-public`: OK. Emitió una advertencia de longitud para `README.md` (1166 palabras; objetivo indicado 450–650).
+- Auditoría inicial y final con `git grep` insensible a mayúsculas/minúsculas para los términos auditados; resultados clasificados arriba.
+- Comprobé los tres enlaces nuevos y que la URL coincide literalmente con la indicada en el encargo.
+- `git diff --check`: correcto.
+- `git diff --stat`: ejecutado; incluye los tres README y este informe.
+- No ejecuté tests, analyze ni builds; los cambios son documentación y badges de README.
 
-## Dudas y bloqueo
+## Dudas
 
-Actualizar primero la plantilla fuente indicada para que contenga el formato exacto del badge BMC y sus textos por idioma. Después podrá continuarse esta migración acotada.
+- No pude confirmar diferencias respecto al gemelo sin salir de este worktree.

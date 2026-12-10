@@ -8,7 +8,7 @@
 
 [![Codi: GPL-3.0](https://img.shields.io/badge/Codi-GPL--3.0-C9245F)](LICENSE)
 [![versió](https://img.shields.io/github/v/release/dferrandizmont/gift-huddle?include_prereleases&label=versi%C3%B3&color=C9245F)](https://github.com/dferrandizmont/gift-huddle/releases)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Convida%27m_a_un_caf%C3%A8-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/danielmfdev)
+[![Buy Me a Coffee](https://img.shields.io/badge/Convida%27m_a_un_caf%C3%A8-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/danielmf.dev)
 
 Gift Huddle és la llibreta de regals de la família. Apunta què vol cada persona, qui l'hi regala i en quina ocasió, i mira d'un cop d'ull què falta per comprar o per embolicar. Està pensada per a les cases on Nadal, Reis i els aniversaris es reparteixen entre uns quants.
 

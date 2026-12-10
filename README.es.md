@@ -8,7 +8,7 @@
 
 [![Código: GPL-3.0](https://img.shields.io/badge/C%C3%B3digo-GPL--3.0-C9245F)](LICENSE)
 [![versión](https://img.shields.io/github/v/release/dferrandizmont/gift-huddle?include_prereleases&label=versi%C3%B3n&color=C9245F)](https://github.com/dferrandizmont/gift-huddle/releases)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Inv%C3%ADtame_a_un_caf%C3%A9-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/danielmfdev)
+[![Buy Me a Coffee](https://img.shields.io/badge/Inv%C3%ADtame_a_un_caf%C3%A9-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/danielmf.dev)
 
 Gift Huddle es la libreta de regalos de la familia. Apunta qué quiere cada persona, quién se lo regala y en qué ocasión, y mira de un vistazo qué falta por comprar o por envolver. Está pensada para las casas donde Navidad, Reyes y los cumpleaños se reparten entre varios.
 
