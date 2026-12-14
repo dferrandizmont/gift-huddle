@@ -40,6 +40,7 @@ import '../../sync/domain/sync_status.dart';
 import '../../sync/presentation/identity_rules_ui.dart';
 import '../../sync/presentation/invite_screen.dart';
 import '../../sync/presentation/join_invite_screen.dart';
+import '../../sync/presentation/surprise_notice.dart' show showSurpriseNotice;
 import '../../sync/presentation/sync_texts.dart';
 import '../../web_device/presentation/connect_web_flow.dart';
 import '../application/share_service.dart';
@@ -422,6 +423,12 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                           health: health,
                           common4: common4,
                           people: people,
+                          entries: entries,
+                          // Otra incidencia más grave en la pantalla va
+                          // primero: el cambio de formato no se suma.
+                          formatNoticeHidden: toReview > 0 || reconnect,
+                          onReadNotice: () =>
+                              unawaited(showSurpriseNotice(context)),
                           onReconnect: () => unawaited(context.push('/join')),
                           onReview: () => _review(people),
                           onReviewPhone: (id) =>
@@ -466,6 +473,12 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                                 people: people,
                                 selfName: myName,
                                 common4: common4,
+                                formatPending:
+                                    !common4 &&
+                                    (health?.formatPendingDevices.contains(
+                                          entry.row.deviceId,
+                                        ) ??
+                                        false),
                                 onTap: () => _openDevice(entry, people, myName),
                               ),
                             )
@@ -608,8 +621,10 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
 /// tiene (o no se conoce), el nombre del móvil; si tampoco, «Otro móvil» (o
 /// «Este móvil» para el propio). Subtítulo: «Este móvil», «Conectado a esta
 /// familia» o, según su estado, que espera aprobación, está congelado, hay que
-/// confirmar de quién es o aún no abre las sorpresas. Se toca para abrir su
-/// hoja.
+/// confirmar de quién es o aún no abre las sorpresas. Si solo está conectado y
+/// aún no ha completado el cambio de formato de las sorpresas ([formatPending]),
+/// dice «Conectado · Falta abrir o actualizar» y lleva una marca; cualquier otra
+/// incidencia va primero. Se toca para abrir su hoja.
 Widget _v2DeviceRow(
   AppLocalizations l10n,
   FamilyDeviceEntry entry, {
@@ -617,6 +632,7 @@ Widget _v2DeviceRow(
   required String selfName,
   required VoidCallback onTap,
   bool common4 = false,
+  bool formatPending = false,
 }) {
   final row = entry.row;
   final name = deviceTitle(
@@ -650,7 +666,14 @@ Widget _v2DeviceRow(
         row.isWeb ? l10n.devicesWebHint : l10n.devicesPeerHint,
     };
   }
-  return _DeviceRow(name: name, hint: hint, onTap: onTap, isWeb: row.isWeb);
+  final marked = formatPending && connectedPlainly(entry, common4: common4);
+  return _DeviceRow(
+    name: name,
+    hint: marked ? l10n.devicesFormatPendingHint : hint,
+    onTap: onTap,
+    isWeb: row.isWeb,
+    marked: marked,
+  );
 }
 
 /// El aviso de que hay móviles por revisar, con el botón que abre la bandeja.
@@ -789,6 +812,7 @@ class _DeviceRow extends StatelessWidget {
     this.hint,
     this.onTap,
     this.isWeb = false,
+    this.marked = false,
   });
 
   final String name;
@@ -796,27 +820,78 @@ class _DeviceRow extends StatelessWidget {
   final VoidCallback? onTap;
   final bool isWeb;
 
+  /// Lleva la marca de «falta abrir o actualizar» (el cambio de formato de las
+  /// sorpresas): un cuadrito de tinta en la esquina del icono, que entra y sale
+  /// con un muelle `snap`; con «Reducir movimiento», solo se funde. La frase
+  /// de debajo dice lo mismo con palabras.
+  final bool marked;
+
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
+    final motion = RegalosMotion.of(context);
     return SettingsRow(
-      leading: Container(
-        width: 36,
-        height: 36,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: t.soft,
-          borderRadius: RegalosShape.chip,
-        ),
-        child: StrokeIcon(
-          isWeb ? SettingsIcons.computer : SettingsIcons.phone,
-          size: 20,
-          color: t.textOnSoft,
-          strokeWidth: 1.9,
-        ),
+      leading: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: t.soft,
+              borderRadius: RegalosShape.chip,
+            ),
+            child: StrokeIcon(
+              isWeb ? SettingsIcons.computer : SettingsIcons.phone,
+              size: 20,
+              color: t.textOnSoft,
+              strokeWidth: 1.9,
+            ),
+          ),
+          Positioned(
+            top: -4,
+            right: -4,
+            child: ExcludeSemantics(
+              child: AnimatedScale(
+                key: const ValueKey<String>('device-format-mark'),
+                scale: marked ? 1 : (motion.reduce ? 1 : 0.4),
+                duration: motion.duration(RegalosSprings.snapDuration),
+                curve: motion.curve(RegalosCurves.snap),
+                child: AnimatedOpacity(
+                  opacity: marked ? 1 : 0,
+                  duration: RegalosMotion.fade,
+                  child: Container(
+                    width: 18,
+                    height: 18,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: t.ink,
+                      borderRadius: BorderRadius.circular(
+                        RegalosShape.tinyRadius,
+                      ),
+                      // El halo es el fondo de la fila: el de la columna de
+                      // Ajustes (`t.bg`, también en el panel de detalle de
+                      // escritorio y en oscuro). Las filas de esta lista no
+                      // se eligen ni llevan otro fondo.
+                      border: Border.all(color: t.bg, width: 1.5),
+                    ),
+                    child: StrokeIcon(
+                      tablerAlertTriangle,
+                      size: 11,
+                      color: t.bg,
+                      strokeWidth: 2.2,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
       title: name,
       hint: hint,
+      animateHint: true,
       onTap: onTap,
     );
   }

@@ -79,6 +79,9 @@ final webSecretsNoticeDismissedProvider =
 ///   se deje abierta en un ordenador compartido (se puede cerrar y no vuelve a
 ///   salir en este navegador, ni tras bloquear ni tras recargar, hasta que se
 ///   olvide este ordenador);
+/// - con cambios en secreto que esperan a pasar por el móvil (antes del
+///   corte a RG 4): «abre Gift Huddle en tu móvil para que estos cambios
+///   lleguen a la familia»;
 /// - con el buzón de cambios retenido por el servidor: para quién, y que se
 ///   reintenta solo;
 /// - con cambios descartados: cuántos y por qué (se puede cerrar; en la sesión
@@ -117,6 +120,19 @@ class WebSecretsNotice extends ConsumerWidget {
           show: !state.commonV4 && state.secrets == WebSecretsState.waitingKeys,
           icon: SettingsIcons.phone,
           text: l10n.webSecretsWaitingPhone,
+        ),
+        // Antes del corte al formato nuevo de las sorpresas, lo que hace la
+        // web pasa primero por el móvil: sin móvil abierto, no llega a la
+        // familia. Solo para quien tiene cambios propios pendientes; lo ya
+        // dicho por «abre la app en tu móvil» no se repite.
+        _FoldingCard(
+          show:
+              !state.commonV4 &&
+              state.pendingSecretGifts > 0 &&
+              state.secrets != WebSecretsState.waitingKeys &&
+              state.secrets != WebSecretsState.reconnect,
+          icon: SettingsIcons.phone,
+          text: l10n.webFormatPendingPhone,
         ),
         _FoldingCard(
           show:

@@ -13,12 +13,15 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/stroke_icon.dart';
+import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../sync/application/family_device_review.dart'
+    show FamilyDeviceEntry;
 import '../../sync/application/family_devices.dart' show FamilyDeviceRow;
 import '../../sync/application/v2_health_provider.dart';
 import '../../sync/application/sync_v2_engine.dart' show UnbackedRevocation;
 import '../../sync/application/v2_resolution_actions.dart';
-import 'device_sheets.dart' show deviceTitle;
+import 'device_sheets.dart' show connectedPlainly, deviceTitle;
 
 // Avisos persistentes de Móviles de la familia que salen del estado v2 (fase 3,
 // lote 3b): otro móvil quitó este, sorpresas en pausa, la sincronización en
@@ -55,6 +58,9 @@ class V2HealthNotices extends StatelessWidget {
     required this.onReview,
     this.onReviewPhone,
     this.common4 = false,
+    this.entries,
+    this.formatNoticeHidden = false,
+    this.onReadNotice,
   });
 
   /// Lo observado del servicio.
@@ -77,6 +83,18 @@ class V2HealthNotices extends StatelessWidget {
   /// id. Sin ella, abre la bandeja entera.
   final void Function(String deviceId)? onReviewPhone;
 
+  /// Los dispositivos de la lista con su estado: con ellos se sabe si cada uno
+  /// de los que faltan por completar el cambio de formato tiene fila marcada.
+  final List<FamilyDeviceEntry>? entries;
+
+  /// Hay otra incidencia más grave en la pantalla (móviles por revisar,
+  /// volver a conectar): esa va primero y el aviso del cambio de formato calla.
+  /// Las filas siguen marcadas.
+  final bool formatNoticeHidden;
+
+  /// «Leer el aviso»: abre el aviso de cómo se guardan las sorpresas.
+  final VoidCallback? onReadNotice;
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
@@ -97,6 +115,17 @@ class V2HealthNotices extends StatelessWidget {
         : health.commonPendingWriter;
     final pausedFrom = (people[health.pausedFromPerson] ?? '').trim();
     final pausedTo = (people[health.pausedToPerson] ?? '').trim();
+    // El cambio de formato de las sorpresas (ADR 0011) va detrás de cualquier
+    // otra incidencia: revocación, congelados, pausa, y las de la pantalla
+    // ([formatNoticeHidden]). Solo depende de credenciales y formato.
+    final format =
+        health.revokedByOthers ||
+            common4 ||
+            formatNoticeHidden ||
+            (health.frozenPeople.isNotEmpty) ||
+            pausedBy != null
+        ? null
+        : FormatPendingNotice.of(health, entries);
     return AnimatedRows(
       rows: [
         if (health.revokedByOthers)
@@ -145,6 +174,35 @@ class V2HealthNotices extends StatelessWidget {
               ),
             ),
           ),
+        if (format != null && format.self)
+          AnimatedRowItem(
+            id: 'format-self',
+            child: gap(
+              _NoticeCard(
+                icon: tablerAlertTriangle,
+                title: l10n.devicesFormatPendingSelfTitle,
+                body: l10n.devicesFormatPendingSelfBody,
+                actionLabel: l10n.devicesFormatPendingRead,
+                onAction: onReadNotice ?? () {},
+              ),
+            ),
+          )
+        else if (format != null)
+          AnimatedRowItem(
+            id: 'format',
+            child: gap(
+              _NoticeCard(
+                icon: tablerAlertTriangle,
+                title: l10n.devicesFormatPendingTitle(format.count),
+                body: format.allMarked
+                    ? l10n.devicesFormatPendingBody
+                    : l10n.devicesFormatPendingBodyUnlisted,
+                extra: format.webConnected
+                    ? l10n.devicesFormatPendingWebNote
+                    : null,
+              ),
+            ),
+          ),
         if (health.renewSuggested)
           AnimatedRowItem(
             id: 'renew',
@@ -155,15 +213,76 @@ class V2HealthNotices extends StatelessWidget {
   }
 }
 
-/// Un aviso con su explicación y una sola acción.
+/// Lo que dice el aviso del cambio de formato de las sorpresas (ADR 0011):
+/// qué dispositivos aún no han anunciado el formato nuevo.
+///
+/// Depende solo de credenciales y formato, igual con cero que con veinte
+/// sorpresas, y nunca afirma que alguien tenga una versión vieja ni que haya
+/// rechazado el aviso.
+@immutable
+class FormatPendingNotice {
+  /// Crea el aviso.
+  const FormatPendingNotice({
+    required this.self,
+    required this.count,
+    required this.allMarked,
+    required this.webConnected,
+  });
+
+  /// Es este móvil el que falta (falta aceptar el aviso de sorpresas): se
+  /// ofrece «Leer el aviso» en lugar de lo de los otros dispositivos.
+  final bool self;
+
+  /// Cuántos otros dispositivos faltan.
+  final int count;
+
+  /// Si todos tienen una fila marcada en la lista (si no, el aviso no manda
+  /// «tocar el dispositivo marcado»).
+  final bool allMarked;
+
+  /// Si la familia tiene una web conectada.
+  final bool webConnected;
+
+  /// El aviso para [health] y la lista [entries], o null si no hay nada que
+  /// decir (RG 4, o todos han completado el cambio).
+  static FormatPendingNotice? of(
+    V2Health health,
+    List<FamilyDeviceEntry>? entries,
+  ) {
+    if (health.selfFormatPending) {
+      return const FormatPendingNotice(
+        self: true,
+        count: 0,
+        allMarked: true,
+        webConnected: false,
+      );
+    }
+    final pending = health.formatPendingDevices;
+    if (pending.isEmpty) return null;
+    final list = entries ?? const <FamilyDeviceEntry>[];
+    final marked = {
+      for (final e in list)
+        if (pending.contains(e.row.deviceId) && connectedPlainly(e))
+          e.row.deviceId,
+    };
+    return FormatPendingNotice(
+      self: false,
+      count: pending.length,
+      allMarked: marked.length == pending.length,
+      webConnected: list.any((e) => e.row.isWeb && !e.row.isInactiveWeb),
+    );
+  }
+}
+
+/// Un aviso con su explicación y, si hace falta, una sola acción.
 class _NoticeCard extends StatelessWidget {
   const _NoticeCard({
     required this.icon,
     required this.title,
     required this.body,
     this.extra,
-    required this.actionLabel,
-    required this.onAction,
+    this.actionLabel,
+    this.onAction,
   });
 
   final StrokeIconBuilder icon;
@@ -172,8 +291,10 @@ class _NoticeCard extends StatelessWidget {
 
   /// Una segunda frase, aparte del cuerpo.
   final String? extra;
-  final String actionLabel;
-  final VoidCallback onAction;
+
+  /// La acción; sin ella, el aviso solo informa.
+  final String? actionLabel;
+  final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
@@ -221,17 +342,19 @@ class _NoticeCard extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: t.text,
-                minimumSize: const Size(44, 48),
-                side: BorderSide(color: t.controlBorder),
-                shape: _buttonShape,
+            if (actionLabel != null) ...[
+              const SizedBox(height: 12),
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: t.text,
+                  minimumSize: const Size(44, 48),
+                  side: BorderSide(color: t.controlBorder),
+                  shape: _buttonShape,
+                ),
+                onPressed: onAction,
+                child: Text(actionLabel!),
               ),
-              onPressed: onAction,
-              child: Text(actionLabel),
-            ),
+            ],
           ],
         ),
       ),

@@ -4,6 +4,12 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.15 · 2026-12-14
+
+- Syncing is fast again while another device in the family hasn't finished switching to the new surprises format. Surprise changes made on the web reach the family as soon as you open your phone.
+- Surprises saved while the family waits for that switch are always carried over when it happens.
+- Family phones shows which phone or browser still needs to open or update Gift Huddle to finish the switch.
+
 ## 1.0.14 · 2026-12-09
 
 - In the store versions, the rating request now also appears after you add a gift with the Add gift button, once its confirmation disappears.

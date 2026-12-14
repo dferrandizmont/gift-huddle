@@ -1210,12 +1210,17 @@ class SyncV2Engine {
     this.handoffWebCommon = false,
     this.onRegistryChange,
     this.onRevoked,
+    this.onLegacyUpload,
+    this.onConservationAfterUpload,
     this.withinLock,
     this.withinRoundLock,
     this._slotBatchLimit = kV2MaxSlotsPerPut,
     this.onSlotBatchReduced,
     this.delayMigration = Future<void>.delayed,
-  }) : assert(withinLock == null || withinRoundLock == null);
+    SurpriseMigrationConservation? migrationConservation,
+  }) : _migrationConservation =
+           migrationConservation ?? SurpriseMigrationConservation(),
+       assert(withinLock == null || withinRoundLock == null);
 
   /// La API v2.
   final SyncV2Transport transport;
@@ -1244,6 +1249,12 @@ class SyncV2Engine {
   /// Signals loss of access before any writes or waits following detection.
   final void Function()? onRevoked;
 
+  /// Signals a legacy list upload before sending the prepared write.
+  final void Function()? onLegacyUpload;
+
+  /// Publishes the confirmation before starting follow-up conservation.
+  final void Function()? onConservationAfterUpload;
+
   /// The app validates its current generation whenever it enters this lock.
   /// Isolated callers (such as recovery) already own their local stores.
   final Future<T> Function<T>(Future<T> Function())? withinLock;
@@ -1258,6 +1269,9 @@ class SyncV2Engine {
   /// Wait between legacy migration rounds, outside the family lock.
   final Future<void> Function(Duration) delayMigration;
   static final _migrationJitter = Random();
+  final SurpriseMigrationConservation _migrationConservation;
+  bool _waitingOnOtherCapability = false;
+  bool _conservationRequested = false;
 
   Future<T> _runLocked<T>(Future<T> Function() action) =>
       withinLock?.call(action) ?? action();
@@ -1678,15 +1692,30 @@ class SyncV2Engine {
   }
 
   Future<V2SyncOutcome> _sync() async {
+    _waitingOnOtherCapability = false;
     // Una vuelta para el bloqueo del común (B3): los reintentos tras `412`
     // no cuentan como vueltas nuevas.
     final round = encodeBase64Url(secureRandomBytes(12));
     var attempt = 0;
     var migrationProgress = 0;
+    const maxConservationPasses = 2;
+    var conservationPasses = 0;
     for (;;) {
       try {
-        return await (withinRoundLock?.call(() => _once(round)) ??
-            _once(round));
+        _conservationRequested = false;
+        Future<V2SyncOutcome> once() =>
+            _once(round, conserveWhileWaiting: conservationPasses != 0);
+        final outcome = await (withinRoundLock?.call(once) ?? once());
+        if (!_conservationRequested) return outcome;
+        if (conservationPasses == maxConservationPasses) {
+          _migrationConservation.invalidate();
+          return outcome;
+        }
+        if (outcome.uploaded) onConservationAfterUpload?.call();
+        // The legacy PUT can advance the ETag. Start with a fresh snapshot
+        // before any migration request, even when the legacy round was read-only.
+        conservationPasses++;
+        attempt = 0;
       } on V2RevokedException {
         await _betweenRounds(() async {
           onRevoked?.call();
@@ -1713,7 +1742,22 @@ class SyncV2Engine {
         rethrow;
       } on Exception catch (error) {
         if (error is! SurpriseMigrationRetry && error is! _Restart) rethrow;
-        if (!readOnly &&
+        if (error is SurpriseMigrationRetry && error.pace) {
+          await _delayMigrationRound();
+          _migrationConservation.finishPacing();
+          continue;
+        }
+        if (error is SurpriseMigrationRetry &&
+            error.staleWrite &&
+            conservationPasses != 0 &&
+            _waitingOnOtherCapability &&
+            _migrationConservation.pacingPending) {
+          // A stale conservation write consumed its turn even if it did not
+          // advance the ETag. Pace before reading the next snapshot.
+          await _delayMigrationRound();
+          _migrationConservation.finishPacing();
+        } else if (!readOnly &&
+            !_waitingOnOtherCapability &&
             await _betweenRounds(
               () async =>
                   await local.commonFormatFloor() < kCommonEnvelopeV4Version &&
@@ -1722,9 +1766,7 @@ class SyncV2Engine {
             )) {
           // A legacy round may write once. Leave headroom under the shared
           // list budget when three phones are preparing the same cut.
-          await delayMigration(
-            Duration(milliseconds: 4000 + _migrationJitter.nextInt(501)),
-          );
+          await _delayMigrationRound();
         }
         if (error is SurpriseMigrationRetry &&
             error.progress &&
@@ -1741,6 +1783,10 @@ class SyncV2Engine {
       }
     }
   }
+
+  Future<void> _delayMigrationRound() => delayMigration(
+    Duration(milliseconds: 4000 + _migrationJitter.nextInt(501)),
+  );
 
   Future<bool> _migrationAccepted() async {
     final workspace = local;
@@ -1774,6 +1820,8 @@ class SyncV2Engine {
           commonPackagesFull: previous?.commonPackagesFull ?? false,
           commonKeyringFull: previous?.commonKeyringFull ?? false,
           retainedCommons: previous?.retainedCommons ?? 0,
+          formatPendingDevices: previous?.formatPendingDevices ?? const [],
+          selfFormatPending: previous?.selfFormatPending ?? false,
         ),
       ),
     );
@@ -1993,7 +2041,11 @@ class SyncV2Engine {
     await local.saveState(state.copyWith(preservedDiskSlots: preserved));
   }
 
-  Future<V2SyncOutcome> _once(String round, {V2Snapshot? snapshot}) async {
+  Future<V2SyncOutcome> _once(
+    String round, {
+    V2Snapshot? snapshot,
+    bool conserveWhileWaiting = false,
+  }) async {
     final auth = _auth;
     final initial = await _runLocked(() async {
       if (local case final RecoverySyncLocal recovery when !readOnly) {
@@ -2053,6 +2105,11 @@ class SyncV2Engine {
         };
     _checkSnapshotVersion(initial.$1, snap);
     _requireSnapshotFormat(snap.minCommonFormat);
+    final pendingFormats = pendingCommonFormatDevices(snap);
+    _waitingOnOtherCapability =
+        pendingFormats.any((d) => d.deviceId != auth.deviceId) &&
+        (activeCredential(snap.devices, auth.deviceId)?.commonFormat ?? 1) >=
+            kCommonEnvelopeV4Version;
 
     final wanted = _selectSlots(snap, initial.$1, initial.$2, initial.$3);
     final downloads = <String, SealedSlot?>{};
@@ -2123,6 +2180,7 @@ class SyncV2Engine {
         currentView,
         selection,
         downloads,
+        conserveWhileWaiting: conserveWhileWaiting,
       );
       _pendingSlotDownloads.removeWhere(
         (key, _) => key.startsWith('${auth.syncId}|'),
@@ -2259,8 +2317,9 @@ class SyncV2Engine {
     DeviceRegistry previousRegistry,
     RegistryView previousView,
     _SlotSelection selection,
-    Map<String, SealedSlot?> downloads,
-  ) async {
+    Map<String, SealedSlot?> downloads, {
+    required bool conserveWhileWaiting,
+  }) async {
     final auth = _auth;
     final me = auth.deviceId;
     if (!state.commonFormatV2 && floor == kCommonFormatLatest) {
@@ -2834,6 +2893,8 @@ class SyncV2Engine {
         migrationStatus = await migration.prepare(
           common,
           legacySlots: (fetched, localSlots),
+          conservation: _migrationConservation,
+          deferConservation: !conserveWhileWaiting,
         );
       }
     }
@@ -3481,15 +3542,35 @@ class SyncV2Engine {
         commonPackagesFull: commonPackagesFull,
         commonKeyringFull: plan?.keyringFull ?? false,
         retainedCommons: retainedCommons,
+        formatPendingDevices: [
+          for (final device in pendingCommonFormatDevices(snap))
+            if (device.deviceId != me) device.deviceId,
+        ],
+        selfFormatPending: pendingCommonFormatDevices(snap)
+            .any((device) => device.deviceId == me),
       ),
     );
     // Guardar incluso si el PUT falla: la instantánea ya se verificó y los
     // avisos del servicio no se pueden reconstruir sin conexión.
     await local.saveState(state);
+
+    Future<void> checkConservation({required bool morePending}) async {
+      // Wait for the last legacy batch and leave an incomplete pass for the
+      // next sync. A completed pass can have missed changes made above.
+      if (!morePending &&
+          (!conserveWhileWaiting || _migrationConservation.completed) &&
+          migrationStatus == SurpriseMigrationStatus.waitingForCapabilities) {
+        _conservationRequested = await migration!.needsConservation(
+          _migrationConservation,
+        );
+      }
+    }
+
     if (!(plan == null ? commonChanged : plan.resealed) &&
         !registryChanged &&
         !packagesChanged &&
         changes.isEmpty) {
+      await checkConservation(morePending: deferred.isNotEmpty);
       return () async => V2SyncOutcome(
         version: snap.version,
         view: view,
@@ -3553,6 +3634,7 @@ class SyncV2Engine {
     return () async {
       final V2WriteResult put;
       try {
+        onLegacyUpload?.call();
         put = await transport.putList(
           auth,
           version: snap.version,
@@ -3617,6 +3699,14 @@ class SyncV2Engine {
               await CommonV2Bootstrap.finish(local);
               cutover = CommonCutover.activated;
             }
+            final morePending =
+                deferred.isNotEmpty || remainingPackages.isNotEmpty;
+            try {
+              await checkConservation(morePending: morePending);
+            } on Object {
+              // The legacy PUT is confirmed. Recheck conservation next sync.
+              _migrationConservation.invalidate();
+            }
             return V2SyncOutcome(
               version: version,
               view: view,
@@ -3632,7 +3722,7 @@ class SyncV2Engine {
               renewSuggested: renew,
               slotsFull: slotsFull,
               writerSlotsFull: writerSlotsFull,
-              morePending: deferred.isNotEmpty || remainingPackages.isNotEmpty,
+              morePending: morePending,
               commonStatus: received?.status,
               commonKid: plan == null
                   ? null

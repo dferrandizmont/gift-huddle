@@ -69,6 +69,10 @@ class _Rg4FakeTransport implements SyncV2Transport {
   bool loseResponseOnNextPutCommon = false;
 
   bool migrationClosed = false;
+  int migrationReads = 0;
+  int inventoryWrites = 0;
+  bool loseNextInventoryResponse = false;
+  final staleInventories = <String>{};
   bool failNextContribution = false;
   final contributionAttempts = <LegacyContributionEnvelope>[];
 
@@ -195,6 +199,7 @@ class _Rg4FakeTransport implements SyncV2Transport {
     V2Auth auth, {
     required int version,
   }) async {
+    migrationReads++;
     if (version != this.version) return V2MigrationStale(this.version);
     return V2MigrationOk(
       version,
@@ -204,7 +209,10 @@ class _Rg4FakeTransport implements SyncV2Transport {
         slots: const [],
         inventories: [
           for (final inv in inventories.values)
-            V2MigrationInventoryStatus(inv, stale: false),
+            V2MigrationInventoryStatus(
+              inv,
+              stale: staleInventories.contains(inv.inventory.owner),
+            ),
         ],
         requests: List<V2MigrationRequest>.from(requests),
         cancelledInboxes: const [],
@@ -218,9 +226,18 @@ class _Rg4FakeTransport implements SyncV2Transport {
     required int version,
     required SignedLegacyInventory inventory,
   }) async {
+    inventoryWrites++;
     if (version != this.version) return V2MigrationStale(this.version);
     inventories[auth.deviceId] = inventory;
+    staleInventories.remove(auth.deviceId);
     this.version++;
+    if (loseNextInventoryResponse) {
+      loseNextInventoryResponse = false;
+      throw V2MigrationResponseLost(
+        version,
+        const SyncTransportException(SyncFailure.network, 'response lost'),
+      );
+    }
     return V2MigrationOk(this.version, const V2MigrationReceipt());
   }
 
@@ -1109,9 +1126,11 @@ void main() {
       assignedRecord: f.webNoraRec.digest,
     );
     f.transport.requests.add(requestFrom(f.noraPhoneRec.digest));
+    f.transport.version++;
     await f.engine.sync();
     expect(f.transport.contributionAttempts, isEmpty);
     f.transport.requests[0] = requestFrom(f.aritzPhoneRec.digest);
+    f.transport.version++;
     f.transport.failNextContribution = true;
     await expectLater(f.engine.sync(), throwsA(isA<SyncTransportException>()));
     final original = f.transport.contributionAttempts.single.toJson();
@@ -1142,6 +1161,87 @@ void main() {
     );
     expect(opened.records['delta'], isA<Map>());
   });
+
+  test(
+    'legacy web reuses its confirmed inventory only in the same session',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: false);
+      await f.familyStore.acceptRg4PrivacyNotice();
+      f.transport.loseNextInventoryResponse = true;
+      await f.engine.sync();
+      expect(f.transport.inventoryWrites, 1);
+      expect(f.transport.inventories['web-nora']!.inventory.entries, isEmpty);
+      final initialReads = f.transport.migrationReads;
+      expect(initialReads, greaterThanOrEqualTo(2));
+      await f.engine.sync();
+      expect(f.transport.migrationReads, initialReads);
+      expect(f.transport.inventoryWrites, 1);
+
+      final id = await f.queue.add(
+        FamilyDoc.empty(_kListId).set(
+          HlcClock(node: 'web-nora'),
+          Collections.gifts,
+          'g-inventory',
+          {'title': 'A surprise'},
+        ),
+        inboxPerson: 'leo',
+      );
+      await f.engine.sync();
+      expect(f.transport.inventoryWrites, 2);
+      expect(
+        f.transport.inventories['web-nora']!.inventory.entries.single.id,
+        id,
+      );
+
+      await f.queue.ack(id, confirmation: f.transport.version);
+      await f.engine.sync();
+      expect(f.transport.inventoryWrites, 3);
+      expect(f.transport.inventories['web-nora']!.inventory.entries, isEmpty);
+      final confirmedReads = f.transport.migrationReads;
+      await f.engine.sync();
+      expect(f.transport.migrationReads, confirmedReads);
+
+      f.engine.stop();
+      f.vault.lock();
+      await f.vault.unlock('123456');
+      f.openEngine();
+      await f.engine.sync();
+      expect(f.transport.migrationReads, confirmedReads + 1);
+      expect(f.transport.inventoryWrites, 3);
+    },
+  );
+
+  test(
+    'legacy web republishes a stale inventory after a remote version change',
+    () async {
+      final f = _Rg4Fixture();
+      await f.setUp(startInRg4: false);
+      await f.familyStore.acceptRg4PrivacyNotice();
+      await f.engine.sync();
+      const owner = 'web-nora';
+      final initial = f.transport.inventories[owner]!.inventory;
+      final reads = f.transport.migrationReads;
+      expect(initial.entries, isEmpty);
+      expect(f.transport.inventoryWrites, 1);
+      await f.engine.sync();
+      expect(f.transport.migrationReads, reads);
+
+      f.transport.staleInventories.add(owner);
+      f.transport.version++;
+      await f.engine.sync();
+      expect(f.transport.migrationReads, greaterThan(reads));
+      expect(f.transport.inventoryWrites, 2);
+      expect(f.transport.staleInventories, isEmpty);
+      final republished = f.transport.inventories[owner]!.inventory;
+      expect(republished.revision, greaterThan(initial.revision));
+      expect(republished.entries, isEmpty);
+      final confirmedReads = f.transport.migrationReads;
+      await f.engine.sync();
+      expect(f.transport.migrationReads, confirmedReads);
+      expect(f.transport.inventoryWrites, 2);
+    },
+  );
 
   test(
     'inventory includes apart, undoable and unclassified encrypted sources',

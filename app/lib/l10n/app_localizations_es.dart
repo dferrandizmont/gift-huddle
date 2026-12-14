@@ -5457,4 +5457,53 @@ class AppLocalizationsEs extends AppLocalizations {
   String identityWebConnectNotice(String name) {
     return 'Ese ordenador se abrirá como $name, igual que este móvil: no verá los regalos para $name. Confírmalo solo si lo conectaste tú.';
   }
+
+  @override
+  String get devicesFormatPendingHint => 'Conectado · Falta abrir o actualizar';
+
+  @override
+  String get deviceFormatPendingPhone =>
+      'Actualiza Gift Huddle si hay una versión nueva y abre la app con conexión a internet. Si aparece el aviso «Cómo se guardan las sorpresas», léelo y pulsa «Aceptar y continuar» si estás de acuerdo. Espera a que termine la sincronización.';
+
+  @override
+  String get deviceFormatPendingWeb =>
+      'Abre y desbloquea Gift Huddle en este navegador. Si aparece el aviso «Cómo se guardan las sorpresas», léelo y acéptalo si estás de acuerdo. Espera a que termine la sincronización.';
+
+  @override
+  String devicesFormatPendingTitle(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count dispositivos aún no han completado el cambio',
+      one: 'Un dispositivo aún no ha completado el cambio',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get devicesFormatPendingBody =>
+      'Toca el dispositivo marcado para ver qué hacer.';
+
+  @override
+  String get devicesFormatPendingBodyUnlisted =>
+      'Abre o actualiza Gift Huddle en los demás dispositivos de la familia.';
+
+  @override
+  String get devicesFormatPendingWebNote =>
+      'Hasta entonces, los cambios en secreto desde la web pasan primero por tu móvil.';
+
+  @override
+  String get devicesFormatPendingSelfTitle =>
+      'Este móvil aún no ha completado el cambio';
+
+  @override
+  String get devicesFormatPendingSelfBody =>
+      'Lee el aviso «Cómo se guardan las sorpresas» y acéptalo si estás de acuerdo.';
+
+  @override
+  String get devicesFormatPendingRead => 'Leer el aviso';
+
+  @override
+  String get webFormatPendingPhone =>
+      'Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.';
 }

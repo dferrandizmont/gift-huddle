@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 import '../../../core/motion/haptics.dart';
 import '../../../core/motion/sheet_motion.dart';
 import '../../../core/motion/success_mark.dart';
+import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
@@ -18,6 +19,7 @@ import '../../sync/application/family_devices.dart' show FamilyDeviceRow;
 import '../../sync/application/family_device_rows.dart'
     show familyDeviceRowsProvider;
 import '../../sync/application/pairing_v2_controller.dart';
+import '../../sync/application/v2_health_provider.dart';
 import '../../sync/presentation/identity_rules_ui.dart';
 
 // Hojas de «Móviles de la familia» (fase 3, lote 2): el detalle de un móvil,
@@ -76,6 +78,21 @@ String? webDeviceStatusHint(
   }
   if (row.needsWebVouch && !common4) return l10n.devicesWebUnconfirmedHint;
   return null;
+}
+
+/// Si el subtítulo de [entry] en la lista es el de «conectado» a secas
+/// («Conectado a esta familia», «Ordenador conectado a esta familia»), sin otra
+/// incidencia más grave (aprobación, confirmar de quién es, persona sin elegir,
+/// web sin aval o inactiva). Solo entonces el cambio de formato de las
+/// sorpresas lo sustituye por «Conectado · Falta abrir o actualizar»: el resto
+/// se queda como está y va primero.
+bool connectedPlainly(FamilyDeviceEntry entry, {bool common4 = false}) {
+  final row = entry.row;
+  if (row.isSelf || row.isInactiveWeb) return false;
+  if (row.needsWebVouch && !common4) return false;
+  if (common4) return entry.status != FamilyDeviceStatus.noPerson || row.isWeb;
+  return entry.status == FamilyDeviceStatus.active ||
+      (entry.status == FamilyDeviceStatus.noPerson && row.isWeb);
 }
 
 /// Cómo acaba una hoja de móvil, para que la pantalla avise o siga.
@@ -454,6 +471,46 @@ String _question(AppLocalizations l10n, String? personName) =>
 
 enum _Step { detail, review }
 
+/// Qué hacer en un dispositivo que aún no ha completado el cambio de formato
+/// (nunca dice que tenga una versión vieja ni que haya rechazado el aviso).
+/// Se despliega y se pliega con `fold` y se funde; con «Reducir movimiento»,
+/// solo el fundido.
+class _FormatPendingNote extends StatelessWidget {
+  const _FormatPendingNote({required this.show, required this.text});
+
+  final bool show;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = RegalosTokens.of(context);
+    final motion = RegalosMotion.of(context);
+    return AnimatedSize(
+      duration: motion.duration(RegalosCurves.foldDuration),
+      curve: motion.curve(RegalosCurves.fold),
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: RegalosMotion.fade,
+        child: !show
+            ? const SizedBox(key: ValueKey<bool>(false), width: double.infinity)
+            : Padding(
+                key: const ValueKey<bool>(true),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                // Puede aparecer con la hoja abierta (llega por sincronización).
+                child: Semantics(
+                  container: true,
+                  liveRegion: true,
+                  child: Text(
+                    text,
+                    style: t.styles.body.copyWith(color: t.textSecondary),
+                  ),
+                ),
+              ),
+      ),
+    );
+  }
+}
+
 class _DeviceSheet extends ConsumerStatefulWidget {
   const _DeviceSheet({
     required this.entry,
@@ -660,6 +717,21 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
       phoneOf: common4,
     );
     final webHint = webDeviceStatusHint(l10n, entry.row, common4: common4);
+    // Antes del corte al formato nuevo de las sorpresas: este dispositivo aún
+    // no lo ha anunciado. Solo depende de credenciales y formato.
+    final formatPending =
+        !common4 &&
+        !entry.isSelf &&
+        !entry.row.isInactiveWeb &&
+        (ref
+                .watch(v2HealthProvider)
+                .value
+                ?.formatPendingDevices
+                .contains(deviceId) ??
+            false);
+    final formatLabel = formatPending && connectedPlainly(entry)
+        ? l10n.devicesFormatPendingHint
+        : null;
     final status = webHint == null
         ? deviceStatusLabel(
             l10n,
@@ -699,8 +771,15 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
           SettingsRow(
             title: l10n.deviceDetailStatus,
             hint: webHint,
-            value: status,
+            value: formatLabel ?? status,
+            animateHint: true,
             chevron: false,
+          ),
+          _FormatPendingNote(
+            show: formatPending,
+            text: entry.row.isWeb
+                ? l10n.deviceFormatPendingWeb
+                : l10n.deviceFormatPendingPhone,
           ),
           if (entry.isSelf)
             Padding(

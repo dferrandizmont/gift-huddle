@@ -7080,5 +7080,54 @@
         "type": "String"
       }
     }
+  },
+  "devicesFormatPendingHint": "Conectado · Falta abrir o actualizar",
+  "@devicesFormatPendingHint": {
+    "description": "Frase bajo un dispositivo conectado que aún no ha anunciado el nuevo formato de sorpresas (RG 4): falta abrir o actualizar la app. Solo depende de credenciales y formato, nunca de las sorpresas."
+  },
+  "deviceFormatPendingPhone": "Actualiza Gift Huddle si hay una versión nueva y abre la app con conexión a internet. Si aparece el aviso «Cómo se guardan las sorpresas», léelo y pulsa «Aceptar y continuar» si estás de acuerdo. Espera a que termine la sincronización.",
+  "@deviceFormatPendingPhone": {
+    "description": "Hoja de un móvil que aún no ha anunciado el nuevo formato de sorpresas: qué hacer en ese móvil. Nunca dice que tenga una versión vieja ni que haya rechazado el aviso."
+  },
+  "deviceFormatPendingWeb": "Abre y desbloquea Gift Huddle en este navegador. Si aparece el aviso «Cómo se guardan las sorpresas», léelo y acéptalo si estás de acuerdo. Espera a que termine la sincronización.",
+  "@deviceFormatPendingWeb": {
+    "description": "Hoja de una web que aún no ha anunciado el nuevo formato de sorpresas: qué hacer en ese navegador."
+  },
+  "devicesFormatPendingTitle": "{count, plural, one{Un dispositivo aún no ha completado el cambio} other{{count} dispositivos aún no han completado el cambio}}",
+  "@devicesFormatPendingTitle": {
+    "description": "Título del aviso de Móviles de la familia antes del cambio al nuevo formato de sorpresas, cuando otros dispositivos aún no lo han completado.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesFormatPendingBody": "Toca el dispositivo marcado para ver qué hacer.",
+  "@devicesFormatPendingBody": {
+    "description": "Cuerpo del aviso del cambio de formato cuando todos los dispositivos pendientes aparecen marcados en la lista."
+  },
+  "devicesFormatPendingBodyUnlisted": "Abre o actualiza Gift Huddle en los demás dispositivos de la familia.",
+  "@devicesFormatPendingBodyUnlisted": {
+    "description": "Cuerpo del aviso del cambio de formato cuando algún dispositivo pendiente no tiene fila marcada en la lista."
+  },
+  "devicesFormatPendingWebNote": "Hasta entonces, los cambios en secreto desde la web pasan primero por tu móvil.",
+  "@devicesFormatPendingWebNote": {
+    "description": "Segunda frase del aviso del cambio de formato, solo si la familia tiene una web conectada."
+  },
+  "devicesFormatPendingSelfTitle": "Este móvil aún no ha completado el cambio",
+  "@devicesFormatPendingSelfTitle": {
+    "description": "Título del aviso cuando es este móvil el que aún no ha anunciado el nuevo formato de sorpresas."
+  },
+  "devicesFormatPendingSelfBody": "Lee el aviso «Cómo se guardan las sorpresas» y acéptalo si estás de acuerdo.",
+  "@devicesFormatPendingSelfBody": {
+    "description": "Cuerpo del aviso cuando es este móvil el que falta; el nombre entre comillas es el título del aviso de sorpresas."
+  },
+  "devicesFormatPendingRead": "Leer el aviso",
+  "@devicesFormatPendingRead": {
+    "description": "Botón que abre el aviso «Cómo se guardan las sorpresas» desde Móviles de la familia."
+  },
+  "webFormatPendingPhone": "Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.",
+  "@webFormatPendingPhone": {
+    "description": "Web: hay cambios en secreto que esperan a pasar por el móvil antes del cambio de formato."
   }
 }

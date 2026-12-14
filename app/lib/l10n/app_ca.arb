@@ -1544,5 +1544,16 @@
   "identityWebRePairTitle": "Torna a emparellar aquest ordinador",
   "identityWebRePairBody": "Cal emparellar-lo un altre cop des del mòbil. El que no s'ha pujat continua desat i xifrat aquí.",
   "identityWebInactiveHint": "El mòbil d'aquest ordinador ja no és a la família. Treu-lo si no el reconeixes.",
-  "identityWebConnectNotice": "Aquest ordinador s'obrirà com a {name}, igual que aquest mòbil: no veurà els regals per a {name}. Confirma-ho només si l'has connectat tu."
+  "identityWebConnectNotice": "Aquest ordinador s'obrirà com a {name}, igual que aquest mòbil: no veurà els regals per a {name}. Confirma-ho només si l'has connectat tu.",
+  "devicesFormatPendingHint": "Connectat · Falta obrir o actualitzar",
+  "deviceFormatPendingPhone": "Actualitza Gift Huddle si hi ha una versió nova i obre l'app amb connexió a internet. Si apareix l'avís «Com es desen les sorpreses», llegeix-lo i prem «Acceptar i continuar» si hi estàs d'acord. Espera que acabi la sincronització.",
+  "deviceFormatPendingWeb": "Obre i desbloqueja Gift Huddle en aquest navegador. Si apareix l'avís «Com es desen les sorpreses», llegeix-lo i accepta'l si hi estàs d'acord. Espera que acabi la sincronització.",
+  "devicesFormatPendingTitle": "{count, plural, one{Un dispositiu encara no ha completat el canvi} other{{count} dispositius encara no han completat el canvi}}",
+  "devicesFormatPendingBody": "Toca el dispositiu marcat per veure què cal fer.",
+  "devicesFormatPendingBodyUnlisted": "Obre o actualitza Gift Huddle als altres dispositius de la família.",
+  "devicesFormatPendingWebNote": "Fins aleshores, els canvis en secret des de la web passen primer pel teu mòbil.",
+  "devicesFormatPendingSelfTitle": "Aquest mòbil encara no ha completat el canvi",
+  "devicesFormatPendingSelfBody": "Llegeix l'avís «Com es desen les sorpreses» i accepta'l si hi estàs d'acord.",
+  "devicesFormatPendingRead": "Llegir l'avís",
+  "webFormatPendingPhone": "Obre Gift Huddle al teu mòbil perquè aquests canvis arribin a la família."
 }

@@ -8775,6 +8775,72 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Ese ordenador se abrirá como {name}, igual que este móvil: no verá los regalos para {name}. Confírmalo solo si lo conectaste tú.'**
   String identityWebConnectNotice(String name);
+
+  /// Frase bajo un dispositivo conectado que aún no ha anunciado el nuevo formato de sorpresas (RG 4): falta abrir o actualizar la app. Solo depende de credenciales y formato, nunca de las sorpresas.
+  ///
+  /// In es, this message translates to:
+  /// **'Conectado · Falta abrir o actualizar'**
+  String get devicesFormatPendingHint;
+
+  /// Hoja de un móvil que aún no ha anunciado el nuevo formato de sorpresas: qué hacer en ese móvil. Nunca dice que tenga una versión vieja ni que haya rechazado el aviso.
+  ///
+  /// In es, this message translates to:
+  /// **'Actualiza Gift Huddle si hay una versión nueva y abre la app con conexión a internet. Si aparece el aviso «Cómo se guardan las sorpresas», léelo y pulsa «Aceptar y continuar» si estás de acuerdo. Espera a que termine la sincronización.'**
+  String get deviceFormatPendingPhone;
+
+  /// Hoja de una web que aún no ha anunciado el nuevo formato de sorpresas: qué hacer en ese navegador.
+  ///
+  /// In es, this message translates to:
+  /// **'Abre y desbloquea Gift Huddle en este navegador. Si aparece el aviso «Cómo se guardan las sorpresas», léelo y acéptalo si estás de acuerdo. Espera a que termine la sincronización.'**
+  String get deviceFormatPendingWeb;
+
+  /// Título del aviso de Móviles de la familia antes del cambio al nuevo formato de sorpresas, cuando otros dispositivos aún no lo han completado.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Un dispositivo aún no ha completado el cambio} other{{count} dispositivos aún no han completado el cambio}}'**
+  String devicesFormatPendingTitle(int count);
+
+  /// Cuerpo del aviso del cambio de formato cuando todos los dispositivos pendientes aparecen marcados en la lista.
+  ///
+  /// In es, this message translates to:
+  /// **'Toca el dispositivo marcado para ver qué hacer.'**
+  String get devicesFormatPendingBody;
+
+  /// Cuerpo del aviso del cambio de formato cuando algún dispositivo pendiente no tiene fila marcada en la lista.
+  ///
+  /// In es, this message translates to:
+  /// **'Abre o actualiza Gift Huddle en los demás dispositivos de la familia.'**
+  String get devicesFormatPendingBodyUnlisted;
+
+  /// Segunda frase del aviso del cambio de formato, solo si la familia tiene una web conectada.
+  ///
+  /// In es, this message translates to:
+  /// **'Hasta entonces, los cambios en secreto desde la web pasan primero por tu móvil.'**
+  String get devicesFormatPendingWebNote;
+
+  /// Título del aviso cuando es este móvil el que aún no ha anunciado el nuevo formato de sorpresas.
+  ///
+  /// In es, this message translates to:
+  /// **'Este móvil aún no ha completado el cambio'**
+  String get devicesFormatPendingSelfTitle;
+
+  /// Cuerpo del aviso cuando es este móvil el que falta; el nombre entre comillas es el título del aviso de sorpresas.
+  ///
+  /// In es, this message translates to:
+  /// **'Lee el aviso «Cómo se guardan las sorpresas» y acéptalo si estás de acuerdo.'**
+  String get devicesFormatPendingSelfBody;
+
+  /// Botón que abre el aviso «Cómo se guardan las sorpresas» desde Móviles de la familia.
+  ///
+  /// In es, this message translates to:
+  /// **'Leer el aviso'**
+  String get devicesFormatPendingRead;
+
+  /// Web: hay cambios en secreto que esperan a pasar por el móvil antes del cambio de formato.
+  ///
+  /// In es, this message translates to:
+  /// **'Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.'**
+  String get webFormatPendingPhone;
 }
 
 class _AppLocalizationsDelegate

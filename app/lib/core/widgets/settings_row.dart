@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../layout/pane_scope.dart';
 import '../layout/window_class.dart';
 import '../motion/value_switcher.dart';
+import '../theme/regalos_motion.dart';
 import '../theme/regalos_shape.dart';
 import '../theme/regalos_tokens.dart';
 import 'pane_list_row.dart';
@@ -38,6 +39,7 @@ class SettingsRow extends StatelessWidget {
     this.bordered = true,
     this.selected = false,
     this.hintMaxLines,
+    this.animateHint = false,
     this.focusNode,
   });
 
@@ -67,6 +69,11 @@ class SettingsRow extends StatelessWidget {
   /// con puntos suspensivos (un enlace largo, en una sola línea). Sin valor,
   /// todas las que haga falta.
   final int? hintMaxLines;
+
+  /// Si [hint] se cambia con el mismo fundido que [value] cuando cambia el
+  /// texto (el estado de un móvil que pasa de pendiente a conectado). Con
+  /// «Reducir movimiento», solo el fundido.
+  final bool animateHint;
 
   /// El foco de la fila: un desplegable que se abre desde ella lo recupera al
   /// cerrarse (`showAnchoredPicker(returnFocusTo: …)`).
@@ -98,6 +105,15 @@ class SettingsRow extends StatelessWidget {
     // quedaban sin sitio los dos («Aparie…» y el valor partido).
     final stacked =
         value != null && MediaQuery.textScalerOf(context).scale(14) >= 14 * 1.5;
+    // El subtítulo; con clave propia para que [animateHint] lo cambie con un
+    // fundido cuando cambia el texto.
+    Widget hintText(String text, RegalosTokens t) => Text(
+      text,
+      key: animateHint ? ValueKey<String>(text) : null,
+      style: t.styles.meta,
+      maxLines: hintMaxLines,
+      overflow: hintMaxLines == null ? null : TextOverflow.ellipsis,
+    );
     final row = Container(
       constraints: BoxConstraints(minHeight: hint == null ? 48 : 60),
       // En el panel de lista, el mismo relleno de lado que las filas de
@@ -138,15 +154,20 @@ class SettingsRow extends StatelessWidget {
                       style: t.styles.meta,
                     ),
                   ),
-                if (hint != null)
-                  Text(
-                    hint!,
-                    style: t.styles.meta,
-                    maxLines: hintMaxLines,
-                    overflow: hintMaxLines == null
-                        ? null
-                        : TextOverflow.ellipsis,
-                  ),
+                if (animateHint)
+                  // El hueco del subtítulo se estira al aparecer y plegarse
+                  // al irse; con «Reducir movimiento», sin cambiar de alto.
+                  AnimatedSize(
+                    duration: RegalosMotion.of(context)
+                        .duration(RegalosCurves.foldDuration),
+                    curve: RegalosMotion.of(context).curve(RegalosCurves.fold),
+                    alignment: Alignment.topCenter,
+                    child: hint == null
+                        ? const SizedBox(width: double.infinity)
+                        : ValueSwitcher(dy: 6, child: hintText(hint!, t)),
+                  )
+                else if (hint != null)
+                  hintText(hint!, t),
               ],
             ),
           ),

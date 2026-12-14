@@ -241,6 +241,86 @@ void main() {
       expect(find.textContaining('Se vuelve a intentar solo.'), findsNothing);
     });
 
+    group('cambios en secreto que esperan a pasar por el móvil', () {
+      const es =
+          'Abre Gift Huddle en tu móvil para que estos cambios lleguen a la '
+          'familia.';
+
+      testWidgets('solo con cambios pendientes y antes del corte a RG 4', (
+        tester,
+      ) async {
+        final c = await _pump(tester, const WebSecretsNotice());
+        expect(find.text(es), findsNothing);
+
+        _set(c, _state(secrets: WebSecretsState.open, pending: 2));
+        await _settle(tester);
+        expect(find.text(es), findsOneWidget);
+        // Un aviso informativo, sin botón de cerrar propio.
+        expect(
+          find.byType(TextButton),
+          findsOneWidget,
+          reason: 'el compartido',
+        );
+
+        // Con 2 o con 20 la frase es la misma: no cuenta ni nombra nada.
+        _set(c, _state(secrets: WebSecretsState.open, pending: 20));
+        await _settle(tester);
+        expect(find.text(es), findsOneWidget);
+
+        _set(c, _state(secrets: WebSecretsState.open));
+        await _settle(tester);
+        expect(find.text(es), findsNothing);
+      });
+
+      testWidgets('en RG 4 calla y no repite «abre la app en tu móvil»', (
+        tester,
+      ) async {
+        final c = await _pump(tester, const WebSecretsNotice());
+        _set(
+          c,
+          _state(secrets: WebSecretsState.open, pending: 1, commonV4: true),
+        );
+        await _settle(tester);
+        expect(find.text(es), findsNothing);
+
+        _set(c, _state(secrets: WebSecretsState.waitingKeys, pending: 1));
+        await _settle(tester);
+        expect(find.text(es), findsNothing);
+        expect(
+          find.text(l10nOf(tester).webSecretsWaitingPhone),
+          findsOneWidget,
+        );
+      });
+
+      for (final locale in const ['ca', 'en']) {
+        testWidgets('sale en $locale', (tester) async {
+          final c = await _pump(
+            tester,
+            const WebSecretsNotice(),
+            locale: Locale(locale),
+          );
+          _set(c, _state(secrets: WebSecretsState.open, pending: 1));
+          await _settle(tester);
+          expect(
+            find.text(l10nOf(tester).webFormatPendingPhone),
+            findsOneWidget,
+          );
+        });
+      }
+
+      testWidgets('sin movimiento, entra y sale con un fundido', (
+        tester,
+      ) async {
+        final c = await _pump(tester, const WebSecretsNotice(), reduce: true);
+        _set(c, _state(secrets: WebSecretsState.open, pending: 1));
+        await _settle(tester);
+        expect(find.text(es), findsOneWidget);
+        _set(c, _state());
+        await _settle(tester);
+        expect(find.text(es), findsNothing);
+      });
+    });
+
     for (final locale in const ['es', 'ca', 'en']) {
       testWidgets('los cambios de deseos cogidos que esperan a los demás '
           'móviles se cuentan y se van solos · $locale', (tester) async {

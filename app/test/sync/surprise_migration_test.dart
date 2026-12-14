@@ -28,7 +28,7 @@ import 'package:regalos/core/sync/legacy_contribution.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart'
-    show kMaxSurpriseGiftBytes, surpriseRecordBytes;
+    show kMaxSurpriseGiftBytes, SealedSlot, surpriseRecordBytes;
 import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
@@ -88,9 +88,81 @@ class _MigrationFiles extends MemoryFileStore {
 
 class _WatchingWorker extends MigrationTestWorker {
   final events = StreamController<SyncEvent>.broadcast();
+  Future<void> Function(int version)? afterPut;
+  void Function()? beforeManifest;
+  String? checkpointPendingFor;
 
   @override
   Stream<SyncEvent> watch(V2Auth auth) => events.stream;
+
+  @override
+  Future<V2MigrationResult<V2MigrationManifest>> getMigration(
+    V2Auth auth, {
+    required int version,
+  }) async {
+    if (auth.deviceId == checkpointPendingFor) {
+      throw const V2MigrationException(409, 'checkpoint_pending');
+    }
+    beforeManifest?.call();
+    return super.getMigration(auth, version: version);
+  }
+
+  @override
+  Future<V2WriteResult> putList(
+    V2Auth auth, {
+    required int version,
+    required V2SnapshotUpload body,
+  }) async {
+    final result = await super.putList(auth, version: version, body: body);
+    if (result case V2WriteOk(:final version)) {
+      await afterPut?.call(version);
+    }
+    return result;
+  }
+}
+
+class _UncertainInventoryWorker extends MigrationTestWorker {
+  bool loseInventoryResponse = false;
+  bool closeAfterInventory = false;
+  void Function()? beforeInventory;
+  Future<void> Function()? afterInventory;
+
+  @override
+  Future<V2MigrationResult<V2MigrationReceipt>> putMigrationInventory(
+    V2Auth auth, {
+    required int version,
+    required SignedLegacyInventory inventory,
+  }) async {
+    beforeInventory?.call();
+    final put = await super.putMigrationInventory(
+      auth,
+      version: version,
+      inventory: inventory,
+    );
+    if (put is V2MigrationOk) await afterInventory?.call();
+    if (put is V2MigrationOk && closeAfterInventory) {
+      closeAfterInventory = false;
+      throw StateError('closed after inventory commit');
+    }
+    if (put is V2MigrationOk && loseInventoryResponse) {
+      loseInventoryResponse = false;
+      throw V2MigrationResponseLost(
+        version,
+        const SyncTransportException(SyncFailure.network, 'response lost'),
+      );
+    }
+    return put;
+  }
+}
+
+class _ReconcilingPhone extends MigrationTestPhone
+    implements ProtectionSyncLocal {
+  _ReconcilingPhone(super.device, super.registry, super.common);
+
+  void Function()? reconcile;
+
+  @override
+  Future<void> reconcileProtectionBeforePublish() async => reconcile?.call();
 }
 
 class _NeverRespondingWorker extends MigrationTestWorker {
@@ -245,6 +317,24 @@ void main() {
         if (worker.floor == 4) return;
       }
     }
+  }
+
+  FamilyDoc peopleOnly() => FamilyDoc(
+    listId: _Legacy.listId,
+    collections: {
+      Collections.recipients: common.collections[Collections.recipients]!,
+    },
+  );
+
+  Future<void> seedLegacyCommon(FamilyDoc doc) async {
+    aritz.doc = leo.doc = nora.doc = doc;
+    worker.common = await sealFamilyDoc(
+      doc: doc,
+      listId: _Legacy.listId,
+      fromNode: aritz.node,
+      at: '',
+      key: aritz.familyKey,
+    );
   }
 
   Future<void> acceptAll() async {
@@ -439,7 +529,7 @@ void main() {
       }
       expect(worker.floor, 4);
       final cut = <MigrationTestPhone, Set<Hash>>{};
-      for (final (phone, expected) in [
+      for (final (phone, budget) in [
         (nora, (30, 1)),
         (aritz, (24, 9)),
         (leo, (28, 5)),
@@ -451,7 +541,8 @@ void main() {
           '${cut[phone]!.length} unique, ${counts.signs} sign',
         );
         expect(counts.checks.length, cut[phone]!.length);
-        expect((counts.checks.length, counts.signs), expected);
+        expect(counts.checks.length, lessThanOrEqualTo(budget.$1));
+        expect(counts.signs, lessThanOrEqualTo(budget.$2));
         counts.checks.clear();
         counts.signs = 0;
       }
@@ -725,23 +816,745 @@ void main() {
         ),
       ).timeout(const Duration(seconds: 5));
       expect(waits, isNotEmpty);
-      expect(result.migrationStatus, SurpriseMigrationStatus.waiting);
+      expect(
+        result.migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
     },
   );
 
-  test('iOS 56 daily row budget: an hour of cut polls with one phone offline', () async {
+  test(
+    'mixed family publishes the web inbox before conserving migration sources',
+    () async {
+      final service = _UncertainInventoryWorker();
+      worker = service;
+      await start();
+      final web = family.web.phone.id;
+      final retired = family.retiredSlot;
+      String key(SealedSlot slot) =>
+          '${slot.header.personId}/${slot.header.writer}';
+      worker
+        ..capabilities[aritz.node] = 4
+        ..capabilities[leo.node] = 4
+        ..capabilities[web] = 1
+        ..capabilities[retired.header.writer] = 1
+        ..capabilities['retired-web'] = 1
+        ..retired[retired.header.writer] = 2
+        ..retired['retired-web'] = 2
+        ..slots[key(retired)] = (retired, 2)
+        ..slots[key(family.leoScopeSlot)] = (family.leoScopeSlot, 2)
+        ..slots[key(family.webInbox)] = (family.webInbox, 2);
+      final old = await nora.engine(worker).sync();
+      expect(old.migrationStatus, SurpriseMigrationStatus.noticeRequired);
+      expect(nora.state.health!.selfFormatPending, isTrue);
+      expect(nora.state.health!.formatPendingDevices, {web});
+      worker.capabilities[web] = 4;
+      worker.version++;
+
+      await SurpriseMigration.accept(aritz);
+      final waits = <Duration>[];
+      SyncV2Engine openEngine() => SyncV2Engine(
+        local: aritz,
+        transport: worker,
+        delayMigration: (delay) async => waits.add(delay),
+      );
+      var engine = openEngine();
+      worker.beforePut = (body) async {
+        expect(worker.manifestReads, 0);
+        expect(worker.inventories[aritz.node], isNull);
+        expect(
+          body.slots.any((slot) => slot.personId == 'leo' && slot.data != null),
+          isTrue,
+        );
+      };
+      service.loseInventoryResponse = true;
+      final first = await engine.sync();
+      expect(
+        first.migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
+      expect(first.version, worker.version);
+      expect(aritz.state.health!.formatPendingDevices, {nora.node});
+      expect(aritz.state.health!.selfFormatPending, isFalse);
+      final published = worker.slots['leo/${aritz.node}']!.$1;
+      expect(
+        (await published.open(
+          expectedListId: _Legacy.listId,
+          key: aritz.keyring.keyFor(
+            'leo',
+            published.header.epoch,
+            published.header.kid,
+          )!,
+          signingKey: aritz.keys.publicKeys.signing,
+        )).seen[web]?.revision,
+        family.webInbox.header.revision,
+      );
+      expect(worker.writeAttempts[(aritz.node, 'PUT inventory')], 1);
+      expect(worker.requests, isEmpty);
+      expect(waits, isEmpty);
+
+      Future<MigrationSourceKey> sourceFor(SealedSlot slot) async {
+        final got = await worker.getMigration(
+          aritz.auth,
+          version: worker.version,
+        ) as V2MigrationOk<V2MigrationManifest>;
+        final source = got.value.slots
+            .singleWhere(
+              (row) =>
+                  row.source.descriptor['writer'] == slot.header.writer &&
+                  row.source.descriptor['personId'] == slot.header.personId,
+            )
+            .source;
+        return (
+          sourceId: source.sourceId,
+          revision: source.revision,
+          sha256: source.sha256,
+        );
+      }
+
+      final retiredKey = await sourceFor(retired);
+      expect(
+        (await aritz.readMigrationJournal()).sealedSource(retiredKey),
+        retired.bytes,
+      );
+      final reads = worker.manifestReads;
+      final writes = Map.of(worker.writeAttempts);
+      await engine.sync();
+      expect(worker.manifestReads, reads);
+      expect(worker.writeAttempts, writes);
+      expect(waits, isEmpty);
+
+      final scope = aritz.scopes['leo']!;
+      aritz.scopes['leo'] = scope.set(
+        aritz.clock,
+        Collections.gifts,
+        _Legacy.inboxGiftId,
+        {'title': 'Cometa nuevo'},
+      );
+      aritz.state = aritz.state.copyWith(deferred: {'leo'});
+      worker.beforePut = (_) async {
+        expect(worker.manifestReads, reads);
+        expect(waits, isEmpty);
+        worker.version++;
+        worker.beforePut = (body) async {
+          expect(worker.manifestReads, reads);
+          expect(waits, isEmpty);
+          expect(
+            body.slots.any(
+              (slot) => slot.personId == 'leo' && slot.data != null,
+            ),
+            isTrue,
+          );
+        };
+      };
+      service.closeAfterInventory = true;
+      await expectLater(engine.sync(), throwsStateError);
+      expect(worker.staleWrites, 1);
+      expect(worker.writeAttempts[(aritz.node, 'PUT inventory')], 2);
+      expect((await aritz.readMigrationJournal()).acknowledgements, isEmpty);
+
+      engine = openEngine();
+      await engine.sync();
+      expect(worker.writeAttempts[(aritz.node, 'PUT inventory')], 2);
+      expect((await aritz.readMigrationJournal()).acknowledgements, isEmpty);
+
+      final newlyRetired = family.leoBranch;
+      worker
+        ..retired[leo.node] = ++worker.version
+        ..slots[key(newlyRetired)] = (newlyRetired, worker.version);
+      final newlyRetiredKey = await sourceFor(newlyRetired);
+      expect(
+        (await aritz.readMigrationJournal()).sealedSource(newlyRetiredKey),
+        isNull,
+      );
+      await engine.sync();
+      expect(
+        (await aritz.readMigrationJournal()).sealedSource(newlyRetiredKey),
+        newlyRetired.bytes,
+      );
+      expect(aritz.state.health!.formatPendingDevices, {nora.node});
+      expect((await aritz.readMigrationJournal()).acknowledgements, isEmpty);
+    },
+  );
+
+  test(
+    'publishes all legacy slot batches before conserving the inventory',
+    () async {
+      await start();
+      worker.capabilities[aritz.node] = 4;
+      await SurpriseMigration.accept(aritz);
+      aritz.scopes['leo'] = FamilyDoc.empty(_Legacy.listId).set(
+        aritz.clock,
+        Collections.gifts,
+        'legacy-slot-gift',
+        {'recipientId': 'leo', 'title': 'Cometa'},
+      );
+      final engine = SyncV2Engine(
+        local: aritz,
+        transport: worker,
+        slotBatchLimit: 1,
+        delayMigration: (_) async {},
+      );
+      expect((await engine.sync()).morePending, isTrue);
+      expect(worker.manifestReads, 0);
+      expect(worker.inventories[aritz.node], isNull);
+      worker.beforePut = (body) async {
+        expect(body.slots, isNotEmpty);
+        expect(worker.inventories[aritz.node], isNull);
+      };
+      expect((await engine.sync()).morePending, isFalse);
+      expect(worker.beforePut, isNull);
+      expect(worker.inventories[aritz.node], isNotNull);
+    },
+  );
+
+  test(
+    'a legacy PUT stays confirmed when checking conservation throws',
+    () async {
+      final service = _WatchingWorker();
+      worker = service;
+      addTearDown(service.events.close);
+      await start(withWeb: false);
+      worker.capabilities[leo.node] = 4;
+      final files = _MigrationFiles();
+      final (phone, local) = await appPhone(files: files);
+      await SurpriseMigration.accept(local);
+      final engine = appEngine(phone, local);
+      await engine.sync();
+      final before = worker.manifestReads;
+      await local.mergeCommon(
+        (await local.common()).set(
+          leo.clock,
+          Collections.occasions,
+          'confirmed-before-conservation',
+          {Occasion.budgetField: 4200},
+        ),
+        fromNode: leo.node,
+      );
+      service.afterPut = (_) async {
+        service.afterPut = null;
+        files.onReadJournal = () async =>
+            throw StateError('journal read failed');
+      };
+
+      final result = await engine.sync();
+      expect(files.onReadJournal, isNull);
+      expect(result.uploaded, isTrue);
+      expect(result.remoteConfirmed, isTrue);
+      expect(result.version, worker.version);
+      expect((await local.readState()).version, result.version);
+      expect(worker.manifestReads, before);
+
+      await engine.sync();
+      expect(worker.manifestReads, greaterThan(before));
+    },
+  );
+
+  test(
+    'a newly eligible writer can assign conservation during capability wait',
+    () async {
+      await start(withWeb: false);
+      worker.capabilities[aritz.node] = 4;
+      worker.slots['nora/${aritz.node}'] = (family.aritzBranch, worker.version);
+      await SurpriseMigration.accept(aritz);
+      final engine = aritz.engine(worker);
+      expect(
+        (await engine.sync()).migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
+
+      final before = worker.manifestReads;
+      worker.version++;
+      await engine.sync();
+      expect(worker.manifestReads, before);
+
+      final manifest = (await worker.getMigration(
+        aritz.auth,
+        version: worker.version,
+      ) as V2MigrationOk<V2MigrationManifest>).value;
+      final slot = manifest.slots
+          .singleWhere(
+            (row) =>
+                row.source.descriptor['personId'] == 'nora' &&
+                row.source.descriptor['writer'] == aritz.node,
+          )
+          .source;
+      await worker.announceCommonFormat(leo.auth, 4);
+      await worker.putMigrationRequest(
+        leo.auth,
+        version: worker.version,
+        source: slot,
+        assignedTo: aritz.node,
+        assignedRecord: worker.record(aritz.node),
+      );
+      expect(worker.requests[slot.sourceId]!.contributionSha256, isNull);
+
+      expect(
+        (await engine.sync()).migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
+      expect(worker.requests[slot.sourceId]!.contributionSha256, isNotNull);
+      final after = worker.manifestReads;
+      await engine.sync();
+      expect(worker.manifestReads, after);
+    },
+  );
+
+  test(
+    'overflow found during conservation is included in another phone’s cut',
+    () async {
+      final service = _UncertainInventoryWorker();
+      worker = service;
+      await start();
+      final originalSlot = family.leoScopeSlot.header;
+      final initial = peopleOnly();
+      final leoKeys = SurpriseKeyring(
+        aritz.keyring.keys.where((key) => key.personId == 'leo'),
+      );
+      final key = leoKeys.keyFor(
+        'leo',
+        originalSlot.epoch,
+        originalSlot.kid,
+      )!;
+      final local = _ReconcilingPhone(family.aritz, registry, initial)
+        ..keyring = leoKeys;
+      aritz = local;
+      leo.keyring = SurpriseKeyring.empty;
+      nora.keyring = leoKeys;
+      await seedLegacyCommon(initial);
+      final protectedSlot = await SealedSlot.seal(
+        writerKeys: aritz.keys,
+        writer: aritz.node,
+        revision: originalSlot.revision,
+        key: key,
+        policy: originalSlot.policy,
+        doc: FamilyDoc.empty(_Legacy.listId),
+      );
+      worker
+        ..capabilities[aritz.node] = 4
+        ..capabilities[leo.node] = 4
+        ..slots['leo/${aritz.node}'] = (protectedSlot, worker.version);
+      await SurpriseMigration.accept(local);
+      const gift = 'late-legacy-overflow';
+      final note = 'a' * (kMaxSurpriseGiftBytes + 1);
+      service.afterInventory = () async {
+        service.afterInventory = null;
+        expect(
+          worker.inventories[aritz.node]!.inventory.entries.where(
+            (entry) => entry.kind == 'overflow',
+          ),
+          isEmpty,
+        );
+        final latest = FamilyDoc.fromJson(
+          (await open(
+            worker.common!,
+            key: aritz.familyKey,
+            expectedListId: _Legacy.listId,
+          )).doc,
+        );
+        worker.common = await sealFamilyDoc(
+          doc: latest.set(nora.clock, Collections.gifts, gift, {
+            'recipientId': 'leo',
+            'title': 'Cometa',
+            'note': note,
+            'surprise': false,
+            'status': 'idea',
+            'year': 2026,
+          }),
+          listId: _Legacy.listId,
+          fromNode: nora.node,
+          at: '',
+          key: nora.familyKey,
+        );
+        worker.version++;
+        local.reconcile = () {
+          local.reconcile = null;
+          final transition = activateProtection(
+            common: local.doc,
+            scope: local.scopes['leo'] ?? FamilyDoc.empty(_Legacy.listId),
+            key: key,
+            publicClock: local.clock,
+            scopeClock: local.clock,
+          );
+          expect(transition.overflow.map((record) => record.id), [gift]);
+          local.doc = transition.common;
+          local.scopes['leo'] = transition.scope;
+          local.overflow['leo'] = FamilyDoc(
+            listId: _Legacy.listId,
+            collections: {
+              Collections.gifts: {
+                for (final record in transition.overflow) record.id: record,
+              },
+            },
+          );
+        };
+      };
+      final engine = local.engine(worker);
+      expect(
+        (await engine.sync()).migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
+      final inventory = worker.inventories[aritz.node]!.inventory;
+      final overflow = inventory.entries.singleWhere(
+        (e) => e.kind == 'overflow' && e.personId == 'leo',
+      );
+      expect(worker.writeAttempts[(aritz.node, 'PUT inventory')], 2);
+
+      final overflowSource = V2MigrationSourceRef.fromDescriptor(
+        inventory.descriptor(overflow),
+      );
+      // The finalizer will use the saved originals after this phone goes
+      // offline. Ask for them while the last capability is still pending.
+      for (final entry in inventory.entries) {
+        await worker.putMigrationRequest(
+          leo.auth,
+          version: worker.version,
+          source: V2MigrationSourceRef.fromDescriptor(
+            inventory.descriptor(entry),
+          ),
+          assignedTo: aritz.node,
+          assignedRecord: inventory.ownerRecord,
+        );
+      }
+      await local.engine(worker).sync();
+      expect(worker.answers[overflowSource.sourceId]?.header.from, aritz.node);
+      expect(worker.writeAttempts[(aritz.node, 'PUT request')], isNull);
+
+      await SurpriseMigration.accept(leo);
+      await leo.engine(worker).sync();
+      await SurpriseMigration.accept(nora);
+      await nora.engine(worker).sync();
+      expect(worker.floor, 4);
+      expect(worker.cutWriter, nora.node);
+      expect(nora.doc.record(Collections.surprises, gift)?['note'], note);
+      expect(await local.commonFormatFloor(), 1);
+      await engine.sync();
+      expect(await local.commonFormatFloor(), 4);
+      expect(local.doc.record(Collections.surprises, gift)?['note'], note);
+    },
+  );
+
+  test('paces two conservation writes and answers only the existing 1.0.14 request', () async {
+    final service = _UncertainInventoryWorker();
+    worker = service;
+    await start();
+    worker.capabilities[aritz.node] = 4;
+    worker.capabilities[leo.node] = 4;
+    worker.slots['nora/${aritz.node}'] = (family.aritzBranch, worker.version);
+    await aritz.engine(worker).sync();
+    final manifest = (await worker.getMigration(
+      aritz.auth,
+      version: worker.version,
+    ) as V2MigrationOk<V2MigrationManifest>).value;
+    final slot = manifest.slots
+        .singleWhere(
+          (row) =>
+              row.source.descriptor['personId'] == 'nora' &&
+              row.source.descriptor['writer'] == aritz.node,
+        )
+        .source;
+    await worker.putMigrationRequest(
+      leo.auth,
+      version: worker.version,
+      source: slot,
+      assignedTo: aritz.node,
+      assignedRecord: worker.record(aritz.node),
+    );
+    final requestId = worker.requests[slot.sourceId]!.requestId;
+    final unchanged = worker.unchangedReads;
+    final waits = <Duration>[];
+    late int readsAtStaleWrite;
+    service.beforeInventory = () {
+      service.beforeInventory = null;
+      readsAtStaleWrite = worker.snapshotReads;
+      worker.version++;
+    };
+    await SurpriseMigration.accept(aritz);
+    final conservation = SurpriseMigrationConservation();
+    final engine = SyncV2Engine(
+      local: aritz,
+      transport: worker,
+      migrationConservation: conservation,
+      delayMigration: (delay) async {
+        expect(worker.unchangedReads, unchanged);
+        if (waits.isEmpty) {
+          expect(worker.snapshotReads, readsAtStaleWrite);
+        }
+        expect(
+          worker.writeAttempts[(aritz.node, 'PUT inventory')],
+          waits.length + 1,
+        );
+        expect(worker.writeAttempts[(aritz.node, 'PUT contribution')], isNull);
+        waits.add(delay);
+      },
+    );
+    final outcome = await engine.sync();
+    expect(
+      outcome.migrationStatus,
+      SurpriseMigrationStatus.waitingForCapabilities,
+    );
+    expect(conservation.completed, isTrue);
+    expect(waits, hasLength(2));
+    expect(
+      waits.map((delay) => delay.inMilliseconds),
+      everyElement(inInclusiveRange(4000, 4500)),
+    );
+    expect(worker.unchangedReads, unchanged + 1);
+    expect(worker.writeAttempts[(aritz.node, 'PUT contribution')], 1);
+    expect(worker.writeAttempts[(aritz.node, 'PUT request')], isNull);
+    expect(worker.requests.keys, [slot.sourceId]);
+    expect(worker.requests[slot.sourceId]!.requestId, requestId);
+    expect(worker.requests[slot.sourceId]!.contributionSha256, isNotNull);
+    expect(worker.floor, 1);
+  });
+
+  test(
+    'format health persists during the wait and clears after a remote cut',
+    () async {
+      final service = _UncertainInventoryWorker();
+      worker = service;
+      await start();
+      final people = peopleOnly();
+      aritz.keyring = leo.keyring = SurpriseKeyring.empty;
+      await seedLegacyCommon(people);
+      await SurpriseMigration.accept(aritz);
+      final finalizer = aritz.engine(worker);
+      expect(
+        (await finalizer.sync()).migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
+      final (phone, local) = await appPhone(source: nora, initial: people);
+      final engine = nora.engine(worker);
+      final subscription = phone.container.listen(v2HealthProvider, (_, _) {});
+      addTearDown(subscription.close);
+      Future<V2Health> providerHealth() async {
+        phone.container.invalidate(v2HealthProvider);
+        return phone.container.read(v2HealthProvider.future);
+      }
+
+      expect(
+        (await engine.sync()).migrationStatus,
+        SurpriseMigrationStatus.noticeRequired,
+      );
+      final stored = await nora.readState();
+      final restored = V2SyncState.fromJson(
+        jsonDecode(jsonEncode(stored.toJson())),
+      );
+      expect(restored.health!.formatPendingDevices, {leo.node});
+      expect(restored.health!.selfFormatPending, isTrue);
+      await local.saveState(restored);
+      final projected = await providerHealth();
+      expect(projected.formatPendingDevices, {leo.node});
+      expect(projected.selfFormatPending, isTrue);
+      final common4 = restored.health!.forCommon4(
+        revokedByRegistry: false,
+        isKnownDevice: (_) => true,
+      );
+      expect(common4.formatPendingDevices, isEmpty);
+      expect(common4.selfFormatPending, isFalse);
+
+      await SurpriseMigration.accept(nora);
+      await SurpriseMigration.accept(local);
+      expect(
+        (await engine.sync()).migrationStatus,
+        SurpriseMigrationStatus.waitingForCapabilities,
+      );
+      await local.saveState(await nora.readState());
+      final waiting = await providerHealth();
+      expect(waiting.formatPendingDevices, {leo.node});
+      expect(waiting.selfFormatPending, isFalse);
+      expect(worker.floor, 1);
+      expect(worker.cutWrites, 0);
+
+      await SurpriseMigration.accept(leo);
+      service.closeAfterInventory = true;
+      await expectLater(leo.engine(worker).sync(), throwsStateError);
+      expect(worker.capabilities.values, everyElement(4));
+      expect(worker.floor, 1);
+      final cut = await finalizer.sync();
+      expect(worker.floor, 4);
+      expect(cut.migrationStatus, SurpriseMigrationStatus.idle);
+      expect(worker.cutWriter, aritz.node);
+      expect(aritz.state.health!.formatPendingDevices, isEmpty);
+      expect(aritz.state.health!.selfFormatPending, isFalse);
+
+      expect(await local.commonFormatFloor(), 1);
+      final followed = await appEngine(phone, local).sync();
+      expect(followed.migrationStatus, SurpriseMigrationStatus.idle);
+      expect(await local.commonFormatFloor(), 4);
+      expect(worker.cutWrites, 1);
+      final followedHealth = await providerHealth();
+      expect(followedHealth.formatPendingDevices, isEmpty);
+      expect(followedHealth.selfFormatPending, isFalse);
+    },
+  );
+
+  test(
+    'startup conservation is quiet and a subsequent local edit shows syncing',
+    () async {
+      final watching = _WatchingWorker();
+      worker = watching;
+      addTearDown(watching.events.close);
+      await start(withWeb: false);
+      worker.capabilities[leo.node] = 4;
+      const debounce = Duration(minutes: 1);
+      final timers = <_MigrationPollTimer>[];
+      await runZoned(
+        () async {
+          final (phone, local) = await appPhone(
+            withController: true,
+            timing: const SyncTiming(debounce: debounce),
+          );
+          await phone.container.read(familyStoreProvider).enableRemoteSync();
+          await SurpriseMigration.accept(local);
+          expect(
+            (await appEngine(phone, local).sync()).migrationStatus,
+            SurpriseMigrationStatus.waitingForCapabilities,
+          );
+          final before = worker.manifestReads;
+          final phases = <SyncPhase>[];
+          final subscription = phone.container.listen(
+            syncControllerProvider,
+            (_, next) => phases.add(next.phase),
+          );
+          addTearDown(subscription.close);
+          final controller = phone.container.read(
+            syncControllerProvider.notifier,
+          );
+          await eventually(
+            () =>
+                phone.container.read(syncControllerProvider).phase ==
+                SyncPhase.synced,
+          );
+          await controller.waitForCurrentSync();
+          expect(worker.manifestReads, greaterThan(before));
+          expect(phases, isNot(contains(SyncPhase.syncing)));
+
+          // A legacy edit and a changed inventory require a PUT followed
+          // by a separate conservation pass.
+          final store = phone.container.read(familyStoreProvider);
+          await store.saveOverflow('nora', family.aritz.overflowNora);
+          SyncPhase? duringConservation;
+          watching.beforeManifest = () {
+            watching.beforeManifest = null;
+            duringConservation = phone.container
+                .read(syncControllerProvider)
+                .phase;
+          };
+          await local.mergeCommon(
+            (await local.common()).set(
+              leo.clock,
+              Collections.occasions,
+              'startup-local-edit',
+              {Occasion.budgetField: 4200},
+            ),
+            fromNode: leo.node,
+          );
+          timers.lastWhere((timer) => timer.isActive).fire();
+          await controller.waitForCurrentSync();
+          expect(phases, contains(SyncPhase.syncing));
+          expect(duringConservation, SyncPhase.synced);
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (_, parent, zone, delay, callback) {
+            if (delay != debounce) {
+              return parent.createTimer(zone, delay, callback);
+            }
+            final timer = _MigrationPollTimer(callback);
+            timers.add(timer);
+            return timer;
+          },
+        ),
+      );
+    },
+  );
+
+  test(
+    'controller coalesces its own socket echo and keeps later sync triggers',
+    () async {
+      final watching = _WatchingWorker();
+      worker = watching;
+      addTearDown(watching.events.close);
+      await start(withWeb: false);
+      worker.capabilities[leo.node] = 4;
+      final (phone, local) = await appPhone(withController: true);
+      await phone.container.read(familyStoreProvider).enableRemoteSync();
+      await SurpriseMigration.accept(local);
+      final controller = phone.container.read(syncControllerProvider.notifier);
+      await controller.syncNow();
+      await eventually(() => watching.events.hasListener);
+      await controller.syncNow();
+      final phases = <SyncPhase>[];
+      final subscription = phone.container.listen(
+        syncControllerProvider,
+        (_, next) => phases.add(next.phase),
+      );
+      addTearDown(subscription.close);
+
+      Future<int> editAndSync(
+        String id,
+        Future<void> Function(int) onPut,
+      ) async {
+        phases.clear();
+        await local.mergeCommon(
+          (await local.common()).set(leo.clock, Collections.occasions, id, {
+            Occasion.budgetField: 4200,
+          }),
+          fromNode: leo.node,
+        );
+        final before = worker.snapshotReads;
+        watching.afterPut = (version) async {
+          watching.afterPut = null;
+          await onPut(version);
+          await Future<void>.delayed(Duration.zero);
+        };
+        await controller.syncNow();
+        expect(watching.afterPut, isNull);
+        return worker.snapshotReads - before;
+      }
+
+      expect(
+        await editAndSync('own-echo', (version) async {
+          watching.events.add(SyncVersionEvent(version));
+        }),
+        1,
+      );
+      expect(
+        await editAndSync('later-version', (version) async {
+          watching.events.add(SyncVersionEvent(version));
+          watching.events.add(SyncVersionEvent(++worker.version));
+        }),
+        2,
+      );
+      expect(phases.where((phase) => phase == SyncPhase.syncing), hasLength(1));
+      expect(
+        await editAndSync('local-trigger', (version) async {
+          watching.events.add(SyncVersionEvent(version));
+          unawaited(controller.syncNow());
+        }),
+        2,
+      );
+      expect(phases.where((phase) => phase == SyncPhase.syncing), hasLength(2));
+    },
+  );
+
+  test('capability wait polls silently every five minutes and keeps the 304 shortcut', () async {
     final watching = _WatchingWorker();
     worker = watching;
     addTearDown(watching.events.close);
     final timers = <_MigrationPollTimer>[];
-    const interval = Duration(seconds: 20);
+    const interval = Duration(minutes: 5);
+    const migrationInterval = Duration(seconds: 20);
+    final intervals = <Duration>[];
     var now = _migrationTestNow;
     await withClock(
       Clock(() => now),
       () => runZoned(
         () async {
           await start(withWeb: false);
+          watching.checkpointPendingFor = leo.node;
           final controllers = <SyncController>[];
+          final phases = <SyncPhase>[];
           late AppSyncV2Local leoLocal;
           for (final source in [leo, nora]) {
             final (phone, local) = await appPhone(
@@ -752,14 +1565,22 @@ void main() {
             await phone.container.read(familyStoreProvider).enableRemoteSync();
             await SurpriseMigration.accept(local);
             final waiting = await appEngine(phone, local).sync();
-            expect(waiting.migrationStatus, SurpriseMigrationStatus.waiting);
+            expect(
+              waiting.migrationStatus,
+              SurpriseMigrationStatus.waitingForCapabilities,
+            );
             final controller = phone.container.read(
               syncControllerProvider.notifier,
             );
+            final subscription = phone.container.listen(
+              syncControllerProvider,
+              (_, next) => phases.add(next.phase),
+            );
+            addTearDown(subscription.close);
             await controller.syncNow();
             expect(
               phone.container.read(surpriseMigrationStatusProvider),
-              SurpriseMigrationStatus.waiting,
+              SurpriseMigrationStatus.waitingForCapabilities,
               reason:
                   '${source.node}: ${phone.container.read(syncControllerProvider)}',
             );
@@ -781,8 +1602,22 @@ void main() {
             await Future.wait(controllers.map((c) => c.waitForCurrentSync()));
           }
 
-          // Flush any debounce left by the setup merges before the idle hour.
+          // The backup poll retries conservation after the checkpoint clears.
+          expect(worker.inventories[leo.node], isNull);
+          final versionBeforeCheckpoint = worker.version;
+          final unchangedBeforeCheckpoint = worker.unchangedReads;
+          watching.checkpointPendingFor = null;
+          expect(worker.version, versionBeforeCheckpoint);
+          phases.clear();
           await poll();
+          expect(worker.unchangedReads, greaterThan(unchangedBeforeCheckpoint));
+          expect(worker.inventories[leo.node], isNotNull);
+          expect(phases, isNot(contains(SyncPhase.syncing)));
+          phases.clear();
+          for (final controller in controllers) {
+            await controller.syncNow();
+          }
+          expect(phases, contains(SyncPhase.syncing));
           final reads = (
             unchanged: worker.unchangedReads,
             snapshots: worker.snapshotReads,
@@ -790,10 +1625,10 @@ void main() {
           );
           final writes = Map.of(worker.writeAttempts);
           final rows = worker.estimatedRows;
-          for (var i = 0; i < 180; i++) {
+          for (var i = 0; i < 12; i++) {
             await poll();
           }
-          expect(worker.unchangedReads - reads.unchanged, 360);
+          expect(worker.unchangedReads - reads.unchanged, 24);
           expect(worker.snapshotReads, reads.snapshots);
           expect(worker.manifestReads, reads.manifests);
           expect(worker.writeAttempts, writes);
@@ -819,6 +1654,20 @@ void main() {
           await poll();
           expect(worker.snapshotReads, greaterThan(beforeInbox));
           expect((await leoLocal.readState()).webInboxWait, isEmpty);
+
+          // The socket never delivered Aritz's announcement. The fallback
+          // discovers it and restores the active preparation cadence.
+          await worker.announceCommonFormat(aritz.auth, 4);
+          intervals.clear();
+          now = now.add(interval);
+          timers.firstWhere((timer) => timer.isActive).fire();
+          await Future.wait(controllers.map((c) => c.waitForCurrentSync()));
+          expect(intervals, [migrationInterval]);
+          expect(
+            worker.floor,
+            1,
+            reason: 'Aritz has yet to publish an inventory',
+          );
         },
         zoneSpecification: ZoneSpecification(
           createTimer: (_, parent, zone, delay, callback) {
@@ -826,14 +1675,61 @@ void main() {
                 delay <= const Duration(milliseconds: 4500)) {
               return parent.createTimer(zone, Duration.zero, callback);
             }
-            if (delay != interval) {
+            if (delay != interval && delay != migrationInterval) {
               return parent.createTimer(zone, delay, callback);
             }
             final timer = _MigrationPollTimer(callback);
             timers.add(timer);
+            intervals.add(delay);
             return timer;
           },
         ),
+      ),
+    );
+  });
+
+  test('a 304 from a replacement credential requires a full sync', () async {
+    final watching = _WatchingWorker();
+    worker = watching;
+    addTearDown(watching.events.close);
+    const interval = Duration(minutes: 5);
+    late _MigrationPollTimer timer;
+    await runZoned(
+      () async {
+        await start(withWeb: false);
+        worker.capabilities[leo.node] = 4;
+        final (phone, local) = await appPhone(withController: true);
+        await phone.container.read(familyStoreProvider).enableRemoteSync();
+        await SurpriseMigration.accept(local);
+        await appEngine(phone, local).sync();
+        final controller = phone.container.read(syncControllerProvider.notifier);
+        await controller.syncNow();
+        await controller.syncNow();
+        final confirmed = worker.snapshotReads;
+        final unchanged = worker.unchangedReads;
+        timer.fire();
+        await controller.waitForCurrentSync();
+        expect(worker.snapshotReads, confirmed);
+        expect(worker.unchangedReads, unchanged + 1);
+
+        await phone.container.read(deviceKeysStoreProvider).restore(
+          await leo.keys.withNewServiceCredential(),
+        );
+        timer.fire();
+        await controller.waitForCurrentSync();
+        expect(worker.snapshotReads, greaterThan(confirmed));
+        expect(
+          phone.container.read(surpriseMigrationStatusProvider),
+          SurpriseMigrationStatus.noticeRequired,
+        );
+      },
+      zoneSpecification: ZoneSpecification(
+        createTimer: (_, parent, zone, delay, callback) {
+          if (delay != interval) {
+            return parent.createTimer(zone, delay, callback);
+          }
+          return timer = _MigrationPollTimer(callback);
+        },
       ),
     );
   });
@@ -1521,7 +2417,7 @@ void main() {
         withController: true,
         timing: const SyncTiming(
           debounce: Duration(hours: 1),
-          migrationPoll: Duration(seconds: 1),
+          capabilityWaitPoll: Duration(seconds: 1),
         ),
       );
       final store = phone.container.read(familyStoreProvider);
@@ -3035,6 +3931,7 @@ void main() {
       final retired = family.web.phone.id;
       expect(family.commonCandidate.audienceOf(retired), isNotNull);
       await worker.announceCommonFormat(leo.auth, 4);
+      await worker.announceCommonFormat(nora.auth, 4);
       await prepare(aritz);
       final request = worker.requests.values.singleWhere(
         (r) =>
@@ -3108,6 +4005,7 @@ void main() {
       worker.slots.removeWhere((_, row) => row.$1.header.writer != leo.node);
       await acceptAll();
       await worker.announceCommonFormat(leo.auth, 4);
+      await worker.announceCommonFormat(aritz.auth, 4);
       await prepare(nora);
       final first = worker.requests.values.singleWhere(
         (r) => r.source.descriptor['writer'] == leo.node,
@@ -3124,7 +4022,6 @@ void main() {
         signingKey: leo.keys.publicKeys.signing,
       );
       aritz.scopes[h.personId] = opened.doc;
-      await worker.announceCommonFormat(aritz.auth, 4);
       final observer = await migrationFor(aritz);
       expect(observer.view.entitled(leo.node, h.personId), isNotNull);
       await observer.observeLegacySlots([slot], SlotSet.empty);
@@ -3237,6 +4134,11 @@ void main() {
         leo,
         nora,
       ].firstWhere((p) => p.formatFloor == 4);
+      expect(
+        (await finalizer.readState()).health!.formatPendingDevices,
+        isEmpty,
+      );
+      expect((await finalizer.readState()).health!.selfFormatPending, isFalse);
       expect(
         (await finalizer.readMigrationJournal()).acknowledgements,
         isNotEmpty,

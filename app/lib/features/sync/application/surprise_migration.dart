@@ -67,7 +67,58 @@ abstract interface class RecoveryMigrationLocal {
   Future<SlotSet> readRecoveryMigrationSlots();
 }
 
-enum SurpriseMigrationStatus { idle, noticeRequired, waiting, capacity }
+enum SurpriseMigrationStatus {
+  idle,
+  noticeRequired,
+  waiting,
+  waitingForCapabilities,
+  capacity,
+}
+
+/// Successful conservation in this session, keyed by the retained slot rows.
+/// A reopened engine checks the manifest again, including staged operations
+/// whose response the previous session might have lost.
+class SurpriseMigrationConservation {
+  Set<(String, int)>? _retiredSlots;
+  ({int version, Set<String> writers, bool assignedRequest})? _manifest;
+  final _sinceWrite = Stopwatch();
+
+  bool get completed => _retiredSlots != null;
+
+  bool get pacingPending =>
+      _sinceWrite.isRunning &&
+      _sinceWrite.elapsed < const Duration(milliseconds: 4500);
+
+  void invalidate() {
+    _retiredSlots = null;
+    _manifest = null;
+  }
+
+  void _checkPacing() {
+    if (pacingPending) throw const SurpriseMigrationRetry(pace: true);
+  }
+
+  Future<T> _write<T>(Future<T> Function() send) async {
+    _checkPacing();
+    try {
+      return await send();
+    } finally {
+      _sinceWrite
+        ..reset()
+        ..start();
+    }
+  }
+
+  void finishPacing() => _sinceWrite.stop();
+}
+
+Iterable<V2Device> pendingCommonFormatDevices(V2Snapshot snapshot) =>
+    snapshot.devices.where(
+      (d) =>
+          snapshot.minCommonFormat < kCommonEnvelopeV4Version &&
+          !d.revoked &&
+          d.commonFormat < kCommonEnvelopeV4Version,
+    );
 
 class _PendingCommonWriter extends EnvelopeAuthException {
   const _PendingCommonWriter(this.deviceId) : super('Common writer is pending');
@@ -81,8 +132,14 @@ class SurpriseMigrationNoticeRequired implements Exception {
 }
 
 class SurpriseMigrationRetry implements Exception {
-  const SurpriseMigrationRetry({this.progress = false});
+  const SurpriseMigrationRetry({
+    this.progress = false,
+    this.pace = false,
+    this.staleWrite = false,
+  });
   final bool progress;
+  final bool pace;
+  final bool staleWrite;
 }
 
 const kV2MaxPutBodyBytes = 5 * 1024 * 1024;
@@ -436,6 +493,7 @@ class SurpriseMigration {
   Never _progress<T>(V2MigrationResult<T> result) => switch (result) {
     V2MigrationOk(:final version) when version > snapshot.version =>
       throw const SurpriseMigrationRetry(progress: true),
+    V2MigrationStale() => throw const SurpriseMigrationRetry(staleWrite: true),
     V2MigrationMissing() => throw const V2ListGoneException(),
     _ => throw const SurpriseMigrationRetry(),
   };
@@ -462,27 +520,52 @@ class SurpriseMigration {
   Future<SurpriseMigrationStatus> prepare(
     FamilyDoc common, {
     (Iterable<SealedSlot>, SlotSet)? legacySlots,
+    SurpriseMigrationConservation? conservation,
+    bool deferConservation = false,
   }) async {
-    if (!approved) return SurpriseMigrationStatus.waiting;
+    final otherPending = pendingCommonFormatDevices(snapshot)
+        .any((d) => d.deviceId != _me);
+    var waiting = SurpriseMigrationStatus.waiting;
     try {
+      final mine = activeCredential(snapshot.devices, _me);
+      final announced = (mine?.commonFormat ?? 1) >= kCommonEnvelopeV4Version;
+      if (!approved) conservation?.invalidate();
+      if (!approved && !(otherPending && announced)) return waiting;
       var journal = await _readMigrationSource(local.readMigrationJournal);
+      final privacyAccepted = accepted(local, journal);
+      if (otherPending && announced && privacyAccepted) {
+        waiting = SurpriseMigrationStatus.waitingForCapabilities;
+      }
+      if (!approved) return waiting;
       if (legacySlots case (final fresh, final stored)) {
         if (await _observeLegacySlots(fresh, stored, journal)) {
           journal = await _readMigrationSource(local.readMigrationJournal);
         }
       }
-      if (!accepted(local, journal)) {
+      if (!privacyAccepted) {
         return SurpriseMigrationStatus.noticeRequired;
       }
-      if (activeCredential(snapshot.devices, _me)!.commonFormat <
-          kCommonEnvelopeV4Version) {
+      if (!announced) {
         await _planMetadata('capability', {
           'commonFormat': kCommonEnvelopeV4Version,
         });
         await transport.announceCommonFormat(auth, kCommonEnvelopeV4Version);
         throw const SurpriseMigrationRetry(progress: true);
       }
-      return await _prepare(common, journal);
+      final conserveOnly =
+          waiting == SurpriseMigrationStatus.waitingForCapabilities;
+      if (conserveOnly && deferConservation) return waiting;
+      conservation?.invalidate();
+      final result = await _prepare(
+        common,
+        journal,
+        conserveOnly: conserveOnly,
+        conservation: conserveOnly ? conservation : null,
+      );
+      if (result == SurpriseMigrationStatus.waitingForCapabilities) {
+        conservation?._retiredSlots = _retiredSlots;
+      }
+      return result == SurpriseMigrationStatus.waiting ? waiting : result;
     } on V2MigrationResponseLost {
       // Read the committed inventory, request, contribution or cut before
       // sending another write after an unconfirmed response.
@@ -495,29 +578,79 @@ class SurpriseMigration {
         'common_format_entry_disabled',
         'common_format_unannounced',
       }.contains(error.code)) {
-        return SurpriseMigrationStatus.waiting;
+        return waiting;
       }
       if (error.status == 409) throw const SurpriseMigrationRetry();
       if (!_capacityError(error)) rethrow;
       return SurpriseMigrationStatus.capacity;
     } on Object catch (error) {
       if (_capacityError(error)) return SurpriseMigrationStatus.capacity;
-      if (error is! FormatException &&
-          error is! TypeError &&
-          error is! RegistryException &&
-          error is! ProtectedEnvelopeException &&
-          error is! EnvelopeException &&
-          error is! FamilyStoreException) {
-        rethrow;
-      }
-      return SurpriseMigrationStatus.waiting;
+      if (!_recoverableSourceError(error)) rethrow;
+      return waiting;
+    }
+  }
+
+  bool _recoverableSourceError(Object error) =>
+      error is FormatException ||
+      error is TypeError ||
+      error is RegistryException ||
+      error is ProtectedEnvelopeException ||
+      error is EnvelopeException ||
+      error is FamilyStoreException;
+
+  Set<(String, int)> get _retiredSlots => {
+    for (final slot in snapshot.slots)
+      if (!_active.contains(slot.deviceId)) (slot.key, slot.version),
+  };
+
+  Set<String> get _migrationWriters => {
+    for (final device in snapshot.devices)
+      if (view.member(device.deviceId) case final member?
+          when device.deviceId != _me &&
+              !device.revoked &&
+              device.role == 'device' &&
+              device.commonFormat >= kCommonEnvelopeV4Version)
+        member.recordDigest,
+  };
+
+  Future<bool> needsConservation(SurpriseMigrationConservation session) async {
+    if (!approved) return false;
+    final previous = session._retiredSlots;
+    final retired = _retiredSlots;
+    if (previous == null ||
+        previous.length != retired.length ||
+        !previous.containsAll(retired)) {
+      return true;
+    }
+    // The list snapshot has no requests. Recheck known unanswered assignments
+    // or a newly eligible writer on a later version, once per manifest.
+    final manifest = session._manifest;
+    if (manifest != null &&
+        snapshot.version > manifest.version &&
+        (manifest.assignedRequest ||
+            !manifest.writers.containsAll(_migrationWriters))) {
+      return true;
+    }
+    try {
+      final journal = await _readMigrationSource(local.readMigrationJournal);
+      final observations = await _Observations.read(journal, run);
+      final sources = await _localSources(journal, observations);
+      return !_sameInventory(
+        journal.inventory,
+        await _inventoryEntries(sources),
+      );
+    } on Object catch (error) {
+      if (!_recoverableSourceError(error) && !_capacityError(error)) rethrow;
+      return true;
     }
   }
 
   Future<SurpriseMigrationStatus> _prepare(
     FamilyDoc common,
-    SurpriseMigrationJournal journal,
-  ) async {
+    SurpriseMigrationJournal journal, {
+    required bool conserveOnly,
+    required SurpriseMigrationConservation? conservation,
+  }) async {
     final manifest = _read(
       await transport.getMigration(auth, version: snapshot.version),
     );
@@ -555,10 +688,19 @@ class SurpriseMigration {
     }
     final observations = await _Observations.read(journal, run);
     final localSources = await _localSources(journal, observations);
-    final inventory = await _inventory(localSources, journal, ownRemote);
-    if (inventories[_me] == null ||
+    final inventory = await _inventory(
+      localSources,
+      journal,
+      ownRemote,
+      verified: inventories.containsKey(_me),
+    );
+    final publishInventory =
+        inventories[_me] == null ||
         legacyMigrationDigest(inventories[_me]!.toJson()) !=
-            legacyMigrationDigest(inventory.toJson())) {
+            legacyMigrationDigest(inventory.toJson());
+    if (publishInventory ||
+        inventory.inventory.revision >
+            (journal.inventory?.inventory.revision ?? 0)) {
       final originals = await _work(
         (_anchor, localSources, journal.originals.keys.toSet()),
         (input) => {
@@ -576,13 +718,15 @@ class SurpriseMigration {
         j.stageInventory(inventory);
         originals.forEach(j.retainEncodedOriginal);
       });
-      _progress(
-        await transport.putMigrationInventory(
-          auth,
-          version: snapshot.version,
-          inventory: inventory,
-        ),
-      );
+    }
+    if (publishInventory) {
+      Future<V2MigrationResult<V2MigrationReceipt>> publish() =>
+          transport.putMigrationInventory(
+            auth,
+            version: snapshot.version,
+            inventory: inventory,
+          );
+      _progress(await (conservation?._write(publish) ?? publish()));
     }
     final required = <String, V2MigrationSourceRef>{};
     void requireSource(V2MigrationSourceRef source) {
@@ -726,6 +870,7 @@ class SurpriseMigration {
     await _saveObservations(journal, received, sealedSources: unpublishedCache);
 
     final requests = <String, V2MigrationRequest>{};
+    var assignedRequest = false;
     for (final request in manifest.requests) {
       final id = request.source.sourceId;
       if (!required.containsKey(id) ||
@@ -741,6 +886,7 @@ class SurpriseMigration {
       }
       requests[id] = request;
       if (request.contributionSha256 == null && request.assignedTo == _me) {
+        assignedRequest = true;
         final source = opened[id];
         if (source != null &&
             (source.proven ||
@@ -765,14 +911,31 @@ class SurpriseMigration {
                   : {...input.$5!, 'slot': encodeBase64Url(input.$6!)},
             ),
           );
-          if (payload != null) await _contribute(request, payload, journal);
+          if (payload != null) {
+            await _contribute(
+              request,
+              payload,
+              journal,
+              conservation: conservation,
+            );
+          }
         }
       }
-      if (request.contributionSha256 != null &&
+      if (!conserveOnly &&
+          request.contributionSha256 != null &&
           (opened[id] == null || !opened[id]!.proven)) {
         final source = await _readContribution(request, rowsById[id], rows);
         if (source != null) opened[id] = source;
       }
+    }
+
+    if (conserveOnly) {
+      conservation?._manifest = (
+        version: snapshot.version,
+        writers: _migrationWriters,
+        assignedRequest: assignedRequest,
+      );
+      return SurpriseMigrationStatus.waitingForCapabilities;
     }
 
     final localCommonRef = await _commonRef(common);
@@ -1452,10 +1615,12 @@ class SurpriseMigration {
   Future<void> _contribute(
     V2MigrationRequest request,
     LegacyContributionPayload payload,
-    SurpriseMigrationJournal journal,
-  ) async {
+    SurpriseMigrationJournal journal, {
+    SurpriseMigrationConservation? conservation,
+  }) async {
     final secret = await _secret(forSending: true);
     if (secret == null) return;
+    conservation?._checkPacing();
     final key = _key(request.source);
     final id = 'contribution/${request.requestId}/${secret.kid ?? 'simple'}';
     final previous = journal.attempts[id];
@@ -1508,12 +1673,14 @@ class SurpriseMigration {
       });
     }
     await _checkContributionVersion();
-    final result = await transport.putMigrationSource(
-      auth,
-      version: snapshot.version,
-      request: request,
-      envelope: envelope,
-    );
+    Future<V2MigrationResult<V2MigrationReceipt>> publish() =>
+        transport.putMigrationSource(
+          auth,
+          version: snapshot.version,
+          request: request,
+          envelope: envelope,
+        );
+    final result = await (conservation?._write(publish) ?? publish());
     if (result is V2MigrationOk<V2MigrationReceipt>) {
       await local.updateMigrationJournal(
         (j) => j.recordAttemptResult(id, MigrationAttemptResult.uploaded),
@@ -2220,43 +2387,55 @@ class SurpriseMigration {
         : make(old.revision + 1);
   }
 
+  Future<List<LegacyInventoryEntry>> _inventoryEntries(
+    List<LegacyLocalSource> sources,
+  ) => _work(
+    (_anchor, sources),
+    (input) => [
+      for (final descriptor in input.$2.map(
+        (source) => source.descriptor(input.$1),
+      ))
+        LegacyInventoryEntry.fromJson({
+          for (final key in [
+            'id',
+            'kind',
+            'personId',
+            'revision',
+            'sha256',
+            'originSourceId',
+          ])
+            key: ?descriptor[key],
+        }),
+    ],
+  );
+  bool _sameInventory(
+    SignedLegacyInventory? value,
+    List<LegacyInventoryEntry> entries,
+  ) =>
+      value?.inventory.ownerRecord == view.self.recordDigest &&
+      canonicalJsonOf(
+            value!.inventory.entries.map((e) => e.toJson()).toList(),
+          ) ==
+          canonicalJsonOf(entries.map((e) => e.toJson()).toList());
+
   Future<SignedLegacyInventory> _inventory(
     List<LegacyLocalSource> sources,
     SurpriseMigrationJournal journal,
-    V2MigrationInventoryStatus? current,
-  ) async {
-    final entries = await _work(
-      (_anchor, sources),
-      (input) => [
-        for (final descriptor in input.$2.map(
-          (source) => source.descriptor(input.$1),
-        ))
-          LegacyInventoryEntry.fromJson({
-            for (final key in [
-              'id',
-              'kind',
-              'personId',
-              'revision',
-              'sha256',
-              'originSourceId',
-            ])
-              key: ?descriptor[key],
-          }),
-      ],
-    );
-    bool same(SignedLegacyInventory? value) =>
-        value?.inventory.ownerRecord == view.self.recordDigest &&
-        canonicalJsonOf(
-              value!.inventory.entries.map((e) => e.toJson()).toList(),
-            ) ==
-            canonicalJsonOf(entries.map((e) => e.toJson()).toList());
+    V2MigrationInventoryStatus? current, {
+    required bool verified,
+  }) async {
+    final entries = await _inventoryEntries(sources);
     final old = journal.inventory;
-    if (current != null && !current.stale && same(current.signed)) {
-      return current.signed;
-    }
     final serverRev = current?.signed.inventory.revision ?? 0;
     final localRev = old?.inventory.revision ?? 0;
-    if (localRev > serverRev && same(old)) return old!;
+    if (current != null &&
+        verified &&
+        _sameInventory(current.signed, entries) &&
+        (localRev < serverRev ||
+            (localRev == serverRev && _sameInventory(old, entries)))) {
+      return current.signed;
+    }
+    if (localRev > serverRev && _sameInventory(old, entries)) return old!;
     return SignedLegacyInventory.sign(
       LegacyInventory(
         listId: _listId,

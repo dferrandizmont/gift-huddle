@@ -36,6 +36,7 @@ class SyncTiming {
       Duration(seconds: 30),
     ],
     this.migrationPoll = const Duration(seconds: 20),
+    this.capabilityWaitPoll = const Duration(minutes: 5),
     this.invitePoll = const Duration(seconds: 1),
     this.inviteHostPoll = const Duration(seconds: 1),
     this.inviteTimeout = const Duration(minutes: 10),
@@ -59,6 +60,9 @@ class SyncTiming {
 
   /// Follow a pending migration if a version event is missed.
   final Duration migrationPoll;
+
+  /// Follow capability announcements if a version event is missed.
+  final Duration capabilityWaitPoll;
 
   /// Cada cuánto pregunta por el código y la aprobación quien entra con una
   /// invitación v2, con la pantalla abierta: entre esto y el doble, al azar.

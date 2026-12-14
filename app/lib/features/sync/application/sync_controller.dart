@@ -111,6 +111,8 @@ class _ConflictLoop implements Exception {
   const _ConflictLoop();
 }
 
+enum _SyncTrigger { requested, startup, automatic }
+
 /// Sincroniza la familia de este móvil con el servidor (ADR 0002).
 ///
 /// Ciclo: `GET` → abrir, fusionar y `clock.receive` → `PUT` con `baseVersion`;
@@ -148,6 +150,9 @@ class SyncController extends Notifier<SyncStatus> {
   Future<void>? _running;
   Future<void>? _stopping;
   bool _again = false;
+  bool _requestedAgain = false;
+  int? _versionDuringSync;
+  ({V2Auth auth, SurpriseMigrationConservation state})? _migrationConservation;
   bool _claimingRecovery = false;
 
   String? _listId;
@@ -1200,7 +1205,13 @@ class SyncController extends Notifier<SyncStatus> {
         return;
       }
       state = const SyncStatus(SyncPhase.idle);
-      unawaited(syncNow());
+      unawaited(
+        _startSync(
+          trigger: previous?.value == null
+              ? _SyncTrigger.startup
+              : _SyncTrigger.requested,
+        ),
+      );
       _sweepInviteCopy();
       return;
     }
@@ -1238,6 +1249,8 @@ class SyncController extends Notifier<SyncStatus> {
     _peerPoll = null;
     _migrationPoll?.cancel();
     _migrationPoll = null;
+    _migrationConservation = null;
+    _versionDuringSync = null;
     _closeWatch();
     _version = null;
     _synced = null;
@@ -1325,37 +1338,58 @@ class SyncController extends Notifier<SyncStatus> {
 
   Future<void> syncNow() => _startSync();
 
-  Future<void> _startSync({int? migrationVersion}) {
+  Future<void> _startSync({
+    int? migrationVersion,
+    _SyncTrigger trigger = _SyncTrigger.requested,
+  }) {
     if (_claimingRecovery) return Future<void>.value();
     final running = _running;
     if (running != null) {
       _again = true;
+      _requestedAgain |= trigger == _SyncTrigger.requested;
       return running;
     }
-    return _running = _loop(migrationVersion)
-        .whenComplete(() => _running = null);
+    return _running = _loop(migrationVersion, trigger);
   }
 
   @visibleForTesting
   Future<void> waitForCurrentSync() async => await _running;
 
-  Future<void> _loop(int? migrationVersion) async {
-    var ok = true;
-    do {
-      _again = false;
-      ok = await _once(migrationVersion: migrationVersion);
-      migrationVersion = null;
-    } while (_again && ok && ref.mounted && !_claimingRecovery);
+  Future<void> _loop(int? migrationVersion, _SyncTrigger trigger) async {
+    try {
+      var ok = true;
+      do {
+        _again = false;
+        _requestedAgain = false;
+        _versionDuringSync = null;
+        ok = await _once(migrationVersion: migrationVersion, trigger: trigger);
+        migrationVersion = null;
+        trigger = _requestedAgain
+            ? _SyncTrigger.requested
+            : _SyncTrigger.automatic;
+      } while ((_again ||
+              (_versionDuringSync != null &&
+                  (_version == null || _versionDuringSync! > _version!))) &&
+          ok &&
+          ref.mounted &&
+          !_claimingRecovery);
+    } finally {
+      _running = null;
+    }
   }
 
   /// Un ciclo completo. Devuelve `false` si falló.
-  Future<bool> _once({int? migrationVersion}) async {
+  Future<bool> _once({
+    int? migrationVersion,
+    required _SyncTrigger trigger,
+  }) async {
     if (_transport == null || !ref.mounted) {
       return true;
     }
     _migrationPoll?.cancel();
     _migrationPoll = null;
-    if (_debounce != null) migrationVersion = null;
+    final uploadPending = _debounce != null;
+    if (uploadPending) migrationVersion = null;
     _debounce?.cancel();
     _debounce = null;
     _retry?.cancel();
@@ -1422,7 +1456,12 @@ class SyncController extends Notifier<SyncStatus> {
         if (await _waitForRetry(local.identity.listId, local.identity.syncId)) {
           return false;
         }
-        return await _onceV2(local, migrationVersion: migrationVersion);
+        return await _onceV2(
+          local,
+          migrationVersion: migrationVersion,
+          trigger: trigger,
+          uploadPending: uploadPending,
+        );
       }
       startsInCommonV4 =
           await ref.read(familyStoreProvider).readCommonFormatFloor() ==
@@ -1533,7 +1572,12 @@ class SyncController extends Notifier<SyncStatus> {
   /// Una vuelta v2 (ADR 0004): instantánea atómica, reconciliación y subida
   /// condicional ([SyncV2Engine]). Con un solo móvil en el registro no habla
   /// con el servidor, salvo durante un emparejamiento o una revocación pendiente.
-  Future<bool> _onceV2(AppSyncV2Local local, {int? migrationVersion}) async {
+  Future<bool> _onceV2(
+    AppSyncV2Local local, {
+    int? migrationVersion,
+    required _SyncTrigger trigger,
+    required bool uploadPending,
+  }) async {
     final transport = ref.read(syncV2TransportProvider);
     if (transport == null) {
       state = const SyncStatus(SyncPhase.notConfigured);
@@ -1544,6 +1588,12 @@ class SyncController extends Notifier<SyncStatus> {
       deviceId: local.identity.deviceId,
       credential: local.keys.serviceCredential,
     );
+    bool matchesAuth(V2Auth? previous) =>
+        previous != null &&
+        previous.syncId == auth.syncId &&
+        previous.deviceId == auth.deviceId &&
+        constantTimeEquals(previous.credential, auth.credential);
+
     bool revocationNoted() {
       if (!ref.mounted) throw const _Stale();
       return ref.read(_syncProjectionStateProvider).revokedDevice ==
@@ -1613,8 +1663,7 @@ class SyncController extends Notifier<SyncStatus> {
     try {
       if (migrationVersion != null &&
           _version == migrationVersion &&
-          _v2Auth?.syncId == auth.syncId &&
-          _v2Auth?.deviceId == auth.deviceId) {
+          matchesAuth(_v2Auth)) {
         final latest = await transport.getList(
           auth,
           ifNoneMatch: migrationVersion,
@@ -1627,9 +1676,12 @@ class SyncController extends Notifier<SyncStatus> {
               saved.revocationOperations.isEmpty &&
               saved.deferred.isEmpty &&
               !saved.hasDueWebInboxRetry(clock.now()) &&
+              (ref.read(surpriseMigrationStatusProvider) !=
+                      SurpriseMigrationStatus.waitingForCapabilities ||
+                  _migrationConservation?.state.completed == true) &&
               _debounce == null &&
               !_again) {
-            _scheduleMigrationPoll(migrationVersion);
+            _scheduleMigrationPoll(migrationVersion, saved);
             return true;
           }
         }
@@ -1746,8 +1798,18 @@ class SyncController extends Notifier<SyncStatus> {
           // A previously uploaded copy may have newer membership or content.
           // Merge it before considering retirement, even with no local peer.
         }
-        if (state.phase == SyncPhase.synced &&
-            await local.commonFormatFloor() == kCommonEnvelopeV4Version) {
+        final quietAtStartup =
+            trigger == _SyncTrigger.startup &&
+            pending.health?.formatPendingDevices.isNotEmpty == true &&
+            pending.health?.selfFormatPending == false;
+        final quietWhileWaiting =
+            trigger == _SyncTrigger.automatic &&
+            ref.read(surpriseMigrationStatusProvider) ==
+                SurpriseMigrationStatus.waitingForCapabilities;
+        if (quietAtStartup ||
+            quietWhileWaiting ||
+            (state.phase == SyncPhase.synced &&
+                await local.commonFormatFloor() == kCommonEnvelopeV4Version)) {
           quietSince = ref.read(remoteChangeProvider);
         }
         if (quietSince == null && state.phase != SyncPhase.syncing) {
@@ -1764,12 +1826,33 @@ class SyncController extends Notifier<SyncStatus> {
             await ref.read(familyStoreProvider).clearRecoverySetup();
           }
         }
+        if (!matchesAuth(_migrationConservation?.auth)) {
+          _migrationConservation = (
+            auth: auth,
+            state: SurpriseMigrationConservation(),
+          );
+        }
         final engine = SyncV2Engine(
           transport: transport,
           withinLock: withinLock,
           local: local.trackProjectionChanges(projectionWillChange),
+          migrationConservation: _migrationConservation!.state,
           onRegistryChange: () => projectionWillChange(),
           onRevoked: () => _noteRevoked(auth.syncId, auth.deviceId),
+          onLegacyUpload: quietAtStartup || (quietWhileWaiting && uploadPending)
+              ? () {
+                  if (quietSince != null && ref.mounted) {
+                    quietSince = null;
+                    state = state.copyWith(phase: SyncPhase.syncing);
+                  }
+                }
+              : null,
+          onConservationAfterUpload: () {
+            if (ref.mounted && state.phase == SyncPhase.syncing) {
+              quietSince = ref.read(remoteChangeProvider);
+              state = SyncStatus(SyncPhase.synced, lastSyncAt: clock.now());
+            }
+          },
           slotBatchLimit: _slotBatch?.syncId == auth.syncId
               ? _slotBatch!.limit
               : kV2MaxSlotsPerPut,
@@ -1829,6 +1912,7 @@ class SyncController extends Notifier<SyncStatus> {
           // «Sincronizado hace N min» cuenta desde la última vez que el
           // servidor confirmó, no desde el último cambio.
           if (quietSince == null ||
+              state.phase != SyncPhase.synced ||
               out.uploaded ||
               quietSince != ref.read(remoteChangeProvider) ||
               last == null ||
@@ -1840,9 +1924,11 @@ class SyncController extends Notifier<SyncStatus> {
         }
         if (watch) {
           _ensureWatch();
-          if (out.migrationStatus == SurpriseMigrationStatus.waiting) {
+          if (out.migrationStatus == SurpriseMigrationStatus.waiting ||
+              out.migrationStatus ==
+                  SurpriseMigrationStatus.waitingForCapabilities) {
             // Follow the cut even if its version event is lost.
-            _scheduleMigrationPoll(out.version);
+            _scheduleMigrationPoll(out.version, await local.readState());
           }
           if (!_legacyChecked) {
             _legacyChecked = true;
@@ -1870,11 +1956,33 @@ class SyncController extends Notifier<SyncStatus> {
     }
   }
 
-  void _scheduleMigrationPoll(int version) {
+  void _scheduleMigrationPoll(int version, V2SyncState saved) {
     if (!ref.mounted || !_foreground) return;
-    _migrationPoll = Timer(_timing.migrationPoll, () {
+    final waitingForCapabilities =
+        ref.read(surpriseMigrationStatusProvider) ==
+        SurpriseMigrationStatus.waitingForCapabilities;
+    var interval = waitingForCapabilities
+        ? _timing.capabilityWaitPoll
+        : _timing.migrationPoll;
+    final now = clock.now().millisecondsSinceEpoch;
+    for (final waited in saved.webInboxWait.values) {
+      final remaining = Duration(
+        milliseconds: waited[1] + kWebInboxRetry.inMilliseconds - now,
+      );
+      if (remaining > Duration.zero && remaining < interval) {
+        interval = remaining;
+      }
+    }
+    _migrationPoll = Timer(interval, () {
       _migrationPoll = null;
-      if (state.active) unawaited(_startSync(migrationVersion: version));
+      if (state.active) {
+        unawaited(
+          _startSync(
+            migrationVersion: version,
+            trigger: _SyncTrigger.automatic,
+          ),
+        );
+      }
     });
   }
 
@@ -2514,7 +2622,12 @@ class SyncController extends Notifier<SyncStatus> {
         _watchFailures = 0;
         if (event is SyncVersionEvent &&
             (_version == null || event.version > _version!)) {
-          unawaited(syncNow());
+          if (_running == null) {
+            unawaited(syncNow());
+          } else if (_versionDuringSync == null ||
+              event.version > _versionDuringSync!) {
+            _versionDuringSync = event.version;
+          }
         } else if (event is SyncTransferredEvent) {
           await ref.read(familyStoreProvider).markTransferred();
           if (!ref.mounted) return;

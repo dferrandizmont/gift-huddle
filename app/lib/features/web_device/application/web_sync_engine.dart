@@ -433,6 +433,16 @@ class WebSyncEngine {
   bool get hasRoots => (vault.opened.data['roots'] as List).isNotEmpty;
   int version = 0;
   int _generation = 0;
+  ({
+    int generation,
+    String syncId,
+    String deviceId,
+    String credential,
+    String record,
+    int version,
+    String entries,
+  })?
+  _confirmedMigrationInventory;
   int _watchGeneration = 0;
   bool _stopped = false;
   bool _started = false;
@@ -649,6 +659,7 @@ class WebSyncEngine {
   void stop() {
     _stopped = true;
     _generation++;
+    _confirmedMigrationInventory = null;
     _watchGeneration++;
     _retry?.cancel();
     _syncRetry?.cancel();
@@ -1014,7 +1025,10 @@ class WebSyncEngine {
           acknowledgeCommonAt: snap.version,
           previousUiState: previousUiState,
         );
-        if (status != WebSyncStatus.confirmed) return;
+        if (status != WebSyncStatus.confirmed) {
+          _confirmedMigrationInventory = null;
+          return;
+        }
         // Before cutover (RG 1/2): keep legacy inbox and fulfill pre-cutover
         // migration inventory / contribution requests if capability 4 is active.
         if (!_isCommonV4) {
@@ -2445,24 +2459,62 @@ class WebSyncEngine {
         !rg4Ready ||
         !rg4PrivacyNoticeAccepted ||
         status != WebSyncStatus.confirmed) {
+      _confirmedMigrationInventory = null;
       return false;
     }
-    final mine = activeCredential(snap.devices, auth.deviceId);
+    final identity = auth;
+    final mine = activeCredential(snap.devices, identity.deviceId);
     if (mine == null || mine.commonFormat < kCommonEnvelopeV4Version) {
+      _confirmedMigrationInventory = null;
       return false;
     }
     final v = view;
     final data = vault.opened.data;
-    if (v == null || data['registryLocal'] == null) return false;
-    final selfMember = v.member(auth.deviceId);
-    if (selfMember == null) return false;
+    final selfMember = v?.member(identity.deviceId);
+    if (v == null || selfMember == null || data['registryLocal'] == null) {
+      _confirmedMigrationInventory = null;
+      return false;
+    }
+
+    final entries = await queue.entries();
+    _check(g);
+    final queueSources = <String, PendingEntry>{};
+    final inventoryEntries = <LegacyInventoryEntry>[];
+    for (final entry in entries) {
+      if (entry.commonV4) continue;
+      final person = entry.inboxPerson;
+      final hasPerson = person != null && kSyncIdPattern.hasMatch(person);
+      final inventoryEntry = webQueueInventoryEntry(entry);
+      inventoryEntries.add(inventoryEntry);
+      // Keep ambiguous or undoable sources in the signed inventory and wait
+      // until their provenance and intent can be verified before sending data.
+      if (hasPerson && !entry.setAside && entry.publishAfter == null) {
+        queueSources[inventoryEntry.id] = entry;
+      }
+    }
+    inventoryEntries.sort((a, b) => a.id.compareTo(b.id));
+    final desiredEntriesJson = canonicalJsonOf(
+      inventoryEntries.map((e) => e.toJson()).toList(),
+    );
+    final confirmation = (
+      generation: g,
+      syncId: identity.syncId,
+      deviceId: identity.deviceId,
+      credential: sha256Hex(identity.credential),
+      record: selfMember.recordDigest,
+      version: snap.version,
+      entries: desiredEntriesJson,
+    );
+    if (_confirmedMigrationInventory == confirmation) return false;
+    // A changed snapshot can carry a new request or invalidate the old
+    // inventory. Only a verified manifest can establish a new confirmation.
+    _confirmedMigrationInventory = null;
     final registry = await DeviceRegistry.fromLocalStoreJson(
       data['registryLocal'],
     );
     _check(g);
     final myRecord = registry.recordByDigest(selfMember.recordDigest);
     if (myRecord == null) return false;
-
     final V2MigrationResult<V2MigrationManifest> got;
     try {
       got = await transport.getMigration(auth, version: snap.version);
@@ -2476,29 +2528,7 @@ class WebSyncEngine {
     if (got is V2MigrationStale<V2MigrationManifest>) return true;
     if (got is! V2MigrationOk<V2MigrationManifest>) return false;
     final manifest = got.value;
-    if (manifest.closed) return false;
-
-    final entries = await queue.entries();
-    _check(g);
-    final queueSources =
-        <String, ({PendingEntry entry, Map<String, Object?> records})>{};
-    final inventoryEntries = <LegacyInventoryEntry>[];
-    for (final entry in entries) {
-      if (entry.commonV4) continue;
-      final person = entry.inboxPerson;
-      final hasPerson = person != null && kSyncIdPattern.hasMatch(person);
-      final inventoryEntry = webQueueInventoryEntry(entry);
-      inventoryEntries.add(inventoryEntry);
-      // Keep ambiguous or undoable sources in the signed inventory and wait
-      // until their provenance and intent can be verified before sending data.
-      if (hasPerson && !entry.setAside && entry.publishAfter == null) {
-        queueSources[inventoryEntry.id] = (
-          entry: entry,
-          records: webQueueRecords(entry),
-        );
-      }
-    }
-    inventoryEntries.sort((a, b) => a.id.compareTo(b.id));
+    if (manifest.closed || got.version != snap.version) return false;
 
     V2MigrationInventoryStatus? existingInv;
     for (final inv in manifest.inventories) {
@@ -2507,9 +2537,6 @@ class WebSyncEngine {
         break;
       }
     }
-    final desiredEntriesJson = canonicalJsonOf(
-      inventoryEntries.map((e) => e.toJson()).toList(),
-    );
     final existingEntriesJson = existingInv == null
         ? null
         : canonicalJsonOf(
@@ -2517,10 +2544,6 @@ class WebSyncEngine {
                 .map((e) => e.toJson())
                 .toList(),
           );
-    final keys = await DeviceKeys.fromJson(
-      Map<String, Object?>.from(data['deviceKeys'] as Map),
-    );
-    _check(g);
     final savedInvRev = data[kWebMigrationInventoryRevisionField];
     final lastLocalRev = savedInvRev is int ? savedInvRev : 0;
     if (existingInv == null ||
@@ -2528,6 +2551,10 @@ class WebSyncEngine {
         existingInv.signed.inventory.syncId != auth.syncId ||
         desiredEntriesJson != existingEntriesJson ||
         !await existingInv.signed.verify(myRecord)) {
+      final keys = await DeviceKeys.fromJson(
+        Map<String, Object?>.from(data['deviceKeys'] as Map),
+      );
+      _check(g);
       final nextRev =
           max(lastLocalRev, existingInv?.signed.inventory.revision ?? 0) + 1;
       await vault.saveData({
@@ -2562,8 +2589,23 @@ class WebSyncEngine {
       } on V2MigrationException {
         return false;
       }
+      return false;
     }
 
+    _check(g);
+    final assigned = manifest.requests.where(
+      (req) =>
+          req.assignedTo == auth.deviceId &&
+          req.assignedRecord == myRecord.digest &&
+          req.contributionSha256 == null,
+    );
+    if (assigned.isEmpty) {
+      _confirmedMigrationInventory = confirmation;
+      return false;
+    }
+    final keys = await DeviceKeys.fromJson(
+      Map<String, Object?>.from(data['deviceKeys'] as Map),
+    );
     _check(g);
     // Fulfill contribution requests assigned to this web by the finalizer.
     final List<int>? commonSecret;
@@ -2580,13 +2622,8 @@ class WebSyncEngine {
       kid = null;
       commonSecret = FamilyKey.fromBase64Url(data['familyKey'] as String).bytes;
     }
-    final currentInv = existingInv?.signed.inventory;
-    for (final req in manifest.requests) {
-      if (req.assignedTo != auth.deviceId ||
-          req.assignedRecord != myRecord.digest ||
-          req.contributionSha256 != null) {
-        continue;
-      }
+    final currentInv = existingInv.signed.inventory;
+    for (final req in assigned) {
       final requester = v.member(req.requestedBy);
       final requesterCredential = activeCredential(
         snap.devices,
@@ -2625,7 +2662,7 @@ class WebSyncEngine {
       LegacyContributionPayload? payload;
       if (desc['kind'] == 'webQueue' && desc['id'] is String) {
         final match = queueSources[desc['id'] as String];
-        if (match != null && currentInv != null) {
+        if (match != null) {
           LegacyInventoryEntry? invEntry;
           for (final e in currentInv.entries) {
             if (e.id == desc['id']) {
@@ -2638,12 +2675,12 @@ class WebSyncEngine {
                   req.source.sourceId) {
             payload = LegacyContributionPayload(
               descriptor: desc,
-              records: match.records,
+              records: webQueueRecords(match),
               provenance: [
                 {
                   'kind': 'webQueue',
-                  'entryId': match.entry.id,
-                  'personId': match.entry.inboxPerson,
+                  'entryId': match.id,
+                  'personId': match.inboxPerson,
                 },
               ],
               seen: const {},

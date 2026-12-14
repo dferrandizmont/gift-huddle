@@ -5457,4 +5457,54 @@ class AppLocalizationsCa extends AppLocalizations {
   String identityWebConnectNotice(String name) {
     return 'Aquest ordinador s\'obrirà com a $name, igual que aquest mòbil: no veurà els regals per a $name. Confirma-ho només si l\'has connectat tu.';
   }
+
+  @override
+  String get devicesFormatPendingHint =>
+      'Connectat · Falta obrir o actualitzar';
+
+  @override
+  String get deviceFormatPendingPhone =>
+      'Actualitza Gift Huddle si hi ha una versió nova i obre l\'app amb connexió a internet. Si apareix l\'avís «Com es desen les sorpreses», llegeix-lo i prem «Acceptar i continuar» si hi estàs d\'acord. Espera que acabi la sincronització.';
+
+  @override
+  String get deviceFormatPendingWeb =>
+      'Obre i desbloqueja Gift Huddle en aquest navegador. Si apareix l\'avís «Com es desen les sorpreses», llegeix-lo i accepta\'l si hi estàs d\'acord. Espera que acabi la sincronització.';
+
+  @override
+  String devicesFormatPendingTitle(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count dispositius encara no han completat el canvi',
+      one: 'Un dispositiu encara no ha completat el canvi',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get devicesFormatPendingBody =>
+      'Toca el dispositiu marcat per veure què cal fer.';
+
+  @override
+  String get devicesFormatPendingBodyUnlisted =>
+      'Obre o actualitza Gift Huddle als altres dispositius de la família.';
+
+  @override
+  String get devicesFormatPendingWebNote =>
+      'Fins aleshores, els canvis en secret des de la web passen primer pel teu mòbil.';
+
+  @override
+  String get devicesFormatPendingSelfTitle =>
+      'Aquest mòbil encara no ha completat el canvi';
+
+  @override
+  String get devicesFormatPendingSelfBody =>
+      'Llegeix l\'avís «Com es desen les sorpreses» i accepta\'l si hi estàs d\'acord.';
+
+  @override
+  String get devicesFormatPendingRead => 'Llegir l\'avís';
+
+  @override
+  String get webFormatPendingPhone =>
+      'Obre Gift Huddle al teu mòbil perquè aquests canvis arribin a la família.';
 }

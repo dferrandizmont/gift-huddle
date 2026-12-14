@@ -96,5 +96,7 @@ final v2HealthProvider = FutureProvider<V2Health>((ref) async {
     commonPackagesFull: observed?.commonPackagesFull ?? false,
     commonKeyringFull: observed?.commonKeyringFull ?? false,
     retainedCommons: observed?.retainedCommons ?? 0,
+    formatPendingDevices: observed?.formatPendingDevices ?? const [],
+    selfFormatPending: observed?.selfFormatPending ?? false,
   );
 });

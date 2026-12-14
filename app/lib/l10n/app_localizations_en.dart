@@ -5422,4 +5422,53 @@ class AppLocalizationsEn extends AppLocalizations {
   String identityWebConnectNotice(String name) {
     return 'That computer will open as $name, just like this phone: it will not show gifts for $name. Confirm only if you connected it yourself.';
   }
+
+  @override
+  String get devicesFormatPendingHint => 'Connected · Open or update the app';
+
+  @override
+  String get deviceFormatPendingPhone =>
+      'Update Gift Huddle if there is a new version and open the app with an internet connection. If the “How surprises are stored” notice appears, read it and tap “Accept and continue” if you agree. Wait for syncing to finish.';
+
+  @override
+  String get deviceFormatPendingWeb =>
+      'Open and unlock Gift Huddle in this browser. If the “How surprises are stored” notice appears, read it and accept it if you agree. Wait for syncing to finish.';
+
+  @override
+  String devicesFormatPendingTitle(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count devices haven\'t finished switching over yet',
+      one: 'One device hasn\'t finished switching over yet',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get devicesFormatPendingBody =>
+      'Tap the marked device to see what to do.';
+
+  @override
+  String get devicesFormatPendingBodyUnlisted =>
+      'Open or update Gift Huddle on the family\'s other devices.';
+
+  @override
+  String get devicesFormatPendingWebNote =>
+      'Until then, secret changes from the web go through your phone first.';
+
+  @override
+  String get devicesFormatPendingSelfTitle =>
+      'This phone hasn\'t finished switching over yet';
+
+  @override
+  String get devicesFormatPendingSelfBody =>
+      'Read the “How surprises are stored” notice and accept it if you agree.';
+
+  @override
+  String get devicesFormatPendingRead => 'Read the notice';
+
+  @override
+  String get webFormatPendingPhone =>
+      'Open Gift Huddle on your phone to share these changes with your family.';
 }

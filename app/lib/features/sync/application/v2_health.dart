@@ -21,11 +21,25 @@ class V2Health {
     this.sharedOwnStamp,
     this.pausedFromPerson,
     this.pausedToPerson,
+    Iterable<String> formatPendingDevices = const [],
+    this.selfFormatPending = false,
   }) : frozenPeople = Set.unmodifiable(frozenPeople),
        unbackedCredentials = Set.unmodifiable(unbackedCredentials),
        departedDevices = Set.unmodifiable(departedDevices),
        activePhones = Set.unmodifiable(activePhones),
-       frozenWriterDeviceIds = Set.unmodifiable(frozenWriterDeviceIds);
+       frozenWriterDeviceIds = Set.unmodifiable(frozenWriterDeviceIds),
+       formatPendingDevices = Set.unmodifiable(formatPendingDevices);
+
+  /// Antes del corte a RG 4 (suelo < 4): ids de las otras credenciales vivas
+  /// (móvil o web, nunca este móvil) que aún no han anunciado
+  /// `commonFormat: 4` en la última instantánea. Mientras no esté vacío el
+  /// corte es imposible (ADR 0011). Depende solo de credenciales y formato,
+  /// nunca de las sorpresas. Vacío en RG 4.
+  final Set<String> formatPendingDevices;
+
+  /// Antes del corte: este móvil aún no ha anunciado 4 (falta aceptar el
+  /// aviso de sorpresas). Falso en RG 4.
+  final bool selfFormatPending;
 
   /// Conserva sus datos, pero este móvil no puede abrirlos hasta ser aprobado.
   final Set<String> frozenPeople;
@@ -134,6 +148,9 @@ class V2Health {
     if (commonPackagesFull) 'commonPackagesFull': true,
     if (commonKeyringFull) 'commonKeyringFull': true,
     if (retainedCommons > 0) 'retainedCommons': retainedCommons,
+    if (formatPendingDevices.isNotEmpty)
+      'formatPending': formatPendingDevices.toList()..sort(),
+    if (selfFormatPending) 'selfFormatPending': true,
   };
 
   factory V2Health.fromJson(Object? json) {
@@ -169,6 +186,8 @@ class V2Health {
               (json['retainedCommons'] as int) >= 0
           ? json['retainedCommons'] as int
           : 0,
+      formatPendingDevices: ids(json['formatPending']),
+      selfFormatPending: json['selfFormatPending'] == true,
     );
   }
 }
