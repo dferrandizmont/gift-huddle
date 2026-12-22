@@ -362,7 +362,8 @@ describe("row accounting at admission and after commit", () => {
     await runInDurableObject(list(id.syncId), async (o, s) => {
       s.storage.sql.exec("CREATE TABLE row_attempts (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
       s.storage.sql.exec("INSERT INTO row_attempts VALUES (1, ?)", JSON.stringify({ expiresAt: Date.now() - 1, rowBudget: { day: 0, written: 3 } }));
-      await s.storage.setAlarm(Date.now());
+      // Later than now: a due alarm may fire by itself before runDurableObjectAlarm does.
+      await s.storage.setAlarm(Date.now() + (wake === "alarm" ? 60_000 : 0));
       (o as unknown as Internal).budget = new ListStorageBudget(s.storage);
     });
     if (wake === "request") expect((await call("GET", `/v2/lists/${id.syncId}`, { key: id.key })).status).toBe(404);
