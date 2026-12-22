@@ -361,6 +361,9 @@ class _WebBootstrapState extends State<WebBootstrap> {
       );
     }
     return MaterialApp(
+      // El nombre de la marca no se traduce: así `document.title` lo lleva
+      // desde el primer fotograma, antes de que carguen los textos.
+      title: 'Gift Huddle',
       localizationsDelegates: const [
         AppLocalizations.delegate,
         GlobalMaterialLocalizations.delegate,
@@ -369,6 +372,10 @@ class _WebBootstrapState extends State<WebBootstrap> {
       ],
       supportedLocales: AppLocalizations.supportedLocales,
       theme: buildTheme(AccentId.rose.palette, Brightness.light),
+      // Antes de abrir la sesión aún no se conoce la apariencia elegida en la
+      // familia: se sigue la del sistema, como hace la app al instalarse.
+      darkTheme: buildTheme(AccentId.rose.palette, Brightness.dark),
+      themeMode: ThemeMode.system,
       // El teclado del PIN va abajo: el aviso de versión nueva, arriba.
       builder: _version == null
           ? null

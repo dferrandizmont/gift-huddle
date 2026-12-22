@@ -616,6 +616,206 @@ void main() {
   });
 
   group('convertir en sorpresa', () {
+    for (final (format, commonFormat, collection) in [
+      ('RG 4', true, Collections.surprises),
+      ('heredado', false, Collections.gifts),
+    ]) {
+      test('$format conserva la edición tras una conversión más tardía', () {
+        final view = family.viewOf(family.aritz);
+        final claim = claimAs(family.aritz, emptyScope(), wishBike);
+        final planId = claim.planId!;
+        final plan = claim.scope.record(Collections.wishPlans, planId)!;
+        final a = claim.scope.convertPlanToSurprise(
+          clockOf('aritz-phone', 200),
+          view,
+          planId,
+          common: common,
+          year: 2026,
+          occasionId: 'navidad',
+          commonFormat: commonFormat,
+        );
+        expect(a.ok, isTrue);
+        final id = a.giftId!;
+        final edited = a.scope.setChanged(
+          clockOf('aritz-phone', 300),
+          collection,
+          id,
+          {'year': 2027, 'occasionId': null, 'surprise': false},
+        );
+
+        final bPlan = claim.scope.editPlan(
+          clockOf('aritz-phone-2', 400),
+          view,
+          planId,
+          const PrivatePlanPatch(actualCents: 750),
+          commonFormat: commonFormat,
+        );
+        expect(bPlan.ok, isTrue);
+        final b = bPlan.scope.convertPlanToSurprise(
+          clockOf('aritz-phone-2', 500),
+          view,
+          planId,
+          common: common,
+          year: 2026,
+          occasionId: 'navidad',
+          commonFormat: commonFormat,
+        );
+        expect(b.ok, isTrue);
+        expect(b.giftId, id);
+        final giftEdit = edited.record(collection, id)!;
+        final merged = edited.merge(b.scope);
+        final reverse = b.scope.merge(edited);
+        expect(merged.sameContents(reverse), isTrue);
+        final gift = merged.recordsIn(collection).single;
+        for (final field in ['year', 'occasionId', 'surprise']) {
+          expect(gift.field(field), giftEdit.field(field), reason: field);
+          for (final converted in [a, b]) {
+            expect(
+              converted.scope.record(collection, id)!.field(field)!.stamp,
+              plan.field('recipientId')!.stamp,
+              reason: field,
+            );
+          }
+        }
+        expect(gift['actualCents'], 750);
+      });
+    }
+
+    test(
+      'versiones mezcladas conservan ambos regalos de una misma reserva',
+      () {
+        final view = family.viewOf(family.aritz);
+        final claim = claimAs(family.aritz, emptyScope(), wishBike);
+        final planId = claim.planId!;
+        final priced = claim.scope.editPlan(
+          clockOf('aritz-phone', 200),
+          view,
+          planId,
+          const PrivatePlanPatch(actualCents: 750),
+          commonFormat: true,
+        );
+        expect(priced.ok, isTrue);
+        final plan = WishPlan.fromRecord(
+          priced.scope.record(Collections.wishPlans, planId)!,
+        )!;
+        // La versión anterior borraba el plan y daba al regalo un ID aleatorio.
+        const oldId = 'g-old-random';
+        final oldClock = clockOf('aritz-phone-2', 300);
+        final old = priced.scope
+            .delete(oldClock, Collections.wishPlans, planId)
+            .set(
+              oldClock,
+              Collections.surprises,
+              oldId,
+              plan.toGiftForAuthorizedView(year: 2026).toFields(),
+            );
+        final updated = priced.scope.convertPlanToSurprise(
+          clockOf('aritz-phone', 400),
+          view,
+          planId,
+          common: common,
+          year: 2026,
+          commonFormat: true,
+        );
+        expect(updated.ok, isTrue);
+        expect(updated.giftId, isNot(oldId));
+        final merged = old.merge(updated.scope);
+        expect(merged.sameContents(updated.scope.merge(old)), isTrue);
+        expect(merged.record(Collections.wishPlans, planId)!.isDeleted, isTrue);
+        final gifts = merged.recordsIn(Collections.surprises);
+        expect(
+          gifts.map((gift) => gift.id),
+          unorderedEquals([oldId, updated.giftId]),
+        );
+        expect(gifts.map((gift) => gift['title']), [plan.title, plan.title]);
+        expect(gifts.map((gift) => gift['actualCents']), [750, 750]);
+      },
+    );
+
+    test('el ID derivado cambia con la familia o con el destinatario', () {
+      final view = family.viewOf(family.aritz);
+      const planId = 'same-plan';
+      final claim = claimAs(
+        family.aritz,
+        emptyScope(),
+        wishBike,
+        planId: planId,
+      );
+      final otherFamily = FamilyDoc(
+        listId: 'list-2',
+        collections: common.collections,
+      );
+      final leoWish = common.set(
+        clockOf(family.leo.id, 100),
+        Collections.wishes,
+        wishBike,
+        {'recipientId': 'leo', 'authorPersonId': 'leo'},
+      );
+      final otherRecipient = claimAs(
+        family.aritz,
+        emptyScope(),
+        wishBike,
+        planId: planId,
+        from: leoWish,
+      );
+      expect(claim.ok, isTrue);
+      expect(otherRecipient.ok, isTrue);
+
+      final ids = <String>{};
+      for (final (scope, source) in [
+        (claim.scope, common),
+        (
+          FamilyDoc(
+            listId: otherFamily.listId,
+            collections: claim.scope.collections,
+          ),
+          otherFamily,
+        ),
+        (otherRecipient.scope, leoWish),
+      ]) {
+        final conversion = scope.convertPlanToSurprise(
+          clockOf(family.aritz.id, 300),
+          view,
+          planId,
+          common: source,
+          year: 2026,
+        );
+        expect(conversion.ok, isTrue);
+        ids.add(conversion.giftId!);
+      }
+      expect(ids, hasLength(3));
+    });
+
+    test(
+      'dos conversiones del mismo plan se fusionan también en el ámbito',
+      () {
+        final view = family.viewOf(family.aritz);
+        final claim = claimAs(family.aritz, emptyScope(), wishBike);
+        expect(claim.ok, isTrue);
+        final plan = claim.planId!;
+        final a = claim.scope.convertPlanToSurprise(
+          clockOf('aritz-phone', 300),
+          view,
+          plan,
+          common: common,
+          year: 2026,
+        );
+        final b = claim.scope.convertPlanToSurprise(
+          clockOf('aritz-phone-2', 400),
+          view,
+          plan,
+          common: common,
+          year: 2026,
+        );
+        expect(a.ok, isTrue);
+        expect(b.ok, isTrue);
+        final merged = a.scope.merge(b.scope);
+        expect(merged.recordsIn(Collections.gifts).single.id, a.giftId);
+        expect(a.giftId, b.giftId);
+        expect(merged.record(Collections.wishPlans, plan)!.isDeleted, isTrue);
+      },
+    );
+
     test('el plan pasa a ser un regalo independiente sin tocar el deseo', () {
       final view = family.viewOf(family.aritz);
       final a = claimAs(family.aritz, emptyScope(), wishBike, planId: 'p1');

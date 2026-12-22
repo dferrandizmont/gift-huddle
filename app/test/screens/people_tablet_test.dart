@@ -350,7 +350,7 @@ void main() {
       final column = _column(tester);
       final list = find.descendant(
         of: find.byType(PersonListScreen),
-        matching: find.byType(ListView),
+        matching: find.byType(CustomScrollView),
       );
       final rect = tester.getRect(list);
       // La lista ocupa el panel entero; la columna es su relleno.

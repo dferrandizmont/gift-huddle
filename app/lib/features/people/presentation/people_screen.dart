@@ -16,6 +16,7 @@ import '../../../core/layout/window_class.dart';
 import '../../../core/motion/animated_rows.dart';
 import '../../../core/motion/avatar_hero.dart';
 import '../../../core/motion/completion_ring.dart';
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/motion/shared_axis_switcher.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/motion/state_switcher.dart';
@@ -412,7 +413,10 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         floatingActionButton: people.isEmpty || panes
             ? null
             : AddGiftButton(hidden: _searchOpen),
+        // Los bloques están sobre el fondo de pantalla: entran sin capas
+        // fuera de pantalla.
         body: StaggerScope(
+          color: t.bg,
           child: SafeArea(
             bottom: false,
             child: Column(
@@ -435,6 +439,7 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                   icon: AppIcons.people,
                                   title: l10n.emptyPeopleTitle,
                                   message: l10n.emptyPeopleMessage,
+                                  color: t.bg,
                                 ),
                               ),
                               Padding(
@@ -445,9 +450,12 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                   step: const Duration(milliseconds: 40),
                                   delay: const Duration(milliseconds: 120),
                                   maxItems: 1,
+                                  color: t.bg,
                                   child: StaggerItem(
                                     index: 0,
                                     dy: 8,
+                                    // Centrado: sus bordes caen a medio píxel.
+                                    margin: const EdgeInsets.all(1),
                                     child: FilledButton(
                                       onPressed: _add,
                                       child: Text(l10n.obPeopleAdd),
@@ -565,6 +573,15 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                           id: person.id,
                                           child: StaggerItem(
                                             index: order++,
+                                            // Con dos paneles, el recuadro de
+                                            // la fila elegida va por detrás.
+                                            flat:
+                                                !(panes &&
+                                                    person.id ==
+                                                        widget.selectedId),
+                                            margin: panes
+                                                ? EdgeInsets.zero
+                                                : kEntranceVeilMargin,
                                             child: _PersonRow(
                                               person: person,
                                               now: now,
@@ -700,7 +717,8 @@ class _PersonRow extends ConsumerWidget {
     final locked = ref.watch(lockedPeopleProvider).contains(person.id);
     final web = ref.watch(webAppProvider);
     // El bloque fijo de la propia persona se llama «Sorpresas» (ADR 0010).
-    final surprises = ref.watch(surprisesBlockPeopleProvider).contains(person.id)
+    final surprises =
+        ref.watch(surprisesBlockPeopleProvider).contains(person.id)
         ? l10n.surprisesTitle
         : null;
     final (:total, :pending) = ref.watch(personGiftCountsProvider(person.id));

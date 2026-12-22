@@ -9,6 +9,7 @@ import 'package:regalos/features/family/presentation/reparto_occasion_view.dart'
 import 'package:regalos/features/family/presentation/reparto_outside.dart';
 import 'package:regalos/features/family/presentation/reparto_view_toggle.dart';
 
+import '../helpers/flat_fades.dart';
 import '../helpers/screens.dart';
 import 'family_grid_test.dart' show expectNoRoundShapes, openFamily;
 
@@ -300,6 +301,11 @@ void main() {
       )) {
         if (o.opacity < lowest) {
           lowest = o.opacity;
+        }
+      }
+      for (final value in flatFadeOpacitiesAbove(tester, f)) {
+        if (value < lowest) {
+          lowest = value;
         }
       }
       return lowest;

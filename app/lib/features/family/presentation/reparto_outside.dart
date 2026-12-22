@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/layout/large_text.dart';
 import '../../../core/layout/window_class.dart';
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -260,8 +261,11 @@ class _OutsideRow extends StatelessWidget {
                 onTap: () => _open(context),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Opacity(
-                    opacity: 0.75,
+                  // Atenuada sin capa fuera de pantalla: detrás solo está el
+                  // fondo.
+                  child: FlatFade(
+                    opacity: const AlwaysStoppedAnimation<double>(0.75),
+                    color: t.bg,
                     child: Row(
                       children: [
                         RepartoAvatar(

@@ -356,8 +356,34 @@ void main() {
           find.text('Este texto no es un enlace de invitación de Gift Huddle.'),
           findsOneWidget,
         );
+        expect(find.text('Qué puedo hacer'), findsNothing);
         await tester.pumpWidget(const SizedBox());
       },
     );
+
+    testWidgets('Unirme con un enlace sin red: ofrece «Qué puedo hacer»', (
+      tester,
+    ) async {
+      phoneSize(tester);
+      final server = FakeSyncServer();
+      late SyncPhone b;
+      await tester.runAsync(() async => b = await SyncPhone.create(server));
+      addTearDown(b.dispose);
+      b.transport.offline = true;
+      await tester.pumpWidget(screenApp(b.c, const JoinInviteScreen()));
+      await tester.pump();
+      await tester.enterText(
+        find.byType(TextField).first,
+        'https://$kTestHost/i#oKGio6SlpqeoqaqrrK2urw',
+      );
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Pedir entrada'));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Qué puedo hacer'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
   });
 }

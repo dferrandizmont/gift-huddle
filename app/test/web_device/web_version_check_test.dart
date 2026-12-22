@@ -505,7 +505,7 @@ void main() {
       expect(check.visible, isTrue);
     }
 
-    test('prepare, then cleanup, then the final check and reload: once', () {
+    test('prepare, then the new version, then the final check and reload', () {
       run(
         (async) {
           publishB(async);
@@ -516,11 +516,13 @@ void main() {
           expect(p.reloads, 1);
           expect(p.order, [
             'prepare',
-            'cleanup',
-            'cleanup-done',
+            'prepare-update',
+            'prepare-update-done',
             'blocked?',
             'reload',
           ]);
+          expect(p.preparedId, 'B', reason: 'asks for the published build');
+          expect(p.bypassed, isFalse);
           expect(check.reloading, isTrue, reason: 'the page is going away');
           expect(check.blocked, isFalse);
           check.dismiss();
@@ -537,14 +539,14 @@ void main() {
       );
     });
 
-    test('the final check comes right after the cleanup, with no gap', () {
+    test('the final check comes right after preparing, with no gap', () {
       run((async) {
         editing = false;
         publishB(async);
-        p.cleanupTime = const Duration(seconds: 2);
+        p.prepareTime = const Duration(seconds: 2);
         unawaited(check.update());
         async.elapse(const Duration(seconds: 1));
-        // Something opens while the cleanup is still running...
+        // Something opens while the new version is still downloading...
         editing = true;
         async.elapse(const Duration(seconds: 1, milliseconds: 100));
         // ...and the check, made after it, sees it.
@@ -649,14 +651,44 @@ void main() {
         publishB(async);
         unawaited(check.update());
         async.flushMicrotasks();
-        expect(p.order, ['cleanup', 'cleanup-done', 'reload']);
+        expect(p.order, [
+          'prepare-update',
+          'prepare-update-done',
+          'reload',
+        ]);
       });
+    });
+
+    test('new version not ready: reloads past the service worker', () {
+      run((async) {
+        publishB(async);
+        p.ready = false;
+        unawaited(check.update());
+        async.flushMicrotasks();
+        expect(p.reloads, 1);
+        expect(p.bypassed, isTrue);
+        expect(p.order.last, 'reload-bypass');
+      });
+    });
+
+    test('blocked while not ready: nothing is dropped, nothing reloads', () {
+      run((async) {
+        editing = true;
+        publishB(async);
+        p.ready = false;
+        unawaited(check.update());
+        async.flushMicrotasks();
+        expect(p.reloads, 0);
+        expect(p.order, ['prepare-update', 'prepare-update-done']);
+        expect(check.blocked, isTrue);
+      }, blocked: () => editing);
+      editing = false;
     });
 
     test('disposed in the middle: nothing is reloaded, nothing notifies', () {
       fakeAsync((async) {
         final platform = FakeVersionPlatform()
-          ..cleanupTime = const Duration(seconds: 1);
+          ..prepareTime = const Duration(seconds: 1);
         final c = WebVersionCheck(platform: platform, compiledBuildId: 'A');
         c.start();
         async.flushMicrotasks();

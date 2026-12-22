@@ -196,7 +196,7 @@ void main() {
     await _unmount(tester, rig);
   });
 
-  testWidgets('"Actualizar" prepares, cleans up, checks and reloads in order', (
+  testWidgets('"Actualizar" prepares, readies the new version, checks, reloads', (
     tester,
   ) async {
     late _Rig rig;
@@ -214,8 +214,8 @@ void main() {
     await tester.pump();
     expect(rig.platform.order, [
       'prepare',
-      'cleanup',
-      'cleanup-done',
+      'prepare-update',
+      'prepare-update-done',
       'blocked?',
       'reload',
     ]);

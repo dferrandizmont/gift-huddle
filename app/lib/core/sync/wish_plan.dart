@@ -18,7 +18,10 @@
 /// derecho efectivo a `surprise:P` ([RegistryView.selfEntitled]).
 library;
 
+import 'dart:convert';
 import 'dart:math';
+
+import 'package:cryptography/dart.dart';
 
 import 'device_keys.dart' show kSyncIdPattern;
 import 'device_registry.dart';
@@ -29,20 +32,28 @@ import 'protected_envelope.dart';
 import 'wish.dart';
 
 /// Un id nuevo y aleatorio de plan.
-String newWishPlanId() => _randomId('p');
-
-/// Un id nuevo y aleatorio para el regalo sorpresa que sale de un plan.
-String newPlanGiftId() => _randomId('g');
-
-final Random _random = Random.secure();
-const String _alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
-
-String _randomId(String prefix) {
-  final b = StringBuffer(prefix);
+String newWishPlanId() {
+  final b = StringBuffer('p');
   for (var i = 0; i < 16; i++) {
     b.write(_alphabet[_random.nextInt(_alphabet.length)]);
   }
   return b.toString();
+}
+
+final Random _random = Random.secure();
+const String _alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
+String _convertedGiftId(String listId, WishPlan plan) {
+  final input = utf8.encode(
+    jsonEncode([
+      'gift-huddle-wish-plan-conversion-v1',
+      listId,
+      plan.recipientId,
+      plan.planId,
+    ]),
+  );
+  final hash = const DartSha256().hashSync(input);
+  return 'g-plan-${base64Url.encode(hash.bytes.sublist(0, 18))}';
 }
 
 /// Estado de un deseo para quien puede abrir el bloque (nunca para P).
@@ -397,8 +408,28 @@ class WishPlan {
   );
 
   /// Los campos del regalo sorpresa en que se convierte este plan.
-  Map<String, Object?> _giftFields({required int year, String? occasionId}) =>
-      toGiftForAuthorizedView(year: year, occasionId: occasionId).toFields();
+  Map<String, FieldValue> _giftFields(
+    SyncRecord plan, {
+    required int year,
+    String? occasionId,
+  }) {
+    final gift = toGiftForAuthorizedView(year: year, occasionId: occasionId);
+    final fields = <String, FieldValue>{};
+    // El destinatario se fija al reservar. Su marca permite que una edición
+    // del regalo gane también frente a una conversión posterior en otro móvil.
+    final reservedAt = plan.field('recipientId')!.stamp;
+    // Conservar los HLC y los campos vaciados de ambas copias del plan.
+    for (final MapEntry(:key, :value) in gift.toFields().entries) {
+      final stamp = switch (key) {
+        'year' || 'occasionId' || 'surprise' => reservedAt,
+        'url' => (plan.field('purchaseUrl') ?? plan.field('url'))?.stamp,
+        'note' => plan.field('giverNote')?.stamp,
+        _ => plan.field(key)?.stamp,
+      };
+      if (stamp != null) fields[key] = FieldValue(value: value, stamp: stamp);
+    }
+    return fields;
+  }
 }
 
 String? _str(Object? v) => v is String ? v : null;
@@ -721,33 +752,32 @@ extension WishPlanScope on FamilyDoc {
     if (giftId != null && !kSyncIdPattern.hasMatch(giftId)) {
       return WishPlanWrite._(this, WishPlanError.invalidField, planId);
     }
-    final id = giftId ?? newPlanGiftId();
+    // Dos móviles que convierten la misma reserva escriben el mismo regalo.
+    final id = giftId ?? _convertedGiftId(listId, plan);
     if (this.record(collection, id) != null ||
         (commonFormat && this.record(Collections.gifts, id) != null)) {
       return WishPlanWrite._(this, WishPlanError.planIdInUse, planId);
     }
     // Primero la lápida del plan: el regalo ocupa su sitio en la capacidad.
     final without = delete(scopeClock, ScopeCollections.wishPlans, planId);
-    final fields = plan._giftFields(year: year, occasionId: occasionId);
-    if (commonFormat) {
-      return WishPlanWrite._(
-        without.set(scopeClock, collection, id, fields),
-        null,
-        planId,
-        id,
-      );
-    }
-    final FamilyDoc next;
-    try {
-      next = addSurpriseGift(without, scopeClock, id, fields);
-    } on SurpriseCapacityException {
-      return WishPlanWrite._(this, WishPlanError.capacityReached, planId);
-    } on SurpriseGiftTooLargeException {
-      return WishPlanWrite._(this, WishPlanError.tooLarge, planId);
-    }
-    // El mismo criterio que las ediciones de regalos secretos.
+    final gift = SyncRecord(
+      id: id,
+      fields: plan._giftFields(record, year: year, occasionId: occasionId),
+    );
+    final next = FamilyDoc(
+      listId: listId,
+      collections: {
+        ...without.collections,
+        collection: {...?without.collections[collection], id: gift},
+      },
+    );
+    if (commonFormat) return WishPlanWrite._(next, null, planId, id);
+    // Los límites del ámbito heredado también se aplican al regalo convertido.
     if (liveSurpriseGifts(next) > kMaxSurpriseGifts) {
       return WishPlanWrite._(this, WishPlanError.capacityReached, planId);
+    }
+    if (surpriseRecordBytes(gift) > kMaxSurpriseGiftBytes) {
+      return WishPlanWrite._(this, WishPlanError.tooLarge, planId);
     }
     if (!scopeFitsInSlot(
       next,

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import 'reparto_grid.dart' show RepartoAvatar;
@@ -225,6 +226,21 @@ class RepartoEntrance extends InheritedWidget {
   bool updateShouldNotify(RepartoEntrance old) => old.active != active;
 }
 
+/// El fundido de una entrada de Reparto: sin capa fuera de pantalla sobre el
+/// color liso [color] ([FlatFade]) y con lo que entra pintado una sola vez
+/// mientras dura.
+Widget _introFade(
+  double value,
+  Color? color,
+  Widget child, {
+  EdgeInsets margin = kEntranceVeilMargin,
+}) => FlatFade(
+  opacity: AlwaysStoppedAnimation<double>(value.clamp(0.0, 1.0)),
+  color: color,
+  margin: margin,
+  child: RepaintBoundary(child: child),
+);
+
 /// Un bloque de una vista que, tras un cambio de vista, entra escalonado:
 /// 16 ms de retraso por bloque, `translateY` 8 → 0 y opacidad con el muelle
 /// `flight`. Con «Reducir movimiento», solo se funde en 150 ms.
@@ -235,6 +251,9 @@ class RepartoBlock extends StatefulWidget {
     required this.index,
     required this.child,
     this.enabled = true,
+    this.background,
+    this.flat = true,
+    this.margin = kEntranceVeilMargin,
   });
 
   /// Posición del bloque (el retraso es de 16 ms por posición, hasta 14).
@@ -246,6 +265,15 @@ class RepartoBlock extends StatefulWidget {
   /// Si este bloque entra escalonado; los que sirven de destino a un vuelo
   /// no se mueven (su rectángulo se lee en el primer fotograma).
   final bool enabled;
+
+  /// El color liso que hay detrás, si no es el fondo de pantalla.
+  final Color? background;
+
+  /// Si detrás del bloque está solo ese color (a `false` funde con capa).
+  final bool flat;
+
+  /// Cuánto se sale el velo del sitio del bloque ([FlatFade.margin]).
+  final EdgeInsets margin;
 
   @override
   State<RepartoBlock> createState() => _RepartoBlockState();
@@ -297,6 +325,9 @@ class _RepartoBlockState extends State<RepartoBlock>
     if (c == null) {
       return widget.child;
     }
+    final color = widget.flat
+        ? widget.background ?? RegalosTokens.of(context).bg
+        : null;
     return AnimatedBuilder(
       animation: c,
       child: widget.child,
@@ -304,8 +335,12 @@ class _RepartoBlockState extends State<RepartoBlock>
         if (c.isCompleted) {
           return child!;
         }
+        // El límite de fuera evita que la entrada repinte la cabecera o el
+        // pie enteros; desaparece con ella.
         if (_reduce) {
-          return Opacity(opacity: c.value, child: child);
+          return RepaintBoundary(
+            child: _introFade(c.value, color, child!, margin: widget.margin),
+          );
         }
         final elapsed = c.value * c.duration!.inMilliseconds;
         final t =
@@ -313,11 +348,10 @@ class _RepartoBlockState extends State<RepartoBlock>
                     RegalosSprings.flightDuration.inMilliseconds)
                 .clamp(0.0, 1.0);
         final s = RegalosCurves.flight.transform(t);
-        return Opacity(
-          opacity: s.clamp(0.0, 1.0),
+        return RepaintBoundary(
           child: Transform.translate(
             offset: Offset(0, 8 * (1 - s)),
-            child: child,
+            child: _introFade(s, color, child!, margin: widget.margin),
           ),
         );
       },
@@ -426,6 +460,7 @@ class _RepartoRowIntroState extends State<RepartoRowIntro>
     if (c == null) {
       return widget.child;
     }
+    final color = RegalosTokens.of(context).bg;
     return AnimatedBuilder(
       animation: c,
       child: widget.child,
@@ -434,7 +469,7 @@ class _RepartoRowIntroState extends State<RepartoRowIntro>
           return child!;
         }
         if (_reduce) {
-          return Opacity(opacity: c.value, child: child);
+          return _introFade(c.value, color, child!);
         }
         final spring = _refresh
             ? RegalosSprings.softDuration
@@ -449,12 +484,9 @@ class _RepartoRowIntroState extends State<RepartoRowIntro>
         // Al repetirse por el filtro, el nombre no desaparece: baja a 0,3 y
         // vuelve, como las celdas.
         final from = _refresh ? 0.3 : 0.0;
-        return Opacity(
-          opacity: (from + (1 - from) * s).clamp(0.0, 1.0),
-          child: Transform.translate(
-            offset: Offset(0, 8 * (1 - s)),
-            child: child,
-          ),
+        return Transform.translate(
+          offset: Offset(0, 8 * (1 - s)),
+          child: _introFade(from + (1 - from) * s, color, child!),
         );
       },
     );
@@ -481,8 +513,13 @@ class RepartoCellIntro extends StatefulWidget {
     required this.trigger,
     required this.onMount,
     required this.landing,
+    this.margin = EdgeInsets.zero,
     required this.child,
   });
+
+  /// Lo que se sale del sitio de la celda lo que se ve de ella (el velo del
+  /// fundido lo cubre).
+  final EdgeInsets margin;
 
   /// Fila de la celda (16 ms de retraso por fila, hasta 14).
   final int row;
@@ -577,6 +614,7 @@ class _RepartoCellIntroState extends State<RepartoCellIntro>
     if (c == null) {
       return widget.child;
     }
+    final color = RegalosTokens.of(context).bg;
     return AnimatedBuilder(
       animation: c,
       child: widget.child,
@@ -585,7 +623,7 @@ class _RepartoCellIntroState extends State<RepartoCellIntro>
           return child!;
         }
         if (_reduce) {
-          return Opacity(opacity: c.value, child: child);
+          return _introFade(c.value, color, child!, margin: widget.margin);
         }
         final elapsed = c.value * c.duration!.inMilliseconds - _delayMs;
         final tf = (elapsed / _flightMs).clamp(0.0, 1.0);
@@ -599,11 +637,16 @@ class _RepartoCellIntroState extends State<RepartoCellIntro>
         } else {
           scale = 0.96 + 0.04 * s;
         }
-        return Opacity(
-          opacity: (from + (1 - from) * s).clamp(0.0, 1.0),
-          child: Transform.translate(
-            offset: Offset(0, 8 * (1 - s)),
-            child: Transform.scale(scale: scale, child: child),
+        return Transform.translate(
+          offset: Offset(0, 8 * (1 - s)),
+          child: Transform.scale(
+            scale: scale,
+            child: _introFade(
+              from + (1 - from) * s,
+              color,
+              child!,
+              margin: widget.margin,
+            ),
           ),
         );
       },

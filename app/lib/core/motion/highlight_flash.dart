@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 
 import '../theme/regalos_motion.dart';
@@ -30,9 +31,35 @@ class HighlightSignal extends ValueNotifier<HighlightCue?> {
   HighlightSignal() : super(null);
 
   int _seq = 0;
+  HighlightCue? _pending;
+  DateTime? _asked;
+
+  /// Cuánto espera un aviso a que su fila se construya.
+  static const Duration window = Duration(seconds: 3);
+
+  /// El aviso al que todavía no ha llegado su fila: en una lista perezosa
+  /// puede no estar construida al pedirlo, y brilla al construirse.
+  HighlightCue? get pending {
+    final asked = _asked;
+    return asked == null || clock.now().difference(asked) > window
+        ? null
+        : _pending;
+  }
+
+  /// La fila de [cue] ya lo ha recibido.
+  void reached(HighlightCue cue) {
+    if (_pending == cue) {
+      _pending = null;
+    }
+  }
 
   /// Pide iluminar la fila [id].
-  void highlight(String id) => value = HighlightCue(id, ++_seq);
+  void highlight(String id) {
+    final cue = HighlightCue(id, ++_seq);
+    _pending = cue;
+    _asked = clock.now();
+    value = cue;
+  }
 }
 
 /// Una fila que se ilumina al guardarla (§2.2 y «2.1 y 2.2, más vistosos»):
@@ -91,6 +118,11 @@ class _HighlightFlashState extends State<HighlightFlash>
   void initState() {
     super.initState();
     widget.signal.addListener(_onCue);
+    // Se ha construido después del aviso: la lista acaba de llegar hasta ella.
+    final cue = widget.signal.pending;
+    if (cue?.id == widget.id) {
+      _play(cue!, late: true);
+    }
   }
 
   @override
@@ -110,8 +142,17 @@ class _HighlightFlashState extends State<HighlightFlash>
   }
 
   void _onCue() {
-    if (widget.signal.value?.id != widget.id) {
-      return;
+    final cue = widget.signal.value;
+    if (cue != null && cue.id == widget.id) {
+      _play(cue);
+    }
+  }
+
+  /// Ilumina la fila. Si se construyó [late], la lista viene desplazándose
+  /// hasta ella y puede haberse pasado: se centra, hacia donde haga falta.
+  void _play(HighlightCue cue, {bool late = false}) {
+    if (widget.reveal) {
+      widget.signal.reached(cue);
     }
     // Tras el fotograma: la fila nueva acaba de insertarse.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -124,7 +165,10 @@ class _HighlightFlashState extends State<HighlightFlash>
           context,
           duration: _reduce ? Duration.zero : RegalosSprings.snapDuration,
           curve: RegalosCurves.snap,
-          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+          alignment: late ? 0.5 : 0,
+          alignmentPolicy: late
+              ? ScrollPositionAlignmentPolicy.explicit
+              : ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
         );
       }
       _controller

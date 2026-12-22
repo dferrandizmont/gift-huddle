@@ -25,6 +25,7 @@ import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/common_v2_cutover.dart';
 import 'package:regalos/features/sync/application/exchange_v2.dart';
+import 'package:regalos/features/sync/application/v2_health.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/fake_worker_v2.dart';
@@ -557,6 +558,19 @@ void main() {
       ExchangeV2(nora).export(),
       throwsA(isA<ExchangeNotAllowedException>()),
     );
+  });
+
+  test('RX refuses to sign after a persisted service revocation', () async {
+    await cut();
+    expect((await leo.view()).selfApproved, isTrue);
+    final keysBefore = leo.commonKeysJson;
+    leo.state = leo.state.copyWith(health: V2Health(revokedByOthers: true));
+
+    await expectLater(
+      ExchangeV2(leo).export(),
+      throwsA(isA<ExchangeNotAllowedException>()),
+    );
+    expect(leo.commonKeysJson, keysBefore);
   });
 
   group('B6: el contenedor', () {

@@ -184,110 +184,124 @@ class _LockScreenState extends ConsumerState<LockScreen> {
         child: PinBlock(
           compactAlignment: Alignment.topCenter,
           compactPadding: const EdgeInsets.fromLTRB(24, 50, 24, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                l10n.appTitle,
-                style: t.styles.rowTitleCompact.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: t.textSecondary,
+          child: PinSplit(
+            header: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  l10n.appTitle,
+                  style: t.styles.rowTitleCompact.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: t.textSecondary,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                l10n.lockEnterPin,
-                style: t.styles.screenTitle.copyWith(
-                  fontSize: 26,
-                  height: 32 / 26,
+                const SizedBox(height: 16),
+                Text(
+                  l10n.lockEnterPin,
+                  style: t.styles.screenTitle.copyWith(
+                    fontSize: 26,
+                    height: 32 / 26,
+                  ),
+                  textAlign: TextAlign.center,
                 ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 20),
-              PinDisplay(
-                key: _display,
-                count: _pin.length,
-                total: _length(lock),
-              ),
-              ConstrainedBox(
-                // Mínimo, no fijo: «PIN incorrecto. Quedan 4 intentos antes de
-                // tener que esperar.» salta de línea y no debe recortarse.
-                constraints: const BoxConstraints(minHeight: 32),
-                // El mensaje de intentos entra con un fundido de 150 ms.
-                child: ValueSwitcher(
-                  alignment: Alignment.topCenter,
-                  child: text == null
-                      ? const SizedBox.shrink(key: ValueKey<Object>('none'))
-                      : Padding(
-                          // La clave es la clase de mensaje, no el texto: la
-                          // cuenta atrás de la espera cambia cada segundo y
-                          // no debe parpadear.
-                          key: ValueKey<Object>(
-                            wait != null ? 'wait' : _message,
-                          ),
-                          padding: const EdgeInsets.only(top: 10),
-                          child: Semantics(
-                            liveRegion: true,
-                            child: Text(
-                              text,
-                              style: t.styles.meta,
-                              textAlign: TextAlign.center,
+                const SizedBox(height: 20),
+                PinDisplay(
+                  key: _display,
+                  count: _pin.length,
+                  total: _length(lock),
+                ),
+                PinTextSlot(
+                  // «PIN incorrecto. Quedan 4 intentos antes de tener que
+                  // esperar.» salta de línea: el sitio se guarda entero desde
+                  // el principio para que el teclado no se mueva.
+                  texts: pinErrorTexts(l10n),
+                  style: t.styles.meta,
+                  padding: const EdgeInsets.only(top: 10),
+                  minHeight: 32,
+                  // El mensaje de intentos entra con un fundido de 150 ms.
+                  child: ValueSwitcher(
+                    alignment: Alignment.topCenter,
+                    child: text == null
+                        ? const SizedBox.shrink(key: ValueKey<Object>('none'))
+                        : Padding(
+                            // La clave es la clase de mensaje, no el texto: la
+                            // cuenta atrás de la espera cambia cada segundo y
+                            // no debe parpadear.
+                            key: ValueKey<Object>(
+                              wait != null ? 'wait' : _message,
+                            ),
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                text,
+                                style: t.styles.meta,
+                                textAlign: TextAlign.center,
+                              ),
                             ),
                           ),
-                        ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              PinPad(
-                enabled: !_busy && wait == null,
-                onDigit: _onDigit,
-                onBackspace: () => setState(() {
-                  if (_pin.isNotEmpty) {
-                    _pin = _pin.substring(0, _pin.length - 1);
-                  }
-                }),
-                onBiometric: (lock?.biometrics ?? false) ? _biometric : null,
-                biometricKind: kind,
-              ),
-              if (lock?.biometrics ?? false) ...[
-                const SizedBox(height: 12),
-                ExcludeSemantics(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      StrokeIcon(
-                        kind == BiometricKind.face
-                            ? tablerFaceId
-                            : tablerFingerprint,
-                        size: 16,
-                        color: t.ink,
-                        strokeWidth: 1.5,
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          kind.hint(l10n),
-                          style: t.styles.meta,
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                    ],
                   ),
                 ),
               ],
-              // Con la longitud guardada el PIN se comprueba al completarlo y no
-              // hace falta botón; con un PIN antiguo, sí.
-              if (lock?.pinLength == null) ...[
-                const SizedBox(height: 12),
-                FilledButton(
-                  onPressed:
-                      _busy || wait != null || _pin.length < kPinMinLength
-                      ? null
-                      : _submit,
-                  child: Text(l10n.lockUnlock),
-                ),
-              ],
-            ],
+            ),
+            pad: PinPad(
+              enabled: !_busy && wait == null,
+              onDigit: _onDigit,
+              onBackspace: () => setState(() {
+                if (_pin.isNotEmpty) {
+                  _pin = _pin.substring(0, _pin.length - 1);
+                }
+              }),
+              onBiometric: (lock?.biometrics ?? false) ? _biometric : null,
+              biometricKind: kind,
+            ),
+            footer: (lock?.biometrics ?? false) || lock?.pinLength == null
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (lock?.biometrics ?? false) ...[
+                        const SizedBox(height: 12),
+                        ExcludeSemantics(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              StrokeIcon(
+                                kind == BiometricKind.face
+                                    ? tablerFaceId
+                                    : tablerFingerprint,
+                                size: 16,
+                                color: t.ink,
+                                strokeWidth: 1.5,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  kind.hint(l10n),
+                                  style: t.styles.meta,
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      // Con la longitud guardada el PIN se comprueba al completarlo y no
+                      // hace falta botón; con un PIN antiguo, sí.
+                      if (lock?.pinLength == null) ...[
+                        const SizedBox(height: 12),
+                        FilledButton(
+                          onPressed:
+                              _busy ||
+                                  wait != null ||
+                                  _pin.length < kPinMinLength
+                              ? null
+                              : _submit,
+                          child: Text(l10n.lockUnlock),
+                        ),
+                      ],
+                    ],
+                  )
+                : null,
           ),
         ),
       ),

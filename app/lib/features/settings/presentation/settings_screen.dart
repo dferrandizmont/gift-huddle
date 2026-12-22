@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -25,6 +27,7 @@ import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../lock/application/lock_controller.dart';
 import '../../recovery/presentation/recovery_screen.dart' show recoveryRowValue;
+import '../../sharing/presentation/connection_help.dart';
 import '../../sync/application/family_device_rows.dart';
 import '../../sync/application/recovery_providers.dart'
     show recoveryStatusProvider;
@@ -394,6 +397,15 @@ class SettingsScreen extends ConsumerWidget {
                           title: l10n.tourTitle,
                           onTap: () => context.push('/tour?from=settings'),
                         ),
+                      // La ayuda de conexión (ADR 0014, D): una hoja, también
+                      // con dos paneles.
+                      SettingsRow(
+                        icon: SettingsIcons.cloudOff,
+                        title: l10n.connectionHelpTitle,
+                        onTap: () => unawaited(
+                          showConnectionHelp(context, web: isWeb),
+                        ),
+                      ),
                       section(
                         'about',
                         icon: SettingsIcons.info,

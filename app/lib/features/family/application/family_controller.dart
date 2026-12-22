@@ -43,9 +43,10 @@ import '../../sync/application/recovery_providers.dart'
         resumeRecoveryBeforeFamily,
         requireNoPendingRestore;
 import '../../sync/application/sync_controller.dart'
-    show localRegistryReadProvider, syncControllerProvider;
+    show localRegistryReadProvider, syncControllerProvider, syncServiceRevoked;
 import '../../sync/data/sync_transport_v2.dart' show kV2MaxSlotsPerWriter;
-import '../../sync/application/sync_v2_engine.dart' show V2SyncState;
+import '../../sync/application/sync_v2_engine.dart'
+    show V2RevokedException, V2SyncState;
 import '../../web_device/application/web_pending_work.dart'
     show webPendingWorkProvider;
 import '../domain/delete_impact.dart';
@@ -107,19 +108,19 @@ class FamilyState {
     bool authorized = false,
     this.plansByWish = const <String, List<WishPlan>>{},
     Set<String> planGiftIds = const <String>{},
+    FamilyView? projectedView,
   }) : authorizationRevision = authorizationRevision ?? Object(),
        _authorized = authorized,
-       view = FamilyView.fromDoc(
-         authorized ? doc : _safeStateDoc(doc),
-         hiddenGiftIds: hiddenGiftIds,
-         plansByWish: plansByWish,
-         planGiftIds: planGiftIds,
-       );
+       _planGiftIds = planGiftIds.isEmpty
+           ? const {}
+           : Set.unmodifiable(planGiftIds),
+       _projectedView = authorized ? projectedView : null;
 
   /// Primer arranque: todavía no hay familia.
   FamilyState.noFamily()
     : doc = FamilyDoc.empty(''),
-      view = _emptyView,
+      _projectedView = _emptyView,
+      _planGiftIds = const {},
       hiddenGiftIds = const <String>{},
       protectionRevision = 0,
       authorizationRevision = Object(),
@@ -134,17 +135,26 @@ class FamilyState {
   /// El documento.
   final FamilyDoc doc;
   final bool _authorized;
+  final FamilyView? _projectedView;
+  final Set<String> _planGiftIds;
+
+  late final Map<String, PolicyState> commonPolicies = Map.unmodifiable(
+    publishedPolicies(doc),
+  );
 
   /// Los planes vivos de los deseos que este móvil puede ver, por id de deseo
   /// (ADR 0010). Vacío en los móviles de la propia persona.
   final Map<String, List<WishPlan>> plansByWish;
 
-  static FamilyDoc _safeStateDoc(FamilyDoc doc) {
+  static FamilyDoc _safeStateDoc(
+    FamilyDoc doc, {
+    Map<String, PolicyState>? policies,
+  }) {
     // Solo se ocultan las personas cuya política publicada dice «ocultar»
     // (también un registro roto o una lápida): tras desactivar la protección
     // sus regalos vuelven a verse (revisión de seguridad, lote 6, 3).
     final protected = {
-      for (final e in publishedPolicies(doc).entries)
+      for (final e in (policies ?? publishedPolicies(doc)).entries)
         if (e.value.hideOwnGifts) e.key,
     };
     if (protected.isEmpty) return doc;
@@ -164,7 +174,14 @@ class FamilyState {
 
   /// El documento visto como listas tipadas: sin lo borrado ni las personas
   /// y quien regala archivados, de todos los años.
-  final FamilyView view;
+  late final FamilyView view =
+      _projectedView ??
+      FamilyView.fromDoc(
+        _authorized ? doc : _safeStateDoc(doc, policies: commonPolicies),
+        hiddenGiftIds: hiddenGiftIds,
+        plansByWish: plansByWish,
+        planGiftIds: _planGiftIds,
+      );
 
   /// Identidad de este móvil, o `null` si todavía no hay familia.
   final FamilyIdentity? identity;
@@ -259,8 +276,16 @@ class FamilyState {
         doc == null ||
         (doc.listId == this.doc.listId &&
             syncProtocolOf(doc) == syncProtocolOf(this.doc) &&
-            setEquals(livePeopleOf(doc), livePeopleOf(this.doc)) &&
-            mapEquals(publishedPolicies(doc), publishedPolicies(this.doc)));
+            (mapEquals(
+                  doc.collections[Collections.recipients],
+                  this.doc.collections[Collections.recipients],
+                ) ||
+                setEquals(livePeopleOf(doc), livePeopleOf(this.doc))) &&
+            (mapEquals(
+                  doc.collections[Collections.policies],
+                  this.doc.collections[Collections.policies],
+                ) ||
+                mapEquals(publishedPolicies(doc), commonPolicies)));
     return _copyWith(
       doc: doc,
       hiddenGiftIds: hiddenGiftIds,
@@ -291,7 +316,7 @@ class FamilyState {
             : const {}),
     authorized: _authorized,
     plansByWish: plansByWish,
-    planGiftIds: view.planGiftIds,
+    planGiftIds: _planGiftIds,
   );
 }
 
@@ -371,7 +396,9 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // The next locked write can replay cleanup from the saved tombstones.
     _recipientPurgePending =
         _store.supportsSecretScopes && _hasDeletedRecipients(doc);
-    if (writable) await _restorePendingDeletes(stored.identity, reopened: true);
+    if (writable) {
+      await _restorePendingDeletes(stored.identity, doc, reopened: true);
+    }
     return FamilyState(
       doc: doc,
       identity: stored.identity,
@@ -544,13 +571,15 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     if (max != null && max > _clock!.last) _clock!.receive(max);
     final otherPeople = await _readOtherActiveDevicePeople(stored.doc);
     if (!ref.mounted) return;
+    await _usesCommonV4();
+    if (!ref.mounted) return;
     if (current.identity?.node != stored.identity.node ||
         current.identity?.listId != stored.identity.listId) {
       _dropPending();
-      await _restorePendingDeletes(stored.identity);
+      await _restorePendingDeletes(stored.identity, stored.doc);
+    } else if (_generationReloadPending) {
+      _personViews = PersonViewCache();
     }
-    if (!ref.mounted) return;
-    await _usesCommonV4();
     if (!ref.mounted) return;
     state = AsyncData(
       current.copyWith(
@@ -914,7 +943,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // El almacén de claves recuerda la persona: nunca guarda las de sus
     // propias sorpresas (M7).
     if (setSelfRecipient) await _store.saveSelfRecipient(selfRecipientId);
-    if (!same) _dropPending();
+    if (same) {
+      _personViews = PersonViewCache();
+    } else {
+      _dropPending();
+    }
     _adopt(identity, key, reconciled);
     state = AsyncData(FamilyState(doc: reconciled, identity: identity));
   }
@@ -951,15 +984,18 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     final current = await _current();
     final identity = current.identity;
     if (identity == null || (!identity.paired && identity.formerSelf.isEmpty)) {
+      _personViews = PersonViewCache();
       return;
     }
     // Una generación sin nadie: ni emparejado ni personas de antes que
     // ocultar (1.0.6; ya se purgaron).
-    final fullHistory = await _store.readCommonFormatFloor() == kCommonEnvelopeV4Version
+    final fullHistory =
+        await _store.readCommonFormatFloor() == kCommonEnvelopeV4Version
         ? {...identity.formerSelf, ?identity.selfRecipientId}
         : const <String>{};
     final next = identity.copyWith(paired: false).withFormerSelf(fullHistory);
     await _store.saveIdentity(next);
+    _personViews = PersonViewCache();
     state = AsyncData(current.copyWith(identity: next));
   }
 
@@ -2475,12 +2511,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   bool _pendingDeletesUnavailable = false;
   _RetryDeletesOnResume? _deleteObserver;
   bool _commonV4ForDeleteNotices = false;
-  ({
-    FamilyDoc doc,
-    FamilyIdentity identity,
-    Set<String> hiddenGiftIds,
-    PersonView view,
-  })? _localView;
+  PersonViewCache _personViews = PersonViewCache();
 
   GiftDeleteStore get _giftDeleteStore => ref.read(giftDeleteStoreProvider);
 
@@ -2510,6 +2541,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         await _commitPendingDelete(pendingId);
         return true;
       }
+      if (!commonV4 && await _giftEditBlocked(current, id)) return false;
       final legacyPublic = view == null
           ? current.doc.record(Collections.gifts, id)
           : null;
@@ -2613,12 +2645,15 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       if (pendingId == null) return false;
       final intent = _pending[pendingId]!;
       final view = commonV4 ? await _personView(current.doc) : null;
-      if (view != null) {
-        final giftId = intent.publishedId ?? pendingId;
-        if (!view.canWrite ||
-            _visibleDeleteCollection(view, giftId, pendingId, intent) == null) {
-          return false;
-        }
+      // The published ID can be recorded before the merged document is saved.
+      if (view != null &&
+          (!view.canWrite ||
+              !{pendingId, ?intent.publishedId}.any(
+                (giftId) =>
+                    _visibleDeleteCollection(view, giftId, pendingId, intent) !=
+                    null,
+              ))) {
+        return false;
       }
       if (!_cancellingDeletes.contains(pendingId) &&
           !requestedAt.isBefore(intent.expiresAt)) {
@@ -2687,9 +2722,20 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     } on GiftDeleteJournalUnavailable {
       return true;
     }
+    if (_pending.isEmpty) return false;
     final pendingId = _pendingDeleteId(id);
+    if (!await _usesCommonV4()) {
+      if (pendingId != null) return true;
+      // The claimed policy can identify a replacement before the signed
+      // scope arrives. Keep the match provisional, even across a restart.
+      final awaitingPolicy = await _followRemoteGiftPublications(
+        current,
+        current.doc,
+      );
+      return _pendingDeleteId(id) != null ||
+          awaitingPolicy.values.any((intent) => intent.publishedId == id);
+    }
     if (pendingId == null) return false;
-    if (!await _usesCommonV4()) return true;
     final view = await _personView(current.doc);
     return _visibleDeleteCollection(
           view,
@@ -2730,14 +2776,19 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   Future<void> _ensurePendingDeletesLoaded(FamilyIdentity identity) async {
     if (!_pendingDeletesUnavailable) return;
-    await _restorePendingDeletes(identity, reopened: true);
+    await _restorePendingDeletes(
+      identity,
+      (await _current()).doc,
+      reopened: true,
+    );
     if (_pendingDeletesUnavailable) {
       throw const GiftDeleteJournalUnavailable();
     }
   }
 
   Future<void> _restorePendingDeletes(
-    FamilyIdentity identity, {
+    FamilyIdentity identity,
+    FamilyDoc doc, {
     bool reopened = false,
   }) async {
     if (!_store.supportsSecretScopes) return;
@@ -2752,23 +2803,32 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     if (!ref.mounted) return;
     _pendingDeletesUnavailable = false;
     final latest = clock.now().add(undoWindow);
-    var shortened = false;
+    var needsSave = false;
     for (final entry in saved.entries) {
-      final intent = entry.value;
-      if (intent.expiresAt.isAfter(latest)) {
-        _scheduleDelete(entry.key, intent.copyWith(expiresAt: latest));
-        shortened = true;
-      } else {
-        _scheduleDelete(entry.key, intent);
+      final id = entry.key;
+      var intent = entry.value;
+      // A failed Undo may have left the original intent on disk while the
+      // publication was saved in the common document.
+      final published = _commonV4ForDeleteNotices
+          ? _commonV4GiftPublication(doc, id, intent)
+          : null;
+      if (published != null) {
+        intent = intent.copyWith(publishedId: published);
+        needsSave = true;
       }
+      if (intent.expiresAt.isAfter(latest)) {
+        intent = intent.copyWith(expiresAt: latest);
+        needsSave = true;
+      }
+      _scheduleDelete(id, intent);
     }
     if (reopened) _reopenedDeletes.addAll(saved.keys);
-    if (shortened) {
+    if (needsSave) {
       _pendingDeletesDirty = true;
       try {
         await _savePendingDeletes(identity);
       } on Object {
-        // Use the shorter deadline now. Retry persisting it on the next
+        // Use the restored intentions now. Retry persisting them on the next
         // journal write, resume or generation change.
       }
     }
@@ -2847,7 +2907,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       current.doc,
     );
     final intent = _pending[id];
-    if (intent == null || awaitingPolicy.contains(id)) return;
+    if (intent == null || awaitingPolicy.containsKey(id)) return;
     await _finishPendingDelete(current, id, intent);
   }
 
@@ -3002,6 +3062,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   }
 
   void _dropPending() {
+    _personViews = PersonViewCache();
     for (final timer in _deleteTimers.values) {
       timer.cancel();
     }
@@ -3024,7 +3085,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// dato se borra de ellos. No hace nada si no existe o ya está eliminada.
   ///
   /// Lanza [DevicePersonException] (y no escribe nada) si es la persona de
-  /// un móvil de la familia.
+  /// un móvil de la familia y [V2RevokedException] si han quitado este móvil.
   Future<void> deleteRecipient(String id, {DeleteImpact? expectedImpact}) =>
       _deleteWithCascade(
         id,
@@ -3038,7 +3099,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// Pass the impact shown in the dialog as [expectedImpact]. A changed set
   /// raises [DeleteImpactChanged] before either the common or a scope is saved.
   /// A reader without wish-plan support can block the cascade with
-  /// [WishPlanError.devicesNeedUpdate].
+  /// [WishPlanError.devicesNeedUpdate]. A removed phone throws
+  /// [V2RevokedException].
   Future<void> deleteGiverAlias(String id, {DeleteImpact? expectedImpact}) =>
       _deleteWithCascade(
         id,
@@ -3078,16 +3140,24 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   }) => _protectionSerial(() async {
     final current = await _current();
     final doc = await _store.cascadeDoc(current.doc);
-    final impact = impactOf(
-      await _authorizedView(doc, includePending: true),
-      id,
-    );
-    return impact.withPlans(
-      await _affectedPlanIds(doc, person ? id : null, {
-        if (!person) id,
-        for (final giver in impact.affectedAliases) giver.id,
-      }),
-    );
+    Future<DeleteImpact> readImpact() async {
+      final impact = impactOf(
+        await _authorizedView(doc, includePending: true),
+        id,
+      );
+      return impact.withPlans(
+        await _affectedPlanIds(doc, person ? id : null, {
+          if (!person) id,
+          for (final giver in impact.affectedAliases) giver.id,
+        }),
+      );
+    }
+
+    final wasRevoked = await syncServiceRevoked(ref);
+    final impact = await readImpact();
+    return !wasRevoked && await syncServiceRevoked(ref)
+        ? readImpact()
+        : impact;
   });
 
   // See the latest authorized impact inside the same queue as the write.
@@ -3100,7 +3170,9 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     final current = await _requireFamily();
     final before = await _store.cascadeDoc(current.doc);
     final commonV4 = await _usesCommonV4();
-    if (commonV4 && !(await _personView(before)).canWrite) return;
+    final canWrite = !commonV4 || (await _personView(before)).canWrite;
+    if (await syncServiceRevoked(ref)) throw const V2RevokedException();
+    if (!canWrite) return;
     final collection = person ? Collections.recipients : Collections.givers;
     final impact = impactOf(
       await _authorizedView(before, includePending: true),
@@ -3113,6 +3185,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     final withPlans = impact.withPlans(
       await _affectedPlanIds(before, person ? id : null, aliases),
     );
+    if (await syncServiceRevoked(ref)) throw const V2RevokedException();
     if (expectedImpact != null && !expectedImpact.matches(withPlans)) {
       throw DeleteImpactChanged(withPlans);
     }

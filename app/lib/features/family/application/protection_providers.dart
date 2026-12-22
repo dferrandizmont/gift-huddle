@@ -21,6 +21,7 @@ import '../../sync/application/sync_controller.dart'
         localRegistryReadProvider,
         localRegistryViewProvider,
         syncProjectionRevokedProvider,
+        syncProjectionRevokedViewerProvider,
         syncProjectionWriteProvider;
 import '../../sync/data/sync_transport_v2.dart' show kV2MaxSlotsPerWriter;
 import '../data/device_keys_store.dart';
@@ -362,6 +363,14 @@ final _v4ReadProvider = Provider<_V4Read>((ref) {
   if (identity == null || snapshot.viewer != viewerKeyOf(identity)) {
     return const _V4Read(_ReadMode.unknown);
   }
+  if (snapshot.view.hasApprovedIdentity &&
+      ref.watch(syncProjectionRevokedViewerProvider) ==
+          (identity.listId, identity.node)) {
+    final revoked = ref.watch(syncProjectionRevokedProvider);
+    if (revoked.isLoading || revoked.asData?.value != false) {
+      return const _V4Read(_ReadMode.unknown);
+    }
+  }
   final person = snapshot.view.personId;
   if (person != null && snapshot.view.hasApprovedIdentity) {
     final live = ref.watch(
@@ -380,6 +389,21 @@ final _v4ReadProvider = Provider<_V4Read>((ref) {
     snapshot.toProjection(extraLocked: ref.watch(_stableOwnHiddenProvider)),
   );
 });
+
+/// Shares the typed view if it already reflects the pending deletes.
+FamilyView? common4ProjectedFamilyView(
+  Ref ref,
+  FamilyDoc doc,
+  Set<String> hiddenGiftIds,
+) {
+  final projection = ref.read(_v4ReadProvider).projection;
+  if (projection == null ||
+      !identical(projection.doc, doc) ||
+      hiddenGiftIds.any((id) => doc.record(Collections.gifts, id) != null)) {
+    return null;
+  }
+  return projection.view;
+}
 
 /// Las personas cuyo bloque fijo se llama «Sorpresas» (ADR 0010 y 0011): las
 /// de esta identidad. En RG 4 todo bloque cerrado es de ese tipo; antes del
@@ -648,7 +672,7 @@ final secretBlocksProvider = Provider<List<SecretBlock>>((ref) {
   // de tamaño fijo en vez de «0 regalos» (revisión de seguridad, lote 6, 3).
   final family = ref.watch(familyControllerProvider).value;
   if (family == null) return const [];
-  final published = publishedPolicies(family.doc);
+  final published = family.commonPolicies;
   final own = ref.watch(ownHiddenPeopleProvider);
   // La web (1.0.6): lo que abre no es un bloque.
   final opened =
@@ -656,13 +680,14 @@ final secretBlocksProvider = Provider<List<SecretBlock>>((ref) {
   // El bloque fijo de la propia persona (ADR 0010, decisión 5) no depende de
   // lo que haya dentro ni de si la persona está archivada: sale de la capa de
   // pantalla.
-  final people = [
-    for (final person in family.view.allRecipientsById.values)
-      if ((published[person.id]?.hideOwnGifts == true &&
-              !opened.contains(person.id)) ||
-          own.contains(person.id))
+  final people = {
+    for (final record in family.doc.recordsIn(Collections.recipients))
+      if (Recipient.fromRecord(record) case final Recipient person
+          when (published[person.id]?.hideOwnGifts == true &&
+                  !opened.contains(person.id)) ||
+              own.contains(person.id))
         person.id,
-  ]..sort();
+  }.toList()..sort();
   return [for (final id in people) SecretBlock(id)];
 });
 

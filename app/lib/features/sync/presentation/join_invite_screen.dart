@@ -17,8 +17,11 @@ import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
+import '../../family/application/family_providers.dart'
+    show familyStateProvider;
 import '../../family/application/own_gifts_notice.dart'
     show markOwnGiftsHiddenSeen;
+import '../../sharing/presentation/connection_help.dart';
 import '../../sharing/presentation/paired_sheet.dart';
 import '../application/pairing_v2_controller.dart';
 import '../data/sync_config.dart';
@@ -192,6 +195,13 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     text: widget.deviceName,
   );
   bool _dialogOpen = false;
+
+  /// Si este móvil aún no tiene familia al abrirse (bienvenida, lector de QR o
+  /// un enlace de invitación en una instalación nueva): no hay «Móviles de la
+  /// familia» a la que volver, así que la cabecera no lo nombra. Se fija al
+  /// abrir: «Sustituir y unirme» pasa un momento sin familia y no cambia nada.
+  late final bool _beforeFamily =
+      widget.fromWelcome || ref.read(familyStateProvider)?.hasFamily == false;
 
   /// Lo que necesita [finishJoin], guardado mientras la pantalla está activa:
   /// «hecho» puede llegar con su elemento desactivado o en plena salida, y
@@ -535,6 +545,11 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
             ],
             const SizedBox(height: 20),
             FilledButton(onPressed: _ask, child: Text(l10n.joinInviteAsk)),
+            if (state.phase == JoinPhase.failed &&
+                state.issue == JoinIssue.network) ...[
+              const SizedBox(height: 8),
+              const ConnectionHelpButton(),
+            ],
           ],
         );
     }
@@ -571,11 +586,11 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
             ContentWidth(
               maxWidth: RegalosLayout.onboardingColumn,
               child: ScreenHeader(
-                eyebrow: widget.fromWelcome ? null : l10n.settingsShare,
+                eyebrow: _beforeFamily ? null : l10n.settingsShare,
                 title: widget.fromQr
                     ? l10n.joinQrPairingTitle
                     : l10n.joinInviteRowTitle,
-                backLabel: widget.fromWelcome
+                backLabel: _beforeFamily
                     ? l10n.actionBack
                     : l10n.backTo(l10n.settingsShare),
                 onBack: () => widget.fromWelcome && !context.canPop()

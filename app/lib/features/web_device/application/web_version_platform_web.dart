@@ -108,32 +108,112 @@ class _BrowserVersionPlatform implements WebVersionPlatform {
     _aborts.clear();
   }
 
-  @override
-  Future<void> cleanup() =>
-      // Una espera corta: recargar no depende de que terminen.
-      _clean().timeout(const Duration(seconds: 2), onTimeout: () {});
+  /// El registro de nuestro service worker visto en [prepareUpdate], para
+  /// activar la versión que espera al recargar.
+  web.ServiceWorkerRegistration? _registration;
+
+  /// Para no recargar dos veces (cambio de controlador y plazo de reserva).
+  bool _reloadRequested = false;
 
   @override
-  void reload() => web.window.location.reload();
+  Future<bool> prepareUpdate(String? buildId) =>
+      _prepare(buildId).timeout(_prepareLimit, onTimeout: () => false).catchError(
+        (Object _) => false,
+      );
 
-  Future<void> _clean() async {
+  /// Lo máximo que se espera a que el service worker baje la versión nueva.
+  static const _prepareLimit = Duration(seconds: 90);
+
+  Future<bool> _prepare(String? buildId) async {
+    final web.ServiceWorkerRegistration? registration;
     try {
-      final registrations =
-          (await web.window.navigator.serviceWorker.getRegistrations().toDart)
-              .toDart;
-      for (final registration in registrations) {
-        await registration.unregister().toDart;
-      }
+      registration =
+          await web.window.navigator.serviceWorker.getRegistration('/').toDart;
     } on Object {
       // Sin service workers (contexto no seguro o navegador sin ellos).
+      return true;
     }
+    _registration = registration;
+    if (registration == null) return true;
+    if (buildId == null) return false;
+    if (await _complete(buildId)) return true;
     try {
-      final names = (await web.window.caches.keys().toDart).toDart;
-      for (final name in names) {
-        await web.window.caches.delete(name.toDart).toDart;
-      }
+      await registration.update().toDart;
     } on Object {
-      // Sin Cache Storage.
+      return false;
+    }
+    // La instalación termina en «esperando» (lista) o falla («redundant»); en
+    // los dos casos `installing` se queda vacío. Lo que decide es la marca de
+    // caché completa de esa versión.
+    var idle = 0;
+    while (idle < 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (await _complete(buildId)) return true;
+      idle = registration.installing == null ? idle + 1 : 0;
+    }
+    return _complete(buildId);
+  }
+
+  /// Si la caché `gh-web-<buildId>` tiene la marca de completa (la pone
+  /// `web/sw.js` al final de la instalación).
+  Future<bool> _complete(String buildId) async {
+    try {
+      final storage = web.window.caches;
+      final name = 'gh-web-$buildId';
+      if (!(await storage.has(name).toDart).toDart) return false;
+      final cache = await storage.open(name).toDart;
+      final marker = await cache.match('/__gh/complete'.toJS).toDart;
+      if (marker == null) return false;
+      return (await marker.text().toDart).toDart == buildId;
+    } on Object {
+      return false;
+    }
+  }
+
+  @override
+  void reload({bool bypassWorker = false}) {
+    // Un intento nuevo (el anterior se canceló): puede volver a recargar.
+    _reloadRequested = false;
+    if (bypassWorker && _registration != null) {
+      unawaited(
+        _dropWorker()
+            .timeout(const Duration(seconds: 2), onTimeout: () {})
+            .catchError((Object _) {})
+            .whenComplete(_reloadOnce),
+      );
+      return;
+    }
+    final waiting = _registration?.waiting;
+    if (waiting == null) {
+      web.window.location.reload();
+      return;
+    }
+    // La versión nueva espera: se le pide que tome el control y se recarga
+    // cuando lo haga (o a los 3 s, por si el aviso no llega).
+    web.window.navigator.serviceWorker.addEventListener(
+      'controllerchange',
+      ((web.Event _) => _reloadOnce()).toJS,
+    );
+    Timer(const Duration(seconds: 3), _reloadOnce);
+    waiting.postMessage({'type': 'GH_SKIP_WAITING'}.jsify());
+  }
+
+  void _reloadOnce() {
+    if (_reloadRequested) return;
+    _reloadRequested = true;
+    web.window.location.reload();
+  }
+
+  /// Da de baja nuestro service worker y borra sus cachés (`gh-*`). Nada de
+  /// IndexedDB.
+  Future<void> _dropWorker() async {
+    await _registration?.unregister().toDart;
+    final storage = web.window.caches;
+    final names = (await storage.keys().toDart).toDart;
+    for (final name in names) {
+      if (name.toDart.startsWith('gh-')) {
+        await storage.delete(name.toDart).toDart;
+      }
     }
   }
 

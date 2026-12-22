@@ -371,6 +371,20 @@ void main() {
       expect(after.byRecipient, before.byRecipient);
       expect(after.allGiftsByRecipient, before.allGiftsByRecipient);
       expect(after.byOccasion, before.byOccasion);
+      expect(
+        phone.container
+            .read(repartoFamilyViewProvider(null))
+            .gifts
+            .map((g) => g.id),
+        isNot(contains(_budgetPlanId)),
+      );
+      expect(
+        phone.container
+            .read(familyGridForOccasionProvider(_occasion))
+            .unassignedCell('nora')
+            .giftCount,
+        0,
+      );
     },
   );
 

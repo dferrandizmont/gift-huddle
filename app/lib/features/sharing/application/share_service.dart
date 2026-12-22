@@ -20,6 +20,7 @@ import '../../family/domain/family_errors.dart';
 import '../../sync/application/app_sync_v2_local.dart';
 import '../../sync/application/exchange_v2.dart';
 import '../../sync/application/family_snapshot.dart';
+import '../../sync/application/sync_controller.dart' show syncServiceRevoked;
 
 export '../../../core/platform/document_exchange.dart'
     show tempDirectoryProvider;
@@ -89,6 +90,11 @@ class ShareService {
     final floor = await _readSupportedFloor();
     final epoch = await _usesEpochExchange(floor);
     final local = await AppSyncV2Local.load(_ref);
+    if (await syncServiceRevoked(_ref)) {
+      throw const ExchangeNotAllowedException(
+        'este móvil ya no es de la familia',
+      );
+    }
     if (epoch && local != null) return ExchangeV2(local).export();
     if (local == null &&
         (epoch || await _ref.read(familyStoreProvider).readSyncV2() != null)) {

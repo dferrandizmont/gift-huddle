@@ -31,6 +31,7 @@ import '../data/sync_transport_v2.dart';
 import 'family_snapshot.dart';
 import 'pairing_v2_flow.dart'
     show pairingConfirmInProgress, revokeUnapprovedGuest;
+import 'sync_controller.dart' show noteSyncProjectionRevoked;
 import 'sync_v2_engine.dart';
 import 'v2_family_lock.dart';
 
@@ -46,7 +47,8 @@ class AppSyncV2Local
         RegistryRevisionLocal,
         ProtectionSyncLocal,
         RecoverySyncLocal,
-        RecoveryBootstrapLocal {
+        RecoveryBootstrapLocal,
+        V2RevocationObserver {
   AppSyncV2Local._(
     this._ref,
     this.identity,
@@ -255,7 +257,15 @@ class AppSyncV2Local
   }
 
   @override
-  Future<void> deleteScope(String personId) => _store.deleteScope(personId);
+  Future<void> deleteScope(String personId) => _store.deleteScope(
+    personId,
+    beforeDelete: _onProjectionChange == null
+        ? null
+        : () => _onProjectionChange(),
+  );
+
+  @override
+  void noteRevoked() => noteSyncProjectionRevoked(_ref, identity);
 
   @override
   Future<V2SyncState> readState() async =>

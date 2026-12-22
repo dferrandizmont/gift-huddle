@@ -170,6 +170,8 @@ final class VisibleWishPatch {
 
 /// Un deseo visible.
 class Wish {
+  static final _parsedRecords = Expando<Wish>();
+
   /// Crea un deseo.
   const Wish({
     required this.id,
@@ -229,7 +231,10 @@ class Wish {
   ];
 
   /// El deseo de [record], o null si es una lápida o le falta algo.
-  static Wish? fromRecord(SyncRecord record) {
+  static Wish? fromRecord(SyncRecord record) =>
+      _parsedRecords[record] ??= _readRecord(record);
+
+  static Wish? _readRecord(SyncRecord record) {
     if (record.isDeleted) return null;
     final recipientId = _str(record['recipientId']);
     final author = _str(record['authorPersonId']);

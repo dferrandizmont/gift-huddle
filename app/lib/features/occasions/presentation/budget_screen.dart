@@ -235,6 +235,7 @@ class BudgetScreen extends ConsumerWidget {
     // En el móvil es cero.
     return Scaffold(
       body: StaggerScope(
+        color: t.bg,
         // En dos paneles el detalle ya cambia con su propio eje: no repite
         // la entrada escalonada.
         animate: PaneScope.roleOf(context) != PaneRole.detail,
@@ -297,6 +298,7 @@ class BudgetScreen extends ConsumerWidget {
                           icon: AppIcons.occasions,
                           title: l10n.budgetTitle,
                           message: l10n.budgetEmpty,
+                          color: t.bg,
                         ),
                       ),
                       const BudgetTopAction(),

@@ -67,7 +67,10 @@ void main() {
     expect(find.text('Filtros'), findsOneWidget);
 
     // Baja: se pliega (la tarjeta y los filtros dejan de verse).
-    await tester.drag(find.byType(ListView).last, const Offset(0, -300));
+    await tester.drag(
+      find.byType(CustomScrollView).last,
+      const Offset(0, -300),
+    );
     await tester.pumpAndSettle();
     expect(box.folded.value, 1);
     expect(_foldHeight(tester), 0);
@@ -75,7 +78,7 @@ void main() {
     expect(find.text('Filtros').hitTestable(), findsNothing);
 
     // Sube: vuelve.
-    await tester.drag(find.byType(ListView).last, const Offset(0, 120));
+    await tester.drag(find.byType(CustomScrollView).last, const Offset(0, 120));
     await tester.pumpAndSettle();
     expect(box.folded.value, 0);
     expect(_foldHeight(tester), open);
@@ -87,7 +90,10 @@ void main() {
     phone,
   ) async {
     await _openNoraWith(tester, phone);
-    await tester.drag(find.byType(ListView).last, const Offset(0, -300));
+    await tester.drag(
+      find.byType(CustomScrollView).last,
+      const Offset(0, -300),
+    );
     await tester.pumpAndSettle();
     // El nombre sigue en la cabecera, a la vista.
     expect(find.text('Nora').hitTestable(), findsWidgets);
@@ -99,7 +105,10 @@ void main() {
     phone,
   ) async {
     await _openNoraWith(tester, phone, extra: 0);
-    await tester.drag(find.byType(ListView).last, const Offset(0, -300));
+    await tester.drag(
+      find.byType(CustomScrollView).last,
+      const Offset(0, -300),
+    );
     await tester.pumpAndSettle();
     expect(_foldBox(tester).folded.value, 0);
   });
@@ -114,7 +123,10 @@ void main() {
       );
       await _openNoraWith(tester, phone);
       final open = _foldHeight(tester);
-      await tester.drag(find.byType(ListView).last, const Offset(0, -300));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -300),
+      );
       for (var ms = 0; ms < 200; ms += 25) {
         await tester.pump(const Duration(milliseconds: 25));
         final h = _foldHeight(tester);
@@ -162,23 +174,41 @@ void main() {
     ) async {
       await _openNoraWith(tester, phone);
       expect(fab(tester).hidden, isFalse);
-      await tester.drag(find.byType(ListView).last, const Offset(0, -150));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -150),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isTrue);
-      await tester.drag(find.byType(ListView).last, const Offset(0, 60));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, 60),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isFalse);
       // Otra vez abajo y hasta el final: vuelve para poder pulsarlo.
-      await tester.drag(find.byType(ListView).last, const Offset(0, -150));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -150),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isTrue);
-      await tester.drag(find.byType(ListView).last, const Offset(0, -3000));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -3000),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isFalse);
       // Y arriba del todo.
-      await tester.drag(find.byType(ListView).last, const Offset(0, -100));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -100),
+      );
       await tester.pumpAndSettle();
-      await tester.drag(find.byType(ListView).last, const Offset(0, 3000));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, 3000),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isFalse);
       expect(tester.takeException(), isNull);
@@ -189,7 +219,10 @@ void main() {
       phone,
     ) async {
       await _openNoraWith(tester, phone, extra: 0);
-      await tester.drag(find.byType(ListView).last, const Offset(0, -150));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -150),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isFalse);
     });
@@ -201,7 +234,10 @@ void main() {
         tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
       );
       await _openNoraWith(tester, phone);
-      await tester.drag(find.byType(ListView).last, const Offset(0, -150));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -150),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isFalse);
     });
@@ -211,7 +247,10 @@ void main() {
       phone,
     ) async {
       await _openNoraWith(tester, phone, extra: 20);
-      await tester.drag(find.byType(ListView).last, const Offset(0, -150));
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -150),
+      );
       await tester.pumpAndSettle();
       expect(fab(tester).hidden, isTrue);
     }, size: const Size(800, 640));
@@ -222,7 +261,10 @@ void main() {
     phone,
   ) async {
     await _openNoraWith(tester, phone);
-    await tester.drag(find.byType(ListView).last, const Offset(0, -300));
+    await tester.drag(
+      find.byType(CustomScrollView).last,
+      const Offset(0, -300),
+    );
     await tester.pumpAndSettle();
     expect(_foldBox(tester).folded.value, 0);
     expect(tester.takeException(), isNull);

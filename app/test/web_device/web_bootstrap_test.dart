@@ -85,6 +85,30 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('the gate carries the app title and follows the system theme', (
+    tester,
+  ) async {
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(
+      WebBootstrap(
+        preferences: prefs,
+        vaultStoreOpener: () async => MemoryVaultStore(),
+        sessionPlatformFactory: () => FakeSessionPlatform(FakeLockHub()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.title, 'Gift Huddle');
+    expect(app.themeMode, ThemeMode.system);
+    expect(app.darkTheme, isNotNull);
+    // La pantalla de la puerta ya sale oscura, no con el tema claro.
+    final context = tester.element(find.byType(Navigator).first);
+    expect(Theme.of(context).brightness, Brightness.dark);
+  });
+
   for (final failure in ['open', 'read', 'damaged']) {
     testWidgets('vault startup recovers after a $failure failure', (
       tester,

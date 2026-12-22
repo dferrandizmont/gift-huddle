@@ -19,6 +19,7 @@ class EmptyState extends StatelessWidget {
     required this.title,
     required this.message,
     this.action,
+    this.color,
   });
 
   final StrokeIconBuilder icon;
@@ -28,12 +29,20 @@ class EmptyState extends StatelessWidget {
   /// La acción de debajo («Añadir deseo»), o `null` si no hay.
   final Widget? action;
 
+  /// El color liso y opaco que hay detrás, para entrar sin capas fuera de
+  /// pantalla; `null` si no lo hay.
+  final Color? color;
+
+  // Centrados, sus bordes caen a medio píxel; alrededor solo hay hueco.
+  static const EdgeInsets _veil = EdgeInsets.all(1);
+
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     return StaggerScope(
       step: const Duration(milliseconds: 40),
       maxItems: 4,
+      color: color,
       child: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
@@ -43,6 +52,7 @@ class EmptyState extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 PopIn(
+                  color: color,
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       color: t.soft,
@@ -66,6 +76,7 @@ class EmptyState extends StatelessWidget {
                 StaggerItem(
                   index: 1,
                   dy: 8,
+                  margin: _veil,
                   child: Text(
                     title,
                     textAlign: TextAlign.center,
@@ -78,6 +89,7 @@ class EmptyState extends StatelessWidget {
                 StaggerItem(
                   index: 2,
                   dy: 8,
+                  margin: _veil,
                   child: Text(
                     message,
                     textAlign: TextAlign.center,
@@ -86,7 +98,7 @@ class EmptyState extends StatelessWidget {
                 ),
                 if (action != null) ...[
                   const SizedBox(height: 20),
-                  StaggerItem(index: 3, dy: 8, child: action!),
+                  StaggerItem(index: 3, dy: 8, margin: _veil, child: action!),
                 ],
               ],
             ),

@@ -34,7 +34,6 @@ class RepartoPersonSheet extends ConsumerWidget {
   const RepartoPersonSheet({
     super.key,
     required this.recipient,
-    required this.onClose,
     required this.onOpenList,
     required this.onDrag,
     required this.onDragEnd,
@@ -43,10 +42,7 @@ class RepartoPersonSheet extends ConsumerWidget {
   /// La persona al abrir la hoja (se relee de la lista, que puede cambiar).
   final Recipient recipient;
 
-  /// Cierra la hoja; con `pop: false` solo la desliza hacia abajo.
-  final Future<void> Function({bool pop}) onClose;
-
-  /// Lleva a la lista completa de la persona.
+  /// Cierra la hoja y lleva a la lista completa de la persona.
   final VoidCallback onOpenList;
 
   /// Arrastrar el asa o el título.
@@ -260,13 +256,7 @@ class RepartoPersonSheet extends ConsumerWidget {
                       borderRadius: RegalosShape.button,
                     ),
                   ),
-                  onPressed: () async {
-                    await onClose(pop: false);
-                    if (context.mounted) {
-                      Navigator.of(context).pop();
-                    }
-                    onOpenList();
-                  },
+                  onPressed: onOpenList,
                   child: Text(l10n.repartoSheetOpenList(person.name)),
                 ),
               ),

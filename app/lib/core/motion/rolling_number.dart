@@ -16,8 +16,10 @@ import '../theme/regalos_motion.dart';
 /// - Cuando cambia [value], rueda del valor anterior al nuevo; si sube o baja
 ///   decide hacia dónde se va.
 ///
-/// Un `ShaderMask` vertical funde 0,13 em arriba y abajo mientras ruedan, para
-/// que las cifras entren y salgan sin corte duro. Lleva cifras tabulares.
+/// Mientras ruedan, un degradado vertical funde 0,13 em arriba y abajo, para
+/// que las cifras entren y salgan sin corte duro: un `ShaderMask` o, si detrás
+/// hay un color liso ([background]), el mismo degradado de ese color pintado
+/// encima, que no necesita capa fuera de pantalla. Lleva cifras tabulares.
 /// Con «Reducir movimiento» las cifras se cruzan con un fundido de 150 ms, sin
 /// desplazarse.
 class RollingNumber extends StatefulWidget {
@@ -30,6 +32,7 @@ class RollingNumber extends StatefulWidget {
     this.delay = Duration.zero,
     this.cue,
     this.cueFrom,
+    this.background,
   }) : text = null,
        leftToRight = false;
 
@@ -45,6 +48,7 @@ class RollingNumber extends StatefulWidget {
     this.cue,
     this.cueFrom,
     this.leftToRight = false,
+    this.background,
   }) : value = 0;
 
   /// El número que se muestra.
@@ -73,6 +77,9 @@ class RollingNumber extends StatefulWidget {
 
   /// Desde qué número rueda al cambiar [cue]; `null` es desde vacío.
   final int? cueFrom;
+
+  /// El color liso y opaco que hay detrás de la cifra, si lo hay.
+  final Color? background;
 
   @override
   State<RollingNumber> createState() => _RollingNumberState();
@@ -222,18 +229,19 @@ class _RollingNumberState extends State<RollingNumber>
           if (_reduce) {
             return row;
           }
+          final background = widget.background;
+          if (background != null) {
+            return CustomPaint(
+              foregroundPainter: _EdgesPainter(background, fade),
+              child: row,
+            );
+          }
           return ShaderMask(
             blendMode: BlendMode.dstIn,
-            shaderCallback: (rect) => LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: const [
-                Color(0x00000000),
-                Color(0xFF000000),
-                Color(0xFF000000),
-                Color(0x00000000),
-              ],
-              stops: [0, fade, 1 - fade, 1],
+            shaderCallback: (rect) => _edges(
+              const Color(0x00000000),
+              const Color(0xFF000000),
+              fade,
             ).createShader(rect),
             child: row,
           );
@@ -247,6 +255,42 @@ class _RollingNumberState extends State<RollingNumber>
     final index = text.length - 1 - fromRight;
     return index < 0 || index >= text.length ? null : text[index];
   }
+}
+
+/// El degradado vertical de los bordes de una cifra que rueda: [edge] arriba
+/// y abajo, [middle] en el centro, con [fade] (fracción del alto) de paso.
+LinearGradient _edges(Color edge, Color middle, double fade) => LinearGradient(
+  begin: Alignment.topCenter,
+  end: Alignment.bottomCenter,
+  colors: [edge, middle, middle, edge],
+  stops: [0, fade, 1 - fade, 1],
+);
+
+/// Tapa los bordes con el color de detrás: lo mismo que recortar la cifra con
+/// el degradado, sin capa.
+class _EdgesPainter extends CustomPainter {
+  const _EdgesPainter(this.background, this.fade);
+
+  final Color background;
+  final double fade;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = _edges(
+          background,
+          background.withValues(alpha: 0),
+          fade,
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_EdgesPainter old) =>
+      old.background != background || old.fade != fade;
 }
 
 class _Column extends StatelessWidget {

@@ -36,6 +36,7 @@ import '../../family/presentation/giver_person_flow.dart';
 import '../../family/presentation/giver_sheet.dart';
 import '../../family/presentation/occasion_sheet.dart';
 import '../../family/presentation/person_sheet.dart';
+import '../../sync/application/sync_v2_engine.dart' show V2RevokedException;
 import '../../web_device/application/web_sync_engine.dart'
     show WebOperationException;
 import 'settings_column.dart';
@@ -482,14 +483,11 @@ ManageList managePeopleEntries(BuildContext context, WidgetRef ref) {
             }
           },
           onDelete: () async {
-            final impact = await controller.recipientDeleteImpact(p.id);
-            if (!context.mounted) return;
             await _confirmImpactDelete(
               context,
               ref,
               id: p.id,
               title: l10n.deletePersonTitle(p.name),
-              impact: impact,
               refresh: () => controller.recipientDeleteImpact(p.id),
               body: (impact) => [
                 l10n.deletePersonGifts(impact.gifts),
@@ -564,14 +562,11 @@ ManageList manageGiversEntries(BuildContext context, WidgetRef ref) {
           onToggleArchive: () =>
               controller.archiveGiver(g.id, archived: !g.archived),
           onDelete: () async {
-            final impact = await controller.giverAliasDeleteImpact(g.id);
-            if (!context.mounted) return;
             await _confirmImpactDelete(
               context,
               ref,
               id: g.id,
               title: l10n.deletePersonTitle(giverNameFor(l10n, g)),
-              impact: impact,
               refresh: () => controller.giverAliasDeleteImpact(g.id),
               body: (impact) => _giverDeleteBody(l10n, impact),
               delete: (impact) =>
@@ -722,7 +717,7 @@ Future<void> _showDevicePersonBlocked(
   );
 }
 
-/// Como [_confirmDelete], pero comprobando contra el [impact] que se enseñó:
+/// Como [_confirmDelete], pero comprobando contra el impacto que se enseñó:
 /// si cuando se confirma lo que se elimina ha cambiado (otro móvil), el
 /// diálogo se vuelve a abrir con lo nuevo y pide confirmar de nuevo. Si la
 /// persona resulta ser la de un móvil de la familia, lo explica. Con el
@@ -734,14 +729,17 @@ Future<void> _confirmImpactDelete(
   WidgetRef ref, {
   required String id,
   required String title,
-  required DeleteImpact impact,
   required Future<DeleteImpact> Function() refresh,
   required List<String> Function(DeleteImpact impact) body,
   required Future<void> Function(DeleteImpact impact) delete,
 }) async {
+  // Si la vista cambia durante la lectura inicial, la suscripción debe
+  // detectarlo antes de que se pinte el impacto que acabamos de leer.
+  var projection = ref.read(familyFullViewProvider);
+  var current = await refresh();
+  if (!context.mounted) return;
   final l10n = AppLocalizations.of(context);
   final haptics = ref.read(hapticsProvider);
-  var current = impact;
   var changed = false;
   // Cada cambio que llega cuenta una generación: solo vale el recálculo de la
   // más reciente, aunque el diálogo se haya reabierto entre tanto.
@@ -755,11 +753,16 @@ Future<void> _confirmImpactDelete(
       changed: changed,
     ));
     var lastShown = current;
-    final subscription = ref.listenManual(familyFullViewProvider, (_, _) async {
+    final subscription = ref.listenManual(familyFullViewProvider, (
+      _,
+      next,
+    ) async {
+      if (identical(projection, next)) return;
+      projection = next;
       final mine = ++generation;
       shown.value = (impact: null, changed: shown.value.changed);
       try {
-        final latest = await refresh().timeout(_impactRefreshLimit);
+        final latest = await Future.sync(refresh).timeout(_impactRefreshLimit);
         if (!open || failed || mine != generation) {
           return;
         }
@@ -774,7 +777,7 @@ Future<void> _confirmImpactDelete(
           Navigator.of(context, rootNavigator: true).pop();
         }
       }
-    });
+    }, fireImmediately: true);
     // «Eliminar» devuelve el impacto que se estaba enseñando; cancelar, `null`.
     final confirmed = await showRegalosDialog<DeleteImpact>(
       context,
@@ -950,6 +953,7 @@ Future<void> _confirmDelete(
 /// genérico.
 String _deleteFailureText(AppLocalizations l10n, Object error) =>
     switch (error) {
+      V2RevokedException() => l10n.healthRevokedTitle,
       WishPlanError.devicesNeedUpdate => l10n.deleteDevicesNeedUpdate,
       WebOperationException(operation: 'deleteProtectedReferences') =>
         l10n.webOperationUnavailable,

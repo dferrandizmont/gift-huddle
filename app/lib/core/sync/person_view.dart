@@ -1,3 +1,5 @@
+import 'package:clock/clock.dart';
+
 import 'access_policy.dart';
 import 'device_keys.dart' show constantTimeEquals;
 import 'device_registry.dart';
@@ -164,6 +166,66 @@ final class PersonViewIdentity {
   final String? localPersonId;
   final Set<String> ownHiddenPeople;
   final IdentityRules rules;
+
+  PersonViewIdentity _frozen() => PersonViewIdentity(
+    state: state,
+    listId: listId,
+    personId: personId,
+    localPersonId: localPersonId,
+    ownHiddenPeople: Set.unmodifiable(ownHiddenPeople),
+    rules: rules,
+  );
+
+  /// Whether both open the same view. [PersonViewCache] relies on it: compare
+  /// here, and copy in [_frozen], every field that [PersonView.fromDoc] reads.
+  bool sameEvidence(PersonViewIdentity other) =>
+      state == other.state &&
+      listId == other.listId &&
+      personId == other.personId &&
+      localPersonId == other.localPersonId &&
+      rules == other.rules &&
+      _sameSet(ownHiddenPeople, other.ownHiddenPeople);
+}
+
+/// Keeps the latest projection after the caller has verified the evidence.
+final class PersonViewCache {
+  ({FamilyDoc doc, PersonViewIdentity evidence, int year, PersonView view})?
+  _base;
+  ({Set<String> hiddenGiftIds, PersonView view})? _pending;
+
+  PersonView project(
+    FamilyDoc doc,
+    PersonViewIdentity evidence, {
+    Set<String> Function(PersonView)? pendingGiftIds,
+  }) {
+    final year = clock.now().year;
+    final previous = _base;
+    final PersonView view;
+    if (previous != null &&
+        identical(previous.doc, doc) &&
+        previous.year == year &&
+        previous.evidence.sameEvidence(evidence)) {
+      view = previous.view;
+    } else {
+      view = PersonView.fromDoc(doc, evidence);
+      _base = (doc: doc, evidence: evidence._frozen(), year: year, view: view);
+      _pending = null;
+    }
+
+    if (pendingGiftIds == null) return view;
+    final hiddenGiftIds = pendingGiftIds(view);
+    if (hiddenGiftIds.isEmpty) {
+      _pending = null;
+      return view;
+    }
+    final pending = _pending;
+    if (pending != null && _sameSet(pending.hiddenGiftIds, hiddenGiftIds)) {
+      return pending.view;
+    }
+    final filtered = view._withoutGifts(hiddenGiftIds);
+    _pending = (hiddenGiftIds: Set.unmodifiable(hiddenGiftIds), view: filtered);
+    return filtered;
+  }
 }
 
 /// An RG 4 view for one identity. Use the original document for storage and
@@ -340,6 +402,24 @@ final class PersonView {
   final String? personId;
   final Set<String> ownPeople;
 
+  PersonView _withoutGifts(Set<String> ids) => PersonView._(
+    FamilyDoc(
+      listId: doc.listId,
+      collections: {
+        ...doc.collections,
+        for (final collection in [Collections.gifts, Collections.surprises])
+          collection: {
+            for (final entry in doc.collections[collection]!.entries)
+              if (!ids.contains(entry.key)) entry.key: entry.value,
+          },
+      },
+    ),
+    canWrite,
+    hasApprovedIdentity,
+    personId,
+    ownPeople,
+  );
+
   static Gift? _visibleSurprise(
     FamilyDoc full,
     SyncRecord record,
@@ -404,23 +484,34 @@ final class PersonView {
   static bool sourceUncertain(WishPlanRow row) =>
       row.wish == null && row.state != WishPlanState.removedFromList;
 
+  ({int year, FamilyView view})? _defaultFamilyView;
+  ({int year, ({FamilyDoc doc, Set<String> planGiftIds}) parts})?
+  _defaultViewDocument;
+
   FamilyView toFamilyView({
     int? year,
     bool includeArchived = false,
     int? currentYear,
     bool includePlanGifts = true,
   }) {
+    final resolvedYear = currentYear ?? clock.now().year;
+    final useCache = year == null && !includeArchived && includePlanGifts;
+    final cached = _defaultFamilyView;
+    if (useCache && cached?.year == resolvedYear) return cached!.view;
+
     final parts = viewDocument(
-      currentYear: currentYear,
+      currentYear: resolvedYear,
       includePlanGifts: includePlanGifts,
     );
-    return FamilyView.fromDoc(
+    final view = FamilyView.fromDoc(
       parts.doc,
       year: year,
       includeArchived: includeArchived,
       plansByWish: _plansByWish,
       planGiftIds: parts.planGiftIds,
     );
+    if (useCache) _defaultFamilyView = (year: resolvedYear, view: view);
+    return view;
   }
 
   /// The projection as one document with ordinary gifts, surprises and
@@ -430,10 +521,26 @@ final class PersonView {
     int? currentYear,
     bool includePlanGifts = true,
   }) {
-    final gifts = {
-      ...doc.collections[Collections.gifts]!,
-      ...doc.collections[Collections.surprises]!,
-    };
+    final resolvedYear = currentYear ?? clock.now().year;
+    final cached = _defaultViewDocument;
+    if (includePlanGifts && cached?.year == resolvedYear) return cached!.parts;
+    final parts = _buildViewDocument(resolvedYear, includePlanGifts);
+    if (includePlanGifts) {
+      _defaultViewDocument = (year: resolvedYear, parts: parts);
+    }
+    return parts;
+  }
+
+  ({FamilyDoc doc, Set<String> planGiftIds}) _buildViewDocument(
+    int currentYear,
+    bool includePlanGifts,
+  ) {
+    final ordinary = doc.collections[Collections.gifts]!;
+    final surprises = doc.collections[Collections.surprises]!;
+    if (surprises.isEmpty && (!includePlanGifts || _plansByWish.isEmpty)) {
+      return (doc: doc, planGiftIds: const {});
+    }
+    final gifts = {...ordinary, ...surprises};
     final planGiftIds = <String>{};
     final planGroups = includePlanGifts
         ? _plansByWish.values
@@ -444,7 +551,7 @@ final class PersonView {
         final source = doc.record(Collections.wishes, plan.sourceWishId);
         final wish = source == null ? null : Wish.fromRecord(source);
         final gift = plan.toGiftForAuthorizedView(
-          year: wish?.year ?? currentYear ?? DateTime.now().year,
+          year: wish?.year ?? currentYear,
           occasionId: wish?.occasionId,
         );
         final stamp = doc
@@ -489,35 +596,44 @@ final class PersonView {
 
   /// Compares observable values, including reservation source state, without
   /// comparing clocks, hidden IDs, or unrelated tombstones.
-  bool sameVisibleContents(PersonView other) =>
+  bool sameVisibleContents(
+    PersonView other, {
+    int? currentYear,
+    int? otherCurrentYear,
+  }) =>
       doc.listId == other.doc.listId &&
       canWrite == other.canWrite &&
       hasApprovedIdentity == other.hasApprovedIdentity &&
       personId == other.personId &&
-      ownPeople.length == other.ownPeople.length &&
-      ownPeople.containsAll(other.ownPeople) &&
+      _sameSet(ownPeople, other.ownPeople) &&
       _sameList(_surpriseIds, other._surpriseIds) &&
-      sameFamilyView(toFamilyView(), other.toFamilyView()) &&
+      sameFamilyView(
+        toFamilyView(currentYear: currentYear),
+        other.toFamilyView(currentYear: otherCurrentYear),
+      ) &&
       _sameList(_removedSources, other._removedSources);
 
-  List<String> get _surpriseIds =>
-      doc.collections[Collections.surprises]!.keys.toList()..sort();
+  late final List<String> _surpriseIds = doc
+      .collections[Collections.surprises]!
+      .keys
+      .toList();
 
-  List<String> get _removedSources => [
+  late final List<String> _removedSources = [
     for (final record in doc.recordsIn(Collections.wishes))
       if (record.isDeleted) record.id,
   ]..sort();
 
   /// Also usable when comparing a projected RG 1/2 family view.
   static bool sameFamilyView(FamilyView a, FamilyView b) =>
-      _sameList(a.withArchived.recipients, b.withArchived.recipients) &&
-      _sameList(a.allGivers, b.allGivers) &&
-      _sameList(a.occasions, b.occasions) &&
-      _sameList(a.allGifts, b.allGifts) &&
-      _sameList(a.allVisibleWishes, b.allVisibleWishes) &&
-      a.planGiftIds.length == b.planGiftIds.length &&
-      a.planGiftIds.containsAll(b.planGiftIds) &&
-      _planValues(a) == _planValues(b);
+      identical(a, b) ||
+      (_sameList(a.withArchived.recipients, b.withArchived.recipients) &&
+          _sameList(a.allGivers, b.allGivers) &&
+          _sameList(a.occasions, b.occasions) &&
+          _sameList(a.allGifts, b.allGifts) &&
+          _sameList(a.allVisibleWishes, b.allVisibleWishes) &&
+          a.planGiftIds.length == b.planGiftIds.length &&
+          a.planGiftIds.containsAll(b.planGiftIds) &&
+          _planValues(a) == _planValues(b));
 
   static String _planValues(FamilyView family) => canonicalJsonOf({
     for (final entry in family.plansByWish.entries)
@@ -546,9 +662,13 @@ Map<String, SyncRecord> _orderedRecords(Map<String, SyncRecord> records) => {
 };
 
 bool _sameList<T>(List<T> a, List<T> b) {
+  if (identical(a, b)) return true;
   if (a.length != b.length) return false;
   for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
+    if (!identical(a[i], b[i]) && a[i] != b[i]) return false;
   }
   return true;
 }
+
+bool _sameSet<T>(Set<T> a, Set<T> b) =>
+    a.length == b.length && a.containsAll(b);

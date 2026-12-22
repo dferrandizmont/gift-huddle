@@ -20,6 +20,7 @@ import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/application/gift_search.dart';
+import 'package:regalos/features/family/application/person_view_provider.dart';
 import 'package:regalos/features/family/application/remote_change.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
@@ -469,6 +470,203 @@ void main() {
       expect(a.common.record(Collections.wishPlans, 'pa')!.isDeleted, isTrue);
       expect(a.common.record(Collections.wishes, _wish)!.isDeleted, isTrue);
     });
+
+    test('two phones convert the same reservation into one surprise', () async {
+      final a = await install(family.aritz, commonV4: true);
+      final n = await install(family.nora, commonV4: true);
+      await noraWrites(a, n);
+      final claim = await a.controller.claimWish(_wish, giverId: 'nosotros');
+      expect(claim.ok, isTrue);
+      final plan = claim.write.planId!;
+      expect(
+        (await a.controller.editWishPlan(
+          'nora',
+          plan,
+          const PrivatePlanPatch(store: 'Tienda', actualCents: 500),
+        )).ok,
+        isTrue,
+      );
+      final second = await Phone.create('aritz-phone-2', 'aritz', 9);
+      final registry = await registryOf([
+        family.aritz,
+        second,
+        family.leo,
+        family.nora,
+      ]);
+      await a.store.saveRegistry(registry);
+      final b = await install(
+        second,
+        doc: a.common,
+        registry: registry,
+        commonV4: true,
+      );
+      final wish = a.common.record(Collections.wishes, _wish)!;
+      // Each offline phone changes different fields before converting.
+      expect(
+        (await a.controller.editWishPlan(
+          'nora',
+          plan,
+          const PrivatePlanPatch(status: GiftStatus.bought, actualCents: 750),
+        )).ok,
+        isTrue,
+      );
+      expect(
+        (await b.controller.editWishPlan(
+          'nora',
+          plan,
+          const PrivatePlanPatch(
+            giverNote: 'Lo envuelvo yo',
+            clear: {WishPlanField.store},
+          ),
+        )).ok,
+        isTrue,
+      );
+      final purchase = a.common.record(Collections.wishPlans, plan)!;
+      final notes = b.common.record(Collections.wishPlans, plan)!;
+      final first = await a.controller.convertWishPlanToSurprise(
+        'nora',
+        plan,
+        year: 2026,
+      );
+      final other = await b.controller.convertWishPlanToSurprise(
+        'nora',
+        plan,
+        year: 2026,
+      );
+      expect(first.ok, isTrue);
+      expect(other.ok, isTrue);
+      final firstDoc = a.common;
+      final otherDoc = b.common;
+      await a.controller.mergeRemote(otherDoc, fromNode: second.id);
+      await b.controller.mergeRemote(firstDoc, fromNode: family.aritz.id);
+
+      expect(a.common.sameContents(b.common), isTrue);
+      final gift = a.common.recordsIn(Collections.surprises).single;
+      expect(gift.id, first.write.giftId);
+      expect(gift.id, other.write.giftId);
+      expect(gift.id, isNot(plan));
+      expect(gift.field('status'), purchase.field('status'));
+      expect(gift.field('actualCents'), purchase.field('actualCents'));
+      expect(gift.field('note'), notes.field('giverNote'));
+      expect(gift.field('store'), notes.field('store'));
+      expect(a.common.record(Collections.wishPlans, plan)!.isDeleted, isTrue);
+      expect(a.common.record(Collections.wishes, _wish)!.fields, wish.fields);
+      await a.c.read(personViewProvider.future);
+      expect(a.c.read(budgetProvider).total.spentCents, 750);
+
+      await n.controller.mergeRemote(a.common, fromNode: family.aritz.id);
+      final noraView = await n.ready();
+      expect(noraView.view.gifts, isEmpty);
+      expect(noraView.plansByWish, isEmpty);
+      expect(noraView.view.visibleWishes.single.id, _wish);
+    });
+
+    test(
+      'a converted surprise can be restored with Undo and published',
+      () async {
+        final a = await install(family.aritz, commonV4: true);
+        final n = await install(family.nora, commonV4: true);
+        await noraWrites(a, n);
+        await a.controller.activateProtection('nora');
+        final claim = await a.controller.claimWish(_wish);
+        expect(claim.ok, isTrue);
+        final plan = claim.write.planId!;
+        final conversion = await a.controller.convertWishPlanToSurprise(
+          'nora',
+          plan,
+          year: 2026,
+        );
+        expect(conversion.ok, isTrue);
+        final id = conversion.write.giftId!;
+        final surprise = a.common.record(Collections.surprises, id)!;
+        await n.controller.mergeRemote(a.common, fromNode: family.aritz.id);
+        expect((await n.ready()).view.gifts, isEmpty);
+
+        expect(await a.controller.deleteGiftWithUndo(id), isTrue);
+        expect(
+          (await a.controller.currentPersonView())!.giftRecord(id),
+          isNull,
+        );
+        expect(await a.controller.undoDeleteGift(id), isTrue);
+        expect(
+          (await a.controller.currentPersonView())!.giftRecord(id)!.fields,
+          surprise.fields,
+        );
+
+        await a.controller.deactivateProtection('nora');
+        final publishedId = publishedGiftId(
+          listId: kListId,
+          personId: 'nora',
+          giftId: id,
+          salt: '',
+          rev: 0,
+        );
+        expect(publishedId, isNot(id));
+        expect(a.common.record(Collections.surprises, id)!.isDeleted, isTrue);
+        expect(a.common.record(Collections.wishPlans, plan)!.isDeleted, isTrue);
+        expect(
+          a.common.record(Collections.gifts, publishedId)!.fields,
+          surprise.fields,
+        );
+        final l = await install(family.leo, doc: a.common, commonV4: true);
+        final published = (await l.controller.currentPersonView())!;
+        expect(published.giftRecord(id), isNull);
+        expect(published.giftCollection(publishedId), Collections.gifts);
+        expect((await l.ready()).view.visibleWishes.single.id, _wish);
+      },
+    );
+
+    test(
+      'offline phones can convert two distinct reservations for one wish',
+      () async {
+        final a = await install(family.aritz, commonV4: true);
+        final n = await install(family.nora, commonV4: true);
+        await noraWrites(a, n);
+        final l = await install(family.leo, doc: a.common, commonV4: true);
+        final wish = a.common.record(Collections.wishes, _wish)!;
+        final planIds = <String>{};
+        final giftIds = <String>{};
+        for (final (phone, cost) in [(a, 750), (l, 900)]) {
+          final claim = await phone.controller.claimWish(
+            _wish,
+            giverId: 'nosotros',
+          );
+          expect(claim.ok, isTrue);
+          final plan = claim.write.planId!;
+          planIds.add(plan);
+          expect(
+            (await phone.controller.editWishPlan(
+              'nora',
+              plan,
+              PrivatePlanPatch(status: GiftStatus.bought, actualCents: cost),
+            )).ok,
+            isTrue,
+          );
+          final conversion = await phone.controller.convertWishPlanToSurprise(
+            'nora',
+            plan,
+            year: 2026,
+          );
+          expect(conversion.ok, isTrue);
+          giftIds.add(conversion.write.giftId!);
+        }
+        expect(planIds, hasLength(2));
+        expect(giftIds, hasLength(2));
+        await a.controller.mergeRemote(l.common, fromNode: family.leo.id);
+        final plans = a.common.recordsIn(Collections.wishPlans);
+        expect(plans.map((record) => record.id), unorderedEquals(planIds));
+        expect(plans.every((record) => record.isDeleted), isTrue);
+        final gifts = a.common.recordsIn(Collections.surprises);
+        expect(gifts.map((record) => record.id), unorderedEquals(giftIds));
+        expect(
+          gifts.map((record) => record['actualCents']),
+          unorderedEquals([750, 900]),
+        );
+        expect(a.common.record(Collections.wishes, _wish)!.fields, wish.fields);
+        await a.c.read(personViewProvider.future);
+        expect(a.c.read(budgetProvider).total.spentCents, 1650);
+      },
+    );
 
     test('hidden IDs and stale editors cannot change surprises', () async {
       final stamp = HlcClock(node: family.aritz.id);

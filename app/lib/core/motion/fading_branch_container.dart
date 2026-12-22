@@ -1,6 +1,8 @@
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 
 import '../theme/regalos_motion.dart';
+import '../theme/regalos_tokens.dart';
+import 'flat_fade.dart';
 
 /// El contenedor de las pestañas (§2.7 de la guía de movimiento):
 /// como el `indexedStack` de go_router (todas las ramas montadas, solo la
@@ -93,6 +95,14 @@ class _BranchEntrance extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) =>
-      FadeTransition(opacity: animation, child: child);
+  Widget build(BuildContext context) => AnimatingBoundary(
+    // Detrás solo está el fondo del armazón: sin capa fuera de pantalla. El
+    // contenido no se repinta (cada página tiene su propio límite).
+    animation: animation,
+    child: FlatFade(
+      opacity: animation,
+      color: Theme.of(context).extension<RegalosTokens>()?.bg,
+      child: child,
+    ),
+  );
 }

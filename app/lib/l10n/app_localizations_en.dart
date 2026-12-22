@@ -2263,6 +2263,73 @@ class AppLocalizationsEn extends AppLocalizations {
       'If you are online, your provider may be blocking the service. Try mobile data or another Wi-Fi network.';
 
   @override
+  String get connectionHelpTitle => 'If it can\'t connect';
+
+  @override
+  String get connectionHelpAction => 'What you can do';
+
+  @override
+  String get connectionHelpIntro =>
+      'If your internet works but this doesn\'t, it may be your provider: some block services like this one from time to time.';
+
+  @override
+  String get connectionHelpSavedTitle => 'Your changes are saved';
+
+  @override
+  String get connectionHelpSavedBody =>
+      'They\'re still on this phone and will be sent on their own once the app can connect again.';
+
+  @override
+  String get connectionHelpSavedBodyWeb =>
+      'Anything you changed is still in this browser and will be sent on its own once the web app can connect again.';
+
+  @override
+  String get connectionHelpNetworkTitle => 'Try another network';
+
+  @override
+  String get connectionHelpNetworkBody =>
+      'Mobile data or another Wi-Fi network, ideally from a different provider.';
+
+  @override
+  String get connectionHelpNetworkBodyWeb =>
+      'Share your phone\'s mobile data with this computer, or use another Wi-Fi network.';
+
+  @override
+  String get connectionHelpComputerTitle => 'If it happens on a computer';
+
+  @override
+  String get connectionHelpComputerBody =>
+      'Share your phone\'s mobile data with it.';
+
+  @override
+  String get connectionHelpKeepTitle => 'Don\'t delete anything';
+
+  @override
+  String get connectionHelpKeepBody =>
+      'There\'s no need to reconnect your phones. On a computer, don\'t clear the browser data.';
+
+  @override
+  String get connectionHelpKeepBodyWeb =>
+      'Clearing the browser data or connecting this computer again loses anything not yet sent.';
+
+  @override
+  String get connectionHelpInviteTitle => 'If an invitation link won\'t open';
+
+  @override
+  String connectionHelpInviteBody(
+    String paste,
+    String share,
+    String more,
+    String join,
+  ) {
+    return 'Copy it and, in the app, use \"$paste\" (under $share, $more). On a freshly installed phone: \"$join\".';
+  }
+
+  @override
+  String get connectionHelpLastResort =>
+      'As a last resort, changing your DNS or using a VPN you trust may help. There\'s no guarantee.';
+
+  @override
   String get devicesConnected => 'Connected';
 
   @override
@@ -2548,6 +2615,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String deviceReviewProgressNamed(String name, int current, int total) {
+    return '$name · $current of $total';
+  }
+
+  @override
   String get deviceReviewDoneTitle => 'All reviewed';
 
   @override
@@ -2791,6 +2863,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateWrongPin => 'Wrong PIN or passphrase.';
+
+  @override
+  String get webGateUnlockConnectionError => 'Can\'t connect to Gift Huddle.';
 
   @override
   String webGateAttemptsLeft(int count) {

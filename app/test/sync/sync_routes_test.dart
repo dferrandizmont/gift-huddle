@@ -62,6 +62,7 @@ void main() {
       final offer = _main.resolve('/v2/invites/$id/offer?pending=204');
       final attempts = <String>[];
       var isolatedFailure = true;
+      var pendingStatus = 204;
       Future<SyncResponse> poll(Uri target, void Function() connected) async {
         attempts.add(target.host);
         if (isolatedFailure) {
@@ -69,7 +70,7 @@ void main() {
           throw const SyncRouteConnectFailure('fetch rejected');
         }
         return SyncResponse(
-          target.host == _main.host ? 204 : 200,
+          target.host == _main.host ? pendingStatus : 200,
           const {},
           Uint8List(0),
         );
@@ -86,11 +87,14 @@ void main() {
           Uint8List.fromList(utf8.encode('{"inviteId":"$id"}')),
         );
       });
-      expect((await web.runInvitation('GET', offer, poll)).status, 204);
-      expect(attempts.take(2), [_main.host, _main.host]);
-      expect((await web.runInvitation('GET', offer, poll)).status, 204);
-      expect((await web.runInvitation('GET', offer, poll)).status, 200);
-      expect(attempts, [_main.host, _main.host, _main.host, _spare.host]);
+      Future<int> pollOffer() async =>
+          (await at(() => web.runInvitation('GET', offer, poll))).status;
+      expect(await pollOffer(), 204);
+      expect(attempts, [_spare.host, _main.host]);
+      pendingStatus = 404; // Un Worker anterior devuelve 404 para pendientes.
+      expect(await pollOffer(), 404);
+      expect(await pollOffer(), 200);
+      expect(attempts, [_spare.host, _main.host, _main.host, _spare.host]);
 
       final answer = _main.resolve('/v2/invites/$id/answer');
       await web.runInvitation('POST', answer, (target, connected) async {
@@ -109,6 +113,81 @@ void main() {
       expect(mobile.current, 0);
     },
   );
+
+  group('ruta inicial de una invitación', () {
+    final offer = _main.resolve('/v2/invites/AAAAAAAAAAAAAAAAAAAAAA/offer');
+
+    for (final expired in [false, true]) {
+      test(
+        'memoria ${expired ? 'caducada' : 'vigente'} de la reserva',
+        () async {
+          final saved = (
+            index: 1,
+            untilMillis: now.add(kSyncRouteMemory).millisecondsSinceEpoch,
+          );
+          final store = _Store(saved);
+          final routes = at(() => SyncRoutes([_main, _spare], store: store));
+          if (expired) now = now.add(kSyncRouteMemory);
+          final attempts = <Uri>[];
+          final response = await at(
+            () => routes.runInvitation('GET', offer, (target, connected) async {
+              attempts.add(target);
+              return SyncResponse(200, const {}, Uint8List(0));
+            }),
+          );
+          expect(response.status, 200);
+          expect(attempts, [
+            expired ? offer : offer.replace(host: _spare.host),
+          ]);
+          expect(store.writes, 0);
+          expect(store.memo, saved);
+        },
+      );
+    }
+
+    test('sin memoria, una caída del principal pasa a la reserva', () async {
+      final store = _Store();
+      final routes = SyncRoutes([_main, _spare], store: store);
+      final attempts = <String>[];
+      final response = await routes.runInvitation('GET', offer, (
+        target,
+        _,
+      ) async {
+        attempts.add(target.host);
+        if (target.host == _main.host) {
+          throw const SyncRouteConnectFailure('main unavailable');
+        }
+        return SyncResponse(200, const {}, Uint8List(0));
+      });
+      expect(response.status, 200);
+      expect(attempts, [_main.host, _spare.host]);
+      expect(store.writes, 0);
+    });
+
+    test('la ruta confirmada manda y conserva su reintento', () async {
+      final routes = SyncRoutes([_main, _spare]);
+      final attempts = <String>[];
+      var fail = false;
+      Future<SyncResponse> poll(Uri target, void Function() connected) async {
+        attempts.add(target.host);
+        if (fail) {
+          fail = false;
+          throw const SyncRouteConnectFailure('fallo aislado');
+        }
+        return SyncResponse(200, const {}, Uint8List(0));
+      }
+
+      await at(() => routes.runInvitation('GET', offer, poll));
+      at(() => routes.markConnected(1));
+      expect(at(() => routes.current), 1);
+      fail = true;
+      expect(
+        (await at(() => routes.runInvitation('GET', offer, poll))).status,
+        200,
+      );
+      expect(attempts, [_main.host, _main.host, _main.host]);
+    });
+  });
 
   group('lista de hosts', () {
     test('el servidor por defecto da los dos hosts compilados; el de '

@@ -80,6 +80,61 @@ class ContentListView extends StatelessWidget {
   );
 }
 
+/// Como [ContentListView], con slivers: para las listas largas, que solo
+/// construyen lo que se ve. El margen y [padding] rodean a cada sliver.
+class ContentSliverView extends StatelessWidget {
+  const ContentSliverView({
+    super.key,
+    required this.maxWidth,
+    this.padding = EdgeInsets.zero,
+    this.storageKey,
+    this.controller,
+    this.semanticChildCount,
+    required this.slivers,
+  });
+
+  /// Ancho máximo de la columna. Las medidas están en `RegalosLayout`.
+  final double maxWidth;
+
+  /// Quien sigue o gobierna el desplazamiento de la lista, o `null`.
+  final ScrollController? controller;
+
+  /// El relleno de la lista sin contar el margen de la columna.
+  final EdgeInsets padding;
+
+  /// Como [ContentListView.storageKey].
+  final PageStorageKey<String>? storageKey;
+
+  /// Cuántos elementos tiene la lista, para el lector de pantalla.
+  final int? semanticChildCount;
+
+  final List<Widget> slivers;
+
+  @override
+  Widget build(BuildContext context) => ContentGutter(
+    maxWidth: maxWidth,
+    builder: (context, gutter) {
+      final sides = EdgeInsets.only(
+        left: padding.left + gutter,
+        right: padding.right + gutter,
+      );
+      return CustomScrollView(
+        key: storageKey,
+        controller: controller,
+        semanticChildCount: semanticChildCount,
+        slivers: [
+          if (padding.top > 0)
+            SliverToBoxAdapter(child: SizedBox(height: padding.top)),
+          for (final sliver in slivers)
+            SliverPadding(padding: sides, sliver: sliver),
+          if (padding.bottom > 0)
+            SliverToBoxAdapter(child: SizedBox(height: padding.bottom)),
+        ],
+      );
+    },
+  );
+}
+
 /// El «+» de un `Scaffold` (u otro botón flotante), a su distancia de siempre
 /// del borde de una columna de [maxWidth] centrada, y no del borde del panel.
 /// Por debajo de [maxWidth] no hace nada.

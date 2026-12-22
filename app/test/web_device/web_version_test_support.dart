@@ -54,23 +54,35 @@ class FakeVersionPlatform implements WebVersionPlatform {
   @override
   void cancelPending() => cancels++;
 
-  /// Lo que dura la limpieza de service workers y cachés (para pruebas de
-  /// orden).
-  Duration cleanupTime = Duration.zero;
-  int cleanups = 0;
+  /// Lo que tarda el service worker en tener la versión nueva (para pruebas
+  /// de orden).
+  Duration prepareTime = Duration.zero;
+  int prepares = 0;
+
+  /// Lo que contesta [prepareUpdate]: `true` si la versión quedó lista.
+  bool ready = true;
+
+  /// El id que se pidió en la última [prepareUpdate].
+  String? preparedId;
+
+  /// Si la última recarga se saltó el service worker.
+  bool? bypassed;
 
   @override
-  Future<void> cleanup() async {
-    order.add('cleanup');
-    cleanups++;
-    if (cleanupTime > Duration.zero) await Future<void>.delayed(cleanupTime);
-    order.add('cleanup-done');
+  Future<bool> prepareUpdate(String? buildId) async {
+    order.add('prepare-update');
+    prepares++;
+    preparedId = buildId;
+    if (prepareTime > Duration.zero) await Future<void>.delayed(prepareTime);
+    order.add('prepare-update-done');
+    return ready;
   }
 
   @override
-  void reload() {
-    order.add('reload');
+  void reload({bool bypassWorker = false}) {
+    order.add(bypassWorker ? 'reload-bypass' : 'reload');
     reloads++;
+    bypassed = bypassWorker;
     final e = reloadError;
     if (e != null) throw e;
   }

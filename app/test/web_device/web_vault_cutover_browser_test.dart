@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:js_interop';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
@@ -67,6 +68,8 @@ void main() {
       ...h.service.opened.data,
       'listId': initial.listId,
       'snapshot': snapshotJson(snapshot),
+      // Every paired browser has its own keys since the first web version.
+      'deviceKeys': (await DeviceKeys.generate()).toJson(),
     });
     final beforeDraft = await h.store.read();
     final draft = initial.set(

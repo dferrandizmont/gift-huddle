@@ -595,6 +595,11 @@ abstract interface class RegistryRevisionLocal {
   Future<Future<bool> Function()> captureRegistryRevision();
 }
 
+/// Withdraws the app projection before the durable revocation is saved.
+abstract interface class V2RevocationObserver {
+  void noteRevoked();
+}
+
 /// Lo local que necesita el ciclo.
 abstract interface class SyncV2Local {
   /// Identidad v2 de este móvil.
@@ -1208,8 +1213,7 @@ class SyncV2Engine {
     this.commonV2Ready = kCommonV2Ready,
     this.readOnly = false,
     this.handoffWebCommon = false,
-    this.onRegistryChange,
-    this.onRevoked,
+    this.onProjectionChange,
     this.onLegacyUpload,
     this.onConservationAfterUpload,
     this.withinLock,
@@ -1243,11 +1247,8 @@ class SyncV2Engine {
   /// Publishes an authenticated mobile common before this phone leaves.
   final bool handoffWebCommon;
 
-  /// Signals a registry content change before it is saved.
-  final void Function()? onRegistryChange;
-
-  /// Signals loss of access before any writes or waits following detection.
-  final void Function()? onRevoked;
+  /// Signals changed projection inputs before the snapshot is applied.
+  final void Function()? onProjectionChange;
 
   /// Signals a legacy list upload before sending the prepared write.
   final void Function()? onLegacyUpload;
@@ -1278,6 +1279,10 @@ class SyncV2Engine {
 
   Future<T> _betweenRounds<T>(Future<T> Function() action) =>
       withinRoundLock?.call(action) ?? _runLocked(action);
+
+  void _noteRevoked() {
+    if (local case final V2RevocationObserver observer) observer.noteRevoked();
+  }
 
   /// Cómo acabó cada intención de retirar un acceso sin respaldo en la
   /// última vuelta que la procesó.
@@ -1570,6 +1575,7 @@ class SyncV2Engine {
       throw invalid;
     }
 
+    if (!previous.sameAs(registry)) onProjectionChange?.call();
     if (full) {
       final migrationLocal = local;
       if (migrationLocal is! SurpriseMigrationLocal) {
@@ -1636,7 +1642,6 @@ class SyncV2Engine {
         throw invalid;
       }
     }
-    if (!previous.sameAs(registry)) onRegistryChange?.call();
     await local.saveRegistry(registry);
     return state.copyWith(
       created: true,
@@ -1717,20 +1722,16 @@ class SyncV2Engine {
         conservationPasses++;
         attempt = 0;
       } on V2RevokedException {
-        await _betweenRounds(() async {
-          onRevoked?.call();
-          await _rememberServiceFailure(revoked: true);
-        });
+        _noteRevoked();
+        await _betweenRounds(() => _rememberServiceFailure(revoked: true));
         rethrow;
       } on V2GenerationFullException {
         await _betweenRounds(() => _rememberServiceFailure(renew: true));
         rethrow;
       } on V2ForbiddenException catch (e) {
         if (e.code == 'revoked') {
-          await _betweenRounds(() async {
-            onRevoked?.call();
-            await _rememberServiceFailure(revoked: true);
-          });
+          _noteRevoked();
+          await _betweenRounds(() => _rememberServiceFailure(revoked: true));
           throw const V2RevokedException();
         }
         if (e.code == 'credential_replaced' && !readOnly) {
@@ -1902,8 +1903,8 @@ class SyncV2Engine {
             mySigningKey: local.keys.publicKeys.signing,
             livePeople: livePeople,
           );
-          if (view.revokedByOthers) onRevoked?.call();
-          if (!before.sameAs(registry)) onRegistryChange?.call();
+          if (view.revokedByOthers) _noteRevoked();
+          if (!before.sameAs(registry)) onProjectionChange?.call();
           await local.saveRegistry(registry);
           if (view.revokedByOthers) throw const V2RevokedException();
           state = state.copyWith(
@@ -2011,7 +2012,7 @@ class SyncV2Engine {
       );
       final current = await local.registry();
       final merged = await current.merge(operation, anchor: _anchor);
-      if (!current.sameAs(merged)) onRegistryChange?.call();
+      if (!current.sameAs(merged)) onProjectionChange?.call();
       await local.saveRegistry(merged);
     }
   }
@@ -2401,41 +2402,7 @@ class SyncV2Engine {
       }
     }
 
-    // 2. El documento común. Con la clave común por época va después del
-    // registro (ADR 0005, sección 4): primero los permisos y los paquetes.
-    var v2 = state.commonFormatV2 || follow || state.commonMigrationPut;
-    FamilyDoc? remoteCommon;
-    if (!full && !v2) {
-      try {
-        final (fromNode, doc) = await runTask(
-          taskWith((snap.common, local.familyKey, local.identity.listId), (
-            input,
-          ) async {
-            final opened = await open(
-              input.$1,
-              key: input.$2,
-              expectedListId: input.$3,
-            );
-            return (opened.header.fromNode, FamilyDoc.fromJson(opened.doc));
-          }),
-        );
-        remoteCommon = doc;
-        // Una versión desconocida no entra nunca. Un común que dice 1 (alguien
-        // bajó la marca) sí: lo decide la identidad v2 de este móvil, la
-        // fusión vuelve a marcar 2 (`keepProtocolV2`) y esta misma vuelta
-        // sube el común reparado (hallazgo 1). Rechazarlo dejaba a toda la
-        // familia sin sincronizar.
-        if (syncProtocolOf(remoteCommon) == null) {
-          throw const EnvelopeFormatException('documento de otro protocolo');
-        }
-        await local.mergeCommon(remoteCommon, fromNode: fromNode);
-        common = await local.common();
-      } on FormatException {
-        throw const EnvelopeFormatException('documento no válido');
-      }
-    }
-    // 3. El registro de la instantánea, antes de abrir ningún paquete (7
-    // resto): emisor y receptor leen el mismo estado.
+    // Verify the registry before publishing any part of this snapshot.
     final DeviceRegistry remoteRegistry;
     try {
       remoteRegistry = await DeviceRegistry.fromJsonVerified(
@@ -2474,6 +2441,43 @@ class SyncV2Engine {
         if (!kept.containsAll(expected)) {
           throw const V2RecoveryIncompleteException('registry_union_full');
         }
+      }
+    }
+    if (!previousRegistry.sameAs(registry) ||
+        fetched.any((slot) {
+          final header = slot.header;
+          final saved = savedSlots.slotOf(header.personId, header.writer);
+          return saved == null || !constantTimeEquals(saved.bytes, slot.bytes);
+        })) {
+      onProjectionChange?.call();
+    }
+
+    // El común por época se abre después del registro y los paquetes.
+    var v2 = state.commonFormatV2 || follow || state.commonMigrationPut;
+    FamilyDoc? remoteCommon;
+    if (!full && !v2) {
+      try {
+        final (fromNode, doc) = await runTask(
+          taskWith((snap.common, local.familyKey, local.identity.listId), (
+            input,
+          ) async {
+            final opened = await open(
+              input.$1,
+              key: input.$2,
+              expectedListId: input.$3,
+            );
+            return (opened.header.fromNode, FamilyDoc.fromJson(opened.doc));
+          }),
+        );
+        remoteCommon = doc;
+        // keepProtocolV2 preserves the local protocol when merging a v1 doc.
+        if (syncProtocolOf(remoteCommon) == null) {
+          throw const EnvelopeFormatException('documento de otro protocolo');
+        }
+        await local.mergeCommon(remoteCommon, fromNode: fromNode);
+        common = await local.common();
+      } on FormatException {
+        throw const EnvelopeFormatException('documento no válido');
       }
     }
     var rules = identityRulesForCommonFormat(floor);
@@ -2564,6 +2568,7 @@ class SyncV2Engine {
       }
       if (!identical(filtered, previousRegistry)) {
         registry = await filtered.merge(remoteRegistry, anchor: _anchor);
+        if (!previousRegistry.sameAs(registry)) onProjectionChange?.call();
         view = await registry.viewFor(
           rules: rules,
           me: me,
@@ -2581,8 +2586,7 @@ class SyncV2Engine {
         retiredWebCredentials: retiredWebs,
       );
     }
-    if (view.revokedByOthers) onRevoked?.call();
-    if (!previousRegistry.sameAs(registry)) onRegistryChange?.call();
+    if (view.revokedByOthers) _noteRevoked();
     await local.saveRegistry(registry);
     if (!readOnly && view.selfRevoked) {
       await retireDeviceNames(local, [me]);

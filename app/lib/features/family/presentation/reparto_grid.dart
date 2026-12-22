@@ -693,8 +693,9 @@ class _RepartoGridState extends State<RepartoGrid> {
       );
       final l10n = AppLocalizations.of(context);
       final names = [for (final g in widget.givers) giverNameFor(l10n, g)];
-      var labelStyle = DefaultTextStyle.of(context).style
-          .merge(_giverLabelStyle(RegalosTokens.of(context), base.textScale));
+      var labelStyle = DefaultTextStyle.of(context).style.merge(
+        _giverLabelStyle(RegalosTokens.of(context), base.textScale),
+      );
       if (MediaQuery.boldTextOf(context)) {
         labelStyle = labelStyle.merge(
           const TextStyle(fontWeight: FontWeight.bold),
@@ -1091,6 +1092,10 @@ _VerticalFit? _measureVertical({
   return _VerticalFit(text + _verticalDotSpace + 6 + 4, lines);
 }
 
+/// El velo de la entrada de la cabecera: los descendentes de los nombres
+/// asoman bajo su caja, sobre el margen de 6 px que hay hasta el filete.
+const EdgeInsets _headerVeil = EdgeInsets.only(right: 1, bottom: 4);
+
 class _Header extends StatelessWidget {
   const _Header({
     required this.layout,
@@ -1129,6 +1134,7 @@ class _Header extends StatelessWidget {
                 padding: EdgeInsets.only(bottom: layout.scale > 1 ? 0 : 2),
                 child: RepartoBlock(
                   index: 2,
+                  margin: _headerVeil,
                   child: FitText(
                     l10n.familyRecipientHeader,
                     style: t.styles.caption.copyWith(
@@ -1146,6 +1152,13 @@ class _Header extends StatelessWidget {
                 height: layout.headerHeight - 6,
                 child: RepartoBlock(
                   index: 2 + i,
+                  margin: _headerVeil,
+                  // Los nombres inclinados pisan la columna de al lado: ahí el
+                  // fundido necesita su capa.
+                  flat:
+                      layout.verticalNames ||
+                      !layout.compact ||
+                      layout.cellWidth < 26,
                   child: _GiverHeader(
                     layout: layout,
                     giver: givers[i],
@@ -2100,7 +2113,18 @@ class _RepartoCellState extends State<_RepartoCell> {
     // derecha. Las que son destino de un vuelo esperan ocultas y no se mueven;
     // el último regalo que llega las hace rebotar.
     final awaitsFlight = widget.stage?.hidden.value.contains(_anchor) ?? false;
+    // El velo de la entrada se ciñe a la cara de la celda (con 1 px para sus
+    // bordes) y, si la lleva, a la marca de duplicado que sobresale.
+    final side = (layout.slot - layout.cellWidth) / 2;
+    final edge = (layout.rowHeight - layout.cellHeight) / 2;
+    final mark = widget.duplicate ? 5.0 : 0.0;
     return RepartoCellIntro(
+      margin: EdgeInsets.fromLTRB(
+        1 - side,
+        mark + 1 - edge,
+        mark + 1 - side,
+        1 - edge,
+      ),
       row: widget.row,
       column: widget.column,
       trigger: widget.filterKey,
@@ -2472,8 +2496,9 @@ class _Footer extends StatelessWidget {
                                 '${perGiver[g.id]}',
                                 maxLines: 1,
                                 softWrap: false,
-                                textScaler: MediaQuery.textScalerOf(context)
-                                    .clamp(maxScaleFactor: 1.2),
+                                textScaler: MediaQuery.textScalerOf(
+                                  context,
+                                ).clamp(maxScaleFactor: 1.2),
                                 style: t.styles.metaStrong.copyWith(
                                   fontSize: math.min(
                                     15 * layout.textScale,

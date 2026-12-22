@@ -31,6 +31,10 @@ void main() {
       await pumpGate(tester, phone);
       tester.view.physicalSize = const Size(340, 900);
       await tester.pump();
+      // El sitio del aviso se guarda desde el principio: con Ahem al doble,
+      // la última fila queda por debajo y se llega desplazando.
+      await tester.ensureVisible(find.text('0'));
+      await tester.pump();
       await typePin(tester, '0000');
       await settle(tester);
       await tester.pump(const Duration(milliseconds: 400));

@@ -9,6 +9,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/widgets/settings_row.dart';
+import 'package:regalos/core/widgets/stroke_icon.dart';
 import 'package:regalos/features/sharing/presentation/share_screen.dart';
 import 'package:regalos/features/sync/application/family_device_review.dart';
 import 'package:regalos/features/sync/application/family_device_rows.dart';
@@ -50,6 +52,10 @@ class _Actions implements FamilyDeviceActions {
   var preview = const DeviceRemovalPreview(selfWouldWait: false);
   List<DeviceReviewItem> orphansOnRemove = const [];
   bool failApprove = false;
+
+  /// La aprobación sale bien pero el registro tarda en reflejarlo: el móvil
+  /// sigue en la bandeja leída.
+  bool keepOnApprove = false;
   final digests = <String?>[];
 
   /// La próxima aprobación falla porque el móvil publicó otra ficha: esta.
@@ -140,7 +146,7 @@ class _Actions implements FamilyDeviceActions {
       throw const DeviceRecordChangedException();
     }
     if (failApprove) throw StateError('sin red');
-    _drop(deviceId);
+    if (!keepOnApprove) _drop(deviceId);
   }
 }
 
@@ -267,6 +273,31 @@ void main() {
         reason: 'subtítulo y fila',
       );
       expect(find.text('Quitar este móvil'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('«De quién es» y «Estado» solo informan: ni toque ni flecha', (
+      tester,
+    ) async {
+      await _open(tester);
+      await _tapText(tester, 'Nora');
+      for (final title in ['De quién es', 'Estado']) {
+        final row = find.ancestor(
+          of: find.text(title),
+          matching: find.byType(SettingsRow),
+        );
+        expect(row, findsOneWidget);
+        expect(
+          find.descendant(of: row, matching: find.byType(InkWell)),
+          findsNothing,
+          reason: '$title no es una fila que se toque',
+        );
+        expect(
+          find.descendant(of: row, matching: find.byType(StrokeIcon)),
+          findsNothing,
+          reason: '$title no lleva flecha',
+        );
+      }
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -495,6 +526,79 @@ void main() {
       expect(find.text('Todo revisado'), findsOneWidget);
       await _tapText(tester, 'Entendido');
       expect(find.text('Hay móviles por revisar'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('dos móviles de la misma persona se distinguen por el nombre '
+        'del móvil', (tester) async {
+      await _open(
+        tester,
+        rows: const [
+          _self,
+          FamilyDeviceRow(
+            deviceId: 'p1',
+            isSelf: false,
+            personId: 'aritz',
+            deviceName: 'Pixel 9',
+          ),
+          FamilyDeviceRow(
+            deviceId: 'p2',
+            isSelf: false,
+            personId: 'aritz',
+            deviceName: 'Galaxy A55',
+          ),
+        ],
+        review: DeviceReview([
+          _item('p1', 'aritz', DeviceReviewReason.newcomer),
+          _item('p2', 'aritz', DeviceReviewReason.newcomer),
+        ]),
+      );
+      await _tapText(tester, 'Revisar móviles');
+      expect(find.text('Pixel 9 · 1 de 2'), findsOneWidget);
+      await _tapText(tester, 'Después');
+      expect(find.text('Galaxy A55 · 2 de 2'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('sin nombre de móvil, solo el lugar en la bandeja', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        rows: const [_self],
+        review: DeviceReview([
+          _item('p1', 'aritz', DeviceReviewReason.newcomer),
+          _item('p2', 'aritz', DeviceReviewReason.newcomer),
+        ]),
+      );
+      await _tapText(tester, 'Revisar móviles');
+      expect(find.text('1 de 2'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('al aprobar, la bandeja pasa al siguiente sin esperar a que '
+        'se relea el registro', (tester) async {
+      final (_, actions) = await _open(
+        tester,
+        rows: const [_self],
+        review: DeviceReview([
+          _item('l', 'leo', DeviceReviewReason.newcomer),
+          _item('n', 'nora', DeviceReviewReason.newcomer),
+        ]),
+      );
+      // El registro sigue enseñando el móvil recién aprobado.
+      actions.keepOnApprove = true;
+      await _tapText(tester, 'Revisar móviles');
+      await _tapText(tester, 'Sí, es de Leo');
+      expect(actions.calls, ['approve l']);
+      expect(find.text('¿Este móvil es de Nora?'), findsOneWidget);
+      expect(find.text('¿Este móvil es de Leo?'), findsNothing);
+      final approve = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Sí, es de Nora'),
+      );
+      expect(approve.onPressed, isNotNull, reason: 'no queda en gris');
+      await _tapText(tester, 'Sí, es de Nora');
+      expect(find.text('Todo revisado'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 

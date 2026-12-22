@@ -32,8 +32,9 @@ final familyStateProvider = Provider<FamilyState?>((ref) {
   if (current == null) return null;
   final registry = ref.watch(localRegistryViewProvider);
   final v4 = ref.watch(isCommonV4ViewProvider);
+  final doc = ref.watch(projectedFamilyDocProvider);
   final next = FamilyState(
-    doc: ref.watch(projectedFamilyDocProvider),
+    doc: doc,
     identity: current.identity,
     hiddenGiftIds: current.hiddenGiftIds,
     otherDevicePeople: registry.hasValue
@@ -45,6 +46,9 @@ final familyStateProvider = Provider<FamilyState?>((ref) {
     authorized: true,
     plansByWish: ref.watch(projectedPlansByWishProvider),
     planGiftIds: ref.watch(projectedPlanGiftIdsProvider),
+    projectedView: v4
+        ? common4ProjectedFamilyView(ref, doc, current.hiddenGiftIds)
+        : null,
   );
   final painted = ref.read(_paintedFamily);
   final previous = painted.value;
@@ -191,6 +195,40 @@ Set<String>? _repartoOccasionIds(String? key, List<Occasion> occasions) {
   return {key};
 }
 
+/// Añade los planes de la web a la vista autorizada antes de filtrar Reparto.
+final _repartoInputProvider = Provider<FamilyView>((ref) {
+  final view = ref.watch(familyViewProvider);
+  final hidden = ref.watch(ownHiddenPeopleProvider);
+  final year = ref.watch(yearFilterProvider);
+  final ids = {for (final gift in view.allGifts) gift.id};
+  final plans = <Gift>[];
+  for (final person in view.giftRecipients) {
+    if (person.archived || hidden.contains(person.id)) continue;
+    for (final plan in ref.watch(webPlanGiftsProvider(person.id))) {
+      if (ids.add(plan.id)) plans.add(plan);
+    }
+  }
+  if (plans.isEmpty) return view;
+  return FamilyView(
+    recipients: view.recipients,
+    givers: view.givers,
+    occasions: view.occasions,
+    gifts: [
+      ...view.gifts,
+      for (final plan in plans)
+        if (year == null || plan.year == year) plan,
+    ],
+    allGifts: [...view.allGifts, ...plans],
+    allGivers: view.allGivers,
+    includeArchived: view.includeArchived,
+    allRecipientsById: view.allRecipientsById,
+    visibleWishes: view.visibleWishes,
+    allVisibleWishes: view.allVisibleWishes,
+    plansByWish: view.plansByWish,
+    planGiftIds: {...view.planGiftIds, for (final plan in plans) plan.id},
+  );
+});
+
 /// Regalos y personas que cuentan en Reparto, para sus listas y totales.
 /// `null` y `all` significan Todas; `birthdays` reúne los cumpleaños activos;
 /// cualquier otra clave es el id estable de una ocasión.
@@ -198,7 +236,7 @@ final repartoFamilyViewProvider = Provider.family<FamilyView, String?>((
   ref,
   occasionKey,
 ) {
-  final view = ref.watch(familyViewProvider);
+  final view = ref.watch(_repartoInputProvider);
   return view.forReparto(
     occasionKeys: _repartoOccasionIds(occasionKey, view.occasions),
   );
@@ -210,7 +248,7 @@ final familyGridForOccasionProvider = Provider.family<FamilyGrid, String?>((
   ref,
   occasionKey,
 ) {
-  final view = ref.watch(familyViewProvider);
+  final view = ref.watch(_repartoInputProvider);
   return view.grid(
     occasionKeys: _repartoOccasionIds(occasionKey, view.occasions),
   );

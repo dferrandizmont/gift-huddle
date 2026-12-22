@@ -5,6 +5,7 @@ import 'package:regalos/core/widgets/filter_pill.dart';
 import 'package:regalos/features/family/presentation/family_screen.dart';
 import 'package:regalos/features/family/presentation/reparto_flight.dart';
 
+import '../helpers/flat_fades.dart';
 import '../helpers/screens.dart';
 
 /// El filtro de ocasión de Reparto arranca en «Todas» y la columna de nombres
@@ -39,6 +40,11 @@ void main() {
     )) {
       if (o.opacity < lowest) {
         lowest = o.opacity;
+      }
+    }
+    for (final value in flatFadeOpacitiesAbove(tester, find.text(name))) {
+      if (value < lowest) {
+        lowest = value;
       }
     }
     return lowest;

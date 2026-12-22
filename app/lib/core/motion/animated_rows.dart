@@ -1,9 +1,13 @@
+import 'dart:math' as math;
+
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../theme/regalos_motion.dart';
 import '../theme/regalos_tokens.dart';
+import 'highlight_flash.dart';
 
 /// Los ids de lo que el usuario acaba de borrar, para que [AnimatedRows] use
 /// la salida de borrado (tinte, desplazamiento y plegado de 220 ms) y no el
@@ -32,16 +36,38 @@ final recentlyDeletedProvider = NotifierProvider<RecentlyDeleted, Set<String>>(
 );
 
 /// Una fila de [AnimatedRows]: su [id] estable y su contenido.
+///
+/// Con [AnimatedRowItem.builder] el contenido se crea cuando la fila se
+/// construye: en una lista larga las filas fuera de pantalla no crean widgets.
 @immutable
 class AnimatedRowItem {
-  /// Crea la fila.
-  const AnimatedRowItem({required this.id, required this.child});
+  /// Crea la fila con su contenido ya hecho.
+  const AnimatedRowItem({
+    required this.id,
+    required Widget this._child,
+    this.holds,
+  }) : _builder = null;
+
+  /// Crea la fila con su contenido por hacer.
+  const AnimatedRowItem.builder({
+    required this.id,
+    required WidgetBuilder this._builder,
+    this.holds,
+  }) : _child = null;
 
   /// Identifica la fila entre un cambio y el siguiente (su clave).
   final String id;
 
+  /// Los ids que se iluminan dentro de la fila, además del suyo (un bloque con
+  /// varios regalos): [SliverAnimatedRows] lo usa para llevar la lista hasta
+  /// ella cuando aún no está construida.
+  final Set<String>? holds;
+
+  final Widget? _child;
+  final WidgetBuilder? _builder;
+
   /// El contenido.
-  final Widget child;
+  Widget build(BuildContext context) => _child ?? _builder!(context);
 }
 
 /// Una columna de filas que se despliegan al llegar y se pliegan al irse
@@ -99,76 +125,110 @@ class AnimatedRows extends StatefulWidget {
 enum _Mode { stable, entering, enteringQuiet, leaving, leavingDelete }
 
 class _Entry {
-  _Entry(this.id, this.child, this.mode);
+  _Entry(this.item, this.mode);
 
-  final String id;
-  Widget child;
+  AnimatedRowItem item;
   _Mode mode;
   Duration delay = Duration.zero;
+
+  /// Lo que enseña mientras sale, si no es lo último que se vio.
+  WidgetBuilder? exit;
+
+  /// Lo último construido: una fila que sale no vuelve a crear su contenido
+  /// con datos que ya no están.
+  Widget? last;
+
+  String get id => item.id;
+
+  bool get entering => mode == _Mode.entering || mode == _Mode.enteringQuiet;
+
+  bool get leaving => mode == _Mode.leaving || mode == _Mode.leavingDelete;
+
+  Widget build(BuildContext context) => leaving
+      ? last ??= (exit ?? item.build)(context)
+      : last = item.build(context);
+}
+
+/// Las filas de ahora a partir de las de antes ([old]) y las que llegan
+/// ([rows]): las nuevas entran, las que faltan se quedan saliendo detrás de la
+/// que tenían delante y las que vuelven a medias se recuperan.
+List<_Entry> _diffRows(
+  List<_Entry> old,
+  List<AnimatedRowItem> rows, {
+  required Set<String> deleted,
+  required bool quiet,
+  required WidgetBuilder? Function(String id) exitFor,
+  required Duration leaveDelay,
+}) {
+  final known = {for (final e in old) e.id: e};
+  final arriving = quiet ? _Mode.enteringQuiet : _Mode.entering;
+  final next = <_Entry>[];
+  for (final row in rows) {
+    final existing = known[row.id];
+    if (existing == null) {
+      next.add(_Entry(row, arriving));
+      continue;
+    }
+    existing.item = row;
+    if (existing.leaving) {
+      // Volvió (Deshacer) mientras se plegaba.
+      existing
+        ..delay = Duration.zero
+        ..exit = null
+        ..mode = arriving;
+    }
+    next.add(existing);
+  }
+  // Las que se van se quedan detrás de la fila que tenían delante.
+  final newIds = {for (final r in rows) r.id};
+  for (var i = 0; i < old.length; i++) {
+    final gone = old[i];
+    if (newIds.contains(gone.id)) {
+      continue;
+    }
+    var at = 0;
+    for (var j = i - 1; j >= 0; j--) {
+      final before = next.indexOf(old[j]);
+      if (before >= 0) {
+        at = before + 1;
+        break;
+      }
+    }
+    if (!gone.leaving) {
+      final wasDeleted = deleted.contains(gone.id);
+      gone.mode = wasDeleted ? _Mode.leavingDelete : _Mode.leaving;
+      final exit = exitFor(gone.id);
+      if (!wasDeleted && exit != null) {
+        gone
+          ..exit = exit
+          ..last = null
+          ..delay = leaveDelay;
+      }
+    }
+    next.insert(at, gone);
+  }
+  return next;
 }
 
 class _AnimatedRowsState extends State<AnimatedRows> {
   late List<_Entry> _entries = [
-    for (final r in widget.rows) _Entry(r.id, r.child, _Mode.stable),
+    for (final r in widget.rows) _Entry(r, _Mode.stable),
   ];
 
   @override
   void didUpdateWidget(AnimatedRows oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final known = {for (final e in _entries) e.id: e};
-    final next = <_Entry>[];
-    for (final row in widget.rows) {
-      final existing = known[row.id];
-      if (existing == null) {
-        next.add(
-          _Entry(
-            row.id,
-            row.child,
-            widget.quiet ? _Mode.enteringQuiet : _Mode.entering,
-          ),
-        );
-        continue;
-      }
-      existing.child = row.child;
-      if (existing.mode == _Mode.leaving ||
-          existing.mode == _Mode.leavingDelete) {
-        // Volvió (Deshacer) mientras se plegaba.
-        existing.delay = Duration.zero;
-        existing.mode = widget.quiet ? _Mode.enteringQuiet : _Mode.entering;
-      }
-      next.add(existing);
-    }
-    // Las que se van se quedan detrás de la fila que tenían delante.
-    final newIds = {for (final r in widget.rows) r.id};
-    for (var i = 0; i < _entries.length; i++) {
-      final gone = _entries[i];
-      if (newIds.contains(gone.id)) {
-        continue;
-      }
-      var at = 0;
-      for (var j = i - 1; j >= 0; j--) {
-        final before = next.indexOf(_entries[j]);
-        if (before >= 0) {
-          at = before + 1;
-          break;
-        }
-      }
-      next.insert(at, _leaving(gone));
-    }
-    _entries = next;
-  }
-
-  _Entry _leaving(_Entry e) {
-    if (e.mode != _Mode.leaving && e.mode != _Mode.leavingDelete) {
-      final deleted = widget.deleted.contains(e.id);
-      e.mode = deleted ? _Mode.leavingDelete : _Mode.leaving;
-      final exit = widget.exitChildren[e.id];
-      if (!deleted && exit != null) {
-        e.child = exit;
-        e.delay = widget.leaveDelay;
-      }
-    }
-    return e;
+    _entries = _diffRows(
+      _entries,
+      widget.rows,
+      deleted: widget.deleted,
+      quiet: widget.quiet,
+      exitFor: (id) {
+        final exit = widget.exitChildren[id];
+        return exit == null ? null : (_) => exit;
+      },
+      leaveDelay: widget.leaveDelay,
+    );
   }
 
   void _settled(String id) {
@@ -176,8 +236,7 @@ class _AnimatedRowsState extends State<AnimatedRows> {
       return;
     }
     final entry = _entries.where((e) => e.id == id).firstOrNull;
-    if (entry != null &&
-        (entry.mode == _Mode.entering || entry.mode == _Mode.enteringQuiet)) {
+    if (entry != null && entry.entering) {
       setState(() => entry.mode = _Mode.stable);
     }
   }
@@ -187,8 +246,7 @@ class _AnimatedRowsState extends State<AnimatedRows> {
       return;
     }
     final entry = _entries.where((e) => e.id == id).firstOrNull;
-    if (entry == null ||
-        (entry.mode != _Mode.leaving && entry.mode != _Mode.leavingDelete)) {
+    if (entry == null || !entry.leaving) {
       return;
     }
     setState(() => _entries.remove(entry));
@@ -206,10 +264,340 @@ class _AnimatedRowsState extends State<AnimatedRows> {
           onGone: () => _gone(e.id),
           onSettled: () => _settled(e.id),
           leaveDelay: e.delay,
-          child: e.child,
+          child: e.build(context),
         ),
     ],
   );
+}
+
+/// [AnimatedRows] como sliver, para listas largas: las mismas filas y las
+/// mismas animaciones, pero solo se construyen las que se ven (y las de justo
+/// alrededor).
+///
+/// Lo que cambia al haber filas sin construir:
+/// - una que se va o se borra sin estar construida se quita al momento (y se
+///   llama a [onDeletedGone]);
+/// - una que llega donde no se ve entra ya entera: no se despliega al
+///   desplazarse hasta ella;
+/// - con [highlight], si la fila que hay que iluminar no está construida, la
+///   lista se desplaza hasta ella (por su índice y la altura media) y brilla
+///   al llegar.
+class SliverAnimatedRows extends StatefulWidget {
+  /// Crea el sliver.
+  const SliverAnimatedRows({
+    super.key,
+    required this.rows,
+    this.deleted = const <String>{},
+    this.quiet = false,
+    this.onDeletedGone,
+    this.exitChildren = const <String, WidgetBuilder>{},
+    this.leaveDelay = const Duration(milliseconds: 250),
+    this.highlight,
+    this.semanticIndexOffset = 0,
+  });
+
+  /// Las filas, en orden.
+  final List<AnimatedRowItem> rows;
+
+  /// Los ids que se acaban de borrar.
+  final Set<String> deleted;
+
+  /// Si el cambio llegó por sincronización: entran solo con fundido `soft`.
+  final bool quiet;
+
+  /// Se llama con el id de una fila borrada cuando acabó de salir.
+  final ValueChanged<String>? onDeletedGone;
+
+  /// Como [AnimatedRows.exitChildren], con el contenido por hacer.
+  final Map<String, WidgetBuilder> exitChildren;
+
+  /// Cuánto se ve el último cambio de una fila que sale con [exitChildren].
+  final Duration leaveDelay;
+
+  /// Los avisos de «ilumina esta fila» a los que hay que llevar la lista.
+  final HighlightSignal? highlight;
+
+  /// Cuántos elementos de la lista van delante (para el lector de pantalla).
+  final int semanticIndexOffset;
+
+  @override
+  State<SliverAnimatedRows> createState() => _SliverAnimatedRowsState();
+}
+
+class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
+  /// La altura de una fila cuando todavía no hay ninguna que medir.
+  static const double _rowGuess = 60;
+
+  late List<_Entry> _entries = [
+    for (final r in widget.rows) _Entry(r, _Mode.stable),
+  ];
+
+  /// Las filas construidas ahora mismo, por id.
+  final Map<String, _AnimatedRowState> _built = <String, _AnimatedRowState>{};
+
+  /// El aviso hasta cuya fila se está desplazando la lista.
+  HighlightCue? _revealing;
+
+  bool _sweepScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.highlight?.addListener(_scheduleReveal);
+  }
+
+  @override
+  void didUpdateWidget(SliverAnimatedRows oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.highlight != widget.highlight) {
+      oldWidget.highlight?.removeListener(_scheduleReveal);
+      widget.highlight?.addListener(_scheduleReveal);
+    }
+    final before = _entries;
+    final known = {for (final e in before) e.id};
+    final atStart = before.isEmpty || _built.containsKey(before.first.id);
+    _entries = _diffRows(
+      before,
+      widget.rows,
+      deleted: widget.deleted,
+      quiet: widget.quiet,
+      exitFor: (id) => widget.exitChildren[id],
+      leaveDelay: widget.leaveDelay,
+    );
+    _dropOffscreen(known, atStart: atStart);
+    _scheduleSweep();
+    if (widget.highlight?.pending != null) {
+      _scheduleReveal();
+    }
+  }
+
+  /// Quita ya las filas que salen sin estar construidas y deja enteras las que
+  /// llegan donde no se van a ver: sin esto, muchas filas plegadas a la vez
+  /// obligarían a construir la lista entera.
+  void _dropOffscreen(Set<String> known, {required bool atStart}) {
+    final gone = <String>[];
+    _entries.removeWhere((e) {
+      final drop = e.leaving && !_built.containsKey(e.id);
+      if (drop) {
+        gone.add(e.id);
+      }
+      return drop;
+    });
+    final first = math.max(
+      0,
+      _entries.indexWhere((e) => _built.containsKey(e.id)),
+    );
+    final height = MediaQuery.maybeSizeOf(context)?.height ?? 800;
+    // Las que caben en una pantalla y su margen.
+    final fit = ((height + 500) / 44).ceil();
+    var animated = 0;
+    for (var i = 0; i < _entries.length; i++) {
+      final e = _entries[i];
+      if (!e.entering || known.contains(e.id)) {
+        continue;
+      }
+      if ((i < first && !atStart) || i > first + fit || animated >= fit) {
+        e.mode = _Mode.stable;
+      } else {
+        animated++;
+      }
+    }
+    if (gone.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          gone.forEach(widget.onDeletedGone ?? (_) {});
+        }
+      });
+    }
+  }
+
+  /// Tras el fotograma, lo que entraba o salía y no ha quedado construido se da
+  /// por terminado: nadie va a animarlo.
+  void _scheduleSweep() {
+    if (_sweepScheduled) {
+      return;
+    }
+    _sweepScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _sweepScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      final gone = <String>[];
+      for (final e in _entries) {
+        if (_built.containsKey(e.id)) {
+          continue;
+        }
+        if (e.entering) {
+          e.mode = _Mode.stable;
+        } else if (e.leaving) {
+          gone.add(e.id);
+        }
+      }
+      if (gone.isEmpty) {
+        return;
+      }
+      setState(() => _entries.removeWhere((e) => gone.contains(e.id)));
+      gone.forEach(widget.onDeletedGone ?? (_) {});
+    });
+  }
+
+  void _attach(String id, _AnimatedRowState row) => _built[id] = row;
+
+  void _detach(String id, _AnimatedRowState row) {
+    if (_built[id] == row) {
+      _built.remove(id);
+      _scheduleSweep();
+    }
+  }
+
+  void _settled(String id) {
+    if (!mounted) {
+      return;
+    }
+    final entry = _entries.where((e) => e.id == id).firstOrNull;
+    if (entry != null && entry.entering) {
+      setState(() => entry.mode = _Mode.stable);
+    }
+  }
+
+  void _gone(String id) {
+    if (!mounted) {
+      return;
+    }
+    final entry = _entries.where((e) => e.id == id).firstOrNull;
+    if (entry == null || !entry.leaving) {
+      return;
+    }
+    setState(() => _entries.remove(entry));
+    widget.onDeletedGone?.call(id);
+  }
+
+  void _scheduleReveal() {
+    WidgetsBinding.instance
+      ..addPostFrameCallback((_) => _reveal())
+      ..scheduleFrame();
+  }
+
+  /// Lleva la lista hasta la fila que hay que iluminar si aún no está
+  /// construida; al construirse, ella misma afina el sitio y brilla.
+  Future<void> _reveal() async {
+    final signal = widget.highlight;
+    final cue = signal?.pending;
+    if (!mounted || signal == null || cue == null || _revealing == cue) {
+      return;
+    }
+    _revealing = cue;
+    // Con filas de alturas distintas el primer salto puede quedarse corto:
+    // cada intento mide mejor.
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (!mounted || signal.pending != cue) {
+        break;
+      }
+      final index = _entries.indexWhere(
+        (e) =>
+            !e.leaving &&
+            (e.id == cue.id || (e.item.holds?.contains(cue.id) ?? false)),
+      );
+      // Si ya está construida se ilumina sola; si todavía no ha llegado, se
+      // vuelve a mirar cuando cambien las filas.
+      if (index < 0 || _built.containsKey(_entries[index].id)) {
+        break;
+      }
+      final position = Scrollable.maybeOf(context)?.position;
+      final sliver = context.findRenderObject();
+      if (position == null ||
+          sliver is! RenderSliver ||
+          !position.hasContentDimensions) {
+        break;
+      }
+      final target = _offsetOf(index, sliver, position);
+      if (RegalosMotion.of(context).reduce) {
+        position.jumpTo(target);
+      } else {
+        await position.animateTo(
+          target,
+          duration: RegalosSprings.snapDuration,
+          curve: RegalosCurves.snap,
+        );
+      }
+      await WidgetsBinding.instance.endOfFrame;
+      // Si la persona se ha puesto a desplazar, se le deja.
+      if (!mounted || position.userScrollDirection != ScrollDirection.idle) {
+        break;
+      }
+    }
+    if (_revealing == cue) {
+      _revealing = null;
+    }
+  }
+
+  /// Dónde desplazarse para que la fila [index] quede hacia la mitad: desde la
+  /// fila construida más cercana o, sin ninguna, desde el principio del sliver.
+  double _offsetOf(int index, RenderSliver sliver, ScrollPosition position) {
+    var total = 0.0;
+    var measured = 0;
+    int? nearest;
+    RenderBox? nearestBox;
+    for (var i = 0; i < _entries.length; i++) {
+      final row = _built[_entries[i].id];
+      final box = row?.context.findRenderObject();
+      if (box is! RenderBox || !box.hasSize || box.size.height == 0) {
+        continue;
+      }
+      total += box.size.height;
+      measured++;
+      if (nearest == null || (i - index).abs() < (nearest - index).abs()) {
+        nearest = i;
+        nearestBox = box;
+      }
+    }
+    final average = measured == 0 ? _rowGuess : total / measured;
+    final from = nearestBox == null
+        ? sliver.constraints.precedingScrollExtent + index * average
+        : RenderAbstractViewport.of(nearestBox)
+                  .getOffsetToReveal(nearestBox, 0)
+                  .offset +
+              (index - nearest!) * average;
+    return (from - (position.viewportDimension - average) / 2).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+  }
+
+  @override
+  void dispose() {
+    widget.highlight?.removeListener(_scheduleReveal);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final indexOf = <String, int>{
+      for (var i = 0; i < _entries.length; i++) _entries[i].id: i,
+    };
+    return SliverList(
+      delegate: SliverChildBuilderDelegate(
+        (context, i) {
+          final e = _entries[i];
+          return _AnimatedRow(
+            key: ValueKey<String>(e.id),
+            mode: e.mode,
+            onGone: () => _gone(e.id),
+            onSettled: () => _settled(e.id),
+            leaveDelay: e.delay,
+            onAttach: (row) => _attach(e.id, row),
+            onDetach: (row) => _detach(e.id, row),
+            child: e.build(context),
+          );
+        },
+        childCount: _entries.length,
+        semanticIndexOffset: widget.semanticIndexOffset,
+        findChildIndexCallback: (key) =>
+            key is ValueKey<String> ? indexOf[key.value] : null,
+      ),
+    );
+  }
 }
 
 class _AnimatedRow extends StatefulWidget {
@@ -220,10 +608,16 @@ class _AnimatedRow extends StatefulWidget {
     required this.onSettled,
     required this.leaveDelay,
     required this.child,
+    this.onAttach,
+    this.onDetach,
   });
 
   final _Mode mode;
   final VoidCallback onGone;
+
+  /// La fila se ha construido o se ha desmontado (solo en el sliver).
+  final ValueChanged<_AnimatedRowState>? onAttach;
+  final ValueChanged<_AnimatedRowState>? onDetach;
 
   /// La entrada terminó: la fila pasa a `stable`.
   final VoidCallback onSettled;
@@ -255,6 +649,12 @@ class _AnimatedRowState extends State<_AnimatedRow>
 
   bool get _leaving =>
       widget.mode == _Mode.leaving || widget.mode == _Mode.leavingDelete;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onAttach?.call(this);
+  }
 
   @override
   void didChangeDependencies() {
@@ -370,6 +770,7 @@ class _AnimatedRowState extends State<_AnimatedRow>
 
   @override
   void dispose() {
+    widget.onDetach?.call(this);
     _controller.dispose();
     super.dispose();
   }

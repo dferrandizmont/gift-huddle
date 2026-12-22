@@ -759,21 +759,30 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
         children = [
           SheetHeading(title: name, subtitle: status),
           Divider(height: 1, thickness: 1, color: t.separator),
-          SettingsRow(
-            title: l10n.deviceDetailOwner,
-            value: owner != null && owner.isNotEmpty
-                ? owner
-                : (common4
-                      ? l10n.identityPeerNoPerson
-                      : l10n.deviceDetailNoPerson),
-            chevron: false,
+          // «De quién es» y «Estado» solo informan: la persona de un móvil la
+          // firma ese móvil (aquí no se cambia; con las reglas nuevas queda
+          // fija al unirse y la propia se cambia en Ajustes), así que no
+          // llevan flecha ni efecto de toque, y los lectores de pantalla las
+          // leen de una vez («De quién es, Nora»), sin anunciarlas como botón.
+          MergeSemantics(
+            child: SettingsRow(
+              title: l10n.deviceDetailOwner,
+              value: owner != null && owner.isNotEmpty
+                  ? owner
+                  : (common4
+                        ? l10n.identityPeerNoPerson
+                        : l10n.deviceDetailNoPerson),
+              chevron: false,
+            ),
           ),
-          SettingsRow(
-            title: l10n.deviceDetailStatus,
-            hint: webHint,
-            value: formatLabel ?? status,
-            animateHint: true,
-            chevron: false,
+          MergeSemantics(
+            child: SettingsRow(
+              title: l10n.deviceDetailStatus,
+              hint: webHint,
+              value: formatLabel ?? status,
+              animateHint: true,
+              chevron: false,
+            ),
           ),
           _FormatPendingNote(
             show: formatPending,
@@ -911,10 +920,19 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
   final Set<String> _changedIds = {};
   String? _notice;
 
+  // Lo que ya se ha resuelto en esta hoja (id y ficha). Se oculta al momento:
+  // la bandeja no espera a releer el registro para pasar al siguiente móvil
+  // ni para decir «Todo revisado». Si el móvil publica otra ficha, la clave
+  // ya no coincide y vuelve a salir.
+  final Set<String> _resolvedKeys = {};
+
+  static String _keyOf(DeviceReviewItem item) =>
+      '${item.deviceId}|${item.recordDigest}';
+
   Future<void> _after(
     Future<_Outcome> action,
     _Fail onFail, {
-    String? deviceId,
+    DeviceReviewItem? item,
   }) async {
     setState(() {
       _busy = true;
@@ -923,28 +941,22 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
     });
     final outcome = await action;
     if (!mounted) return;
-    if (outcome == _Outcome.changed && deviceId != null) {
+    if (outcome == _Outcome.changed && item != null) {
       // Otra ficha: se vuelve a leer y se pregunta de nuevo con aviso.
-      _changedIds.add(deviceId);
+      _changedIds.add(item.deviceId);
       ref.invalidate(deviceReviewProvider);
     }
-    if (outcome == _Outcome.cutPending) {
-      _notice = AppLocalizations.of(context).deviceRemovedPendingSnack;
-    }
-    if (outcome == _Outcome.done || outcome == _Outcome.cutPending) {
-      _resolved = true;
-      // Espera a que la bandeja se vuelva a leer: el siguiente móvil entra
-      // cuando ya no está el que se acaba de resolver.
-      try {
-        await ref.read(deviceReviewProvider.future);
-      } on Object {
-        // Se muestra lo último que se sabía.
-      }
-    }
-    if (!mounted) return;
+    final resolved = outcome == _Outcome.done || outcome == _Outcome.cutPending;
     setState(() {
       _busy = false;
       _failed = outcome == _Outcome.failed ? onFail : _Fail.none;
+      if (outcome == _Outcome.cutPending) {
+        _notice = AppLocalizations.of(context).deviceRemovedPendingSnack;
+      }
+      if (resolved) {
+        _resolved = true;
+        if (item != null) _resolvedKeys.add(_keyOf(item));
+      }
     });
   }
 
@@ -954,7 +966,7 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
       return outcome;
     }(),
     _Fail.remove,
-    deviceId: item.deviceId,
+    item: item,
   );
 
   void _later(int count) {
@@ -985,7 +997,10 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
         }
       }
     });
-    final items = review.items;
+    final items = [
+      for (final item in review.items)
+        if (!_resolvedKeys.contains(_keyOf(item))) item,
+    ];
     final index = items.isEmpty ? 0 : _offset % items.length;
     final current = items.isEmpty ? null : items[index];
     final Object step;
@@ -1033,21 +1048,32 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
     } else {
       step = current.deviceId;
       final person = widget.people[current.personId]?.trim();
+      final row = ref
+          .watch(familyDeviceRowsProvider)
+          .value
+          ?.where((r) => r.deviceId == current.deviceId)
+          .firstOrNull;
+      // Dos móviles de la misma persona se distinguen por el nombre del móvil,
+      // si ha llegado por la sincronización; si no, solo por su lugar en la
+      // bandeja («1 de 2»).
+      final deviceName = row?.deviceName?.trim();
+      final named = deviceName != null && deviceName.isNotEmpty;
       children = [
         SheetHeading(
           title: _question(l10n, person),
           subtitle: items.length > 1
-              ? l10n.deviceReviewProgress(index + 1, items.length)
-              : null,
+              ? (named
+                    ? l10n.deviceReviewProgressNamed(
+                        deviceName,
+                        index + 1,
+                        items.length,
+                      )
+                    : l10n.deviceReviewProgress(index + 1, items.length))
+              : (named ? deviceName : null),
         ),
         _ReviewBody(
           item: current,
-          isWeb:
-              ref
-                  .watch(familyDeviceRowsProvider)
-                  .value
-                  ?.any((r) => r.deviceId == current.deviceId && r.isWeb) ??
-              false,
+          isWeb: row?.isWeb ?? false,
           personName: person,
           busy: _busy,
           notice: _changedIds.contains(current.deviceId)
@@ -1058,11 +1084,8 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
               : (_failed == _Fail.approve
                     ? l10n.deviceApproveError
                     : l10n.deviceRemoveError),
-          onApprove: () => _after(
-            _approveFlow(ref, current),
-            _Fail.approve,
-            deviceId: current.deviceId,
-          ),
+          onApprove: () =>
+              _after(_approveFlow(ref, current), _Fail.approve, item: current),
           onRemove: () => _remove(current),
           onLater: () => _later(items.length),
         ),

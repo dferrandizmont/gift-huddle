@@ -59,10 +59,8 @@ class RecordingGuest extends PairingV2GuestController {
   @override
   // 1.0.6: el que entra ya no elige persona; un paso con el código basta para
   // que la pantalla se asiente (la espera lleva un indicador que no acaba).
-  PairingV2GuestState build() => const PairingV2GuestState(
-    PairingV2GuestPhase.compare,
-    code: '123456',
-  );
+  PairingV2GuestState build() =>
+      const PairingV2GuestState(PairingV2GuestPhase.compare, code: '123456');
 
   @override
   Future<void> begin(String inviteId, {String deviceName = ''}) async {
@@ -94,6 +92,14 @@ void main() {
       expect(find.byType(JoinInviteScreen), findsOneWidget);
       expect(coldGuest.calls, isEmpty);
       expect(find.text('Nombre de este móvil'), findsOneWidget);
+      // Sin familia aún no hay «Móviles de la familia» a la que volver: la
+      // cabecera solo dice el paso (QA 1.0.7 de iOS).
+      expect(find.text('Unirme con un enlace'), findsOneWidget);
+      expect(find.text('Móviles de la familia'), findsNothing);
+      expect(
+        find.bySemanticsLabel('Volver a Móviles de la familia'),
+        findsNothing,
+      );
       await _ask(tester);
       expect(coldGuest.calls, ['begin:$id']);
       expect(phone.container.read(incomingInviteProvider), isNull);
@@ -138,6 +144,8 @@ void main() {
         }
         await settle(tester);
         expect(find.byType(JoinInviteScreen), findsOneWidget);
+        // Con familia, la cabecera sigue diciendo de dónde se viene.
+        expect(find.text('Móviles de la familia'), findsOneWidget);
         expect(phone.container.read(incomingInviteProvider), isNull);
         phone.container.read(routerProvider).pop();
         await settle(tester);

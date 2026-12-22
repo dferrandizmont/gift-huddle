@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart' as time;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
@@ -49,6 +50,135 @@ void main() {
         'title': 'Bicicleta',
         'status': 'bought',
       });
+
+  test(
+    'the projection cache compares every identity field and the document',
+    () {
+      const identity = PersonViewIdentity(
+        state: PersonIdentityState.approved,
+        personId: 'nora',
+      );
+      final cases = {
+        'state': const PersonViewIdentity(
+          state: PersonIdentityState.revoked,
+          personId: 'nora',
+        ),
+        'list': const PersonViewIdentity(
+          state: PersonIdentityState.approved,
+          listId: kListId,
+          personId: 'nora',
+        ),
+        'person': aritz,
+        'local person': const PersonViewIdentity(
+          state: PersonIdentityState.approved,
+          personId: 'nora',
+          localPersonId: 'nora',
+        ),
+        'hidden people': const PersonViewIdentity(
+          state: PersonIdentityState.approved,
+          personId: 'nora',
+          ownHiddenPeople: {'leo'},
+        ),
+        'rules': const PersonViewIdentity(
+          state: PersonIdentityState.approved,
+          personId: 'nora',
+          rules: IdentityRules.common4,
+        ),
+      };
+      final cache = PersonViewCache();
+      for (final entry in cases.entries) {
+        final previous = cache.project(full, identity);
+        expect(cache.project(full, nora), same(previous));
+        expect(
+          cache.project(full, entry.value),
+          isNot(same(previous)),
+          reason: entry.key,
+        );
+        expect(
+          cache.project(full, identity),
+          isNot(same(previous)),
+          reason: 'single slot for ${entry.key}',
+        );
+      }
+      final previous = cache.project(full, identity);
+      final anotherDoc = full.set(clock, Collections.gifts, 'ordinary', {
+        'status': 'bought',
+      });
+      expect(cache.project(anotherDoc, identity), isNot(same(previous)));
+    },
+  );
+
+  test(
+    'pending deletes have one slot and leave the base projection intact',
+    () {
+      final cache = PersonViewCache();
+      final previous = cache.project(full, aritz);
+      final pending = cache.project(
+        full,
+        aritz,
+        pendingGiftIds: (_) => {'ordinary'},
+      );
+      expect(pending.giftRecord('ordinary'), isNull);
+      expect(cache.project(full, aritz), same(previous));
+      expect(
+        cache.project(full, aritz, pendingGiftIds: (_) => {'ordinary'}),
+        same(pending),
+      );
+      final changed = cache.project(
+        full,
+        aritz,
+        pendingGiftIds: (_) => {'secret'},
+      );
+      expect(changed, isNot(same(pending)));
+      expect(changed.giftRecord('ordinary'), isNotNull);
+      expect(changed.giftRecord('secret'), isNull);
+      expect(
+        cache.project(full, aritz, pendingGiftIds: (_) => {}),
+        same(previous),
+      );
+      expect(
+        cache.project(full, aritz, pendingGiftIds: (_) => {'secret'}),
+        isNot(same(changed)),
+      );
+    },
+  );
+
+  test(
+    'default projection refreshes orphan plan gifts at the year boundary',
+    () {
+      final withOrphan = full.set(clock, Collections.wishPlans, 'orphan', {
+        'recipientId': 'nora',
+        'sourceWishId': 'missing',
+        'claimantPersonId': 'aritz',
+        'title': 'Libro',
+        'status': 'bought',
+      });
+      var now = DateTime(2026, 12, 31);
+      time.withClock(time.Clock(() => now), () {
+        final cache = PersonViewCache();
+        final view = cache.project(withOrphan, aritz);
+        final doc = view.viewDocument().doc;
+        final typed = view.toFamilyView();
+        expect(view.viewDocument().doc, same(doc));
+        expect(view.toFamilyView(), same(typed));
+        expect(
+          typed.gifts.singleWhere((gift) => gift.id == 'orphan').year,
+          2026,
+        );
+        expect(view.toFamilyView(includePlanGifts: false).planGiftIds, isEmpty);
+
+        now = DateTime(2027);
+        expect(cache.project(withOrphan, aritz), isNot(same(view)));
+        expect(view.viewDocument().doc, isNot(same(doc)));
+        final updated = view.toFamilyView();
+        expect(updated, isNot(same(typed)));
+        expect(
+          updated.gifts.singleWhere((gift) => gift.id == 'orphan').year,
+          2027,
+        );
+      });
+    },
+  );
 
   for (final status in [
     PersonIdentityState.unknown,

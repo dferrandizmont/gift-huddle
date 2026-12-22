@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/format/dates.dart';
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/platform/gifts_secure_scope.dart';
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/window_class.dart';
@@ -744,26 +745,34 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
             ),
             transitionBuilder: (child, animation) {
               final incoming = child.key == ValueKey<RepartoView>(mode);
+              // La que se va se pinta encima de la que llega: sus entradas a
+              // medias no pueden fundirse tapando con el color del fondo.
               if (reduce) {
-                return FadeTransition(opacity: animation, child: child);
+                return FlatBackdrop(
+                  flat: incoming,
+                  child: FadeTransition(opacity: animation, child: child),
+                );
               }
               // La misma forma de árbol para la que llega y la que se va: al
               // cambiar, `AnimatedSwitcher` vuelve a pedir la transición de
               // la vista saliente y, si su forma cambiara, la desmontaría y
               // la montaría de nuevo (pierde el desplazamiento y repite su
               // entrada escalonada justo cuando despegan los vuelos).
-              return IgnorePointer(
-                ignoring: !incoming,
-                child: FadeTransition(
-                  opacity: incoming ? kAlwaysCompleteAnimation : animation,
-                  child: ScaleTransition(
-                    scale: incoming
-                        ? kAlwaysCompleteAnimation
-                        : Tween<double>(
-                            begin: 0.985,
-                            end: 1,
-                          ).animate(animation),
-                    child: child,
+              return FlatBackdrop(
+                flat: incoming,
+                child: IgnorePointer(
+                  ignoring: !incoming,
+                  child: FadeTransition(
+                    opacity: incoming ? kAlwaysCompleteAnimation : animation,
+                    child: ScaleTransition(
+                      scale: incoming
+                          ? kAlwaysCompleteAnimation
+                          : Tween<double>(
+                              begin: 0.985,
+                              end: 1,
+                            ).animate(animation),
+                      child: child,
+                    ),
                   ),
                 ),
               );

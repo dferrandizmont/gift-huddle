@@ -12,6 +12,7 @@ import 'package:regalos/core/widgets/screen_header.dart';
 import 'package:regalos/features/people/presentation/countdown_carousel.dart';
 import 'package:regalos/features/people/presentation/people_screen.dart';
 
+import '../helpers/flat_fades.dart';
 import '../helpers/screens.dart';
 
 const _desktop = Size(1280, 800);
@@ -40,6 +41,11 @@ double _minOpacity(WidgetTester tester, Finder target) {
   )) {
     if (f.opacity.value < lowest) {
       lowest = f.opacity.value;
+    }
+  }
+  for (final value in flatFadeOpacitiesAbove(tester, target)) {
+    if (value < lowest) {
+      lowest = value;
     }
   }
   return lowest;
@@ -366,15 +372,17 @@ void main() {
         .map((t) => t.transform.getTranslation().y)
         .fold<double>(0, (a, b) => a + b);
 
-    double opacity(WidgetTester tester, String text) => tester
-        .widgetList<FadeTransition>(
-          find.ancestor(
-            of: find.text(text),
-            matching: find.byType(FadeTransition),
-          ),
-        )
-        .map((f) => f.opacity.value)
-        .fold<double>(1, (a, b) => a * b);
+    double opacity(WidgetTester tester, String text) => [
+      ...tester
+          .widgetList<FadeTransition>(
+            find.ancestor(
+              of: find.text(text),
+              matching: find.byType(FadeTransition),
+            ),
+          )
+          .map((f) => f.opacity.value),
+      ...flatFadeOpacitiesAbove(tester, find.text(text)),
+    ].fold<double>(1, (a, b) => a * b);
 
     testWidgets('la pestaña que llega se funde en 100 ms y no sube', (
       tester,

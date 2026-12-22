@@ -190,7 +190,7 @@ void main() {
       final inline = find.descendant(
         of: find.descendant(
           of: find.byType(PersonListScreen),
-          matching: find.byType(ListView),
+          matching: find.byType(CustomScrollView),
         ),
         matching: find.text('Añadir regalo'),
       );

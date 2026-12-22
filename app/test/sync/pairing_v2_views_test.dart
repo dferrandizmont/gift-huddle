@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:regalos/features/sharing/presentation/connection_help.dart';
 import 'package:regalos/core/motion/success_mark.dart';
 import 'package:regalos/core/sync/model.dart' show Recipient;
 import 'package:regalos/core/theme/theme.dart';
@@ -959,6 +960,37 @@ void main() {
       );
       await tester.tap(find.text('Volver a empezar'));
       expect(exited, 1);
+    });
+
+    testWidgets('sin red al entrar: «Qué puedo hacer» abre la ayuda, sin lo de '
+        'los cambios guardados', (tester) async {
+      final guest = _FakeGuest(
+        const PairingV2GuestState(PairingV2GuestPhase.failed, notReady: true),
+      );
+      await _pumpGuest(tester, guest);
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(PairingV2GuestView)),
+      );
+      await tester.tap(find.text(l10n.connectionHelpAction));
+      await _settle(tester);
+      expect(find.text(l10n.connectionHelpNetworkBody), findsOneWidget);
+      expect(find.text(l10n.connectionHelpLastResort), findsOneWidget);
+      expect(find.text(l10n.connectionHelpSavedBody), findsNothing);
+      expect(find.text(l10n.connectionHelpKeepBody), findsNothing);
+      expect(find.text(l10n.connectionHelpComputerBody), findsNothing);
+      expect(find.text(l10n.connectionHelpInviteTitle), findsNothing);
+      await tester.tap(find.text(l10n.actionUnderstood));
+      await _settle(tester);
+      expect(find.byType(ConnectionHelp), findsNothing);
+    });
+
+    testWidgets('un fallo que no es de red no ofrece la ayuda', (tester) async {
+      final guest = _FakeGuest(
+        const PairingV2GuestState(PairingV2GuestPhase.failed),
+      );
+      await _pumpGuest(tester, guest);
+      expect(find.text('Volver a empezar'), findsOneWidget);
+      expect(find.text('Qué puedo hacer'), findsNothing);
     });
   });
 }

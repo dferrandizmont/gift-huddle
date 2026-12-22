@@ -32,9 +32,19 @@ so the global `no-cache` rule deliberately covers everything.
 
 Open `/w` and `/regalo/x` directly and reload them in Chrome, Edge and Firefox.
 Confirm in Network that the bootstrap, main entrypoint, CanvasKit/Skwasm and
-font/assets requests start at `/`, with no CDN requests and no service worker.
-Use a fresh browser profile or clear a service worker installed by an earlier
-build. Inspect Console for CSP and Trusted Types report-only violations too;
+font/assets requests start at `/`, with no CDN requests.
+Since ADR 0014 the page registers its own `/sw.js` a few seconds after load
+(only in a build made with `tool/build_web.sh`, which stamps it and writes
+`sw-manifest.json`): on the first load nothing comes from the service worker;
+on later loads the shell comes from Cache Storage (`gh-web-<buildId>`). Use a
+fresh browser profile for a first-visit probe, and check `crossOriginIsolated`
+is still `true` on a load served by the service worker.
+
+Security fixes and rollbacks: a normal reload does not replace the shell cached
+by the service worker. If an intrusion is suspected or a security fix is
+urgent, first deploy a retirement build (`GH_SW_KILL=1 sh tool/build_web.sh`),
+then the fix. Never `wrangler rollback` to a build without `sw.js`; to go back,
+rebuild with `GH_SW_KILL=1` (see ADR 0014, "Retirada de emergencia"). Inspect Console for CSP and Trusted Types report-only violations too;
 HTTP/build checks alone cannot establish browser CSP compatibility.
 
 The external bootstrap sets `entrypointBaseUrl`, `assetBase`, `canvasKitBaseUrl`

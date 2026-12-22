@@ -1,8 +1,9 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/access_policy.dart';
-import '../../../core/sync/model.dart' show Collections;
+import '../../../core/sync/model.dart' show Collections, FamilyView;
 import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart'
     show AuthorizedProjection, SecretBlock;
@@ -19,6 +20,8 @@ import 'family_controller.dart';
 class PersonViewSnapshot {
   PersonViewSnapshot(this.view, this.viewer, this.policies);
 
+  final int _currentYear = clock.now().year;
+
   /// La vista de la identidad.
   final PersonView view;
 
@@ -34,7 +37,11 @@ class PersonViewSnapshot {
   /// observables. Los relojes y los registros ocultos no cuentan.
   bool sameAs(PersonViewSnapshot other) =>
       viewer == other.viewer &&
-      view.sameVisibleContents(other.view) &&
+      view.sameVisibleContents(
+        other.view,
+        currentYear: _currentYear,
+        otherCurrentYear: other._currentYear,
+      ) &&
       _samePolicies(other.policies);
 
   bool _samePolicies(Map<String, PolicyState> other) =>
@@ -60,9 +67,11 @@ class PersonViewSnapshot {
   /// secretos son las sorpresas de otras personas y los planes visibles; el
   /// bloque de lo propio no abre nada.
   AuthorizedProjection toProjection({required Set<String> extraLocked}) {
-    final parts = view.viewDocument();
+    final year = clock.now().year;
+    final parts = view.viewDocument(currentYear: year);
     return _PersonViewProjection(
       view,
+      year,
       doc: parts.doc,
       secretGiftIds: {
         ...view.doc.collections[Collections.surprises]!.keys,
@@ -102,7 +111,8 @@ class PersonViewRead {
 
 class _PersonViewProjection extends AuthorizedProjection {
   _PersonViewProjection(
-    this._personView, {
+    this._personView,
+    this._currentYear, {
     required super.doc,
     required super.secretGiftIds,
     required super.lockedBlocks,
@@ -112,6 +122,14 @@ class _PersonViewProjection extends AuthorizedProjection {
   }) : super(openedScopes: const {});
 
   final PersonView _personView;
+  final int _currentYear;
+
+  late final FamilyView _typedView = _personView.toFamilyView(
+    currentYear: _currentYear,
+  );
+
+  @override
+  FamilyView get view => _typedView;
 
   @override
   List<WishPlanRow> wishPlanRowsFor(String recipientId) =>
@@ -144,9 +162,18 @@ class PersonViewNotifier extends AsyncNotifier<PersonViewRead> {
         ),
       ),
     );
-    ref.watch(localRegistryReadProvider);
+    final buildRef = ref;
+    final registry = buildRef.watch(localRegistryReadProvider.future);
     _watchResume();
-    return readPersonViewNow(ref);
+    // Let recovery finish before projecting the registry. Watching the future
+    // keeps its completion from restarting this build while it is still loading.
+    try {
+      await registry;
+    } on Object {
+      // The projection handles incomplete or ambiguous identity evidence.
+    }
+    if (!buildRef.mounted) return PersonViewRead.legacy;
+    return readPersonViewNow(buildRef);
   }
 
   /// Al volver de segundo plano se vuelve a pedir la vista: nada de lo que
@@ -195,11 +222,7 @@ Future<PersonViewRead> readPersonViewNow(Ref ref) async {
       .currentPersonView();
   if (view == null) return PersonViewRead.legacy;
   return PersonViewRead(
-    PersonViewSnapshot(
-      view,
-      viewerKeyOf(identity),
-      publishedPolicies(family.doc),
-    ),
+    PersonViewSnapshot(view, viewerKeyOf(identity), family.commonPolicies),
   );
 }
 

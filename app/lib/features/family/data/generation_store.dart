@@ -248,8 +248,12 @@ class GenerationStore {
       final now = clock.now().millisecondsSinceEpoch;
       try {
         final directory = await GenerationDirectory.read(_secrets);
+        // Without a directory, a v1 join lives in its own namespace: it is the
+        // installed family, not a temporary workspace.
         final installed = {
-          if (directory != null)
+          if (directory == null)
+            await legacyFamilyPrefix(_secrets)
+          else
             for (final entry in directory.entries.entries)
               directory.storagePrefixes[entry.key] ??
                   (entry.value.legacy ? '' : 'generation.${entry.key}.'),

@@ -2,6 +2,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/widgets.dart';
 
 import '../theme/regalos_motion.dart';
+import 'flat_fade.dart';
 
 /// Entra al aparecer con un rebote pequeño: escala de [from] a 1 con `bounce`
 /// y un fundido de 0 a 1. Con «Reducir movimiento» solo se funde, en 150 ms.
@@ -17,6 +18,7 @@ class PopIn extends StatefulWidget {
     this.from = 0.9,
     this.animate = true,
     this.delay = Duration.zero,
+    this.color,
   });
 
   /// Lo que entra.
@@ -31,6 +33,10 @@ class PopIn extends StatefulWidget {
 
   /// Si entra animado.
   final bool animate;
+
+  /// El color liso y opaco que hay detrás: con él, el fundido no usa capa
+  /// fuera de pantalla ([FlatFade]).
+  final Color? color;
 
   @override
   State<PopIn> createState() => _PopInState();
@@ -95,22 +101,43 @@ class _PopInState extends State<PopIn> with SingleTickerProviderStateMixin {
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
+  Widget build(BuildContext context) => widget.color == null
+      ? _entrance()
+      : AnimatingBoundary(animation: _controller, child: _entrance());
+
+  Widget _entrance() => AnimatedBuilder(
     animation: _controller,
     child: widget.child,
     builder: (context, child) {
       final v = _controller.value;
       // El envoltorio se queda siempre, para no reconstruir al hijo al acabar.
       if (_fadeOnly) {
-        return Opacity(opacity: v.clamp(0.0, 1.0), child: child);
+        return _fade(v.clamp(0.0, 1.0), child!);
       }
       final opacity = ((v - widget.from) / (1 - widget.from)).clamp(0.0, 1.0);
-      return Opacity(
-        opacity: opacity,
-        child: Transform.scale(scale: v, child: child),
-      );
+      final color = widget.color;
+      if (color == null) {
+        return Opacity(
+          opacity: opacity,
+          child: Transform.scale(scale: v, child: child),
+        );
+      }
+      return Transform.scale(scale: v, child: _fade(opacity, child!));
     },
   );
+
+  Widget _fade(double opacity, Widget child) {
+    final color = widget.color;
+    if (color == null) {
+      return Opacity(opacity: opacity, child: child);
+    }
+    return FlatFade(
+      opacity: AlwaysStoppedAnimation<double>(opacity),
+      color: color,
+      margin: const EdgeInsets.all(1),
+      child: RepaintBoundary(child: child),
+    );
+  }
 }
 
 /// Un muelle que espera [delay] en su punto de partida antes de empezar.

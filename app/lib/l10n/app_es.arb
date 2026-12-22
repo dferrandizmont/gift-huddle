@@ -3057,6 +3057,88 @@
   "@syncBlockedHint": {
     "description": "Frase de la tarjeta de estado tras tres intentos seguidos sin poder conectar con ninguna ruta del servidor (1.0.6)."
   },
+  "connectionHelpTitle": "Si no se puede conectar",
+  "@connectionHelpTitle": {
+    "description": "Título de la ayuda de conexión (hoja) y fila de Ajustes que la abre (ADR 0014, D)."
+  },
+  "connectionHelpAction": "Qué puedo hacer",
+  "@connectionHelpAction": {
+    "description": "Botón bajo el aviso de que no se puede conectar: abre o despliega la ayuda de conexión."
+  },
+  "connectionHelpIntro": "Si internet funciona y esto no, puede ser tu operador: algunos bloquean a ratos servicios como este.",
+  "@connectionHelpIntro": {
+    "description": "Frase bajo el título de la ayuda de conexión. No nombra a nadie ni asegura que sea un bloqueo."
+  },
+  "connectionHelpSavedTitle": "Tus cambios están guardados",
+  "@connectionHelpSavedTitle": {
+    "description": "Ayuda de conexión: lo primero que se dice."
+  },
+  "connectionHelpSavedBody": "Siguen en este móvil y se enviarán solos en cuanto la app vuelva a conectar.",
+  "@connectionHelpSavedBody": {
+    "description": "Ayuda de conexión, en la app del móvil."
+  },
+  "connectionHelpSavedBodyWeb": "Lo que hayas cambiado sigue en este navegador y se enviará solo en cuanto la web vuelva a conectar.",
+  "@connectionHelpSavedBodyWeb": {
+    "description": "Ayuda de conexión, en la versión web."
+  },
+  "connectionHelpNetworkTitle": "Prueba con otra red",
+  "@connectionHelpNetworkTitle": {
+    "description": "Ayuda de conexión: primer paso."
+  },
+  "connectionHelpNetworkBody": "Datos móviles u otra wifi. Mejor si es de otro operador.",
+  "@connectionHelpNetworkBody": {
+    "description": "Ayuda de conexión, en la app del móvil."
+  },
+  "connectionHelpNetworkBodyWeb": "Comparte los datos de tu móvil con este ordenador, o usa otra wifi.",
+  "@connectionHelpNetworkBodyWeb": {
+    "description": "Ayuda de conexión, en la versión web."
+  },
+  "connectionHelpComputerTitle": "Si te pasa en el ordenador",
+  "@connectionHelpComputerTitle": {
+    "description": "Ayuda de conexión, en la app del móvil: para quien usa la web."
+  },
+  "connectionHelpComputerBody": "Comparte con él los datos de tu móvil.",
+  "@connectionHelpComputerBody": {
+    "description": "Ayuda de conexión, en la app del móvil. «Él» es el ordenador."
+  },
+  "connectionHelpKeepTitle": "No borres nada",
+  "@connectionHelpKeepTitle": {
+    "description": "Ayuda de conexión: qué no hacer."
+  },
+  "connectionHelpKeepBody": "No hace falta volver a conectar los móviles. En el ordenador, no borres los datos del navegador.",
+  "@connectionHelpKeepBody": {
+    "description": "Ayuda de conexión, en la app del móvil."
+  },
+  "connectionHelpKeepBodyWeb": "Si borras los datos del navegador o vuelves a conectar este ordenador, se pierde lo que aún no se ha enviado.",
+  "@connectionHelpKeepBodyWeb": {
+    "description": "Ayuda de conexión, en la versión web."
+  },
+  "connectionHelpInviteTitle": "Si un enlace de invitación no abre",
+  "@connectionHelpInviteTitle": {
+    "description": "Ayuda de conexión, en la app del móvil."
+  },
+  "connectionHelpInviteBody": "Cópialo y, en la app, usa «{paste}» (en {share}, {more}). En un móvil recién instalado: «{join}».",
+  "@connectionHelpInviteBody": {
+    "description": "Ayuda de conexión. Los huecos son los nombres exactos de los botones de la app.",
+    "placeholders": {
+      "paste": {
+        "type": "String"
+      },
+      "share": {
+        "type": "String"
+      },
+      "more": {
+        "type": "String"
+      },
+      "join": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionHelpLastResort": "Como último recurso, cambiar el DNS o usar una VPN de confianza puede ayudar. No hay garantía.",
+  "@connectionHelpLastResort": {
+    "description": "Ayuda de conexión: al final, sin garantía."
+  },
   "devicesConnected": "Conectados",
   "@devicesConnected": {
     "description": "Cabecera de la lista de móviles de la familia; a su derecha va cuántos hay."
@@ -3393,6 +3475,21 @@
       }
     }
   },
+  "deviceReviewProgressNamed": "{name} · {current} de {total}",
+  "@deviceReviewProgressNamed": {
+    "description": "Qué móvil de la bandeja se está viendo, con el nombre del móvil para distinguir dos de la misma persona: «Pixel de Aritz · 1 de 3».",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "current": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "deviceReviewDoneTitle": "Todo revisado",
   "@deviceReviewDoneTitle": {
     "description": "Título de la bandeja cuando no queda ningún móvil por confirmar."
@@ -3692,6 +3789,10 @@
   "webGateWrongPin": "PIN o frase incorrectos.",
   "@webGateWrongPin": {
     "description": "Error de desbloqueo de la web."
+  },
+  "webGateUnlockConnectionError": "No se puede conectar con Gift Huddle.",
+  "@webGateUnlockConnectionError": {
+    "description": "Error de desbloqueo de la web cuando no llega al servidor por ninguna ruta (sin red o con el servicio bloqueado). El PIN no se ha comprobado."
   },
   "webGateAttemptsLeft": "{count, plural, one{Te queda {count} intento.} other{Te quedan {count} intentos.}}",
   "@webGateAttemptsLeft": {

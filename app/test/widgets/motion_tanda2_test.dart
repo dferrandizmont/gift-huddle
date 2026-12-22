@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/motion/animated_rows.dart';
 import 'package:regalos/core/motion/card_sheet_route.dart';
 import 'package:regalos/core/motion/fading_branch_container.dart';
+import 'package:regalos/core/motion/flat_fade.dart';
 import 'package:regalos/core/motion/page_physics.dart';
 import 'package:regalos/core/motion/rolling_number.dart';
 import 'package:regalos/core/motion/sheen.dart';
@@ -410,12 +411,10 @@ void main() {
       index.value = 1;
       await tester.pump();
       // Recién llegada, la pestaña B está transparente y se funde en 100 ms.
-      FadeTransition fadeOf(String text) => tester.widget<FadeTransition>(
+      // El fundido de la pestaña es sin capa (FlatFade).
+      FlatFade fadeOf(String text) => tester.widget<FlatFade>(
         find
-            .ancestor(
-              of: find.text(text),
-              matching: find.byType(FadeTransition),
-            )
+            .ancestor(of: find.text(text), matching: find.byType(FlatFade))
             .first,
       );
       expect(fadeOf('B: 0').opacity.value, lessThan(0.1));

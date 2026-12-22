@@ -4,6 +4,31 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.16 · 2026-12-22
+
+- The app feels smoother: long lists and occasions open with far less stutter, changes arriving from another phone no longer make the list stick while you scroll, and the circle changes the moment you mark a gift.
+- Invitations open sooner when the main connection is blocked. If Gift Huddle synced over the backup connection recently, invitations try it first.
+- If Undo fails to save after deleting a surprise, the published gift stays protected from edits while the deletion is pending, even after restarting the app. You can retry Undo on the original surprise if saving the published gift failed.
+- Wish plans visible in the browser now appear in the Reparto grid and totals.
+- Converting the same wish reservation on two updated phones keeps one surprise and merges both phones' edits, so the Budget counts it once. An older app version can still create a duplicate.
+- Surprise titles disappear as soon as the service confirms a phone's removal, including when a deletion confirmation is opening. Removed phones can no longer export exchange files or simple backups, and the app explains why a deletion was blocked.
+- People, givers and occasions remain visible when a phone's membership can't be verified. Surprises stay hidden until the phone can verify its membership.
+- When two phones of the same person wait for approval, the review tray shows each phone's name next to its place in the queue so you can tell them apart.
+- After you approve or remove a phone in the review tray, the next phone (or "All reviewed") appears right away instead of leaving the buttons greyed out while the family list reloads.
+- In the Budget screen, the back arrow lines up with the title even when the summary below it takes several lines.
+- The web page now has the Gift Huddle title in the browser tab from the first moment, and the "Connect this computer" screen follows the system dark mode.
+- On a phone turned sideways the PIN keypad now sits beside the title and fits the whole screen, so every digit can be reached on the lock screen and when you set or confirm your PIN. Sideways or upright, the keys also stay in place when a message such as "Wrong PIN" appears or goes away.
+- In Who gives what, the "Surprises" label on your own row stays readable with a large system font instead of showing "Sor…".
+- Tapping an empty gap inside the Who gives what sheet no longer closes it (only tapping outside does), and Esc closes it with a keyboard.
+- The "Undo" notice in the Who gives what sheet now appears above the sheet, so it no longer covers "Add gift" or "Open …'s list".
+- The invitation screen that opens from a link on a freshly installed phone no longer shows "Family phones" above the title or "Back to Family phones" on the back arrow; with no family yet it just says "Join with a link" and "Back".
+- Web: opens from a local copy when the connection to web.gifthuddle.app is blocked; clear message when the PIN can't reach the server.
+- New help for when Gift Huddle can't connect, readable offline: what happens to your changes and what to try (another network, sharing your phone's data with a computer, pasting an invitation link). Open it from the "Can't connect" notice, from Settings, from the web PIN and connect screens, or when joining a family fails to connect.
+- Website: new home page at gifthuddle.app, with a gift list you can try out right there.
+- Web: after you accept the note on how surprises are stored, it closes for good instead of appearing a second time.
+- In Who gives what, "Open …'s list" on a person's sheet no longer leaves the app frozen when system animations are removed, or when you tap it while the sheet is still opening.
+- With system animations removed, the gift and wish editors now open below the status bar, so the title can be read and the close button works.
+
 ## 1.0.15 · 2026-12-14
 
 - Syncing is fast again while another device in the family hasn't finished switching to the new surprises format. Surprise changes made on the web reach the family as soon as you open your phone.

@@ -94,9 +94,38 @@ void main() {
     expect(budget.total, baseline.total + plan);
     expect(budget.budgeted.budgetCents, baseline.budgeted.budgetCents);
 
+    for (final key in [null, occasionId]) {
+      final reparto = container.read(repartoFamilyViewProvider(key));
+      expect(reparto.gifts.where((gift) => gift.id == planId), hasLength(1));
+      expect(reparto.planGiftIds, contains(planId));
+      expect(reparto.budget().ofRecipient('nora').plannedCents, 2500);
+      expect(
+        container
+            .read(familyGridForOccasionProvider(key))
+            .cell('nora', 'nosotros')
+            .giftCount,
+        1,
+      );
+    }
+    expect(
+      container
+          .read(familyGridForOccasionProvider('other'))
+          .cell('nora', 'nosotros')
+          .giftCount,
+      0,
+    );
+
     container.read(yearFilterProvider.notifier).set(2025);
     final otherYear = container.read(budgetProvider);
     expect(otherYear.ofRecipientAllGivers('nora').expectedCents, 0);
     expect(otherYear.total.expectedCents, 0);
+    expect(container.read(repartoFamilyViewProvider(null)).gifts, isEmpty);
+    expect(
+      container
+          .read(familyGridForOccasionProvider(null))
+          .cell('nora', 'nosotros')
+          .giftCount,
+      0,
+    );
   });
 }

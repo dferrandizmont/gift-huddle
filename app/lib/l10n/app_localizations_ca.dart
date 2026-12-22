@@ -2274,6 +2274,74 @@ class AppLocalizationsCa extends AppLocalizations {
       'Si tens internet, potser el teu operador està bloquejant el servei. Prova amb dades mòbils o una altra wifi.';
 
   @override
+  String get connectionHelpTitle => 'Si no es pot connectar';
+
+  @override
+  String get connectionHelpAction => 'Què puc fer';
+
+  @override
+  String get connectionHelpIntro =>
+      'Si internet funciona i això no, pot ser el teu operador: alguns bloquegen a estones serveis com aquest.';
+
+  @override
+  String get connectionHelpSavedTitle => 'Els teus canvis estan desats';
+
+  @override
+  String get connectionHelpSavedBody =>
+      'Continuen en aquest mòbil i s\'enviaran sols quan l\'app torni a connectar.';
+
+  @override
+  String get connectionHelpSavedBodyWeb =>
+      'El que hagis canviat continua en aquest navegador i s\'enviarà sol quan la web torni a connectar.';
+
+  @override
+  String get connectionHelpNetworkTitle => 'Prova amb una altra xarxa';
+
+  @override
+  String get connectionHelpNetworkBody =>
+      'Dades mòbils o una altra wifi. Millor si és d\'un altre operador.';
+
+  @override
+  String get connectionHelpNetworkBodyWeb =>
+      'Comparteix les dades del teu mòbil amb aquest ordinador, o fes servir una altra wifi.';
+
+  @override
+  String get connectionHelpComputerTitle => 'Si et passa a l\'ordinador';
+
+  @override
+  String get connectionHelpComputerBody =>
+      'Comparteix-hi les dades del teu mòbil.';
+
+  @override
+  String get connectionHelpKeepTitle => 'No esborris res';
+
+  @override
+  String get connectionHelpKeepBody =>
+      'No cal tornar a connectar els mòbils. A l\'ordinador, no esborris les dades del navegador.';
+
+  @override
+  String get connectionHelpKeepBodyWeb =>
+      'Si esborres les dades del navegador o tornes a connectar aquest ordinador, es perd el que encara no s\'ha enviat.';
+
+  @override
+  String get connectionHelpInviteTitle =>
+      'Si un enllaç d\'invitació no s\'obre';
+
+  @override
+  String connectionHelpInviteBody(
+    String paste,
+    String share,
+    String more,
+    String join,
+  ) {
+    return 'Copia\'l i, a l\'app, fes servir «$paste» (a $share, $more). En un mòbil acabat d\'instal·lar: «$join».';
+  }
+
+  @override
+  String get connectionHelpLastResort =>
+      'Com a últim recurs, canviar el DNS o fer servir una VPN de confiança pot ajudar. No hi ha cap garantia.';
+
+  @override
   String get devicesConnected => 'Connectats';
 
   @override
@@ -2560,6 +2628,11 @@ class AppLocalizationsCa extends AppLocalizations {
   }
 
   @override
+  String deviceReviewProgressNamed(String name, int current, int total) {
+    return '$name · $current de $total';
+  }
+
+  @override
   String get deviceReviewDoneTitle => 'Tot revisat';
 
   @override
@@ -2805,6 +2878,10 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get webGateWrongPin => 'PIN o frase incorrectes.';
+
+  @override
+  String get webGateUnlockConnectionError =>
+      'No es pot connectar amb Gift Huddle.';
 
   @override
   String webGateAttemptsLeft(int count) {

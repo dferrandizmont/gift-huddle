@@ -16,6 +16,7 @@ import 'package:regalos/features/family/domain/delete_impact.dart';
 import 'package:regalos/features/family/domain/family_errors.dart';
 import 'package:regalos/features/family/presentation/reparto_sheet.dart';
 import 'package:regalos/features/settings/presentation/manage_screens.dart';
+import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 
 import '../helpers/legacy_family_fixture.dart';
 import '../helpers/other_phone.dart';
@@ -67,6 +68,24 @@ class _ImpactFamily extends FamilyController {
       FamilyView.fromDoc(_withoutAritz(doc)),
       id,
     );
+  }
+}
+
+class _DelayedInitialImpactFamily extends _ImpactFamily {
+  final initialImpactCaptured = Completer<void>();
+  final releaseInitialImpact = Completer<void>();
+  bool _requested = false;
+
+  @override
+  Future<DeleteImpact> giverAliasDeleteImpact(String id) async {
+    final first = !_requested;
+    _requested = true;
+    final impact = await super.giverAliasDeleteImpact(id);
+    if (first) {
+      initialImpactCaptured.complete();
+      await releaseInitialImpact.future;
+    }
+    return impact;
   }
 }
 
@@ -130,6 +149,12 @@ class _OldDevicesFamily extends FamilyController {
   @override
   Future<void> deleteGiverAlias(String id, {DeleteImpact? expectedImpact}) =>
       throw WishPlanError.devicesNeedUpdate;
+}
+
+class _RemovedPhoneFamily extends FamilyController {
+  @override
+  Future<void> deleteGiverAlias(String id, {DeleteImpact? expectedImpact}) =>
+      throw const V2RevokedException();
 }
 
 /// Una proyección autorizada a medida: Aritz protegido (con `hideOwnGifts`),
@@ -870,6 +895,70 @@ void main() {
         _protectedAritz,
         familyControllerProvider.overrideWith(_ImpactFamily.new),
       ],
+    );
+
+    Future<void> requestHouseholdDelete(WidgetTester tester) async {
+      await tester.tap(find.text('Ajustes').last);
+      await settle(tester);
+      await tapText(tester, 'Quién regala');
+      await tester.tap(
+        find.descendant(
+          of: find.ancestor(
+            of: find.text('Nosotros'),
+            matching: find.byType(ManageRow),
+          ),
+          matching: find.widgetWithText(TextButton, 'Eliminar'),
+        ),
+      );
+    }
+
+    screenTest(
+      'el aviso omite los títulos retirados durante el cálculo inicial',
+      (tester, phone) async {
+        useLegacyFamilyFormat();
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        final controller = familyOf(phone) as _DelayedInitialImpactFamily;
+        await requestHouseholdDelete(tester);
+        await driveAsync(tester, () => controller.initialImpactCaptured.future);
+        try {
+          phone.container.read(_lockedProvider.notifier).set(_gone);
+          await settle(tester);
+        } finally {
+          controller.releaseInitialImpact.complete();
+        }
+        await settle(tester);
+
+        expect(find.text('¿Eliminar a Nosotros?'), findsOneWidget);
+        expect(find.textContaining('Pijama de astronautas'), findsNothing);
+        expect(find.textContaining('«Cocinita de madera»'), findsOneWidget);
+        await _cancelDialog(tester);
+      },
+      size: _tall,
+      overrides: [
+        _protectedAritz,
+        familyControllerProvider.overrideWith(_DelayedInitialImpactFamily.new),
+      ],
+    );
+
+    screenTest(
+      'eliminar a quien regala desde un móvil retirado muestra el aviso',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await requestHouseholdDelete(tester);
+        await settle(tester);
+        await tester.tap(find.widgetWithText(FilledButton, 'Eliminar'));
+        await settle(tester);
+
+        expect(
+          find.text('Han quitado este móvil de la familia'),
+          findsOneWidget,
+        );
+        expect(find.text('Nosotros'), findsOneWidget);
+      },
+      size: _tall,
+      overrides: [familyControllerProvider.overrideWith(_RemovedPhoneFamily.new)],
     );
 
     screenTest('la persona elegida sigue en el campo si se da de alta en otro '

@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 
 import '../theme/regalos_motion.dart';
+import 'flat_fade.dart';
 
 /// Un controlador por pantalla para las entradas escalonadas (§1.6 de
 /// la guía de movimiento): los bloques entran de arriba abajo,
@@ -24,6 +25,7 @@ class StaggerScope extends StatefulWidget {
     this.delay = Duration.zero,
     this.maxItems = 10,
     this.animate = true,
+    this.color,
   });
 
   /// Lo que contiene los [StaggerItem].
@@ -41,6 +43,12 @@ class StaggerScope extends StatefulWidget {
   /// Si la entrada se anima. Con `false` todo sale ya entero (por ejemplo, el
   /// panel de detalle de dos paneles, que ya cambia con su propio eje).
   final bool animate;
+
+  /// El color del fondo liso y opaco sobre el que están los bloques. Con él,
+  /// cada [StaggerItem] se funde sin capa fuera de pantalla ([FlatFade]) y lo
+  /// que contiene se pinta una vez, no en cada fotograma; sin él, con su
+  /// `FadeTransition`.
+  final Color? color;
 
   /// La animación de la entrada del [StaggerScope] más cercano (sin
   /// suscribirse a él), o `null` si no hay. Avanza en cada fotograma de la
@@ -102,8 +110,7 @@ class StaggerScopeState extends State<StaggerScope>
   Duration get _total =>
       _timing.extra +
       widget.delay +
-      _timing.stepOr(widget.step) *
-          (_timing.maxItemsOr(widget.maxItems) - 1) +
+      _timing.stepOr(widget.step) * (_timing.maxItemsOr(widget.maxItems) - 1) +
       _timing.flightOr(RegalosSprings.flightDuration);
 
   /// Si la pantalla se ve ahora (sus animaciones no están paradas).
@@ -163,6 +170,7 @@ class StaggerScopeState extends State<StaggerScope>
     step: widget.step,
     delay: widget.delay,
     maxItems: widget.maxItems,
+    color: widget.color,
     timing: _timing,
     child: widget.child,
   );
@@ -187,6 +195,7 @@ class _StaggerData extends InheritedWidget {
     required this.step,
     required this.delay,
     required this.maxItems,
+    required this.color,
     required this.timing,
     required super.child,
   });
@@ -195,10 +204,12 @@ class _StaggerData extends InheritedWidget {
   final Duration step;
   final Duration delay;
   final int maxItems;
+  final Color? color;
   final _StaggerTiming timing;
 
   @override
-  bool updateShouldNotify(_StaggerData old) => controller != old.controller;
+  bool updateShouldNotify(_StaggerData old) =>
+      controller != old.controller || color != old.color;
 }
 
 /// Un bloque que entra con el [StaggerScope] más cercano: opacidad de 0 a 1
@@ -214,6 +225,8 @@ class StaggerItem extends StatefulWidget {
     required this.index,
     required this.child,
     this.dy = 12,
+    this.flat = true,
+    this.margin = kEntranceVeilMargin,
   });
 
   /// Orden de entrada (0 es el primero).
@@ -224,6 +237,13 @@ class StaggerItem extends StatefulWidget {
 
   /// Cuánto sube, en píxeles.
   final double dy;
+
+  /// Con [StaggerScope.color], si detrás de este bloque está solo ese color. A
+  /// `false` (hay un recuadro de selección por detrás) se funde con capa.
+  final bool flat;
+
+  /// Cuánto se sale el velo del sitio del bloque ([FlatFade.margin]).
+  final EdgeInsets margin;
 
   @override
   State<StaggerItem> createState() => _StaggerItemState();
@@ -278,21 +298,39 @@ class _StaggerItemState extends State<StaggerItem> {
     if (data == null) {
       return widget.child;
     }
+    // Se pide aquí (y no a `data`, que es el del primer día) para seguir los
+    // cambios de tema.
+    final color = context
+        .dependOnInheritedWidgetOfExactType<_StaggerData>()
+        ?.color;
     // La estructura (opacidad y traslación) no cambia nunca, para que al
-    // repetir la entrada el hijo no pierda su estado. La opacidad va con
-    // `FadeTransition` (no reconstruye la fila ni deja una capa a 1); solo la
-    // traslación se recalcula en cada fotograma.
+    // repetir la entrada el hijo no pierda su estado. La opacidad no
+    // reconstruye la fila; solo la traslación se recalcula en cada fotograma.
     final progress = data.controller.drive(
       _ProgressAnimatable((value) => _progress(data, value).clamp(0.0, 1.0)),
     );
-    return FadeTransition(
-      opacity: progress,
-      child: AnimatedBuilder(
-        animation: progress,
-        child: widget.child,
-        builder: (context, child) => Transform.translate(
-          offset: Offset(0, _reduce ? 0 : widget.dy * (1 - progress.value)),
-          child: child,
+    Widget moving(Widget child) => AnimatedBuilder(
+      animation: progress,
+      child: child,
+      builder: (context, child) => Transform.translate(
+        offset: Offset(0, _reduce ? 0 : widget.dy * (1 - progress.value)),
+        child: child,
+      ),
+    );
+    if (color == null) {
+      return FadeTransition(opacity: progress, child: moving(widget.child));
+    }
+    // El contenido tiene su propio límite de repintado: en la entrada solo
+    // cambian el sitio y el velo, y el de fuera (solo mientras dura) evita que
+    // eso repinte lo de alrededor.
+    return AnimatingBoundary(
+      animation: data.controller,
+      child: moving(
+        FlatFade(
+          opacity: progress,
+          color: widget.flat ? color : null,
+          margin: widget.margin,
+          child: RepaintBoundary(child: widget.child),
         ),
       ),
     );

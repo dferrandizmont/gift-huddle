@@ -443,6 +443,54 @@ void main() {
       ),
     );
 
+    for (final scenario in const [
+      (true, 'con cambios'),
+      (false, 'sin cambios'),
+    ]) {
+      screenTest(
+        'iPhone: el gesto del borde ${scenario.$2} '
+        '${scenario.$1 ? 'pregunta antes de descartar' : 'cierra sin preguntar'}',
+        (tester, phone) async {
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          try {
+            service.calls.clear();
+            await _openNora(tester, phone);
+            await tester.tap(find.byTooltip('Añadir deseo'));
+            await settle(tester);
+            expect(find.text('Nuevo deseo'), findsOneWidget);
+            if (scenario.$1) {
+              await tester.enterText(find.byType(TextField).first, 'Patines');
+            }
+            await tester.dragFrom(const Offset(4, 400), const Offset(220, 0));
+            await settle(tester);
+            if (scenario.$1) {
+              expect(find.text('¿Descartar los cambios?'), findsOneWidget);
+              expect(find.text('Nuevo deseo'), findsOneWidget);
+              await tester.tap(find.text('Seguir editando'));
+              await settle(tester);
+              expect(find.text('Nuevo deseo'), findsOneWidget);
+              expect(find.text('Patines'), findsOneWidget);
+              await tester.dragFrom(const Offset(4, 400), const Offset(220, 0));
+              await settle(tester);
+              await tester.tap(find.text('Descartar'));
+              await settle(tester);
+            }
+            expect(find.text('¿Descartar los cambios?'), findsNothing);
+            expect(find.text('Nuevo deseo'), findsNothing);
+            expect(service.calls, isEmpty);
+          } finally {
+            debugDefaultTargetPlatformOverride = null;
+          }
+        },
+        overrides: _overrides(
+          service,
+          reader: 'nora',
+          wishes: const [],
+          own: true,
+        ),
+      );
+    }
+
     screenTest(
       'apuntar un deseo: el «+» abre el editor y guarda por el servicio',
       (tester, phone) async {
@@ -1392,6 +1440,20 @@ void main() {
           tester.platformDispatcher.localeTestValue = Locale(lang);
           await _openNoraWithPlans(tester, phone, ['p1', 'p2']);
           final l10n = lookupAppLocalizations(Locale(lang));
+          // Con letra grande las filas quedan por debajo: la lista solo
+          // construye las que se ven.
+          for (
+            var i = 0;
+            i < 20 && find.text(l10n.wishConflict).evaluate().length < 2;
+            i++
+          ) {
+            await tester.drag(
+              find.byType(CustomScrollView).first,
+              const Offset(0, -200),
+            );
+            await tester.pump();
+          }
+          await settle(tester);
           expect(find.text(l10n.wishConflict), findsNWidgets(2));
           await tester.ensureVisible(find.text('Bicicleta roja').first);
           await settle(tester);

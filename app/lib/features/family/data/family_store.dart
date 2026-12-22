@@ -726,10 +726,18 @@ class FamilyStore {
 
   /// Borra de este móvil la copia local del ámbito de [personId] y lo que
   /// hubiera guardado con [saveOverflow].
-  Future<void> deleteScope(String personId) => _inGeneration(() async {
-    await _files.delete(_scopeFile('scope', personId));
-    await _files.delete(_scopeFile('overflow', personId));
-  });
+  Future<void> deleteScope(String personId, {void Function()? beforeDelete}) =>
+      _inGeneration(() async {
+        final scope = _scopeFile('scope', personId);
+        final overflow = _scopeFile('overflow', personId);
+        if (beforeDelete != null &&
+            (await _files.read(scope) != null ||
+                await _files.read(overflow) != null)) {
+          beforeDelete();
+        }
+        await _files.delete(scope);
+        await _files.delete(overflow);
+      });
 
   /// A saved recipient tombstone retires the entire scope, including records
   /// whose recipient field is absent. Keep revision floors before removing
@@ -2402,6 +2410,9 @@ class FamilyStore {
     if (!scoped.recoveryStaging) throw StateError('not recovery staging');
     final prefix = await scoped.prefix();
     final directory = await GenerationDirectory.read(scoped.root);
+    if (directory == null && prefix == await legacyFamilyPrefix(scoped.root)) {
+      return;
+    }
     if (directory != null &&
         directory.entries.keys.any(
           (id) =>

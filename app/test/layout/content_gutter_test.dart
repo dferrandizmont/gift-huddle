@@ -61,6 +61,36 @@ void main() {
     expect(tester.state(find.byType(Scrollable)), same(state));
   });
 
+  testWidgets('ContentSliverView: los mismos márgenes que ContentListView', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(1400, 800)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Widget list() => ContentSliverView(
+      maxWidth: 640,
+      padding: const EdgeInsets.only(top: 8, bottom: 24),
+      slivers: const [
+        SliverToBoxAdapter(child: SizedBox(key: ValueKey('fila'), height: 40)),
+        SliverToBoxAdapter(child: SizedBox(key: ValueKey('otra'), height: 600)),
+      ],
+    );
+    final row = find.byKey(const ValueKey('fila'));
+
+    await tester.pumpWidget(_host(390, list()));
+    expect(tester.getRect(find.byType(CustomScrollView)).width, 390);
+    expect(tester.getRect(row), const Rect.fromLTWH(0, 8, 390, 40));
+    final state = tester.state<ScrollableState>(find.byType(Scrollable));
+    // 8 + 40 + 600 + 24 en 600 de alto.
+    expect(state.position.maxScrollExtent, 72);
+
+    await tester.pumpWidget(_host(1200, list()));
+    expect(tester.getRect(find.byType(CustomScrollView)).width, 1200);
+    expect(tester.getRect(row), const Rect.fromLTWH(280, 8, 640, 40));
+    expect(tester.state(find.byType(Scrollable)), same(state));
+  });
+
   testWidgets('ContentFloatingButton: el botón queda al borde de la columna '
       'y mide lo mismo', (tester) async {
     tester.view

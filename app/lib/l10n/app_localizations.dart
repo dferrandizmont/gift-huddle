@@ -3736,6 +3736,113 @@ abstract class AppLocalizations {
   /// **'Si tienes internet, puede que tu operador esté bloqueando el servicio. Prueba con datos móviles u otra wifi.'**
   String get syncBlockedHint;
 
+  /// Título de la ayuda de conexión (hoja) y fila de Ajustes que la abre (ADR 0014, D).
+  ///
+  /// In es, this message translates to:
+  /// **'Si no se puede conectar'**
+  String get connectionHelpTitle;
+
+  /// Botón bajo el aviso de que no se puede conectar: abre o despliega la ayuda de conexión.
+  ///
+  /// In es, this message translates to:
+  /// **'Qué puedo hacer'**
+  String get connectionHelpAction;
+
+  /// Frase bajo el título de la ayuda de conexión. No nombra a nadie ni asegura que sea un bloqueo.
+  ///
+  /// In es, this message translates to:
+  /// **'Si internet funciona y esto no, puede ser tu operador: algunos bloquean a ratos servicios como este.'**
+  String get connectionHelpIntro;
+
+  /// Ayuda de conexión: lo primero que se dice.
+  ///
+  /// In es, this message translates to:
+  /// **'Tus cambios están guardados'**
+  String get connectionHelpSavedTitle;
+
+  /// Ayuda de conexión, en la app del móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Siguen en este móvil y se enviarán solos en cuanto la app vuelva a conectar.'**
+  String get connectionHelpSavedBody;
+
+  /// Ayuda de conexión, en la versión web.
+  ///
+  /// In es, this message translates to:
+  /// **'Lo que hayas cambiado sigue en este navegador y se enviará solo en cuanto la web vuelva a conectar.'**
+  String get connectionHelpSavedBodyWeb;
+
+  /// Ayuda de conexión: primer paso.
+  ///
+  /// In es, this message translates to:
+  /// **'Prueba con otra red'**
+  String get connectionHelpNetworkTitle;
+
+  /// Ayuda de conexión, en la app del móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Datos móviles u otra wifi. Mejor si es de otro operador.'**
+  String get connectionHelpNetworkBody;
+
+  /// Ayuda de conexión, en la versión web.
+  ///
+  /// In es, this message translates to:
+  /// **'Comparte los datos de tu móvil con este ordenador, o usa otra wifi.'**
+  String get connectionHelpNetworkBodyWeb;
+
+  /// Ayuda de conexión, en la app del móvil: para quien usa la web.
+  ///
+  /// In es, this message translates to:
+  /// **'Si te pasa en el ordenador'**
+  String get connectionHelpComputerTitle;
+
+  /// Ayuda de conexión, en la app del móvil. «Él» es el ordenador.
+  ///
+  /// In es, this message translates to:
+  /// **'Comparte con él los datos de tu móvil.'**
+  String get connectionHelpComputerBody;
+
+  /// Ayuda de conexión: qué no hacer.
+  ///
+  /// In es, this message translates to:
+  /// **'No borres nada'**
+  String get connectionHelpKeepTitle;
+
+  /// Ayuda de conexión, en la app del móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'No hace falta volver a conectar los móviles. En el ordenador, no borres los datos del navegador.'**
+  String get connectionHelpKeepBody;
+
+  /// Ayuda de conexión, en la versión web.
+  ///
+  /// In es, this message translates to:
+  /// **'Si borras los datos del navegador o vuelves a conectar este ordenador, se pierde lo que aún no se ha enviado.'**
+  String get connectionHelpKeepBodyWeb;
+
+  /// Ayuda de conexión, en la app del móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Si un enlace de invitación no abre'**
+  String get connectionHelpInviteTitle;
+
+  /// Ayuda de conexión. Los huecos son los nombres exactos de los botones de la app.
+  ///
+  /// In es, this message translates to:
+  /// **'Cópialo y, en la app, usa «{paste}» (en {share}, {more}). En un móvil recién instalado: «{join}».'**
+  String connectionHelpInviteBody(
+    String paste,
+    String share,
+    String more,
+    String join,
+  );
+
+  /// Ayuda de conexión: al final, sin garantía.
+  ///
+  /// In es, this message translates to:
+  /// **'Como último recurso, cambiar el DNS o usar una VPN de confianza puede ayudar. No hay garantía.'**
+  String get connectionHelpLastResort;
+
   /// Cabecera de la lista de móviles de la familia; a su derecha va cuántos hay.
   ///
   /// In es, this message translates to:
@@ -4204,6 +4311,12 @@ abstract class AppLocalizations {
   /// **'{current} de {total}'**
   String deviceReviewProgress(int current, int total);
 
+  /// Qué móvil de la bandeja se está viendo, con el nombre del móvil para distinguir dos de la misma persona: «Pixel de Aritz · 1 de 3».
+  ///
+  /// In es, this message translates to:
+  /// **'{name} · {current} de {total}'**
+  String deviceReviewProgressNamed(String name, int current, int total);
+
   /// Título de la bandeja cuando no queda ningún móvil por confirmar.
   ///
   /// In es, this message translates to:
@@ -4629,6 +4742,12 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'PIN o frase incorrectos.'**
   String get webGateWrongPin;
+
+  /// Error de desbloqueo de la web cuando no llega al servidor por ninguna ruta (sin red o con el servicio bloqueado). El PIN no se ha comprobado.
+  ///
+  /// In es, this message translates to:
+  /// **'No se puede conectar con Gift Huddle.'**
+  String get webGateUnlockConnectionError;
 
   /// Intentos que quedan antes de que la guarda suspenda la web.
   ///

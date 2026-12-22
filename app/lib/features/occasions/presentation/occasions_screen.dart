@@ -258,6 +258,12 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                 color: t.soft,
                 withSheen: false,
                 child: StaggerItem(
+                  // Con dos paneles, el recuadro de la fila elegida va por
+                  // detrás.
+                  flat: !(panes && o.id == selectedId),
+                  // El borde de la tarjeta está en el borde de la fila, arriba
+                  // también (encima solo hay el hueco de la anterior).
+                  margin: panes ? EdgeInsets.zero : const EdgeInsets.all(1),
                   index: order++,
                   child: _OccasionRow(
                     occasion: o,
@@ -342,7 +348,10 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
         floatingActionButton: occasions.isEmpty || panes
             ? null
             : const AddGiftButton(),
+        // Los bloques están sobre el fondo de pantalla: entran sin capas
+        // fuera de pantalla.
         body: StaggerScope(
+          color: t.bg,
           child: SafeArea(
             bottom: false,
             child: Column(
@@ -379,6 +388,7 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                                   icon: AppIcons.occasions,
                                   title: l10n.emptyOccasionsTitle,
                                   message: l10n.emptyOccasionsMessage,
+                                  color: t.bg,
                                 ),
                               ),
                             ],
@@ -420,10 +430,19 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                                       CrossAxisAlignment.stretch,
                                   children: [
                                     if (budgetCard != null)
-                                      StaggerItem(index: 0, child: budgetCard)
+                                      StaggerItem(
+                                        index: 0,
+                                        flat:
+                                            !(panes &&
+                                                selectedId == kBudgetRowId),
+                                        child: budgetCard,
+                                      )
                                     else if (!web)
                                       StaggerItem(
                                         index: 0,
+                                        flat:
+                                            !(panes &&
+                                                selectedId == kBudgetRowId),
                                         child: nativeBudgetRow,
                                       ),
                                     // El hueco que dejaba la cabecera del primer grupo.

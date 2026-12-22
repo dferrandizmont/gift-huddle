@@ -10,6 +10,7 @@ import '../../../core/format/money.dart';
 import '../../../core/layout/pane_scope.dart';
 import '../../../core/layout/two_pane.dart' show PaneEntranceScope;
 import '../../../core/layout/window_class.dart';
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/motion/page_physics.dart';
 import '../../../core/motion/unlock_cascade.dart';
 import '../../../core/sync/model.dart';
@@ -378,13 +379,21 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
                                     animation: controller,
                                     child: card,
                                     builder: (context, child) {
-                                      final d = _outside(i)
-                                          .abs()
-                                          .clamp(0.0, 1.0);
-                                      return Opacity(
-                                        opacity: 1 - 0.35 * d,
-                                        child: Transform.scale(
-                                          scale: 1 - 0.05 * d,
+                                      final d = _outside(
+                                        i,
+                                      ).abs().clamp(0.0, 1.0);
+                                      // Atenuada sin capa: detrás solo está
+                                      // el fondo de pantalla.
+                                      return Transform.scale(
+                                        scale: 1 - 0.05 * d,
+                                        child: FlatFade(
+                                          opacity: AlwaysStoppedAnimation(
+                                            1 - 0.35 * d,
+                                          ),
+                                          color: RegalosTokens.of(context).bg,
+                                          // La escala deja sus bordes a medio
+                                          // píxel.
+                                          margin: const EdgeInsets.all(1),
                                           child: child,
                                         ),
                                       );
@@ -789,9 +798,7 @@ class _CardTexts {
     // (QA 1.0.7, m1).
     final free = wishes.ofOccasion(next.occasion.id);
     final none = free > 0 ? l10n.wishCount(free) : l10n.occasionNoGiftsYet;
-    meta = mine.isEmpty
-        ? none
-        : l10n.occasionGiftsBought(bought, mine.length);
+    meta = mine.isEmpty ? none : l10n.occasionGiftsBought(bought, mine.length);
     shortMeta = mine.isEmpty
         ? none
         : l10n.occasionGiftsBoughtShort(bought, mine.length);

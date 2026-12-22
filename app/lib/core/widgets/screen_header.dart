@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../layout/pane_scope.dart';
@@ -72,6 +74,25 @@ class ScreenHeader extends StatelessWidget {
   /// La altura mínima de la cabecera de un panel de detalle.
   static const double kDetailHeaderHeight = 88;
 
+  /// Cuánto baja la flecha (de 44 px) para que su centro quede en el de la
+  /// primera línea del título: la línea de encima ([hasEyebrow]) más media
+  /// línea de título, con la letra del sistema, menos media flecha. Nunca
+  /// sube de 0.
+  static double _backTopOffset(
+    BuildContext context,
+    RegalosTokens t, {
+    required bool hasEyebrow,
+    required bool compactTitle,
+  }) {
+    final scaler = MediaQuery.textScalerOf(context);
+    double line(TextStyle s) => scaler.scale(s.fontSize!) * (s.height ?? 1.2);
+    final title = compactTitle
+        ? t.styles.screenTitleSmall
+        : t.styles.screenTitle;
+    final above = hasEyebrow ? line(t.styles.caption) : 0.0;
+    return math.max(0.0, above + line(title) / 2 - 22);
+  }
+
   Widget _foldable(Widget child) =>
       folded == null ? child : FoldBox(folded: folded!, child: child);
 
@@ -104,6 +125,22 @@ class ScreenHeader extends StatelessWidget {
                           .height!) /
               2
         : 0.0;
+    // Con la flecha de volver y un subtítulo (que puede ocupar varias líneas),
+    // la flecha no se centra en la columna entera: se queda a la altura de la
+    // línea del título. Con una sola línea de subtítulo coincide con el centro
+    // de siempre; con varias, deja de bajar con ellas. En las cabeceras que se
+    // pliegan o llevan adorno, el centrado de siempre.
+    final alignBackToTitle =
+        hasBack && extraLine && folded == null && leading == null;
+    final backTop = alignBackToTitle
+        ? _backTopOffset(
+            context,
+            t,
+            hasEyebrow: eyebrow != null,
+            compactTitle: compactTitle,
+          ) +
+          titleAlign
+        : 0.0;
     final body = Padding(
       padding: hasBack
           ? const EdgeInsets.fromLTRB(4, 8, 8, 4)
@@ -111,27 +148,30 @@ class ScreenHeader extends StatelessWidget {
       child: ConstrainedBox(
         constraints: BoxConstraints(minHeight: hasBack ? 0 : 44),
         child: Row(
-          crossAxisAlignment: topAligned
+          crossAxisAlignment: topAligned || alignBackToTitle
               ? CrossAxisAlignment.start
               : CrossAxisAlignment.center,
           children: [
             if (hasBack)
-              Semantics(
-                container: true,
-                button: true,
-                label: backLabel,
-                excludeSemantics: true,
-                onTap: onBack,
-                child: SizedBox.square(
-                  dimension: 44,
-                  child: InkResponse(
-                    onTap: onBack,
-                    customBorder: const CircleBorder(),
-                    child: Center(
-                      child: StrokeIcon(
-                        AppIcons.back,
-                        color: t.text,
-                        strokeWidth: 1.9,
+              Padding(
+                padding: EdgeInsets.only(top: backTop),
+                child: Semantics(
+                  container: true,
+                  button: true,
+                  label: backLabel,
+                  excludeSemantics: true,
+                  onTap: onBack,
+                  child: SizedBox.square(
+                    dimension: 44,
+                    child: InkResponse(
+                      onTap: onBack,
+                      customBorder: const CircleBorder(),
+                      child: Center(
+                        child: StrokeIcon(
+                          AppIcons.back,
+                          color: t.text,
+                          strokeWidth: 1.9,
+                        ),
                       ),
                     ),
                   ),
@@ -178,6 +218,11 @@ class ScreenHeader extends StatelessWidget {
             for (final action in actions)
               topAligned
                   ? SizedBox(height: 44, child: Center(child: action))
+                  : alignBackToTitle
+                  ? Padding(
+                      padding: EdgeInsets.only(top: backTop),
+                      child: action,
+                    )
                   : action,
           ],
         ),

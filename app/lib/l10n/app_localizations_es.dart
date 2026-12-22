@@ -2275,6 +2275,73 @@ class AppLocalizationsEs extends AppLocalizations {
       'Si tienes internet, puede que tu operador esté bloqueando el servicio. Prueba con datos móviles u otra wifi.';
 
   @override
+  String get connectionHelpTitle => 'Si no se puede conectar';
+
+  @override
+  String get connectionHelpAction => 'Qué puedo hacer';
+
+  @override
+  String get connectionHelpIntro =>
+      'Si internet funciona y esto no, puede ser tu operador: algunos bloquean a ratos servicios como este.';
+
+  @override
+  String get connectionHelpSavedTitle => 'Tus cambios están guardados';
+
+  @override
+  String get connectionHelpSavedBody =>
+      'Siguen en este móvil y se enviarán solos en cuanto la app vuelva a conectar.';
+
+  @override
+  String get connectionHelpSavedBodyWeb =>
+      'Lo que hayas cambiado sigue en este navegador y se enviará solo en cuanto la web vuelva a conectar.';
+
+  @override
+  String get connectionHelpNetworkTitle => 'Prueba con otra red';
+
+  @override
+  String get connectionHelpNetworkBody =>
+      'Datos móviles u otra wifi. Mejor si es de otro operador.';
+
+  @override
+  String get connectionHelpNetworkBodyWeb =>
+      'Comparte los datos de tu móvil con este ordenador, o usa otra wifi.';
+
+  @override
+  String get connectionHelpComputerTitle => 'Si te pasa en el ordenador';
+
+  @override
+  String get connectionHelpComputerBody =>
+      'Comparte con él los datos de tu móvil.';
+
+  @override
+  String get connectionHelpKeepTitle => 'No borres nada';
+
+  @override
+  String get connectionHelpKeepBody =>
+      'No hace falta volver a conectar los móviles. En el ordenador, no borres los datos del navegador.';
+
+  @override
+  String get connectionHelpKeepBodyWeb =>
+      'Si borras los datos del navegador o vuelves a conectar este ordenador, se pierde lo que aún no se ha enviado.';
+
+  @override
+  String get connectionHelpInviteTitle => 'Si un enlace de invitación no abre';
+
+  @override
+  String connectionHelpInviteBody(
+    String paste,
+    String share,
+    String more,
+    String join,
+  ) {
+    return 'Cópialo y, en la app, usa «$paste» (en $share, $more). En un móvil recién instalado: «$join».';
+  }
+
+  @override
+  String get connectionHelpLastResort =>
+      'Como último recurso, cambiar el DNS o usar una VPN de confianza puede ayudar. No hay garantía.';
+
+  @override
   String get devicesConnected => 'Conectados';
 
   @override
@@ -2561,6 +2628,11 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
+  String deviceReviewProgressNamed(String name, int current, int total) {
+    return '$name · $current de $total';
+  }
+
+  @override
   String get deviceReviewDoneTitle => 'Todo revisado';
 
   @override
@@ -2804,6 +2876,10 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get webGateWrongPin => 'PIN o frase incorrectos.';
+
+  @override
+  String get webGateUnlockConnectionError =>
+      'No se puede conectar con Gift Huddle.';
 
   @override
   String webGateAttemptsLeft(int count) {

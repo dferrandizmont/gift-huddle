@@ -4,6 +4,7 @@ import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_names.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -16,6 +17,7 @@ import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/core/sync/wish_author.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
@@ -2603,6 +2605,283 @@ void main() {
         isTrue,
       );
       expect(a.controller.pendingGiftDeleteDeadline(published.id), isNull);
+    });
+  });
+
+  test(
+    'a failed Undo blocks the RX publication before its signed policy',
+    () async {
+      final disk = ClosingDisk();
+      final a = await install(family.aritz, disk: disk, withKey: true);
+      await a.controller.activateProtection('nora');
+      await a.controller.upsertGift(gift('g'));
+      final b = await install(
+        family.leo,
+        withKey: true,
+        doc: a.common,
+        slots: await a.store.readSlots(),
+      );
+      await a.store.raiseCommonFormatFloor(kCommonFormatLatest);
+      await b.store.raiseCommonFormatFloor(kCommonFormatLatest);
+
+      expect(await a.controller.deleteGiftWithUndo('g'), isTrue);
+      disk.failAt = disk.files.keys.singleWhere(
+        (name) => name.startsWith('family.giftDeletes.'),
+      );
+      await expectLater(a.controller.undoDeleteGift('g'), throwsStateError);
+
+      await b.controller.deactivateProtection('nora');
+      final published = FamilyView.fromDoc(b.common).gifts.single;
+      final file = await b.phone.container
+          .read(shareServiceProvider)
+          .buildEnvelope();
+      expect(isExchangeFile(file), isTrue);
+      await a.phone.container
+          .read(shareServiceProvider)
+          .importEnvelopeBytes(file);
+      expect(publishedPolicy(a.common, 'nora')?.hideOwnGifts, isFalse);
+      expect(
+        (await a.store.readSlots())
+            .authenticatedPolicy('nora', family.view)
+            ?.hideOwnGifts,
+        isTrue,
+      );
+      expect(a.common.record(Collections.gifts, published.id), isNull);
+      expect(await a.controller.upsertGift(gift('g', title: 'Puzle')), isFalse);
+      expect(
+        await a.controller.upsertGift(gift(published.id, title: 'Puzle')),
+        isFalse,
+      );
+
+      await exchange(a, b);
+      expect(
+        await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+        isFalse,
+      );
+      expect(await a.controller.undoDeleteGift('g'), isTrue);
+      expect(
+        await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+        isTrue,
+      );
+    },
+  );
+
+  for (final channel in ['sync', 'file', 'web']) {
+    test('a failed Undo follows an RG 4 publication from $channel', () async {
+      final disk = ClosingDisk();
+      final familyKey = await FamilyKey.generate();
+      final web = channel == 'web'
+          ? await Phone.create('leo-web', 'leo', 4)
+          : null;
+      var registry = family.registry;
+      if (web != null) {
+        final record = await DeviceRecord.create(
+          keys: web.keys,
+          listId: kListId,
+          deviceId: web.id,
+          personId: web.self,
+          kind: DeviceKind.web,
+        );
+        registry = await registry.withRecord(record);
+        registry = await registry.withVouch(
+          await Vouch.create(
+            keys: family.leo.keys,
+            voucher: await family.leo.record(),
+            record: record,
+          ),
+        );
+      }
+      final a = await install(
+        family.aritz,
+        disk: disk,
+        familyKey: familyKey,
+        registry: registry,
+      );
+      await a.store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+      await a.store.saveCommonKeyMode(CommonKeyMode.simple);
+      await a.controller.activateProtection('nora');
+      expect(await a.controller.upsertGift(gift('g')), isTrue);
+      final b = await install(
+        family.leo,
+        doc: a.common,
+        familyKey: familyKey,
+        registry: registry,
+      );
+      await b.store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+      await b.store.saveCommonKeyMode(CommonKeyMode.simple);
+
+      final now = DateTime.fromMillisecondsSinceEpoch(
+        clock.now().millisecondsSinceEpoch,
+      );
+      expect(
+        await withClock(
+          Clock.fixed(now),
+          () => a.controller.deleteGiftWithUndo('g'),
+        ),
+        isTrue,
+      );
+      final deadline = (await a.controller.visibleGiftDeleteDeadline('g'))!;
+      final journal = disk.files.keys.singleWhere(
+        (name) => name.startsWith('family.giftDeletes.'),
+      );
+      disk.failAt = journal;
+      await expectLater(a.controller.undoDeleteGift('g'), throwsStateError);
+
+      await b.controller.deactivateProtection('nora');
+      final published = FamilyView.fromDoc(b.common).gifts.single;
+      if (channel == 'file') {
+        final file = await b.phone.container
+            .read(shareServiceProvider)
+            .buildEnvelope();
+        await a.phone.container
+            .read(shareServiceProvider)
+            .importEnvelopeBytes(file);
+        expect(a.common.record(Collections.surprises, 'g')?.isDeleted, isFalse);
+      } else {
+        final worker = FakeWorkerV2();
+        final transport = worker.client();
+        final localA = await localFor(a);
+        final syncId = localA.identity.syncId;
+        final mobileAuth = V2Auth(
+          syncId: syncId,
+          deviceId: family.leo.id,
+          credential: family.leo.keys.serviceCredential,
+        );
+        Future<Uint8List> sealPublication(String writer, int revision) =>
+            sealCommonEnvelopeV4Simple(
+              doc: b.common,
+              syncId: syncId,
+              writer: writer,
+              revision: revision,
+              familyKey: familyKey,
+              purpose: FamilyDocPurpose.sync,
+            );
+        expect(
+          await transport.createList(
+            mobileAuth,
+            V2SnapshotUpload(
+              common: await sealPublication(family.leo.id, 1),
+              registry: registry.toJson(),
+              keyPackages: const [],
+              minCommonFormat: kCommonEnvelopeV4Version,
+            ),
+          ),
+          isA<V2WriteOk>(),
+        );
+        worker.addCredentialForTesting(
+          syncId,
+          family.aritz.id,
+          family.aritz.keys.serviceCredential,
+        );
+        if (web != null) {
+          worker.addCredentialForTesting(
+            syncId,
+            web.id,
+            web.keys.serviceCredential,
+            role: 'web',
+            approvedBy: family.leo.id,
+          );
+          final webAuth = V2Auth(
+            syncId: syncId,
+            deviceId: web.id,
+            credential: web.keys.serviceCredential,
+          );
+          final version = await transport.announceCommonFormat(
+            webAuth,
+            kCommonEnvelopeV4Version,
+          );
+          expect(
+            await transport.putCommon(
+              webAuth,
+              version: version,
+              common: await sealPublication(web.id, version + 1),
+            ),
+            isA<V2WriteOk>(),
+          );
+        }
+        await SyncV2Engine(transport: transport, local: localA).sync();
+      }
+      expect(
+        a.common.record(Collections.gifts, published.id)?.isDeleted,
+        isFalse,
+      );
+      expect(
+        await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+        isFalse,
+      );
+      // The journal still has only the original ID. Reopen before expiry
+      // without another sync round to recover the published gift's block.
+      final journalBeforeRestart = await a.phone.container
+          .read(giftDeleteStoreProvider)
+          .read((await a.store.load())!.identity);
+      expect(journalBeforeRestart['g']!.publishedId, isNull);
+
+      final beforeDeadline = deadline.subtract(const Duration(seconds: 1));
+      await withClock(Clock.fixed(beforeDeadline), () async {
+        a.phone.restart();
+        await a.phone.container.read(familyControllerProvider.future);
+        expect(
+          await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+          isFalse,
+        );
+        expect(await a.controller.visiblePendingGiftDeletes(reopenedOnly: true), {
+          published.id: deadline,
+        });
+        disk.failAt = journal;
+        await expectLater(
+          a.controller.undoDeleteGift(published.id),
+          throwsStateError,
+        );
+      });
+      await withClock(Clock.fixed(deadline), () async {
+        expect(await a.controller.undoDeleteGift(published.id), isTrue);
+      });
+      expect(
+        await a.controller.setGiftStatus(published.id, GiftStatus.bought),
+        isTrue,
+      );
+      expect(
+        await a.phone.container
+            .read(giftDeleteStoreProvider)
+            .read((await a.store.load())!.identity),
+        isEmpty,
+      );
+    });
+  }
+
+  test('RG 4 Undo can use the original gift after a failed merge', () async {
+    final disk = ClosingDisk();
+    final key = await FamilyKey.generate();
+    final a = await install(family.aritz, disk: disk, familyKey: key);
+    await a.store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+    await a.store.saveCommonKeyMode(CommonKeyMode.simple);
+    await a.controller.activateProtection('nora');
+    expect(await a.controller.upsertGift(gift('g')), isTrue);
+    final b = await install(family.leo, doc: a.common, familyKey: key);
+    await b.store.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+    await b.store.saveCommonKeyMode(CommonKeyMode.simple);
+    await b.controller.deactivateProtection('nora');
+    final id = FamilyView.fromDoc(b.common).gifts.single.id;
+
+    final now = DateTime.fromMillisecondsSinceEpoch(
+      clock.now().millisecondsSinceEpoch,
+    );
+    await withClock(Clock.fixed(now), () async {
+      expect(await a.controller.deleteGiftWithUndo('g'), isTrue);
+
+      disk.failAt = 'family.doc';
+      await expectLater(exchange(a, b), throwsStateError);
+      expect(disk.failAt, isNull);
+      expect(a.common.record(Collections.gifts, id), isNull);
+      expect(a.common.record(Collections.surprises, 'g')?.isDeleted, isFalse);
+      final saved = await a.phone.container
+          .read(giftDeleteStoreProvider)
+          .read((await a.store.load())!.identity);
+      expect(saved['g']!.publishedId, id);
+
+      expect(await a.controller.undoDeleteGift('g'), isTrue);
+      expect(await a.controller.setGiftStatus('g', GiftStatus.bought), isTrue);
+      expect(await a.controller.visiblePendingGiftDeletes(), isEmpty);
     });
   });
 

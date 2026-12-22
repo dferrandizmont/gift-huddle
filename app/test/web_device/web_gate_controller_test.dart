@@ -485,6 +485,45 @@ void main() {
     );
   });
 
+  test('no route reaches the guard: connection error, sent once', () async {
+    var opens = 0;
+    h.worker.tamper = (method, uri, response) {
+      if (uri.path.endsWith('/open')) {
+        opens++;
+        throw const SyncTransportException(SyncFailure.network, 'blocked');
+      }
+      return response;
+    };
+    await gate.submitPin('123456');
+    expect(opens, 1, reason: 'an unlock of uncertain outcome is not retried');
+    expect(
+      gate.view,
+      isA<WebGateUnlock>()
+          .having((v) => v.connectionError, 'connection', true)
+          .having((v) => v.wrongPin, 'wrong', false),
+    );
+    expect(h.vault.status, VaultStatus.locked);
+
+    h.worker.tamper = null;
+    cooldown();
+    await gate.submitPin('123456');
+    expect(gate.view, isA<WebGateOpen>());
+  });
+
+  test('a server error is not a connection error', () async {
+    h.worker.tamper = (method, uri, response) {
+      if (uri.path.endsWith('/open')) {
+        throw const SyncTransportException(SyncFailure.server, '502');
+      }
+      return response;
+    };
+    await gate.submitPin('123456');
+    expect(
+      gate.view,
+      isA<WebGateUnlock>().having((v) => v.connectionError, 'connection', false),
+    );
+  });
+
   test('open -> synchronous cover -> cancel -> dispose -> locked; no mobile container survives', () async {
     await gate.submitPin('123456');
     expect(gate.view, isA<WebGateOpen>());

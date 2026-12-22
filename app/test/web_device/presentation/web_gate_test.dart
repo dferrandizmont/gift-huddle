@@ -469,6 +469,101 @@ void main() {
       },
     );
 
+    testWidgets('sin conexión: lo dice bajo el campo, sin «PIN incorrecto»', (
+      tester,
+    ) async {
+      final actions = FakeGateActions();
+      await pumpWeb(
+        tester,
+        _gate(const WebGateUnlock(connectionError: true), actions),
+      );
+      final l10n = l10nOf(tester);
+      expect(
+        find.text('No se puede conectar con Gift Huddle.'),
+        findsOneWidget,
+      );
+      expect(l10n.webGateUnlockConnectionError, isNot(contains('fútbol')));
+      expect(find.textContaining(l10n.webGateWrongPin), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('sin conexión: la ayuda se despliega en la propia tarjeta', (
+      tester,
+    ) async {
+      final actions = FakeGateActions();
+      await pumpWeb(
+        tester,
+        _gate(const WebGateUnlock(connectionError: true), actions),
+        size: phoneSize,
+      );
+      final l10n = l10nOf(tester);
+      expect(find.text(l10n.connectionHelpSavedBodyWeb), findsNothing);
+
+      await tester.ensureVisible(find.text(l10n.connectionHelpAction));
+      await tester.tap(find.text(l10n.connectionHelpAction));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(l10n.connectionHelpSavedBodyWeb), findsOneWidget);
+      expect(find.text(l10n.connectionHelpNetworkBodyWeb), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.ensureVisible(find.text(l10n.connectionHelpAction));
+      await tester.tap(find.text(l10n.connectionHelpAction));
+      // El primer fotograma arranca el pliegue; el segundo lo termina.
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(l10n.connectionHelpSavedBodyWeb), findsNothing);
+      expect(actions.calls, isEmpty);
+      await unmount(tester);
+    });
+
+    testWidgets('con un PIN erróneo no se ofrece la ayuda de conexión', (
+      tester,
+    ) async {
+      await pumpWeb(
+        tester,
+        _gate(const WebGateUnlock(wrongPin: true), FakeGateActions()),
+      );
+      expect(find.text(l10nOf(tester).connectionHelpAction), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('al conectar sin red: la ayuda se despliega sin lo de los '
+        'cambios guardados', (tester) async {
+      final actions = FakeGateActions();
+      await pumpWeb(
+        tester,
+        _gate(const WebGateConnectFailed(WebConnectFailure.network), actions),
+        size: phoneSize,
+      );
+      final l10n = l10nOf(tester);
+      expect(find.text(l10n.connectionHelpNetworkBodyWeb), findsNothing);
+
+      await tester.ensureVisible(find.text(l10n.connectionHelpAction));
+      await tester.tap(find.text(l10n.connectionHelpAction));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(l10n.connectionHelpNetworkBodyWeb), findsOneWidget);
+      expect(find.text(l10n.connectionHelpLastResort), findsOneWidget);
+      expect(find.text(l10n.connectionHelpSavedBodyWeb), findsNothing);
+      expect(find.text(l10n.connectionHelpKeepBodyWeb), findsNothing);
+      expect(tester.takeException(), isNull);
+      expect(actions.calls, isEmpty);
+      await unmount(tester);
+    });
+
+    testWidgets('con el código caducado no se ofrece la ayuda de conexión', (
+      tester,
+    ) async {
+      await pumpWeb(
+        tester,
+        _gate(
+          const WebGateConnectFailed(WebConnectFailure.expired),
+          FakeGateActions(),
+        ),
+      );
+      expect(find.text(l10nOf(tester).connectionHelpAction), findsNothing);
+      await unmount(tester);
+    });
+
     testWidgets('la cuenta atrás deshabilita el botón hasta llegar a cero', (
       tester,
     ) async {

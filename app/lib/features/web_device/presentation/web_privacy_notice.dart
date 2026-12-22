@@ -41,6 +41,10 @@ class _WebPrivacyNoticeHostState extends ConsumerState<WebPrivacyNoticeHost> {
   Route<void>? _route;
   bool _closing = false;
 
+  /// La aceptación ya está guardada, pero el estado de la web (que se recarga
+  /// aparte) puede tardar en decirlo: mientras tanto el aviso no vuelve.
+  bool _accepted = false;
+
   @override
   void initState() {
     super.initState();
@@ -52,10 +56,11 @@ class _WebPrivacyNoticeHostState extends ConsumerState<WebPrivacyNoticeHost> {
   void _syncAfterFrame() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _closing) return;
-      if (_required) {
-        _show();
-      } else {
+      if (!_required) {
+        _accepted = false;
         _hide();
+      } else if (!_accepted) {
+        _show();
       }
     });
   }
@@ -89,8 +94,16 @@ class _WebPrivacyNoticeHostState extends ConsumerState<WebPrivacyNoticeHost> {
         context,
         avoidKeyboard: false,
         builder: (dialogContext) {
-          _route = ModalRoute.of(dialogContext) as Route<void>?;
-          return WebPrivacyNoticeDialog(accept: accept, opener: opener);
+          // Mientras se cierra también se reconstruye: ya no es el actual.
+          final route = ModalRoute.of(dialogContext) as Route<void>?;
+          if (route?.isActive ?? false) _route = route;
+          return WebPrivacyNoticeDialog(
+            accept: () async {
+              await accept();
+              _accepted = true;
+            },
+            opener: opener,
+          );
         },
       ).then((_) {
         _route = null;
@@ -163,7 +176,10 @@ class _WebPrivacyNoticeDialogState extends State<WebPrivacyNoticeDialog> {
     setState(() => _busy = true);
     try {
       await widget.accept();
-      if (mounted) Navigator.of(context).pop();
+      // Si el estado llegó antes, el anfitrión ya lo ha retirado.
+      if (mounted && (ModalRoute.of(context)?.isActive ?? false)) {
+        Navigator.of(context).pop();
+      }
     } on Object {
       if (mounted) setState(() => _busy = false);
     }

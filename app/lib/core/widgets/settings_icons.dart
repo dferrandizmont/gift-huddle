@@ -177,6 +177,14 @@ abstract final class SettingsIcons {
     'M15 9h.01',
   ]);
 
+  /// Una señal wifi (Tabler «wifi»): la ayuda de conexión.
+  static final StrokeIconBuilder wifi = svgIcon(const [
+    'M12 18l.01 0',
+    'M9.172 15.172a4 4 0 0 1 5.656 0',
+    'M6.343 12.343a8 8 0 0 1 11.314 0',
+    'M3.515 9.515c4.686 -4.687 12.284 -4.687 17 0',
+  ]);
+
   static final StrokeIconBuilder arrowBack = svgIcon(const [
     'M5 12l14 0',
     'M5 12l6 6',

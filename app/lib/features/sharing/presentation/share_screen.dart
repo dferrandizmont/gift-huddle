@@ -45,6 +45,7 @@ import '../../sync/presentation/sync_texts.dart';
 import '../../web_device/presentation/connect_web_flow.dart';
 import '../application/share_service.dart';
 import 'connect_sheet.dart';
+import 'connection_help.dart';
 import 'device_sheets.dart';
 import 'more_options_sheet.dart';
 import 'share_error_text.dart';
@@ -988,8 +989,10 @@ class _StatusCard extends StatelessWidget {
     String title;
     String? body;
     // La pista del bloqueo (1.0.6): una segunda frase bajo la primera, no en su
-    // lugar, para que se vea qué pasa con los cambios y qué probar.
+    // lugar, para que se vea qué pasa con los cambios y qué probar. Con ella
+    // sale la puerta a la ayuda (ADR 0014, D).
     String? hint;
+    var help = false;
     // Con un solo móvil la tarjeta dice «Solo en este móvil», salvo que la
     // sincronización esté a la espera del segundo o apagada, que se dice.
     final phase =
@@ -1093,7 +1096,10 @@ class _StatusCard extends StatelessWidget {
         leading = mark(SettingsIcons.cloudOff, muted: true);
         title = l10n.devicesOfflineTitle;
         body = l10n.devicesOfflineBody;
-        if (likelyBlocked) hint = l10n.syncBlockedHint;
+        if (likelyBlocked) {
+          hint = l10n.syncBlockedHint;
+          help = true;
+        }
         trailing = syncNow();
       case SyncPhase.error:
         leading = mark(tablerAlertTriangle, muted: true);
@@ -1136,6 +1142,33 @@ class _StatusCard extends StatelessWidget {
                 const SizedBox(height: 4),
                 Text(hint, style: t.styles.meta.copyWith(color: t.textOnSoft)),
               ],
+              if (help)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: t.ink,
+                    minimumSize: const Size(44, 44),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.only(right: 8),
+                    alignment: Alignment.centerLeft,
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: RegalosShape.button,
+                    ),
+                  ),
+                  onPressed: () => unawaited(showConnectionHelp(context)),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(child: Text(l10n.connectionHelpAction)),
+                      const SizedBox(width: 2),
+                      StrokeIcon(
+                        AppIcons.chevronRight,
+                        size: 18,
+                        color: t.ink,
+                        strokeWidth: 2,
+                      ),
+                    ],
+                  ),
+                ),
               if (below != null) ...[const SizedBox(height: 8), below],
             ],
           ),
@@ -1149,7 +1182,13 @@ class _StatusCard extends StatelessWidget {
       liveRegion: true,
       child: Container(
         constraints: const BoxConstraints(minHeight: 66),
-        padding: EdgeInsets.fromLTRB(12, 10, trailing == null ? 12 : 4, 10),
+        // Con «Qué puedo hacer» abajo, su propio alto ya hace de margen.
+        padding: EdgeInsets.fromLTRB(
+          12,
+          10,
+          trailing == null ? 12 : 4,
+          help ? 0 : 10,
+        ),
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: t.soft,

@@ -1,3 +1,5 @@
+import 'dart:ui' show PathMetric;
+
 import 'package:flutter/material.dart';
 
 import '../../../core/theme/occasion_theme.dart';
@@ -242,6 +244,32 @@ class _GarlandPainter extends CustomPainter {
 
   static const _xs = [0.2, 0.5, 0.8];
 
+  // Lo que no cambia de un pintado a otro se guarda: cada lista de ocasiones
+  // tiene una guirnalda por fila, del mismo tamaño, y montar la pantalla las
+  // pintaba todas desde cero.
+  static final Map<StrokeIconBuilder, Path> _iconPaths = {};
+  static final Map<StrokeIconBuilder, List<PathMetric>> _iconMetrics = {};
+  static final Map<(Size, Color), Shader> _lineShaders = {};
+  static final Map<(Size, double), Path> _lineClips = {};
+
+  /// Cuántos tamaños se recuerdan como mucho (en la web, la ventana cambia).
+  static const int _cacheSize = 32;
+
+  static V _cached<K, V>(Map<K, V> cache, K key, V Function() create) {
+    if (cache.length >= _cacheSize && !cache.containsKey(key)) {
+      cache.clear();
+    }
+    return cache[key] ??= create();
+  }
+
+  /// El trazo de [icon] sobre su rejilla de 24.
+  static Path _iconPath(StrokeIconBuilder icon) =>
+      _cached(_iconPaths, icon, () {
+        final path = Path();
+        icon(path);
+        return path;
+      });
+
   /// El alfa de la línea y los rombos, y el de los iconos.
   static const double _lineAlpha = 0.5;
   static const double _iconAlpha = 0x9E / 255;
@@ -301,25 +329,33 @@ class _GarlandPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = k
         ..strokeCap = StrokeCap.round
-        ..shader = LinearGradient(
-          colors: [
-            lineColor.withValues(alpha: 0),
-            lineColor,
-            lineColor,
-            lineColor.withValues(alpha: 0),
-          ],
-          stops: const [0, 0.14, 0.86, 1],
-        ).createShader(Offset.zero & size);
+        ..shader = _cached(
+          _lineShaders,
+          (size, lineColor),
+          () => LinearGradient(
+            colors: [
+              lineColor.withValues(alpha: 0),
+              lineColor,
+              lineColor,
+              lineColor.withValues(alpha: 0),
+            ],
+            stops: const [0, 0.14, 0.86, 1],
+          ).createShader(Offset.zero & size),
+        );
       // Donde hay un rombo la línea no pasa: sumar los dos al 50 % la
       // oscurecería, y lo que hacía la capa era pintarlos como una sola forma.
+      Path clip() => Path.combine(
+        PathOperation.difference,
+        Path()..addRect(Offset.zero & size),
+        diamonds,
+      );
       canvas
         ..save()
+        // Con los rombos a medio crecer el recorte cambia en cada fotograma.
         ..clipPath(
-          Path.combine(
-            PathOperation.difference,
-            Path()..addRect(Offset.zero & size),
-            diamonds,
-          ),
+          diamondT.every((s) => s >= 1)
+              ? _cached(_lineClips, (size, k), clip)
+              : clip(),
         )
         ..drawLine(Offset(0, cy), Offset(w * lineT, cy), line)
         ..restore();
@@ -347,21 +383,25 @@ class _GarlandPainter extends CustomPainter {
       if (t <= 0) {
         continue;
       }
-      final path = Path();
-      icons[i](path);
+      final path = _iconPath(icons[i]);
       canvas
         ..save()
         ..translate(xs[i] - iconSize / 2, cy - iconSize / 2)
         ..scale(iconSize / 24)
-        ..drawPath(t >= 1 ? path : _partial(path, t), stroke)
+        ..drawPath(t >= 1 ? path : _partial(icons[i], t), stroke)
         ..restore();
     }
   }
 
-  /// El tramo de [path] hasta la fracción [t] de cada uno de sus trazos.
-  static Path _partial(Path path, double t) {
+  /// El tramo de [icon] hasta la fracción [t] de cada uno de sus trazos.
+  static Path _partial(StrokeIconBuilder icon, double t) {
     final out = Path();
-    for (final metric in path.computeMetrics()) {
+    final metrics = _cached(
+      _iconMetrics,
+      icon,
+      () => _iconPath(icon).computeMetrics().toList(),
+    );
+    for (final metric in metrics) {
       out.addPath(metric.extractPath(0, metric.length * t), Offset.zero);
     }
     return out;

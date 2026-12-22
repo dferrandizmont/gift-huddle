@@ -22,6 +22,7 @@ import '../../family/application/family_providers.dart';
 import '../../family/application/wish_service.dart';
 import '../../family/presentation/protection_texts.dart';
 import '../application/delivered_arm.dart';
+import '../application/pending_gift_status.dart';
 import '../application/person_completion.dart';
 import 'wish_editor.dart' show showWishProblem;
 
@@ -36,7 +37,9 @@ Future<void> advanceGiftStatus(
   // en su plan (ADR 0010).
   final plan = ref.read(wishPlanOfGiftProvider(gift.id));
   if (plan != null) return advancePlanStatus(context, ref, plan);
-  final next = gift.status.next;
+  // Un segundo toque parte de lo que ya se ve, no de lo aún sin guardar.
+  final previous = ref.read(pendingGiftStatusProvider)[gift.id] ?? gift.status;
+  final next = previous.next;
   if (next == null) {
     await showGiftStatusPicker(context, ref, gift);
     return;
@@ -50,7 +53,7 @@ Future<void> advanceGiftStatus(
           .allRecipientsById[gift.recipientId]
           ?.name ??
       '';
-  final previous = gift.status;
+  final pending = ref.read(pendingGiftStatusProvider.notifier);
   // Solo lo que hace la persona lleva háptica: un toque ligero al avanzar y
   // uno medio al entregar, cuando el sector de la casilla termina de barrer.
   // El dato se guarda al momento; la animación solo lo cuenta.
@@ -67,14 +70,21 @@ Future<void> advanceGiftStatus(
   if (next == GiftStatus.delivered) {
     ref.read(deliveredArmsProvider).arm(gift.id);
   }
-  final failure = await _saveGiftStatus(
-    controller,
-    gift,
-    next,
-    l10n,
-    recipientName,
-    web: web,
+  // Se pinta ya; si no se guarda, la casilla vuelve atrás.
+  Future<String?> paintAndSave(GiftStatus status) => pending.write(
+    gift.id,
+    status,
+    () => _saveGiftStatus(
+      controller,
+      gift,
+      status,
+      l10n,
+      recipientName,
+      web: web,
+    ),
+    saved: (failure) => failure == null,
   );
+  final failure = await paintAndSave(next);
   if (!context.mounted) {
     return;
   }
@@ -97,14 +107,7 @@ Future<void> advanceGiftStatus(
         label: l10n.actionUndo,
         onPressed: () async {
           haptics.light(after: arrival);
-          final rejected = await _saveGiftStatus(
-            controller,
-            gift,
-            previous,
-            l10n,
-            recipientName,
-            web: web,
-          );
+          final rejected = await paintAndSave(previous);
           // Si no se pudo devolver, el estado sigue cambiado: se dice.
           if (rejected != null && context.mounted) {
             showRegalosSnackBar(context, SnackBar(content: Text(rejected)));
@@ -265,7 +268,9 @@ Future<void> advancePlanStatus(
 ) async {
   // Solo quien lo ha cogido cambia su plan.
   if (!_isClaimant(ref, plan)) return;
-  final next = plan.status.next;
+  final previous =
+      ref.read(pendingGiftStatusProvider)[plan.planId] ?? plan.status;
+  final next = previous.next;
   if (next == null) {
     await showPlanStatusPicker(context, ref, plan);
     return;
@@ -279,12 +284,18 @@ Future<void> advancePlanStatus(
     haptics.light(after: arrival);
   }
   final service = ref.read(wishServiceProvider);
-  final previous = plan.status;
-  final result = await service.editPlan(
-    plan.recipientId,
+  final pending = ref.read(pendingGiftStatusProvider.notifier);
+  Future<WishResult> paintAndSave(GiftStatus status) => pending.write(
     plan.planId,
-    PrivatePlanPatch(status: next),
+    status,
+    () => service.editPlan(
+      plan.recipientId,
+      plan.planId,
+      PrivatePlanPatch(status: status),
+    ),
+    saved: (result) => result.ok,
   );
+  final result = await paintAndSave(next);
   if (!context.mounted) return;
   if (!result.ok) {
     showWishProblem(context, ref, result);
@@ -302,11 +313,7 @@ Future<void> advancePlanStatus(
         label: l10n.actionUndo,
         onPressed: () {
           haptics.light(after: arrival);
-          service.editPlan(
-            plan.recipientId,
-            plan.planId,
-            PrivatePlanPatch(status: previous),
-          );
+          paintAndSave(previous);
         },
       ),
     ),
@@ -326,24 +333,32 @@ Future<void> showPlanStatusPicker(
   // selector abierto, se cierra sin aplicar nada. La web no depende de la
   // proyección del móvil.
   final container = ProviderScope.containerOf(context);
+  final current =
+      container.read(pendingGiftStatusProvider)[plan.planId] ?? plan.status;
   final chosen = await _pickWhileSeen(
     context,
     container,
     plan.title,
-    plan.status,
+    current,
     source: wishPlanStateRowsProvider(plan.recipientId),
     live: () => container
         .read(wishPlanStateRowsProvider(plan.recipientId))
         .where((r) => r.sourceWishId == plan.sourceWishId)
         .any((r) => r.plans.any((p) => p.planId == plan.planId)),
   );
-  if (chosen == null || chosen == plan.status || !context.mounted) return;
-  final result = await ref
-      .read(wishServiceProvider)
-      .editPlan(
-        plan.recipientId,
+  if (chosen == null || chosen == current || !context.mounted) return;
+  final service = ref.read(wishServiceProvider);
+  final result = await container
+      .read(pendingGiftStatusProvider.notifier)
+      .write(
         plan.planId,
-        PrivatePlanPatch(status: chosen),
+        chosen,
+        () => service.editPlan(
+          plan.recipientId,
+          plan.planId,
+          PrivatePlanPatch(status: chosen),
+        ),
+        saved: (result) => result.ok,
       );
   if (!result.ok && context.mounted) showWishProblem(context, ref, result);
 }
@@ -368,18 +383,20 @@ Future<void> showGiftStatusPicker(
           .allRecipientsById[gift.recipientId]
           ?.name ??
       '';
+  final current =
+      container.read(pendingGiftStatusProvider)[gift.id] ?? gift.status;
   // El selector enseña el título y el estado del regalo: si deja de verse
   // (le quitan el acceso, o se borra) con él abierto, se cierra sin escribir.
   final chosen = await _pickWhileSeen(
     context,
     container,
     gift.title,
-    gift.status,
+    current,
     source: familyViewProvider,
     live: () =>
         container.read(familyViewProvider).gifts.any((g) => g.id == gift.id),
   );
-  if (chosen != null && chosen != gift.status) {
+  if (chosen != null && chosen != current) {
     // Elegir en la rejilla ya dio su toque de selección: solo entregar,
     // que es lo importante, añade uno medio cuando la casilla termina de
     // barrer (todo se leyó antes de esperar, no con `ref` después).
@@ -390,14 +407,21 @@ Future<void> showGiftStatusPicker(
     if (chosen == GiftStatus.delivered) {
       container.read(deliveredArmsProvider).arm(gift.id);
     }
-    final failure = await _saveGiftStatus(
-      controller,
-      gift,
-      chosen,
-      l10n,
-      recipientName,
-      web: web,
-    );
+    final failure = await container
+        .read(pendingGiftStatusProvider.notifier)
+        .write(
+          gift.id,
+          chosen,
+          () => _saveGiftStatus(
+            controller,
+            gift,
+            chosen,
+            l10n,
+            recipientName,
+            web: web,
+          ),
+          saved: (failure) => failure == null,
+        );
     if (failure != null && context.mounted) {
       showRegalosSnackBar(context, SnackBar(content: Text(failure)));
     }

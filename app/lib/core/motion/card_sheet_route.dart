@@ -471,32 +471,40 @@ class _CardSheetPageState extends State<_CardSheetPage>
                   side: BorderSide(color: t.sheetEdge),
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: MediaQuery.removePadding(
-                  context: context,
-                  removeTop: true,
-                  child: AnimatedBuilder(
-                    animation: widget.animation,
-                    child: widget.child,
-                    builder: (context, child) {
-                      // El contenido entra en el 70 % final de la ruta y no
-                      // se desvanece al cerrar.
-                      final closing =
-                          widget.animation.status == AnimationStatus.reverse;
-                      final p = closing || widget.reduce
-                          ? 1.0
-                          : const Interval(
-                              0.3,
-                              1,
-                              curve: Curves.easeOut,
-                            ).transform(widget.animation.value);
-                      return Opacity(
-                        opacity: p,
-                        child: Transform.translate(
-                          offset: Offset(0, 8 * (1 - p)),
-                          child: child,
-                        ),
-                      );
-                    },
+                // A pantalla completa no hay hueco encima de la hoja: el de la
+                // barra de estado va dentro, sobre el contenido, que ya no lo
+                // cuenta.
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    top: widget.reduce ? media.padding.top : 0,
+                  ),
+                  child: MediaQuery.removePadding(
+                    context: context,
+                    removeTop: true,
+                    child: AnimatedBuilder(
+                      animation: widget.animation,
+                      child: widget.child,
+                      builder: (context, child) {
+                        // El contenido entra en el 70 % final de la ruta y no
+                        // se desvanece al cerrar.
+                        final closing =
+                            widget.animation.status == AnimationStatus.reverse;
+                        final p = closing || widget.reduce
+                            ? 1.0
+                            : const Interval(
+                                0.3,
+                                1,
+                                curve: Curves.easeOut,
+                              ).transform(widget.animation.value);
+                        return Opacity(
+                          opacity: p,
+                          child: Transform.translate(
+                            offset: Offset(0, 8 * (1 - p)),
+                            child: child,
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),

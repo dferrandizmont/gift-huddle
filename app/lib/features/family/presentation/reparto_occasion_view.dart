@@ -742,8 +742,11 @@ class _TabsState extends State<_Tabs> {
   /// `AnimatedDefaultTextStyle` no hereda la del `DefaultTextStyle` de arriba).
   TextStyle _style(BuildContext context) =>
       DefaultTextStyle.of(context).style.merge(
-        RegalosTokens.of(context).styles.label
-            .copyWith(fontSize: 15, fontWeight: FontWeight.w600, height: 1.2),
+        RegalosTokens.of(context).styles.label.copyWith(
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+          height: 1.2,
+        ),
       );
 
   /// El ancho de cada texto.
@@ -1435,6 +1438,9 @@ class _RecipientCard extends StatelessWidget {
                   // tiene que estar en su sitio desde el primer fotograma.
                   trailing: RepartoBlock(
                     index: index,
+                    background: t.surface,
+                    // Va pegada al filete de la tarjeta, que se pinta antes.
+                    margin: EdgeInsets.zero,
                     child: Wrap(
                       crossAxisAlignment: WrapCrossAlignment.center,
                       spacing: 8,

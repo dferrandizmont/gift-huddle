@@ -1597,7 +1597,7 @@ class SyncController extends Notifier<SyncStatus> {
     bool revocationNoted() {
       if (!ref.mounted) throw const _Stale();
       return ref.read(_syncProjectionStateProvider).revokedDevice ==
-          (syncId: auth.syncId, deviceId: auth.deviceId);
+          _projectionDevice(local.identity);
     }
 
     Future<bool> confirmedRemoved() async {
@@ -1837,8 +1837,7 @@ class SyncController extends Notifier<SyncStatus> {
           withinLock: withinLock,
           local: local.trackProjectionChanges(projectionWillChange),
           migrationConservation: _migrationConservation!.state,
-          onRegistryChange: () => projectionWillChange(),
-          onRevoked: () => _noteRevoked(auth.syncId, auth.deviceId),
+          onProjectionChange: () => projectionWillChange(),
           onLegacyUpload: quietAtStartup || (quietWhileWaiting && uploadPending)
               ? () {
                   if (quietSince != null && ref.mounted) {
@@ -2589,6 +2588,7 @@ class SyncController extends Notifier<SyncStatus> {
     final auth = _auth;
     final transport = _transport;
     final v2Auth = _v2Auth;
+    final listId = _listId;
     final v2 = ref.read(syncV2TransportProvider);
     if (!_foreground || _watch != null || _claimingRecovery) {
       return;
@@ -2634,7 +2634,16 @@ class SyncController extends Notifier<SyncStatus> {
           _stopTransferred();
         } else if (event is SyncRevokedEvent) {
           // v2: han revocado este móvil. Deja de escuchar y de subir.
-          if (v2Auth != null) _noteRevoked(v2Auth.syncId, v2Auth.deviceId);
+          if (v2Auth != null && listId != null) {
+            noteSyncProjectionRevoked(
+              ref,
+              SyncIdentityV2(
+                listId: listId,
+                syncId: v2Auth.syncId,
+                deviceId: v2Auth.deviceId,
+              ),
+            );
+          }
           _closeWatch();
           await _withLoadedFamilyLock(() async {
             final local = await AppSyncV2Local.load(ref);
@@ -2703,7 +2712,7 @@ class SyncController extends Notifier<SyncStatus> {
   /// Conserva el motivo también si el servicio cortó antes de bajar la firma.
   /// No renueva la generación: el aviso y la copia local sobreviven al cierre.
   Future<void> _markRemoved(AppSyncV2Local local) async {
-    _noteRevoked(local.identity.syncId, local.identity.deviceId);
+    noteSyncProjectionRevoked(ref, local.identity);
     _again = false;
     _resetSession();
     _v2Auth = null;
@@ -2722,14 +2731,6 @@ class SyncController extends Notifier<SyncStatus> {
     if (!ref.mounted) return;
     ref.invalidate(v2HealthProvider);
     state = SyncStatus(SyncPhase.removed, lastSyncAt: state.lastSyncAt);
-  }
-
-  void _noteRevoked(String syncId, String deviceId) {
-    if (!ref.mounted) return;
-    final device = (syncId: syncId, deviceId: deviceId);
-    if (ref.read(_syncProjectionStateProvider).revokedDevice == device) return;
-    ref.read(_syncProjectionStateProvider.notifier).setRevoked(device);
-    ref.invalidate(localRegistryReadProvider);
   }
 
   void _closeWatch() {
@@ -2808,7 +2809,13 @@ Future<Uint8List> _sealOffThread(
   );
 }
 
-typedef _SyncDevice = ({String syncId, String deviceId});
+typedef _SyncDevice = ({String listId, String syncId, String deviceId});
+
+_SyncDevice _projectionDevice(SyncIdentityV2 identity) => (
+  listId: identity.listId,
+  syncId: identity.syncId,
+  deviceId: identity.deviceId,
+);
 typedef SyncProjectionWrite = ({
   String? updatingList,
   (String, Object)? revision,
@@ -2866,6 +2873,34 @@ final syncProjectionWriteProvider = Provider<SyncProjectionWrite>(
       ref.watch(_syncProjectionStateProvider.select((value) => value.write)),
 );
 
+void noteSyncProjectionRevoked(Ref ref, SyncIdentityV2 identity) {
+  if (!ref.mounted) return;
+  final device = _projectionDevice(identity);
+  if (ref.read(_syncProjectionStateProvider).revokedDevice == device) return;
+  ref.read(_syncProjectionStateProvider.notifier).setRevoked(device);
+  ref.invalidate(localRegistryReadProvider);
+}
+
+/// The viewer whose last verified projection needs to be withdrawn immediately.
+final syncProjectionRevokedViewerProvider = Provider<(String, String)?>((ref) {
+  final device = ref.watch(
+    _syncProjectionStateProvider.select((value) => value.revokedDevice),
+  );
+  return device == null ? null : (device.listId, device.deviceId);
+});
+
+/// A fresh read for commands already inside the family lock.
+Future<bool> syncServiceRevoked(Ref ref) async {
+  final store = ref.read(familyStoreProvider);
+  if (!store.supportsSecretScopes) return false;
+  final identity = await store.readSyncV2();
+  if (identity == null) return false;
+  final saved = V2SyncState.fromJson(await store.readSyncV2State());
+  return saved.health?.revokedByOthers == true ||
+      ref.read(_syncProjectionStateProvider).revokedDevice ==
+          _projectionDevice(identity);
+}
+
 /// The service can confirm removal before this phone sees the signed record.
 final syncProjectionRevokedProvider = FutureProvider<bool>((ref) async {
   final revokedDevice = ref.watch(
@@ -2874,11 +2909,12 @@ final syncProjectionRevokedProvider = FutureProvider<bool>((ref) async {
   final store = ref.read(familyStoreProvider);
   final registry = await ref.watch(localRegistryReadProvider.future);
   final view = registry.snapshot?.view;
-  if (view == null) return false;
-  if (view.revokedByOthers) return true;
+  if (view == null && revokedDevice == null) return false;
+  if (view?.revokedByOthers == true) return true;
   final identity = await store.readSyncV2();
-  if (identity == null || identity.listId != view.listId) return true;
-  if ((syncId: identity.syncId, deviceId: identity.deviceId) == revokedDevice) {
+  if (identity == null) return view != null;
+  if (view != null && identity.listId != view.listId) return true;
+  if (_projectionDevice(identity) == revokedDevice) {
     return true;
   }
   final saved = V2SyncState.fromJson(await store.readSyncV2State());

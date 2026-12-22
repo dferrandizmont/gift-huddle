@@ -2,6 +2,8 @@
 // accesible con «Más información» y «Aceptar y continuar», con el mismo texto
 // y en el mismo momento para toda persona, que no se cierra sin aceptar y que
 // se retira con la sesión.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -64,6 +66,9 @@ class _Opener implements ExternalLinkOpener {
 late _Opener _opener;
 late List<String> _accepted;
 Object? _acceptError;
+
+/// Lo que tarda el estado de la web en reflejar la aceptación ya guardada.
+Duration? _stateLag;
 ProviderContainer? _container;
 
 List<Override> _overrides() => [
@@ -75,7 +80,13 @@ List<Override> _overrides() => [
     if (_acceptError case final error?) throw error;
     // Lo que hace el motor al persistir la aceptación: el aviso deja de hacer
     // falta y el estado de la web lo refleja.
-    _container!.read(_holder.notifier).set(_state(required: false));
+    void refresh() =>
+        _container!.read(_holder.notifier).set(_state(required: false));
+    if (_stateLag case final lag?) {
+      Timer(lag, refresh);
+    } else {
+      refresh();
+    }
   }),
 ];
 
@@ -121,6 +132,7 @@ void main() {
     _opener = _Opener();
     _accepted = [];
     _acceptError = null;
+    _stateLag = null;
     _container = null;
   });
 
@@ -248,6 +260,28 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     expect(_dialog, findsNothing);
   });
+
+  // En la web real el estado se recarga aparte, después de guardar.
+  for (final lag in const [1, 50, 150, 400]) {
+    testWidgets(
+      'aceptado, no vuelve a salir si el estado llega $lag ms tarde',
+      (tester) async {
+        _stateLag = Duration(milliseconds: lag);
+        await _pump(tester);
+        await tester.tap(find.text(l10nOf(tester).surprisesV4NoticeAccept));
+        await tester.pump();
+        final first = tester.state(_dialog);
+        for (var i = 0; i < 60; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          for (final e in _dialog.evaluate()) {
+            expect((e as StatefulElement).state, same(first));
+          }
+        }
+        expect(_dialog, findsNothing);
+        expect(_accepted, ['accept']);
+      },
+    );
+  }
 
   testWidgets('si guardar falla, el aviso sigue y se puede intentar otra vez', (
     tester,

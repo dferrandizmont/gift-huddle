@@ -212,48 +212,28 @@ extension PersonProtectionActions on FamilyController {
         syncProtocolOf(family.doc) == kSyncProtocolV2) {
       return null;
     }
-    return _localPersonView(family.doc, identity, applyPending: true);
+    return _personViews.project(
+      family.doc,
+      _localPersonEvidence(identity),
+      pendingGiftIds: _pendingPersonViewGifts,
+    );
   }
 
-  PersonView _localPersonView(
-    FamilyDoc doc,
-    FamilyIdentity identity, {
-    required bool applyPending,
-  }) {
-    // A local view only contains ordinary gifts. Match pending deletes to
-    // their recipient and collection before the projection traverses the list.
-    final hiddenGiftIds = {
-      if (applyPending)
-        for (final entry in _pending.entries)
-          for (final id in {entry.key, ?entry.value.publishedId})
-            if (doc.record(Collections.gifts, id)?['recipientId'] ==
-                    entry.value.recipientId &&
-                (id != entry.key ||
-                    entry.value.commonCollection != Collections.surprises))
-              id,
-    };
-    final existing = _localView;
-    if (existing != null &&
-        identical(existing.doc, doc) &&
-        identical(existing.identity, identity) &&
-        setEquals(existing.hiddenGiftIds, hiddenGiftIds)) {
-      return existing.view;
-    }
-    final view = PersonView.fromDoc(
-      doc,
+  PersonViewIdentity _localPersonEvidence(FamilyIdentity identity) =>
       PersonViewIdentity(
         state: PersonIdentityState.local,
+        listId: identity.listId,
         personId: identity.selfRecipientId,
         ownHiddenPeople: identity.formerSelf,
         rules: IdentityRules.common4,
-      ),
-      hiddenGiftIds: hiddenGiftIds,
-    );
-    _localView = (
-      doc: doc, identity: identity, hiddenGiftIds: hiddenGiftIds, view: view,
-    );
-    return view;
-  }
+      );
+
+  Set<String> _pendingPersonViewGifts(PersonView view) => {
+    for (final entry in _pending.entries)
+      for (final id in {entry.key, ?entry.value.publishedId})
+        if (_visibleDeleteCollection(view, id, entry.key, entry.value) != null)
+          id,
+  };
 
   Future<PersonView> _personView(
     FamilyDoc doc, {
@@ -261,10 +241,11 @@ extension PersonProtectionActions on FamilyController {
     FamilyIdentity? identity,
     IdentityRules rules = IdentityRules.common4,
   }) async {
+    final cache = _personViews;
     identity ??= (await _current()).identity;
     final common4 = rules == IdentityRules.common4;
     if (identity == null || identity.listId != doc.listId) {
-      return PersonView.fromDoc(
+      return cache.project(
         doc,
         PersonViewIdentity(state: PersonIdentityState.unknown, rules: rules),
       );
@@ -291,6 +272,19 @@ extension PersonProtectionActions on FamilyController {
                   await _ownRecordNeverLeft(registry, identity)))) {
         status = PersonIdentityState.local;
       }
+      if (read.hasV2Identity && await syncServiceRevoked(_protectionRef)) {
+        if (identical(cache, _personViews)) _personViews = PersonViewCache();
+        return PersonView.fromDoc(
+          doc,
+          PersonViewIdentity(
+            state: PersonIdentityState.revoked,
+            personId: registry?.myPerson,
+            localPersonId: person,
+            ownHiddenPeople: identity.formerSelf,
+            rules: rules,
+          ),
+        );
+      }
     } on RegistryIdentityAmbiguousException {
       status = PersonIdentityState.ambiguous;
     } on Object {
@@ -304,10 +298,9 @@ extension PersonProtectionActions on FamilyController {
             !(identity.inheritedSharedList && registry?.alone == true)
         ? registry
         : null;
-    if (common4 && status == PersonIdentityState.local) {
-      return _localPersonView(doc, identity, applyPending: applyPending);
-    }
-    final evidence = mobile != null
+    final evidence = common4 && status == PersonIdentityState.local
+        ? _localPersonEvidence(identity)
+        : mobile != null
         ? PersonViewIdentity.mobile(
             registry: mobile,
             localPersonId: person,
@@ -322,17 +315,11 @@ extension PersonProtectionActions on FamilyController {
             rules: rules,
           )
         : _legacyMigrationIdentity(identity, registry, status);
-    final view = PersonView.fromDoc(doc, evidence);
-    if (!applyPending || _pending.isEmpty) return view;
-    final hiddenGiftIds = {
-      for (final entry in _pending.entries)
-        for (final id in {entry.key, ?entry.value.publishedId})
-          if (_visibleDeleteCollection(view, id, entry.key, entry.value) !=
-              null)
-            id,
-    };
-    if (hiddenGiftIds.isEmpty) return view;
-    return PersonView.fromDoc(doc, evidence, hiddenGiftIds: hiddenGiftIds);
+    return cache.project(
+      doc,
+      evidence,
+      pendingGiftIds: applyPending ? _pendingPersonViewGifts : null,
+    );
   }
 
   PersonViewIdentity _legacyMigrationIdentity(
@@ -477,8 +464,9 @@ extension PersonProtectionActions on FamilyController {
     _ProtectionContext ctx, {
     bool includePending = false,
   }) async {
+    final allowSecrets = !await syncServiceRevoked(_protectionRef);
     final local = <String, FamilyDoc>{};
-    for (final person in ctx.keyring.people) {
+    for (final person in allowSecrets ? ctx.keyring.people : const <String>{}) {
       if (!ctx.view.selfEntitled(person)) continue;
       var scope = await _store.readScope(person);
       if (includePending) {
@@ -490,17 +478,24 @@ extension PersonProtectionActions on FamilyController {
       }
       if (scope != null) local[person] = scope;
     }
-    return _store.runFamilyTask(
-      authorizedProjectionTask(
-        common: doc,
-        slots: ctx.slots,
-        keyring: ctx.keyring,
-        view: ctx.view,
-        localScopes: local,
-        ownPeople: ctx.ownHidden,
-        alone: ctx.alone,
-      ),
-    );
+    Future<AuthorizedProjection> project({required bool allowSecrets}) =>
+        _store.runFamilyTask(
+          authorizedProjectionTask(
+            common: doc,
+            slots: ctx.slots,
+            keyring: ctx.keyring,
+            view: ctx.view,
+            localScopes: local,
+            ownPeople: ctx.ownHidden,
+            alone: ctx.alone,
+            allowSecretScopes: allowSecrets,
+          ),
+        );
+    final projection = await project(allowSecrets: allowSecrets);
+    if (allowSecrets && await syncServiceRevoked(_protectionRef)) {
+      return project(allowSecrets: false);
+    }
+    return projection;
   }
 
   // Persist the common and authorized scope edits together so recovery can
@@ -1877,7 +1872,7 @@ extension PersonProtectionActions on FamilyController {
     return true;
   }
 
-  Future<Set<String>> _followRemoteGiftPublications(
+  Future<Map<String, GiftDeleteIntent>> _followRemoteGiftPublications(
     FamilyState current,
     FamilyDoc common,
   ) async {
@@ -1887,30 +1882,13 @@ extension PersonProtectionActions on FamilyController {
       if (!view.canWrite) return {};
       final followed = <String, GiftDeleteIntent>{};
       for (final MapEntry(key: id, value: intent) in _pending.entries) {
-        if (intent.publishedId != null ||
-            view.ownPeople.contains(intent.recipientId) ||
-            common.record(Collections.surprises, id)?.isDeleted != true) {
-          continue;
-        }
-        final published = _commonV4PublishedId(
-          common.listId,
-          intent.recipientId,
-          id,
-          intent.publishSalt ?? '',
-        );
-        final visible = view.doc.record(Collections.gifts, published);
-        if (visible?['recipientId'] == intent.recipientId ||
-            (visible == null &&
-                intent.commonCollection == Collections.surprises &&
-                publishedPolicy(common, intent.recipientId)?.hideOwnGifts ==
-                    false)) {
+        if (view.ownPeople.contains(intent.recipientId)) continue;
+        if (_commonV4GiftPublication(common, id, intent)
+            case final published?) {
           followed[id] = intent.copyWith(publishedId: published);
         }
       }
-      if (followed.isNotEmpty) {
-        await _savePendingDeletes(current.identity!, additions: followed);
-        _pending.addAll(followed);
-      }
+      await _rememberGiftPublications(current.identity!, followed);
       return {};
     }
     final people = {
@@ -1921,7 +1899,7 @@ extension PersonProtectionActions on FamilyController {
     };
     if (people.isEmpty) return {};
     final ctx = await _protectionContext(common);
-    final awaitingPolicy = <String>{};
+    final awaitingPolicy = <String, GiftDeleteIntent>{};
     for (final MapEntry(key: person, value: policy) in people.entries) {
       final opened = ctx != null && ctx.view.selfEntitled(person)
           ? await openScope(
@@ -1949,10 +1927,41 @@ extension PersonProtectionActions on FamilyController {
               authenticated.hideOwnGifts &&
               authenticated.rev < policy.rev,
         );
-        awaitingPolicy.addAll(matches.keys);
+        awaitingPolicy.addAll(matches);
       }
     }
     return awaitingPolicy;
+  }
+
+  String? _commonV4GiftPublication(
+    FamilyDoc common,
+    String id,
+    GiftDeleteIntent intent,
+  ) {
+    if (intent.publishedId != null) return null;
+    final sourceDeleted =
+        common.record(Collections.surprises, id)?.isDeleted == true;
+    // Exchange files omit private tombstones. A deactivation can still
+    // be matched to the published ID of a known surprise.
+    final deactivated =
+        intent.commonCollection == Collections.surprises &&
+        publishedPolicy(common, intent.recipientId)?.hideOwnGifts == false;
+    if (!sourceDeleted && !deactivated) return null;
+    final published = _commonV4PublishedId(
+      common.listId,
+      intent.recipientId,
+      id,
+      intent.publishSalt ?? '',
+    );
+    if (common.hasGiftRecipientConflict(published)) return null;
+    // Protection may have been reactivated since the gift was published.
+    for (final collection in [Collections.gifts, Collections.surprises]) {
+      final record = common.record(collection, published);
+      if (record != null && !record.isDeleted) {
+        return record['recipientId'] == intent.recipientId ? published : null;
+      }
+    }
+    return sourceDeleted && deactivated ? published : null;
   }
 
   Future<void> _followGiftPublications(
@@ -1963,12 +1972,16 @@ extension PersonProtectionActions on FamilyController {
     final person = opened.personId;
     final policy = opened.effective(publishedPolicy(common, person));
     if (policy.hideOwnGifts || policy != opened.authenticatedPolicy) return;
-    final followed = await _giftPublicationMatches(
-      common,
-      person,
-      policy,
-      opened,
+    await _rememberGiftPublications(
+      identity,
+      await _giftPublicationMatches(common, person, policy, opened),
     );
+  }
+
+  Future<void> _rememberGiftPublications(
+    FamilyIdentity identity,
+    Map<String, GiftDeleteIntent> followed,
+  ) async {
     // Keep both IDs blocked in memory while Undo is waiting to be saved.
     final active = <String, GiftDeleteIntent>{};
     for (final entry in followed.entries) {
@@ -2084,8 +2097,7 @@ extension PersonProtectionActions on FamilyController {
       return !identical(doc, current.doc);
     }
     final awaitingPeople = {
-      for (final id in awaitingPolicy)
-        if (_pending[id] case final intent?) intent.recipientId,
+      for (final intent in awaitingPolicy.values) intent.recipientId,
     };
     var ctx = await _protectionContext(current.doc);
     if (ctx == null) return false;
@@ -2420,7 +2432,9 @@ extension PersonProtectionActions on FamilyController {
       ]..sort();
     }
     final ctx = await _protectionContext(doc);
-    if (ctx == null) return const <String>[];
+    if (ctx == null || await syncServiceRevoked(_protectionRef)) {
+      return const <String>[];
+    }
     final ids = <String>{};
     for (final person in ctx.keyring.people) {
       final opened = await openScope(
@@ -2440,6 +2454,7 @@ extension PersonProtectionActions on FamilyController {
         }
       }
     }
+    if (await syncServiceRevoked(_protectionRef)) return const <String>[];
     return ids.toList()..sort();
   }
 
@@ -2503,7 +2518,6 @@ extension PersonProtectionActions on FamilyController {
     String? occasionId,
     String? giftId,
   }) {
-    final id = giftId ?? newPlanGiftId();
     final reviewGeneration = _reviewGeneration;
     return _protectionSerial(
       () => _wishPlanWrite(
@@ -2515,7 +2529,7 @@ extension PersonProtectionActions on FamilyController {
           common: common,
           year: year,
           occasionId: occasionId,
-          giftId: id,
+          giftId: giftId,
           limits: limits,
           commonFormat: v4,
         ),

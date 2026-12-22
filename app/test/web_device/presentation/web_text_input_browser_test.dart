@@ -157,6 +157,21 @@ void main() {
       navigator.pop();
       await tester.pumpAndSettle();
 
+      // The RG 4 privacy notice covers everything until it is accepted.
+      final accept = find.text(
+        AppLocalizations.of(navigator.context).surprisesV4NoticeAccept,
+      );
+      await tester.runAsync(() async {
+        await tester.tap(accept);
+        // Saving to the vault needs real time.
+        for (var i = 0; i < 200 && gate.engine!.rg4PrivacyNoticeRequired; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(gate.engine!.rg4PrivacyNoticeAccepted, isTrue);
+      expect(accept, findsNothing);
+
       final lock = find.text(
         AppLocalizations.of(navigator.context).webSettingsLockNow,
       );

@@ -11,6 +11,8 @@ import 'dart:math' show max;
 import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/material.dart' show ThemeMode;
+import 'package:flutter/services.dart'
+    show SystemChrome, SystemUiMode, SystemUiOverlay;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:path_provider/path_provider.dart';
@@ -43,6 +45,8 @@ import 'package:regalos/features/sync/application/sync_controller.dart'
     show localRegistryReadProvider, localRegistryViewProvider;
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'perf_probe.dart';
 
 const String _defineLang = String.fromEnvironment(
   'DEMO_LOCALE',
@@ -89,52 +93,54 @@ const Map<String, List<String>> _giverNames = {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Capturas de tienda sin la barra de gestos de Android, que cruzaba la
+  // última fila en tablet; la barra de estado (hora y batería) se queda.
+  if (!kIsWeb) {
+    await SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.manual,
+      overlays: const [SystemUiOverlay.top],
+    );
+  }
   enableMobileCryptography();
   await _loadFlags();
   registerAppLicenses();
-  // ignore: invalid_use_of_visible_for_testing_member
-  SharedPreferences.setMockInitialValues({
-    'locale': _lang,
-    AppearanceNotifier.themeModeKey: ThemeMode.system.name,
-  });
-  final container = await createStoreDemo(
-    await SharedPreferences.getInstance(),
-    lock: _lock,
-  );
+  if (!_perfPersist) {
+    // ignore: invalid_use_of_visible_for_testing_member
+    SharedPreferences.setMockInitialValues({
+      'locale': _lang,
+      AppearanceNotifier.themeModeKey: ThemeMode.system.name,
+    });
+  }
+  final prefs = await SharedPreferences.getInstance();
+  final observer = PerfObserver();
+  final ProviderContainer container;
+  if (_perfPersist && prefs.getBool(_seededKey) == true) {
+    // Arranque de verdad: nada se siembra, todo se lee del móvil.
+    container = _memoryPhone(prefs, persist: true, observers: [observer]);
+  } else {
+    if (_perfPersist) {
+      await prefs.setString('locale', _lang);
+      await prefs.setBool('tour_seen', true);
+    }
+    container = await createStoreDemo(
+      prefs,
+      lock: _lock,
+      persist: _perfPersist,
+      observers: [observer],
+    );
+    if (_perfPersist) await prefs.setBool(_seededKey, true);
+  }
+  PerfProbe(observer, onSync: () => _syncTouch(container)).install();
   // Perfilado (30-11): `DEMO_SYNC_ON_UNLOCK=true` imita una sincronización
   // que trae un cambio justo al desbloquear: 60 ms después, toca un regalo.
   if (const bool.fromEnvironment('DEMO_SYNC_ON_UNLOCK')) {
-    var n = 0;
     container.listen(lockControllerProvider, (prev, next) {
       final was = prev?.value?.locked ?? true;
       final now = next.value?.locked ?? true;
       if (was && !now) {
         Future<void>.delayed(const Duration(milliseconds: 60), () async {
-          final sw = Stopwatch()..start();
-          final c = container.read(familyControllerProvider.notifier);
-          final FamilyState current =
-              container.read(familyControllerProvider).value ??
-              await container.read(familyControllerProvider.future);
-          final node = current.identity!.node;
-          const id = 'perf-sync-touch';
-          await c.mergeRemote(
-            FamilyDoc.empty(current.doc.listId).set(
-              HlcClock(node: node, last: current.doc.maxStamp),
-              Collections.gifts,
-              id,
-              Gift(
-                id: id,
-                recipientId: 'nora',
-                title: 'Cambio de sincronización ${n++}',
-                status: GiftStatus.idea,
-                rawStatus: GiftStatus.idea.name,
-                surprise: false,
-                year: 2026,
-              ).toFields(),
-            ),
-            fromNode: node,
-          );
-          debugPrint('PERF sync-touch: ${sw.elapsedMilliseconds} ms');
+          final took = await _syncTouch(container);
+          debugPrint('PERF sync-touch: ${took.inMilliseconds} ms');
         });
       }
     });
@@ -144,21 +150,55 @@ Future<void> main() async {
   );
 }
 
+var _syncTouches = 0;
+
+/// Imita una sincronización que trae un regalo cambiado de Nora.
+Future<Duration> _syncTouch(ProviderContainer container) async {
+  final sw = Stopwatch()..start();
+  final c = container.read(familyControllerProvider.notifier);
+  final FamilyState current =
+      container.read(familyControllerProvider).value ??
+      await container.read(familyControllerProvider.future);
+  final node = current.identity!.node;
+  const id = 'perf-sync-touch';
+  await c.mergeRemote(
+    FamilyDoc.empty(current.doc.listId).set(
+      HlcClock(node: node, last: current.doc.maxStamp),
+      Collections.gifts,
+      id,
+      Gift(
+        id: id,
+        recipientId: 'nora',
+        title: 'Cambio de sincronización ${_syncTouches++}',
+        status: GiftStatus.idea,
+        rawStatus: GiftStatus.idea.name,
+        surprise: false,
+        year: 2026,
+      ).toFields(),
+    ),
+    fromNode: node,
+  );
+  return sw.elapsed;
+}
+
 ProviderContainer _memoryPhone(
   SharedPreferences prefs, {
   List<Override> overrides = const [],
+  bool persist = false,
+  List<ProviderObserver> observers = const [],
 }) => ProviderContainer(
   retry: familyRetry,
+  observers: observers,
   overrides: [
     sharedPreferencesProvider.overrideWithValue(prefs),
     // Sin servidor de sincronización: ninguna petición de red.
     syncHostProvider.overrideWithValue(''),
-    secretStoreProvider.overrideWithValue(MemorySecretStore()),
+    if (!persist) secretStoreProvider.overrideWithValue(MemorySecretStore()),
     if (kIsWeb)
       deviceKeysStoreProvider.overrideWith((ref) {
         return DeviceKeysStore(ref.watch(secretStoreProvider), enabled: true);
       }),
-    fileStoreProvider.overrideWithValue(MemoryFileStore()),
+    if (!persist) fileStoreProvider.overrideWithValue(MemoryFileStore()),
     ...overrides,
   ],
 );
@@ -170,13 +210,17 @@ Future<ProviderContainer> createStoreDemo(
   int scale = _perfScale,
   int protect = _perfProtect,
   bool lock = false,
+  bool persist = false,
+  List<ProviderObserver> observers = const [],
 }) async {
   final extra = max(people - 3, protect);
   final container = _memoryPhone(
     prefs,
+    persist: persist,
+    observers: observers,
     overrides: [
       // La lista de Nora vista desde otro móvil, con un deseo cogido por Aritz.
-      wishPlanRowsProvider.overrideWith(_wishRows),
+      if (!persist) wishPlanRowsProvider.overrideWith(_wishRows),
       // `DEMO_SECRET=N` simula la pantalla en una demo sin protección real.
       if (protect <= 0 && _perfSecret > 0)
         secretBlocksProvider.overrideWithValue([
@@ -823,6 +867,11 @@ Future<void> _measureUnlockPath(ProviderContainer container) async {
   container.invalidate(localRegistryReadProvider);
 }
 
+/// `DEMO_PERSIST=true`: la familia de muestra se guarda de verdad en el móvil
+/// (llavero y ficheros). El segundo arranque es como el de la app: lee,
+/// descifra y pinta, sin sembrar nada.
+const bool _perfPersist = bool.fromEnvironment('DEMO_PERSIST');
+const _seededKey = 'perf.seeded';
 const int _perfPeople = int.fromEnvironment('DEMO_PEOPLE');
 const int _perfScale = int.fromEnvironment('DEMO_SCALE');
 const int _perfSecret = int.fromEnvironment('DEMO_SECRET');

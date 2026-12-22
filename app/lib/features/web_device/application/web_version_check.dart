@@ -33,12 +33,22 @@ abstract interface class WebVersionPlatform {
   /// Aborta las peticiones que sigan en el aire.
   void cancelPending();
 
-  /// Da de baja los service workers de este origen y borra el Cache Storage
-  /// (restos de versiones antiguas). Nunca lanza.
-  Future<void> cleanup();
+  /// Prepara la recarga sin romper nada (ADR 0014): si un service worker
+  /// nuestro controla la web, le pide la versión [buildId] (la publicada) y
+  /// espera a que esté completa en su caché. `true` si ya se puede recargar:
+  /// la versión está lista o no hay service worker (se recarga como siempre).
+  /// `false` si no se pudo completar (sin red, sin sitio, tiempo agotado o sin
+  /// [buildId]): entonces hay que recargar con `bypassWorker`. No borra nada.
+  /// Nunca lanza.
+  Future<bool> prepareUpdate(String? buildId);
 
-  /// Recarga la página, ya, de forma síncrona.
-  void reload();
+  /// Recarga la página. Se llama de forma síncrona justo después de la última
+  /// comprobación. Si hay una versión esperando en el service worker, la
+  /// activa y recarga en cuanto toma el control. Con [bypassWorker] da de baja
+  /// nuestro service worker y borra sus cachés `gh-*` antes de recargar, para
+  /// que la versión nueva llegue por red (como antes del ADR 0014); IndexedDB
+  /// no se toca.
+  void reload({bool bypassWorker = false});
 
   /// Aborta lo que quede en el aire y suelta los oyentes del navegador.
   void dispose();
@@ -145,10 +155,12 @@ String? webVersionLabel(String fingerprint) {
 /// - [dismiss] («Luego») lo esconde hasta que haya una versión distinta de la
 ///   rechazada.
 /// - [update] («Actualizar») no recarga nunca con algo a medias: termina lo
-///   pendiente ([prepareReload]), limpia service workers y cachés
-///   ([WebVersionPlatform.cleanup]) y, **sin esperar a nada más**, mira
-///   [reloadBlocked] (un editor o una hoja abiertos, un guardado en curso) y
-///   recarga ([WebVersionPlatform.reload]). Si algo lo impide, no recarga: el
+///   pendiente ([prepareReload]), espera a que el service worker tenga la
+///   versión nueva completa ([WebVersionPlatform.prepareUpdate], que no borra
+///   nada) y, **sin esperar a nada más**, mira [reloadBlocked] (un editor o una
+///   hoja abiertos, un guardado en curso) y recarga
+///   ([WebVersionPlatform.reload]; si la versión nueva no quedó lista, por red
+///   y sin service worker). Si algo lo impide, no recarga: el
 ///   aviso sigue, el botón vuelve a poder pulsarse y [blocked] se pone a
 ///   `true` para decirlo. Tras pedir la recarga, si pasados
 ///   [reloadRetryAfter] la página sigue aquí (se canceló la navegación), el
@@ -313,14 +325,16 @@ class WebVersionCheck extends ChangeNotifier {
     var reloaded = false;
     try {
       await prepareReload?.call();
-      await platform.cleanup();
+      final ready = await platform.prepareUpdate(
+        _compiled ? _available : null,
+      );
       if (_disposed) return;
       // Desde aquí, nada de `await`: lo que se compruebe vale al recargar.
       if (reloadBlocked?.call() ?? false) {
         _blocked = true;
         return;
       }
-      platform.reload();
+      platform.reload(bypassWorker: !ready);
       reloaded = true;
       // Si la navegación se cancela (se para la carga) la página sigue viva: a
       // los [reloadRetryAfter] el aviso vuelve a poder pulsarse. Mientras

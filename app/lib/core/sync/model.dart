@@ -759,6 +759,8 @@ final class RequestedByName extends RequestedBy {
 
 /// A gift for a recipient.
 class Gift {
+  static final _parsedRecords = Expando<Gift>();
+
   /// Id of the gift.
   final String id;
 
@@ -840,6 +842,17 @@ class Gift {
   /// An amount of money out of range is treated as missing: it comes from
   /// another phone and cannot be trusted.
   static Gift? fromRecord(
+    SyncRecord record, {
+    Set<String> deletedPeople = const {},
+  }) {
+    // The requester map may be mutable and depends on deleted people.
+    if (record['requestedBy'] is Map) {
+      return _readRecord(record, deletedPeople: deletedPeople);
+    }
+    return _parsedRecords[record] ??= _readRecord(record);
+  }
+
+  static Gift? _readRecord(
     SyncRecord record, {
     Set<String> deletedPeople = const {},
   }) {
@@ -1491,17 +1504,16 @@ class FamilyView {
     Map<String, List<WishPlan>> plansByWish = const <String, List<WishPlan>>{},
     Set<String> planGiftIds = const <String>{},
   }) {
-    final deletedPeople = <String>{
-      for (final record
-          in doc.collections[Collections.recipients]?.values ??
-              const <SyncRecord>[])
-        if (record.isDeleted) record.id,
-    };
+    final deletedPeople = <String>{};
     final recipients = <Recipient>[];
     final allRecipientsById = <String, Recipient>{};
     for (final record
         in doc.collections[Collections.recipients]?.values ??
             const <SyncRecord>[]) {
+      if (record.isDeleted) {
+        deletedPeople.add(record.id);
+        continue;
+      }
       final recipient = Recipient.fromRecord(record);
       if (recipient != null) {
         allRecipientsById[recipient.id] = recipient;
@@ -1531,46 +1543,50 @@ class FamilyView {
         occasions.add(occasion);
       }
     }
-    final everyGift = <Gift>[];
+    final everyGift = <({Gift item, String key})>[];
     for (final record
         in doc.collections[Collections.gifts]?.values ?? const <SyncRecord>[]) {
       final gift = Gift.fromRecord(record, deletedPeople: deletedPeople);
       if (gift != null &&
           !deletedPeople.contains(gift.recipientId) &&
           !hiddenGiftIds.contains(gift.id)) {
-        everyGift.add(gift);
+        everyGift.add((item: gift, key: gift.title.toLowerCase()));
       }
     }
-    final allGifts = _sortedByName(everyGift);
     final yearGifts = year == null
         ? everyGift
-        : everyGift.where((gift) => gift.year == year).toList();
+        : everyGift.where((entry) => entry.item.year == year).toList();
+    final allGifts = _sortKeyed(everyGift);
     // Visible wishes: every reader sees them, whoever the wish is for. A wish
     // of a deleted person is left out like their gifts.
-    final everyWish = <Wish>[
+    final everyWish = <({Wish item, String key})>[
       for (final record
           in doc.collections[Collections.wishes]?.values ??
               const <SyncRecord>[])
         if (Wish.fromRecord(record) case final Wish wish
             when !deletedPeople.contains(wish.recipientId))
-          wish,
-    ]..sort(_compareWishes);
+          (item: wish, key: wish.title.toLowerCase()),
+    ];
+    final sortedWishes = _sortKeyed(
+      everyWish,
+      tieBreak: (a, b) => a.id.compareTo(b.id),
+    );
     return FamilyView(
       recipients: _sortedByName(recipients),
       givers: const [],
       occasions: _sortedByName(occasions),
       gifts: yearGifts.length == everyGift.length
           ? allGifts
-          : _sortedByName(yearGifts),
+          : _sortKeyed(yearGifts),
       allGifts: allGifts,
       allGivers: _sortedByName(everyGiver),
       includeArchived: includeArchived,
       allRecipientsById: Map.unmodifiable(allRecipientsById),
       visibleWishes: List.unmodifiable([
-        for (final wish in everyWish)
+        for (final wish in sortedWishes)
           if (year == null || wish.year == year) wish,
       ]),
-      allVisibleWishes: List.unmodifiable(everyWish),
+      allVisibleWishes: List.unmodifiable(sortedWishes),
       plansByWish: Map.unmodifiable({
         for (final e in plansByWish.entries)
           e.key: List<WishPlan>.unmodifiable(e.value),
@@ -1953,16 +1969,18 @@ void _addTotals(
   buckets[key] = (buckets[key] ?? const BudgetTotals()) + totals;
 }
 
-/// Sorts a list of named things by name, ignoring the case.
-int _compareWishes(Wish a, Wish b) {
-  final byTitle = a.title.toLowerCase().compareTo(b.title.toLowerCase());
-  return byTitle != 0 ? byTitle : a.id.compareTo(b.id);
-}
+List<T> _sortedByName<T extends Object>(List<T> items) =>
+    _sortKeyed([for (final item in items) (item: item, key: _sortKey(item))]);
 
-List<T> _sortedByName<T extends Object>(List<T> items) {
-  final sorted = List<T>.of(items);
-  sorted.sort((a, b) => _sortKey(a).compareTo(_sortKey(b)));
-  return sorted;
+List<T> _sortKeyed<T>(
+  List<({T item, String key})> keyed, {
+  int Function(T, T)? tieBreak,
+}) {
+  keyed.sort((a, b) {
+    final byKey = a.key.compareTo(b.key);
+    return byKey == 0 ? tieBreak?.call(a.item, b.item) ?? 0 : byKey;
+  });
+  return [for (final entry in keyed) entry.item];
 }
 
 /// The text used to sort a recipient, giver, occasion or gift.

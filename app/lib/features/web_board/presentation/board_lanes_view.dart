@@ -20,8 +20,10 @@ import '../../../core/widgets/status_checkbox.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
-import '../../family/application/common_v4_notices.dart' show visiblePendingSecretGiftIdsProvider;
+import '../../family/application/common_v4_notices.dart'
+    show visiblePendingSecretGiftIdsProvider;
 import '../../family/presentation/family_texts.dart';
+import '../../gifts/application/pending_gift_status.dart';
 import '../../gifts/presentation/gift_actions.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
 import '../application/board_lanes.dart';
@@ -1099,6 +1101,7 @@ class BoardGiftRow extends ConsumerWidget {
             ): () =>
                 move(gift, to),
     };
+    final shown = shownGiftStatus(ref, gift);
     final titleStyle = t.styles.cardTitle;
     final priceStyle = t.styles.price;
     final lineStyle = t.styles.caption.copyWith(fontWeight: FontWeight.w400);
@@ -1147,7 +1150,7 @@ class BoardGiftRow extends ConsumerWidget {
                             SizedBox.square(
                               dimension: StatusCheckbox.target,
                               child: StatusCheckbox(
-                                status: gift.status.visualStatus,
+                                status: shown.visualStatus,
                                 itemName: gift.title,
                                 glyphSize: glyph,
                                 onTap: floating

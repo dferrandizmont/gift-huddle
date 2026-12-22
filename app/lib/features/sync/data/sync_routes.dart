@@ -179,8 +179,9 @@ class SyncRoutes {
             (path.length >= 4 && path[1] == 'lists' && path[3] == 'invites'));
   }
 
-  /// Una invitación elige su propia ruta. Un resultado pendiente permite
-  /// sondear el otro host en una vuelta posterior, dentro del mismo cupo.
+  /// Una invitación elige su propia ruta, empezando por la recordada si aún
+  /// no tiene una. Un resultado pendiente permite sondear el otro host en
+  /// una vuelta posterior, dentro del mismo cupo.
   /// Una mutación del navegador se envía una sola vez.
   Future<SyncResponse> runInvitation(
     String method,
@@ -201,7 +202,7 @@ class SyncRoutes {
     final probes = pending?.count ?? 0;
     final confirmed = _invitationRoutes[id];
     final searching = routed && confirmed == null && offer;
-    final previous = pending?.host ?? 0;
+    final previous = pending?.host ?? _rememberedRoute;
     final exploring = searching && probes % 3 == 2;
     final first = !routed
         ? 0
@@ -209,10 +210,10 @@ class SyncRoutes {
     final order = [
       first,
       if (retryConnection && routed) ...[
-        first,
         if (confirmed == null)
           for (var index = 0; index < bases.length; index++)
             if (index != first) index,
+        first,
       ],
     ];
     void continueOnOtherHost(int index) {
@@ -225,7 +226,9 @@ class SyncRoutes {
     var last = 'sin conexión';
     for (var i = 0; i < order.length; i++) {
       final index = order[i];
-      if (i == 1) await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (i > 0 && index == first) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
       final SyncResponse response;
       try {
         response = await attempt(_on(uri, index), () {});
@@ -302,15 +305,23 @@ class SyncRoutes {
     }
   }
 
+  // La consulta de invitaciones solo lee la preferencia vigente.
+  int get _rememberedRoute {
+    final until = _untilMillis;
+    return until != null && clock.now().millisecondsSinceEpoch < until
+        ? _remembered
+        : 0;
+  }
+
   /// El host con el que se empieza ahora (índice en [bases]).
   int get current {
-    final until = _untilMillis;
-    if (_remembered == 0 || until == null) return 0;
-    if (clock.now().millisecondsSinceEpoch < until) return _remembered;
-    _remembered = 0;
-    _untilMillis = null;
-    _store?.write(null);
-    return 0;
+    final index = _rememberedRoute;
+    if (index == 0 && _remembered != 0) {
+      _remembered = 0;
+      _untilMillis = null;
+      _store?.write(null);
+    }
+    return index;
   }
 
   /// Si conviene sugerir que el operador bloquea el servicio.

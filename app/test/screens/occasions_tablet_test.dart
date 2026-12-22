@@ -113,7 +113,7 @@ void main() {
       final list = tester.getRect(
         find.descendant(
           of: find.byType(OccasionDetailScreen),
-          matching: find.byType(ListView),
+          matching: find.byType(CustomScrollView),
         ),
       );
       final pane = tester.getRect(find.byType(PaneScope));

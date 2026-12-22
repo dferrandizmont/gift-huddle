@@ -60,13 +60,19 @@ void main() {
   });
   tearDown(() => window['fetch'] = original);
 
-  web.Response json(int status) => web.Response(
-    (status == 200
-            ? '{"version":3,"envelope":"AQID"}'
-            : '{"error":"not_found"}')
-        .toJS,
-    web.ResponseInit(status: status),
+  final offer = Uri.parse(
+    'https://${kSyncHosts.first}/v2/invites/AAAAAAAAAAAAAAAAAAAAAA/offer?pending=204',
   );
+
+  web.Response json(int status) {
+    final body = status == 200
+        ? '{"version":3,"envelope":"AQID"}'
+        : '{"error":"not_found"}';
+    return web.Response(
+      status == 204 ? null : body.toJS,
+      web.ResponseInit(status: status),
+    );
+  }
 
   /// `fetch` falso: [answer] da el estado de cada host; null es no contestar
   /// nunca (solo el aborto lo termina) y [_reject], rechazar.
@@ -152,25 +158,62 @@ void main() {
     expect(t.routes.current, 0);
   });
 
-  test('QA 56: an isolated offer failure retries the same host', () async {
-    var failed = false;
-    fakeFetch((host) {
-      if (host == kSyncHosts.first && !failed) {
-        failed = true;
-        return _reject;
-      }
-      return 204;
-    });
+  test('una oferta sin cabecera en el principal pasa a la reserva', () async {
+    fakeFetch((host) => host == kSyncHosts.first ? null : 204);
     final t = transport();
     addTearDown(t.close);
-    final offer = Uri.parse(
-      'https://${kSyncHosts.first}/v2/invites/AAAAAAAAAAAAAAAAAAAAAA/offer?pending=204',
-    );
     expect((await t.send('GET', offer)).status, 204);
-    expect((await t.send('GET', offer)).status, 204);
-    expect(hosts.take(2), [kSyncHosts.first, kSyncHosts.first]);
+    expect(hosts, kSyncHosts);
     expect(t.routes.current, 0);
   });
+
+  test(
+    'QA 56: an isolated offer failure can recover on the same host',
+    () async {
+      var failed = false;
+      fakeFetch((host) {
+        if (host == kSyncHosts.last) return _reject;
+        if (!failed) {
+          failed = true;
+          return _reject;
+        }
+        return 204;
+      });
+      final t = transport();
+      addTearDown(t.close);
+      expect((await t.send('GET', offer)).status, 204);
+      expect((await t.send('GET', offer)).status, 204);
+      expect(hosts, [
+        kSyncHosts.first,
+        kSyncHosts.last,
+        kSyncHosts.first,
+        kSyncHosts.first,
+      ]);
+      expect(t.routes.current, 0);
+    },
+  );
+
+  test(
+    'una mutación de invitación sin respuesta se envía una sola vez',
+    () async {
+      fakeFetch((_) => 204, hangOn: '/answer');
+      final t = transport();
+      addTearDown(t.close);
+      t.routes.markConnected(1);
+      final answer = offer.resolve('answer');
+      await expectLater(
+        t.send('POST', answer, body: const {}),
+        throwsA(
+          isA<SyncTransportException>().having(
+            (e) => e.failure,
+            'failure',
+            SyncFailure.network,
+          ),
+        ),
+      );
+      expect(requests, ['POST ${kSyncHosts.last}${answer.path}']);
+    },
+  );
 
   test(
     'una mutación (PIN en guards/open) sale una sola vez, por la ruta '

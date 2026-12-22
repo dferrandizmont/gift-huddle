@@ -10,6 +10,7 @@ import '../../../core/layout/content_width.dart';
 import '../../../core/motion/animated_rows.dart';
 import '../../../core/motion/animated_status_glyph.dart';
 import '../../../core/motion/delivered_sweep.dart';
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/motion/highlight_flash.dart';
 import '../../../core/motion/rolling_number.dart';
 import '../../../core/layout/pane_scope.dart';
@@ -49,6 +50,7 @@ import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/occasion_sheet.dart';
 import '../../family/presentation/secret_blocks.dart';
 import '../../gifts/application/delivered_arm.dart';
+import '../../gifts/application/pending_gift_status.dart';
 import '../../gifts/presentation/gift_actions.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
 import '../../gifts/presentation/wish_editor.dart';
@@ -324,13 +326,373 @@ class _BodyState extends ConsumerState<_Body> {
     final expand = OccasionExpandScope.maybeOf(context);
     final grows = expand != null && !expand.route.reduce;
     var order = 0;
-    Widget block(Widget child) => StaggerItem(index: order++, child: child);
+    Widget block(Widget child) => _entrance(order++, child);
     Widget head(Widget child) => grows ? child : block(child);
+    // Las filas crean su contenido al construirse (solo las que se ven); su
+    // orden de entrada se calcula antes.
+    AnimatedRowItem item(
+      String id,
+      Widget Function(int index) build, {
+      Set<String>? holds,
+    }) {
+      final index = order++;
+      return AnimatedRowItem.builder(
+        id: id,
+        holds: holds,
+        builder: (_) => build(index),
+      );
+    }
+
+    Widget giftFx(Gift g, Widget row) => _GiftFx(
+      gift: g,
+      person: peopleById[g.recipientId],
+      highlight: _highlight,
+      // La copia del bloque de la persona es la que lleva la lista hasta la
+      // fila y da luz al entregar.
+      reveal: false,
+      sweep: false,
+      child: row,
+    );
+    Widget buyRow(Gift g) => _BuyRow(
+      gift: g,
+      person: peopleById[g.recipientId]?.name ?? '',
+      onOpen: () => _openEditor(gift: g),
+    );
+    Widget ideaRow(Gift g) => _IdeaRow(
+      gift: g,
+      person: peopleById[g.recipientId]?.name ?? '',
+      giver: givers[g.giverId],
+      onOpen: () => _openEditor(gift: g),
+    );
+    // Las filas que salen de «Por comprar» y de «Ideas» enseñan antes su
+    // casilla ya barrida.
+    WidgetBuilder leavingRow(Gift g, Widget row) =>
+        (_) => _entrance(0, giftFx(g, row));
 
     Scaffold scaffold({required bool flying}) {
       // Se llama una vez por fotograma de estado (`flying` cambia al acabar el
       // viaje): los bloques conservan su orden.
       order = 0;
+      // Lo de arriba de las personas, lo de en medio y las filas, en orden.
+      final top = <Widget>[];
+      final middle = <Widget>[];
+      final peopleRows = <AnimatedRowItem>[];
+      final buyRows = <AnimatedRowItem>[];
+      final ideaRows = <AnimatedRowItem>[];
+      final buyExits = <String, WidgetBuilder>{};
+      final ideaExits = <String, WidgetBuilder>{};
+      top.add(
+        OccasionExpandReveal(
+          child: ScreenHeader(
+            eyebrow: l10n.navOccasions,
+            title: occasionTitle(
+              l10n,
+              occasion,
+              personName: birthdayPerson?.name,
+            ),
+            subtitle: subtitle,
+            onBack: () => _back(context),
+            // Abierto creciendo desde la cuenta atrás de Personas es
+            // una pantalla encima, aunque ocupe el panel de detalle:
+            // la flecha es la salida.
+            keepBackInPane: expand != null,
+            backLabel: l10n.backTo(
+              fromPeople ? l10n.navPeople : l10n.navOccasions,
+            ),
+            actions: [
+              if (panes)
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: DesktopAddGiftButton(
+                    key: const ValueKey<String>('add-gift-header'),
+                    onPressed: () =>
+                        _openEditor(recipientId: birthdayPerson?.id),
+                  ),
+                ),
+              editButton,
+            ],
+          ),
+        ),
+      );
+      top.addAll([
+        if (GarlandMotif.forTheme(t.occasion) case final motif?)
+          head(
+            OccasionExpandReveal(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: DrawnGarland(motif: motif, tokens: t),
+              ),
+            ),
+          )
+        else if (t.ornament != null)
+          head(OccasionExpandReveal(child: _Ornament(tokens: t))),
+        head(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: days == null
+                ? Text(l10n.occasionPassed, style: t.styles.body)
+                : CountdownCard(
+                    days: days,
+                    title: countdownTitleFor(l10n, occasion, days, peopleById),
+                    date: l10n.todayShort(now),
+                    size: occasion.kind == OccasionKind.birthday
+                        ? CountdownSize.large
+                        : CountdownSize.medium,
+                    flight: expand?.flight,
+                  ),
+          ),
+        ),
+        if (bare)
+          block(
+            _NoGiftsBlock(
+              // En el móvil ya está el «+» flotante.
+              onAdd: panes
+                  ? () => _openEditor(recipientId: birthdayPerson?.id)
+                  : null,
+            ),
+          )
+        else
+          block(
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: panes
+                  ? _SummaryTiles(
+                      ideas: ideas.length,
+                      decided: decided.length,
+                      toArrive: toArrive,
+                      toWrap: toWrap,
+                    )
+                  // Las dos casillas en una fila, de 300 como mucho
+                  // cada una: en una columna ancha no se estiran.
+                  : Row(
+                      children: [
+                        Flexible(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 300),
+                            child: _StatCard(
+                              glyph: visual.GiftStatus.wrapped,
+                              count: toWrap,
+                              label: l10n.occasionToWrap,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Flexible(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 300),
+                            child: _StatCard(
+                              glyph: visual.GiftStatus.bought,
+                              count: toArrive,
+                              label: l10n.occasionToArrive,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+      ]);
+      if (!bare) {
+        top.addAll([
+          block(
+            SectionHeader(
+              title: l10n.occasionPeopleSection,
+              trailing: null,
+              bordered: false,
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+            ),
+          ),
+          if (group.length > 1)
+            block(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Wrap(
+                  spacing: 16,
+                  runSpacing: 4,
+                  children: [
+                    for (var i = 0; i < group.length; i++)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 10,
+                            height: 10,
+                            decoration: BoxDecoration(
+                              color: _segmentColor(t, i, group.length),
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            occasionTitle(l10n, group[i]),
+                            style: t.styles.caption,
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          if (shownPeople.isEmpty && lockedPeople.isEmpty)
+            block(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Text(l10n.occasionNoGifts, style: t.styles.meta),
+              ),
+            ),
+        ]);
+        for (final p in shownPeople) {
+          final gifts = [
+            for (final g in mine)
+              if (g.recipientId == p.id) g,
+          ];
+          final wishes = wishesOf[p.id]!;
+          peopleRows.add(
+            item(
+              'person-${p.id}',
+              (index) => _entrance(
+                index,
+                _PersonBlock(
+                  person: p,
+                  gifts: gifts,
+                  wishes: wishes,
+                  notes: planNotes,
+                  locked: locked.contains(p.id),
+                  group: group,
+                  allGifts: view.gifts,
+                  givers: givers,
+                  highlight: _highlight,
+                  fromRemote: fromRemote,
+                  onOpen: (g) => _openEditor(gift: g),
+                ),
+              ),
+              holds: {
+                for (final g in gifts) g.id,
+                for (final e in wishes) e.wish.id,
+              },
+            ),
+          );
+        }
+        middle.addAll([
+          if (lockedPeople.isNotEmpty)
+            block(
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: SecretBlockList(people: lockedPeople),
+              ),
+            ),
+          block(
+            SectionHeader(
+              title: l10n.occasionPendingBuySection,
+              trailing: l10n.giftCount(decided.length),
+              bordered: false,
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+            ),
+          ),
+          if (decided.isEmpty)
+            block(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Text(l10n.occasionPendingEmpty, style: t.styles.meta),
+              ),
+            ),
+        ]);
+        // Lo pendiente de comprar, por tienda: al marcar uno como comprado su
+        // fila se pliega, y la tienda que se queda vacía con ella.
+        for (final store in stores) {
+          buyRows.add(
+            item(
+              'store-$store',
+              (index) => _entrance(
+                index,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+                  child: Semantics(
+                    header: true,
+                    child: Text(
+                      store.isEmpty ? l10n.occasionStoreNone : store,
+                      style: t.styles.label.copyWith(color: t.ink),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          for (final g in byStore[store]!) {
+            buyRows.add(
+              item(g.id, (index) => _entrance(index, giftFx(g, buyRow(g)))),
+            );
+          }
+        }
+        if (ideas.isNotEmpty) {
+          ideaRows.add(
+            item(
+              'ideas-header',
+              (index) => _entrance(
+                index,
+                SectionHeader(
+                  title: l10n.occasionIdeasSection,
+                  trailing: l10n.giftCount(ideas.length),
+                  bordered: false,
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                ),
+              ),
+            ),
+          );
+          for (final g in ideas) {
+            ideaRows.add(
+              item(g.id, (index) => _entrance(index, giftFx(g, ideaRow(g)))),
+            );
+          }
+        }
+        for (final g in mine) {
+          if (g.status != GiftStatus.decided) {
+            buyExits[g.id] = leavingRow(g, buyRow(g));
+          }
+          if (g.status != GiftStatus.idea) {
+            ideaExits[g.id] = leavingRow(g, ideaRow(g));
+          }
+        }
+      }
+      // Los índices del lector de pantalla siguen de un sliver al siguiente.
+      var semantic = 0;
+      int counted(int count) {
+        final from = semantic;
+        semantic += count;
+        return from;
+      }
+
+      Widget fixed(List<Widget> children) => SliverList(
+        delegate: SliverChildListDelegate(
+          children,
+          semanticIndexOffset: counted(children.length),
+        ),
+      );
+      final slivers = <Widget>[
+        fixed(top),
+        SliverAnimatedRows(
+          key: const ValueKey('people-rows'),
+          quiet: fromRemote,
+          rows: peopleRows,
+          highlight: _highlight,
+          semanticIndexOffset: counted(peopleRows.length),
+        ),
+        fixed(middle),
+        SliverAnimatedRows(
+          key: const ValueKey('buy-rows'),
+          quiet: fromRemote,
+          exitChildren: buyExits,
+          rows: buyRows,
+          semanticIndexOffset: counted(buyRows.length),
+        ),
+        SliverAnimatedRows(
+          key: const ValueKey('idea-rows'),
+          quiet: fromRemote,
+          exitChildren: ideaExits,
+          rows: ideaRows,
+          semanticIndexOffset: counted(ideaRows.length),
+        ),
+      ];
       return Scaffold(
         // Mientras el detalle crece, el fondo lo pone el vuelo.
         backgroundColor: flying ? Colors.transparent : null,
@@ -350,369 +712,27 @@ class _BodyState extends ConsumerState<_Body> {
                   ),
                 ),
               ),
-        body: StaggerScope(
-          // En dos paneles el detalle ya cambia con su propio eje: no repite
-          // la entrada escalonada.
-          animate: PaneScope.roleOf(context) != PaneRole.detail,
-          delay: grows ? const Duration(milliseconds: 110) : Duration.zero,
-          child: SafeArea(
-            bottom: false,
-            child: ContentListView(
-              maxWidth: columnWidth,
-              // Sin barra inferior (tableta, web) la barra del sistema no deja
-              // sitio: el último elemento acabaría debajo.
-              padding: EdgeInsets.only(
-                bottom: 96 + MediaQuery.paddingOf(context).bottom,
+        // Mientras crece, detrás está el color del vuelo, no el de la pantalla.
+        body: FlatBackdrop(
+          flat: !flying,
+          child: StaggerScope(
+            color: t.bg,
+            // En dos paneles el detalle ya cambia con su propio eje: no repite
+            // la entrada escalonada.
+            animate: PaneScope.roleOf(context) != PaneRole.detail,
+            delay: grows ? const Duration(milliseconds: 110) : Duration.zero,
+            child: SafeArea(
+              bottom: false,
+              child: ContentSliverView(
+                maxWidth: columnWidth,
+                semanticChildCount: semantic,
+                // Sin barra inferior (tableta, web) la barra del sistema no deja
+                // sitio: el último elemento acabaría debajo.
+                padding: EdgeInsets.only(
+                  bottom: 96 + MediaQuery.paddingOf(context).bottom,
+                ),
+                slivers: slivers,
               ),
-              children: [
-                OccasionExpandReveal(
-                  child: ScreenHeader(
-                    eyebrow: l10n.navOccasions,
-                    title: occasionTitle(
-                      l10n,
-                      occasion,
-                      personName: birthdayPerson?.name,
-                    ),
-                    subtitle: subtitle,
-                    onBack: () => _back(context),
-                    // Abierto creciendo desde la cuenta atrás de Personas es
-                    // una pantalla encima, aunque ocupe el panel de detalle:
-                    // la flecha es la salida.
-                    keepBackInPane: expand != null,
-                    backLabel: l10n.backTo(
-                      fromPeople ? l10n.navPeople : l10n.navOccasions,
-                    ),
-                    actions: [
-                      if (panes)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: DesktopAddGiftButton(
-                            key: const ValueKey<String>('add-gift-header'),
-                            onPressed: () =>
-                                _openEditor(recipientId: birthdayPerson?.id),
-                          ),
-                        ),
-                      editButton,
-                    ],
-                  ),
-                ),
-                if (GarlandMotif.forTheme(t.occasion) case final motif?)
-                  head(
-                    OccasionExpandReveal(
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                        child: DrawnGarland(motif: motif, tokens: t),
-                      ),
-                    ),
-                  )
-                else if (t.ornament != null)
-                  head(OccasionExpandReveal(child: _Ornament(tokens: t))),
-                head(
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                    child: days == null
-                        ? Text(l10n.occasionPassed, style: t.styles.body)
-                        : CountdownCard(
-                            days: days,
-                            title: countdownTitleFor(
-                              l10n,
-                              occasion,
-                              days,
-                              peopleById,
-                            ),
-                            date: l10n.todayShort(now),
-                            size: occasion.kind == OccasionKind.birthday
-                                ? CountdownSize.large
-                                : CountdownSize.medium,
-                            flight: expand?.flight,
-                          ),
-                  ),
-                ),
-                if (bare)
-                  block(
-                    _NoGiftsBlock(
-                      // En el móvil ya está el «+» flotante.
-                      onAdd: panes
-                          ? () => _openEditor(recipientId: birthdayPerson?.id)
-                          : null,
-                    ),
-                  )
-                else
-                  block(
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                      child: panes
-                          ? _SummaryTiles(
-                              ideas: ideas.length,
-                              decided: decided.length,
-                              toArrive: toArrive,
-                              toWrap: toWrap,
-                            )
-                          // Las dos casillas en una fila, de 300 como mucho
-                          // cada una: en una columna ancha no se estiran.
-                          : Row(
-                              children: [
-                                Flexible(
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 300,
-                                    ),
-                                    child: _StatCard(
-                                      glyph: visual.GiftStatus.wrapped,
-                                      count: toWrap,
-                                      label: l10n.occasionToWrap,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Flexible(
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 300,
-                                    ),
-                                    child: _StatCard(
-                                      glyph: visual.GiftStatus.bought,
-                                      count: toArrive,
-                                      label: l10n.occasionToArrive,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                    ),
-                  ),
-                if (!bare) ...[
-                  block(
-                    SectionHeader(
-                      title: l10n.occasionPeopleSection,
-                      trailing: null,
-                      bordered: false,
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-                    ),
-                  ),
-                  if (group.length > 1)
-                    block(
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                        child: Wrap(
-                          spacing: 16,
-                          runSpacing: 4,
-                          children: [
-                            for (var i = 0; i < group.length; i++)
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 10,
-                                    height: 10,
-                                    decoration: BoxDecoration(
-                                      color: _segmentColor(t, i, group.length),
-                                      borderRadius: BorderRadius.circular(3),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    occasionTitle(l10n, group[i]),
-                                    style: t.styles.caption,
-                                  ),
-                                ],
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  if (shownPeople.isEmpty && lockedPeople.isEmpty)
-                    block(
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                        child: Text(l10n.occasionNoGifts, style: t.styles.meta),
-                      ),
-                    ),
-                  AnimatedRows(
-                    key: const ValueKey('people-rows'),
-                    quiet: fromRemote,
-                    rows: [
-                      for (final p in shownPeople)
-                        AnimatedRowItem(
-                          id: 'person-${p.id}',
-                          child: StaggerItem(
-                            index: order++,
-                            child: _PersonBlock(
-                              person: p,
-                              gifts: [
-                                for (final g in mine)
-                                  if (g.recipientId == p.id) g,
-                              ],
-                              wishes: wishesOf[p.id]!,
-                              notes: planNotes,
-                              locked: locked.contains(p.id),
-                              group: group,
-                              allGifts: view.gifts,
-                              givers: givers,
-                              highlight: _highlight,
-                              fromRemote: fromRemote,
-                              onOpen: (g) => _openEditor(gift: g),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                  if (lockedPeople.isNotEmpty)
-                    block(
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: SecretBlockList(people: lockedPeople),
-                      ),
-                    ),
-                  block(
-                    SectionHeader(
-                      title: l10n.occasionPendingBuySection,
-                      trailing: l10n.giftCount(decided.length),
-                      bordered: false,
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-                    ),
-                  ),
-                  if (decided.isEmpty)
-                    block(
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                        child: Text(
-                          l10n.occasionPendingEmpty,
-                          style: t.styles.meta,
-                        ),
-                      ),
-                    ),
-                  // Lo pendiente de comprar, por tienda: al marcar uno como comprado
-                  // su fila se pliega, y la tienda que se queda vacía con ella.
-                  AnimatedRows(
-                    key: const ValueKey('buy-rows'),
-                    quiet: fromRemote,
-                    // Al marcar uno como comprado, la fila enseña su casilla ya
-                    // barrida y luego se pliega.
-                    exitChildren: {
-                      for (final g in mine)
-                        if (g.status != GiftStatus.decided)
-                          g.id: StaggerItem(
-                            index: 0,
-                            child: _GiftFx(
-                              gift: g,
-                              person: peopleById[g.recipientId],
-                              highlight: _highlight,
-                              reveal: false,
-                              sweep: false,
-                              child: _BuyRow(
-                                gift: g,
-                                person: peopleById[g.recipientId]?.name ?? '',
-                                onOpen: () => _openEditor(gift: g),
-                              ),
-                            ),
-                          ),
-                    },
-                    rows: [
-                      for (final store in stores) ...[
-                        AnimatedRowItem(
-                          id: 'store-$store',
-                          child: StaggerItem(
-                            index: order++,
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
-                              child: Semantics(
-                                header: true,
-                                child: Text(
-                                  store.isEmpty
-                                      ? l10n.occasionStoreNone
-                                      : store,
-                                  style: t.styles.label.copyWith(color: t.ink),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        for (final g in byStore[store]!)
-                          AnimatedRowItem(
-                            id: g.id,
-                            child: StaggerItem(
-                              index: order++,
-                              child: _GiftFx(
-                                gift: g,
-                                person: peopleById[g.recipientId],
-                                highlight: _highlight,
-                                // La fila de abajo ya la lleva al verla; la
-                                // copia de la persona es la que se enseña.
-                                reveal: false,
-                                sweep: false,
-                                child: _BuyRow(
-                                  gift: g,
-                                  person: peopleById[g.recipientId]?.name ?? '',
-                                  onOpen: () => _openEditor(gift: g),
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ],
-                  ),
-                  AnimatedRows(
-                    key: const ValueKey('idea-rows'),
-                    quiet: fromRemote,
-                    exitChildren: {
-                      for (final g in mine)
-                        if (g.status != GiftStatus.idea)
-                          g.id: StaggerItem(
-                            index: 0,
-                            child: _GiftFx(
-                              gift: g,
-                              person: peopleById[g.recipientId],
-                              highlight: _highlight,
-                              reveal: false,
-                              sweep: false,
-                              child: _IdeaRow(
-                                gift: g,
-                                person: peopleById[g.recipientId]?.name ?? '',
-                                giver: givers[g.giverId],
-                                onOpen: () => _openEditor(gift: g),
-                              ),
-                            ),
-                          ),
-                    },
-                    rows: [
-                      if (ideas.isNotEmpty)
-                        AnimatedRowItem(
-                          id: 'ideas-header',
-                          child: StaggerItem(
-                            index: order++,
-                            child: SectionHeader(
-                              title: l10n.occasionIdeasSection,
-                              trailing: l10n.giftCount(ideas.length),
-                              bordered: false,
-                              padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-                            ),
-                          ),
-                        ),
-                      for (final g in ideas)
-                        AnimatedRowItem(
-                          id: g.id,
-                          child: StaggerItem(
-                            index: order++,
-                            child: _GiftFx(
-                              gift: g,
-                              person: peopleById[g.recipientId],
-                              highlight: _highlight,
-                              reveal: false,
-                              sweep: false,
-                              child: _IdeaRow(
-                                gift: g,
-                                person: peopleById[g.recipientId]?.name ?? '',
-                                giver: givers[g.giverId],
-                                onOpen: () => _openEditor(gift: g),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-              ],
             ),
           ),
         ),
@@ -743,6 +763,13 @@ class _BodyState extends ConsumerState<_Body> {
     }
   }
 }
+
+/// Un bloque que entra ([StaggerItem]) con su pintado guardado por dentro: la
+/// entrada solo mueve y funde la capa, no lo repinta en cada fotograma.
+Widget _entrance(int index, Widget child) => StaggerItem(
+  index: index,
+  child: child,
+);
 
 /// Color de cada tramo del reparto: del pastel del acento a su tinta.
 Color _segmentColor(RegalosTokens t, int index, int count) {
@@ -1065,52 +1092,60 @@ class _PersonBlock extends ConsumerWidget {
                     gift: g,
                     person: person,
                     highlight: highlight,
-                    child: Semantics(
-                      container: true,
-                      button: true,
-                      label:
-                          '${g.title}. ${giverNameFor(l10n, givers[g.giverId])}. '
-                          '${g.status.visualStatus.label(l10n)}'
-                          '${notes[g.id] == null ? '' : '. ${notes[g.id]!.text}'}',
-                      excludeSemantics: true,
-                      onTap: () => onOpen(g),
-                      child: InkWell(
-                        onTap: () => onOpen(g),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          child: Row(
-                            children: [
-                              const SizedBox(width: 44),
-                              StatusHoverTip(
-                                status: g.status.visualStatus,
-                                child: AnimatedStatusGlyph(
-                                  status: g.status.visualStatus,
-                                  size: 22,
-                                ),
+                    // La fila pinta el estado recién puesto, aún sin guardar.
+                    child: Consumer(
+                      builder: (context, ref, _) {
+                        final status = shownGiftStatus(ref, g).visualStatus;
+                        return Semantics(
+                          container: true,
+                          button: true,
+                          label:
+                              '${g.title}. ${giverNameFor(l10n, givers[g.giverId])}. '
+                              '${status.label(l10n)}'
+                              '${notes[g.id] == null ? '' : '. ${notes[g.id]!.text}'}',
+                          excludeSemantics: true,
+                          onTap: () => onOpen(g),
+                          child: InkWell(
+                            onTap: () => onOpen(g),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              child: Row(
+                                children: [
+                                  const SizedBox(width: 44),
+                                  StatusHoverTip(
+                                    status: status,
+                                    child: AnimatedStatusGlyph(
+                                      status: status,
+                                      size: 22,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(g.title, style: t.styles.body),
+                                        if (notes[g.id]
+                                            case final _PlanNote note)
+                                          Text(
+                                            note.text,
+                                            key: ValueKey<String>(
+                                              'occasion-plan-note-${g.id}',
+                                            ),
+                                            style: note.warning
+                                                ? t.styles.metaWarning
+                                                : t.styles.meta,
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(g.title, style: t.styles.body),
-                                    if (notes[g.id] case final _PlanNote note)
-                                      Text(
-                                        note.text,
-                                        key: ValueKey<String>(
-                                          'occasion-plan-note-${g.id}',
-                                        ),
-                                        style: note.warning
-                                            ? t.styles.metaWarning
-                                            : t.styles.meta,
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      ),
+                        );
+                      },
                     ),
                   ),
                 ),
@@ -1259,6 +1294,7 @@ class _BuyRow extends ConsumerWidget {
     // persona: avanza de estado con su toque (que llega cuando la casilla
     // termina de barrer), el aviso con «Deshacer» y la fila se pliega.
     void buy() => advanceGiftStatus(context, ref, gift);
+    final status = shownGiftStatus(ref, gift).visualStatus;
 
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
@@ -1278,11 +1314,8 @@ class _BuyRow extends ConsumerWidget {
                 customBorder: const CircleBorder(),
                 child: Center(
                   child: StatusHoverTip(
-                    status: gift.status.visualStatus,
-                    child: AnimatedStatusGlyph(
-                      status: gift.status.visualStatus,
-                      size: 24,
-                    ),
+                    status: status,
+                    child: AnimatedStatusGlyph(status: status, size: 24),
                   ),
                 ),
               ),
@@ -1335,7 +1368,7 @@ class _IdeaRow extends ConsumerWidget {
       child: Row(
         children: [
           StatusCheckbox(
-            status: gift.status.visualStatus,
+            status: shownGiftStatus(ref, gift).visualStatus,
             itemName: gift.title,
             onTap: () => advanceGiftStatus(context, ref, gift),
             onLongPress: () => showGiftStatusPicker(context, ref, gift),
@@ -1404,7 +1437,7 @@ class _GiftFx extends ConsumerWidget {
       reveal: reveal,
       child: sweep
           ? DeliveredSweep(
-              delivered: gift.status == GiftStatus.delivered,
+              delivered: shownGiftStatus(ref, gift) == GiftStatus.delivered,
               consumeArm: () =>
                   ref.read(deliveredArmsProvider).consume(gift.id),
               color: pastel,

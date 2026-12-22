@@ -45,3 +45,19 @@ horizontal (2752 × 2064). Para `02-deseos` en el iPhone, la lista de Nora se de
 otra persona: deseos libres con «Lo regalo yo» y uno cogido por Aritz (su plan es un regalo más de la lista). Un regalo de Nora lleva la
 etiqueta «Sorpresa». La captura `02-deseos` es esa lista (Personas › Nora, sin definir nada más). La sección fija «Sorpresas» solo la ve la
 propia persona en su móvil (ADR 0010, decisión 5): la demo no es el móvil de nadie, así que no sale.
+
+## Medir la fluidez (22-12)
+
+`tool/perf/recorrido.mjs` conduce la demo en un móvil de pruebas como una persona (PIN, Personas, una lista larga, marcar, editor,
+Reparto, Ocasiones, Presupuesto y cambios que llegan por sincronización) y da build y raster (p90 y p99), el peor fotograma, los lentos
+(más de 8,3 ms, 120 Hz) y lo que tarda un toque en verse. Usa la sonda `perf_probe.dart`. Con `DEMO_PERSIST=true` la familia se guarda de
+verdad en el móvil: el primer arranque la siembra y los demás leen y descifran como la app.
+
+```sh
+flutter build apk --profile --target-platform android-arm64 -t lib/dev/main_store_demo.dart --android-project-arg=perfAppId=true \
+  --dart-define=DEMO_PERSIST=true --dart-define=DEMO_LOCK=true --dart-define=DEMO_PEOPLE=13 --dart-define=DEMO_SCALE=30 --dart-define=DEMO_PROTECT=3
+node tool/perf/recorrido.mjs <serial> antes.json 3
+node tool/perf/recorrido.mjs --tabla antes.json despues.json
+```
+
+Se instala aparte («GH Perf», `es.gifthuddle.android.perf`): no toca la app de verdad. Al acabar, `adb uninstall es.gifthuddle.android.perf`.

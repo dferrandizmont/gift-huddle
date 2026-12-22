@@ -472,9 +472,12 @@ void main() {
       await c.setGiftStatus('no-existe', GiftStatus.bought);
       expect((await ready(phone.container)).view.gifts, hasLength(1));
 
+      // The person view waits for the registry read after each change.
       await c.archiveRecipient('aritz');
+      await phone.container.read(personViewProvider.future);
       expect(phone.container.read(recipientsProvider), isEmpty);
       await c.archiveRecipient('aritz', archived: false);
+      await phone.container.read(personViewProvider.future);
       expect(phone.container.read(recipientsProvider), hasLength(1));
 
       await c.deleteGift('g1');

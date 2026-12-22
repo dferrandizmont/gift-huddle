@@ -11,6 +11,7 @@ import '../../../core/widgets/soft_note.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../settings/presentation/verify_owner.dart';
+import '../../sharing/presentation/connection_help.dart';
 import '../application/pairing_v2_controller.dart';
 import 'code_card.dart';
 
@@ -169,6 +170,10 @@ class _PairingV2GuestViewState extends ConsumerState<PairingV2GuestView> {
         body = _Failure(text: l10n.joinInviteGone, onExit: widget.onExit);
       case PairingV2GuestPhase.failed:
         body = _Failure(
+          offline:
+              state.notReady &&
+              !state.versionMismatch &&
+              state.failureCode != 'restore_pending',
           text: state.failureCode == 'restore_pending'
               // Una recuperación a medias bloquea unirse: se dice cuál y qué
               // hacer, en vez de quedarse en el progreso.
@@ -309,9 +314,16 @@ class _Compare extends StatelessWidget {
 }
 
 class _Failure extends StatelessWidget {
-  const _Failure({required this.text, required this.onExit});
+  const _Failure({
+    required this.text,
+    required this.onExit,
+    this.offline = false,
+  });
 
   final String text;
+
+  /// Si ha fallado por no llegar al servidor: debajo va «Qué puedo hacer».
+  final bool offline;
   final VoidCallback onExit;
 
   @override
@@ -325,6 +337,10 @@ class _Failure extends StatelessWidget {
         Text(text, style: t.styles.body),
         const SizedBox(height: 16),
         FilledButton(onPressed: onExit, child: Text(l10n.joinInviteRestart)),
+        if (offline) ...[
+          const SizedBox(height: 8),
+          const ConnectionHelpButton(),
+        ],
       ],
     );
   }

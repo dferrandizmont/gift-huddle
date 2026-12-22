@@ -168,86 +168,99 @@ class _PinSetupScreenState extends ConsumerState<PinSetupScreen> {
             distance: 24,
             child: _offering
                 ? _offer(context)
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(l10n.appTitle, style: t.styles.sectionTitle),
-                      const SizedBox(height: 20),
-                      // Al pasar de «crear» a «repetir» el título se cruza con un
-                      // fundido corto, sin mover el teclado.
-                      ValueSwitcher(
-                        alignment: Alignment.center,
-                        child: Text(
-                          _confirming
-                              ? l10n.pinConfirmTitle
-                              : l10n.pinSetupTitle,
-                          key: ValueKey<bool>(_confirming),
+                : PinSplit(
+                    header: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(l10n.appTitle, style: t.styles.sectionTitle),
+                        const SizedBox(height: 20),
+                        // Al pasar de «crear» a «repetir» el título se cruza con un
+                        // fundido corto, sin mover el teclado.
+                        PinTextSlot(
+                          texts: [l10n.pinSetupTitle, l10n.pinConfirmTitle],
                           style: t.styles.screenTitle,
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        l10n.pinSetupMessage,
-                        style: t.styles.meta,
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 20),
-                      PinDisplay(key: _display, count: _pin.length),
-                      const SizedBox(height: 14),
-                      SizedBox(
-                        height: 24,
-                        child: ValueSwitcher(
-                          alignment: Alignment.topCenter,
-                          child: _mismatch
-                              ? Semantics(
-                                  key: const ValueKey<bool>(true),
-                                  liveRegion: true,
-                                  child: Text(
-                                    l10n.pinMismatch,
-                                    style: t.styles.meta,
-                                  ),
-                                )
-                              : const SizedBox.shrink(
-                                  key: ValueKey<bool>(false),
-                                ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      PinPad(
-                        enabled: !_busy,
-                        onDigit: _onDigit,
-                        onBackspace: () => setState(() {
-                          if (_pin.isNotEmpty) {
-                            _pin = _pin.substring(0, _pin.length - 1);
-                          }
-                        }),
-                      ),
-                      const SizedBox(height: 12),
-                      // Del ancho del teclado: al cambiar «Continuar» por
-                      // «Guardar PIN» el botón no cambia de tamaño.
-                      SizedBox(
-                        width: PinPad.width,
-                        child: FilledButton(
-                          onPressed: _pin.length < kPinMinLength || _busy
-                              ? null
-                              : _next,
                           child: ValueSwitcher(
                             alignment: Alignment.center,
-                            dy: 3,
                             child: Text(
-                              _confirming ? l10n.pinSave : l10n.pinContinue,
+                              _confirming
+                                  ? l10n.pinConfirmTitle
+                                  : l10n.pinSetupTitle,
                               key: ValueKey<bool>(_confirming),
+                              style: t.styles.screenTitle,
+                              textAlign: TextAlign.center,
                             ),
                           ),
                         ),
-                      ),
-                      if (widget.onSkip != null)
-                        TextButton(
-                          onPressed: _busy ? null : widget.onSkip,
-                          child: Text(l10n.pinSkip),
+                        const SizedBox(height: 6),
+                        Text(
+                          l10n.pinSetupMessage,
+                          style: t.styles.meta,
+                          textAlign: TextAlign.center,
                         ),
-                    ],
+                        const SizedBox(height: 20),
+                        PinDisplay(key: _display, count: _pin.length),
+                        const SizedBox(height: 14),
+                        PinTextSlot(
+                          texts: [l10n.pinMismatch],
+                          style: t.styles.meta,
+                          minHeight: 24,
+                          child: ValueSwitcher(
+                            alignment: Alignment.topCenter,
+                            child: _mismatch
+                                ? Semantics(
+                                    key: const ValueKey<bool>(true),
+                                    liveRegion: true,
+                                    child: Text(
+                                      l10n.pinMismatch,
+                                      style: t.styles.meta,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  )
+                                : const SizedBox.shrink(
+                                    key: ValueKey<bool>(false),
+                                  ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    pad: PinPad(
+                      enabled: !_busy,
+                      onDigit: _onDigit,
+                      onBackspace: () => setState(() {
+                        if (_pin.isNotEmpty) {
+                          _pin = _pin.substring(0, _pin.length - 1);
+                        }
+                      }),
+                    ),
+                    footer: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(height: 12),
+                        // Del ancho del teclado: al cambiar «Continuar» por
+                        // «Guardar PIN» el botón no cambia de tamaño.
+                        SizedBox(
+                          width: PinPad.width,
+                          child: FilledButton(
+                            onPressed: _pin.length < kPinMinLength || _busy
+                                ? null
+                                : _next,
+                            child: ValueSwitcher(
+                              alignment: Alignment.center,
+                              dy: 3,
+                              child: Text(
+                                _confirming ? l10n.pinSave : l10n.pinContinue,
+                                key: ValueKey<bool>(_confirming),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (widget.onSkip != null)
+                          TextButton(
+                            onPressed: _busy ? null : widget.onSkip,
+                            child: Text(l10n.pinSkip),
+                          ),
+                      ],
+                    ),
                   ),
           ),
         ),

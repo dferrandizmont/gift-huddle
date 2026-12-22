@@ -1936,7 +1936,8 @@ class CommonV2Cycle {
   }) async {
     if (view.self.kind != DeviceKind.mobile ||
         view.revokedByOthers ||
-        !view.selfApproved) {
+        !view.selfApproved ||
+        (await local.readState()).health?.revokedByOthers == true) {
       throw const ExchangeNotAllowedException(
         'este móvil aún no puede repartir la clave común',
       );

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../../web_device/application/web_app_provider.dart';
 
 import 'package:flutter/material.dart';
@@ -17,6 +19,7 @@ import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../sharing/presentation/connection_help.dart';
 import 'settings_column.dart';
 
 /// Ajustes › Acerca de: nombre, versión, lo que la app guarda y el enlace a
@@ -127,6 +130,16 @@ class AboutScreen extends ConsumerWidget {
           onTap: () => _openSupport(context, ref),
         ),
       ),
+      // En el tablero de la web no está la lista de Ajustes del móvil: la
+      // ayuda de conexión va aquí.
+      if (embedded)
+        SettingsRow(
+          icon: SettingsIcons.cloudOff,
+          title: l10n.connectionHelpTitle,
+          onTap: () => unawaited(
+            showConnectionHelp(context, web: ref.read(webAppProvider)),
+          ),
+        ),
     ];
     if (embedded) {
       return StaggerScope(

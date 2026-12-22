@@ -391,9 +391,15 @@ void main() {
     await lease.release();
   });
 
-  for (final code in [4401, 4404]) {
+  // The service always sends a reason: a bare code is not proof of a removal.
+  for (final (code, reason, last) in [
+    (4401, 'revoked', isA<SyncRevokedEvent>()),
+    (4404, 'gone', isA<SyncGoneEvent>()),
+    (4401, '', isA<SyncVersionEvent>()),
+    (4404, '', isA<SyncVersionEvent>()),
+  ]) {
     test(
-      'socketV2 negotiates protocols and maps close $code, removing all listeners',
+      'socketV2 negotiates protocols and maps close $code "$reason", removing all listeners',
       () async {
         final socket = _Socket();
         final transport = WebSyncTransport(
@@ -427,15 +433,15 @@ void main() {
         );
         socket.emit(
           'close',
-          web.CloseEvent('close', web.CloseEventInit(code: code)),
+          web.CloseEvent(
+            'close',
+            web.CloseEventInit(code: code, reason: reason),
+          ),
         );
         await done.future;
         expect(events.first, isA<SyncOpenEvent>());
         expect(events.whereType<SyncVersionEvent>().single.version, 7);
-        expect(
-          events.last,
-          code == 4401 ? isA<SyncRevokedEvent>() : isA<SyncGoneEvent>(),
-        );
+        expect(events.last, last);
         expect(socket.listeners, isEmpty);
         expect(socket.removed, 4);
         expect(socket.closed, 1);

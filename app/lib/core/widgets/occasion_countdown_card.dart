@@ -238,6 +238,7 @@ class OccasionCountdownCard extends StatelessWidget {
                         delay: rollDelay,
                         cue: rollCue,
                         cueFrom: rollFrom,
+                        background: t.soft,
                       ),
                     ),
                     const SizedBox(width: 8),

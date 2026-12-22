@@ -75,6 +75,37 @@ void main() {
   });
   tearDown(() => phone.dispose());
 
+  test('mobile projected wish plan appears only once in Reparto', () {
+    final projected = _gift('plan', recipient: 'nora', occasion: 'seed-santa');
+    final view = FamilyView(
+      recipients: [_nora],
+      givers: [_us],
+      occasions: const [],
+      gifts: [projected],
+      allGifts: [projected],
+      planGiftIds: {'plan'},
+    );
+    final container = phone.container;
+    expect(container.read(webPlanGiftsProvider('nora')), isEmpty);
+    // The mobile projection already contributes the plan to familyViewProvider.
+    final mobile = FakePhone(
+      extraOverrides: [familyViewProvider.overrideWithValue(view)],
+    );
+    addTearDown(mobile.dispose);
+    final reparto = mobile.container.read(
+      repartoFamilyViewProvider('seed-santa'),
+    );
+    expect(reparto.gifts.map((g) => g.id), ['plan']);
+    expect(reparto.planGiftIds, contains('plan'));
+    expect(
+      mobile.container
+          .read(familyGridForOccasionProvider('seed-santa'))
+          .cell('nora', 'us')
+          .giftCount,
+      1,
+    );
+  });
+
   test('selector keys resolve All, a single occasion and birthday ids', () async {
     for (final id in ['aritz', 'nora']) {
       await controller.upsertRecipient(

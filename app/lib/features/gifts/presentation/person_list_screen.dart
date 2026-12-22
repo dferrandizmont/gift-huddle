@@ -65,6 +65,7 @@ import '../../family/presentation/person_sheet.dart';
 import '../../family/presentation/protection_sheet.dart';
 import '../../family/presentation/secret_blocks.dart';
 import '../application/delivered_arm.dart';
+import '../application/pending_gift_status.dart';
 import '../application/person_completion.dart';
 import '../../web_board/application/board_metrics.dart';
 import '../../web_board/presentation/board_gift_table.dart';
@@ -541,11 +542,18 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     // llevan clave estable (el id del regalo) para que el estado de su casilla
     // no salte de una a otra al filtrar.
     var order = 2;
-    AnimatedRowItem giftRow(Gift g) => AnimatedRowItem(
-      id: g.id,
-      child: StaggerItem(
-        index: order++,
-        child: HighlightFlash(
+    // El contenido de cada fila se crea al construirse (una lista larga solo
+    // construye las que se ven); su orden de entrada se calcula antes.
+    AnimatedRowItem item(String id, Widget Function(int index) build) {
+      final index = order++;
+      return AnimatedRowItem.builder(id: id, builder: (_) => build(index));
+    }
+
+    AnimatedRowItem giftRow(Gift g) => item(
+      g.id,
+      (index) => _entrance(
+        index,
+        HighlightFlash(
           id: g.id,
           signal: _highlight,
           color: pastel,
@@ -553,23 +561,31 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
             id: g.id,
             signal: _wave,
             color: pastel.withValues(alpha: 0.4),
-            // La casilla que da luz: al entregar por una acción del usuario,
-            // el pastel barre la fila desde la casilla.
-            child: DeliveredSweep(
-              delivered: g.status == GiftStatus.delivered,
-              consumeArm: () => ref.read(deliveredArmsProvider).consume(g.id),
-              color: pastel,
-              child: _row(
-                context,
-                g,
-                givers,
-                people,
-                l10n,
-                desktop,
-                table: table,
-                planRow: planRowOf[g.id],
-                reader: reader,
-              ),
+            // La fila pinta el estado recién puesto, aún sin guardar.
+            child: Consumer(
+              builder: (_, rowRef, _) {
+                final status = shownGiftStatus(rowRef, g);
+                // La casilla que da luz: al entregar por una acción del
+                // usuario, el pastel barre la fila desde la casilla.
+                return DeliveredSweep(
+                  delivered: status == GiftStatus.delivered,
+                  consumeArm: () =>
+                      ref.read(deliveredArmsProvider).consume(g.id),
+                  color: pastel,
+                  child: _row(
+                    context,
+                    g,
+                    givers,
+                    people,
+                    l10n,
+                    desktop,
+                    status: status,
+                    table: table,
+                    planRow: planRowOf[g.id],
+                    reader: reader,
+                  ),
+                );
+              },
             ),
           ),
         ),
@@ -578,11 +594,11 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     AnimatedRowItem row(_ListEntry entry) {
       final wishEntry = entry.wish;
       if (wishEntry != null) {
-        return AnimatedRowItem(
-          id: wishEntry.wish.id,
-          child: StaggerItem(
-            index: order++,
-            child: HighlightFlash(
+        return item(
+          wishEntry.wish.id,
+          (index) => _entrance(
+            index,
+            HighlightFlash(
               id: wishEntry.wish.id,
               signal: _highlight,
               color: pastel,
@@ -601,6 +617,24 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       return giftRow(entry.gift!);
     }
 
+    AnimatedRowItem section(String id, String title, [String? trailing]) =>
+        item(
+          id,
+          (index) => _entrance(
+            index,
+            _sectionInset(
+              table,
+              SectionHeader(
+                title: title,
+                trailing: trailing,
+                padding: table
+                    ? const EdgeInsets.fromLTRB(0, 10, 0, 6)
+                    : const EdgeInsets.fromLTRB(16, 10, 16, 6),
+              ),
+            ),
+          ),
+        );
+
     final sections = <AnimatedRowItem>[];
     final ordered = occasionsByNextDate([
       for (final o in occasions)
@@ -609,21 +643,10 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     for (final o in ordered) {
       sections
         ..add(
-          AnimatedRowItem(
-            id: 'section-${o.id}',
-            child: StaggerItem(
-              index: order++,
-              child: _sectionInset(
-                table,
-                SectionHeader(
-                  title: labels.of(o),
-                  trailing: shortDayMonth(o.month, o.day, l10n.localeName),
-                  padding: table
-                      ? const EdgeInsets.fromLTRB(0, 10, 0, 6)
-                      : const EdgeInsets.fromLTRB(16, 10, 16, 6),
-                ),
-              ),
-            ),
+          section(
+            'section-${o.id}',
+            labels.of(o),
+            shortDayMonth(o.month, o.day, l10n.localeName),
           ),
         )
         ..addAll(byOccasion[o.id]!.map(row));
@@ -631,23 +654,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final loose = byOccasion[GiftFilter.kNoOccasion];
     if (loose != null) {
       sections
-        ..add(
-          AnimatedRowItem(
-            id: 'section-none',
-            child: StaggerItem(
-              index: order++,
-              child: _sectionInset(
-                table,
-                SectionHeader(
-                  title: l10n.giftNoOccasion,
-                  padding: table
-                      ? const EdgeInsets.fromLTRB(0, 10, 0, 6)
-                      : const EdgeInsets.fromLTRB(16, 10, 16, 6),
-                ),
-              ),
-            ),
-          ),
-        )
+        ..add(section('section-none', l10n.giftNoOccasion))
         ..addAll(loose.map(row));
     }
 
@@ -702,9 +709,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     );
 
     // El bloque fijo de una persona cuyos regalos este móvil no enseña.
-    final lockedBlock = StaggerItem(
-      index: 0,
-      child: Padding(
+    final lockedBlock = _entrance(
+      0,
+      Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
         child: SecretBlockCard(
           key: ValueKey<String>('secret-block:${person.id}'),
@@ -806,6 +813,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
               ),
             ),
       body: StaggerScope(
+        color: t.bg,
         // En dos paneles el detalle ya cambia con su propio eje: no repite
         // la entrada escalonada.
         animate: PaneScope.roleOf(context) != PaneRole.detail,
@@ -910,6 +918,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                         index: 1,
                         child: EmptyState(
                           icon: tablerStar,
+                          color: t.bg,
                           title: l10n.wishEmptyTitle,
                           message: l10n.wishEmptyMessage,
                           action: DesktopAddGiftButton(
@@ -959,9 +968,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                     children: [
                       if (!(desktop && !hasAny))
                         narrowColumn(
-                          StaggerItem(
-                            index: 0,
-                            child: Container(
+                          _entrance(
+                            0,
+                            Container(
                               margin: const EdgeInsets.fromLTRB(16, 6, 16, 0),
                               decoration: BoxDecoration(
                                 color: t.surface,
@@ -1051,9 +1060,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                         ),
                       if (!(desktop && !hasAny))
                         column(
-                          StaggerItem(
-                            index: 1,
-                            child: Padding(
+                          _entrance(
+                            1,
+                            Padding(
                               // En la tabla del tablero, a 16 como el avatar, la
                               // tarjeta y la tabla.
                               padding: EdgeInsets.symmetric(
@@ -1185,6 +1194,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                                 )
                               : EmptyState(
                                   icon: AppIcons.people,
+                                  color: t.bg,
                                   title: l10n.giftsEmptyTitle(person.name),
                                   message: l10n.giftsEmptyMessage,
                                 ))
@@ -1223,26 +1233,16 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                               if (shown.any((g) => _filled(g.url)))
                                 BoardColumn.link,
                             },
-                            child: ContentListView(
-                              controller: _scroll,
-                              maxWidth: columnWidth,
-                              padding: EdgeInsets.only(
-                                bottom: 88 + ref.watch(wishNoticeInsetProvider),
-                              ),
-                              children: [
-                                AnimatedRows(
-                                  rows: sections,
-                                  deleted: ref.watch(recentlyDeletedProvider),
-                                  quiet: fromRemote,
-                                  onDeletedGone: (id) => ref
-                                      .read(recentlyDeletedProvider.notifier)
-                                      .clear(id),
-                                ),
-                                if (desktop && canAdd && !ownPerson)
-                                  _AddGiftInline(
-                                    onTap: () => _addGift(person.id),
-                                  ),
-                              ],
+                            child: _list(
+                              table: table,
+                              columnWidth: columnWidth,
+                              rows: sections,
+                              quiet: fromRemote,
+                              footer: desktop && canAdd && !ownPerson
+                                  ? _AddGiftInline(
+                                      onTap: () => _addGift(person.id),
+                                    )
+                                  : null,
                             ),
                           ),
                   ),
@@ -1252,6 +1252,55 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           ),
         ),
       ),
+    );
+  }
+
+  /// La lista principal. Es perezosa (solo construye las filas que se ven),
+  /// salvo la tabla del tablero de la web, que sigue siendo una columna.
+  Widget _list({
+    required bool table,
+    required double columnWidth,
+    required List<AnimatedRowItem> rows,
+    required bool quiet,
+    required Widget? footer,
+  }) {
+    final padding = EdgeInsets.only(
+      bottom: 88 + ref.watch(wishNoticeInsetProvider),
+    );
+    final deleted = ref.watch(recentlyDeletedProvider);
+    void gone(String id) =>
+        ref.read(recentlyDeletedProvider.notifier).clear(id);
+    if (table) {
+      return ContentListView(
+        controller: _scroll,
+        maxWidth: columnWidth,
+        padding: padding,
+        children: [
+          AnimatedRows(
+            rows: rows,
+            deleted: deleted,
+            quiet: quiet,
+            onDeletedGone: gone,
+          ),
+          ?footer,
+        ],
+      );
+    }
+    return ContentSliverView(
+      controller: _scroll,
+      maxWidth: columnWidth,
+      padding: padding,
+      semanticChildCount: rows.length + (footer == null ? 0 : 1),
+      slivers: [
+        SliverAnimatedRows(
+          rows: rows,
+          deleted: deleted,
+          quiet: quiet,
+          onDeletedGone: gone,
+          highlight: _highlight,
+        ),
+        if (footer != null) SliverToBoxAdapter(child: footer),
+      ],
     );
   }
 
@@ -1305,6 +1354,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     Map<String, Recipient> people,
     AppLocalizations l10n,
     bool desktop, {
+    required GiftStatus status,
     bool table = false,
     WishPlanRow? planRow,
     String? reader,
@@ -1317,7 +1367,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final by = gift.requestedBy;
     // La web (1.0.6): cambios en un regalo en secreto que el móvil de su
     // persona aún no ha recogido. En el móvil, siempre vacío.
-    final pending = ref.read(visiblePendingSecretGiftIdsProvider).contains(gift.id);
+    final pending = ref
+        .read(visiblePendingSecretGiftIdsProvider)
+        .contains(gift.id);
     final requester = switch (by) {
       RequestedByRecipient(:final recipientId) => people[recipientId]?.name,
       RequestedByName(:final name) => name,
@@ -1339,7 +1391,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       return BoardGiftTableRow(
         giftId: gift.id,
         name: gift.title,
-        status: gift.status.visualStatus,
+        status: status.visualStatus,
         giverName: giverNameFor(l10n, giver),
         giverColorIndex: giver?.colorIndex,
         price: giftPriceText(l10n, gift),
@@ -1371,7 +1423,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       name: gift.title,
       giverName: giverNameFor(l10n, giver),
       giverColorIndex: giver?.colorIndex,
-      status: gift.status.visualStatus,
+      status: status.visualStatus,
       price: giftPriceText(l10n, gift),
       note: noteParts.isEmpty ? null : noteParts.join(' · '),
       noteWarning: planWarning,
@@ -1423,6 +1475,13 @@ Gift _wishAsGift(Wish wish) => Gift(
   size: wish.size,
   surprise: false,
   year: wish.year,
+);
+
+/// Un bloque que entra ([StaggerItem]) con su pintado guardado por dentro: la
+/// entrada solo mueve y funde la capa, no lo repinta en cada fotograma.
+Widget _entrance(int index, Widget child) => StaggerItem(
+  index: index,
+  child: child,
 );
 
 /// En la tabla del tablero, las cabeceras de sección van inset 16 por cada

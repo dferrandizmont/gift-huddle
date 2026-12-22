@@ -382,6 +382,16 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     } on VaultDamagedException {
       _damaged = true;
       _publish(const WebGateDamaged());
+    } on SyncTransportException catch (e) {
+      if (view is WebGateDisconnected) return;
+      // Neither route reached the guard (ADR 0014): say so instead of clearing
+      // the form in silence. The unlock is not retried on its own: its outcome
+      // on the server is uncertain.
+      _publish(
+        e.failure == SyncFailure.network
+            ? WebGateUnlock(takeover: _useHere, connectionError: true)
+            : WebGateUnlock(),
+      );
     } catch (_) {
       if (view is! WebGateDisconnected) _publish(WebGateUnlock());
     }

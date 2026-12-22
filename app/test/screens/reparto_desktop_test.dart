@@ -8,6 +8,7 @@ import 'package:regalos/features/family/presentation/reparto_grid.dart';
 import 'package:regalos/features/family/presentation/reparto_occasion_view.dart';
 import 'package:regalos/features/family/presentation/reparto_sheet.dart';
 
+import '../helpers/flat_fades.dart';
 import '../helpers/screens.dart';
 import 'family_grid_test.dart' show openFamily;
 import 'family_grid_tablet_test.dart' show addGivers, anchorOf, cellOf, kRail;
@@ -34,6 +35,11 @@ void main() {
     )) {
       if (o.opacity < lowest) {
         lowest = o.opacity;
+      }
+    }
+    for (final value in flatFadeOpacitiesAbove(tester, finder)) {
+      if (value < lowest) {
+        lowest = value;
       }
     }
     return lowest;

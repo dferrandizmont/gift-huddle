@@ -12,6 +12,10 @@
 # 4. Escribe `build.json` con `{"id": "<id>"}` en la carpeta de salida
 #    (`build/web`, o la de `-o` / `--output`). La web abierta lo pide para saber
 #    si ya hay otra versión publicada.
+# 5. Llama a `node tool/sw_manifest.mjs`: escribe `sw-manifest.json` (lista y
+#    SHA-256 de la carcasa que guarda el service worker, ADR 0014) y pone el id
+#    en `sw.js`. Con `GH_SW_KILL=1` prepara la retirada de emergencia del
+#    service worker (ver docs/adr/0014-bloqueos-laliga.md).
 #
 # El script llama a flutter directamente.
 set -eu
@@ -60,3 +64,9 @@ flutter build web --release --wasm --no-web-resources-cdn --pwa-strategy=none \
 
 printf '{"id": "%s"}\n' "$id" > "$out/build.json"
 echo "build_web.sh: $out/build.json -> $id"
+
+if [ "${GH_SW_KILL:-}" = "1" ]; then
+  node tool/sw_manifest.mjs "$out" "$id" --kill
+else
+  node tool/sw_manifest.mjs "$out" "$id"
+fi

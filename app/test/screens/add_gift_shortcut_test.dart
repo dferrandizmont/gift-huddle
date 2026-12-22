@@ -125,6 +125,17 @@ void main() {
       // El aviso lleva a la lista de Nora, donde está el regalo.
       expect(find.text('Regalo añadido a la lista de Nora'), findsOneWidget);
       await tapText(tester, 'Ver');
+      // Va al final de la lista, que solo construye las filas que se ven.
+      await tester.scrollUntilVisible(
+        find.text('Bicicleta'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       expect(find.text('Bicicleta'), findsOneWidget);
       expect(find.text('Nora'), findsWidgets);
     },

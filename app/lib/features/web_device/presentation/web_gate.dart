@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../../core/motion/shared_axis_switcher.dart';
+import '../../../core/motion/unfold_section.dart';
 import '../../../core/motion/unlock_cascade.dart';
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/theme/regalos_motion.dart';
@@ -12,6 +13,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../sharing/presentation/connection_help.dart' show ConnectionHelp;
 import '../../sharing/presentation/pairing_qr_view.dart' show PairingQrFrame;
 import '../../sync/presentation/code_card.dart';
 import '../application/web_sync_engine.dart' show WebFamilyAccess;
@@ -546,6 +548,10 @@ class _FailedPane extends StatelessWidget {
           label: l10n.webGateStartAgain,
           onPressed: actions.restartPairing,
         ),
+        if (reason == WebConnectFailure.network) ...[
+          const SizedBox(height: 8),
+          const _WebHelp(joining: true),
+        ],
       ],
     );
   }
@@ -853,14 +859,16 @@ class _UnlockPaneState extends State<_UnlockPane> {
     final l10n = AppLocalizations.of(context);
     final view = widget.view;
     final left = view.attemptsLeft;
-    final String? status = switch ((view.wrongPin, left)) {
-      (true, final int n) =>
-        '${l10n.webGateWrongPin} '
-            '${l10n.webGateAttemptsLeft(n)}',
-      (true, null) => l10n.webGateWrongPin,
-      (false, final int n) => l10n.webGateAttemptsLeft(n),
-      _ => null,
-    };
+    final String? status = view.connectionError
+        ? l10n.webGateUnlockConnectionError
+        : switch ((view.wrongPin, left)) {
+            (true, final int n) =>
+              '${l10n.webGateWrongPin} '
+                  '${l10n.webGateAttemptsLeft(n)}',
+            (true, null) => l10n.webGateWrongPin,
+            (false, final int n) => l10n.webGateAttemptsLeft(n),
+            _ => null,
+          };
     return WebGatePane(
       children: [
         WebGateHeading(
@@ -885,7 +893,11 @@ class _UnlockPaneState extends State<_UnlockPane> {
             onSubmitted: _submit,
           ),
         ),
-        WebGateMessage(text: status, danger: view.wrongPin, topGap: 8),
+        WebGateMessage(
+          text: status,
+          danger: view.wrongPin || view.connectionError,
+          topGap: 8,
+        ),
         WebGateMessage(
           text: _remaining > 0 ? l10n.webGateWait(_remaining) : null,
           valueKey: 'wait',
@@ -896,7 +908,97 @@ class _UnlockPaneState extends State<_UnlockPane> {
           onPressed: _busy || _remaining > 0 ? null : _submit,
           child: Text(_busy ? l10n.webGateUnlocking : l10n.webGateUnlock),
         ),
+        UnfoldSection(
+          show: view.connectionError,
+          child: const Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: _WebHelp(),
+          ),
+        ),
       ],
+    );
+  }
+}
+
+/// «Qué puedo hacer» y, debajo, la ayuda que abre y cierra: en la puerta de la
+/// web no se abren hojas, se despliega dentro de la tarjeta.
+class _WebHelp extends StatefulWidget {
+  const _WebHelp({this.joining = false});
+
+  /// Si el fallo es al conectar este ordenador (aún no hay nada guardado).
+  final bool joining;
+
+  @override
+  State<_WebHelp> createState() => _WebHelpState();
+}
+
+class _WebHelpState extends State<_WebHelp> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _HelpToggle(open: _open, onToggle: () => setState(() => _open = !_open)),
+      UnfoldSection(
+        show: _open,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: ConnectionHelp(web: true, joining: widget.joining),
+        ),
+      ),
+    ],
+  );
+}
+
+/// El botón de [_WebHelp], con su flecha.
+class _HelpToggle extends StatelessWidget {
+  const _HelpToggle({required this.open, required this.onToggle});
+
+  final bool open;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    final motion = RegalosMotion.of(context);
+    return MergeSemantics(
+      child: Semantics(
+        expanded: open,
+        child: TextButton(
+          style: TextButton.styleFrom(
+            foregroundColor: t.ink,
+            minimumSize: const Size(44, 48),
+            shape: const RoundedRectangleBorder(
+              borderRadius: RegalosShape.button,
+            ),
+          ),
+          onPressed: onToggle,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(child: Text(l10n.connectionHelpAction)),
+              const SizedBox(width: 4),
+              AnimatedRotation(
+                turns: open ? 0.5 : 0,
+                duration: motion.reduce
+                    ? Duration.zero
+                    : RegalosSprings.snapDuration,
+                curve: RegalosCurves.snap,
+                child: StrokeIcon(
+                  AppIcons.chevronDown,
+                  size: 18,
+                  color: t.ink,
+                  strokeWidth: 2,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

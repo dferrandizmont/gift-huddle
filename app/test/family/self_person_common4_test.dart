@@ -14,6 +14,7 @@ import 'package:regalos/features/family/application/person_view_provider.dart';
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/application/v2_health_provider.dart';
 
 import '../helpers/memory_stores.dart';
@@ -234,6 +235,101 @@ void main() {
       expect(verified, same(initial));
     },
   );
+
+  test('un cambio de estado comparte una vista entre lectores RG 4', () async {
+    await install(assigned: 'nora');
+    final container = phone.container;
+    final before = (await container.read(personViewProvider.future)).snapshot!;
+    expect(await controller().currentPersonView(), same(before.view));
+    final previousDoc = (await ready()).doc;
+
+    expect(await controller().setGiftStatus('leo', GiftStatus.bought), isTrue);
+    final after = (await container.read(personViewProvider.future)).snapshot!;
+    final changedDoc = (await ready()).doc;
+    expect(changedDoc, isNot(same(previousDoc)));
+    expect(after.view, isNot(same(before.view)));
+    expect(await controller().currentPersonView(), same(after.view));
+
+    final typed = after.view.toFamilyView();
+    final projection = (await container.read(
+      authorizedProjectionProvider.future,
+    ))!;
+    expect(projection.doc, same(after.view.viewDocument().doc));
+    expect(projection.view, same(typed));
+    expect(container.read(familyStateProvider)!.view, same(typed));
+    final access = await container.read(giftRecipientAccessProvider.future);
+    expect(
+      access.map((entry) => entry.recipient),
+      orderedEquals(typed.recipients.map(same)),
+    );
+    expect(
+      typed.gifts.singleWhere((gift) => gift.id == 'leo').status,
+      GiftStatus.bought,
+    );
+
+    expect(await controller().deleteGiftWithUndo('leo'), isTrue);
+    final pending = (await controller().currentPersonView())!;
+    expect((await ready()).doc, same(changedDoc));
+    expect(pending, isNot(same(after.view)));
+    expect(await controller().currentPersonView(), same(pending));
+    expect(pending.giftRecord('leo'), isNull);
+  });
+
+  test('elegir persona con una vista a medias no deja la anterior', () async {
+    await install();
+    final before = (await controller().currentPersonView())!;
+    expect(before.personId, isNull);
+
+    final midway = controller().currentPersonView();
+    final change = controller().setSelfRecipient('nora');
+    final during = controller().currentPersonView();
+    await change;
+    await Future.wait([midway, during]);
+
+    final after = (await controller().currentPersonView())!;
+    expect((await ready()).identity!.selfRecipientId, 'nora');
+    expect(after.ownPeople, contains('nora'));
+    expect(after.giftRecord('nora'), isNull);
+    final painted = (await phone.container.read(personViewProvider.future))
+        .snapshot!;
+    expect(painted.view.ownPeople, contains('nora'));
+    expect(painted.view.giftRecord('nora'), isNull);
+  });
+
+  test('borrar todo con una vista a medias no deja la anterior', () async {
+    await install(assigned: 'nora');
+    expect(
+      (await controller().currentPersonView())!.giftRecord('leo'),
+      isNotNull,
+    );
+
+    final midway = controller().currentPersonView();
+    final wipe = controller().resetLocalData();
+    await wipe;
+    await midway;
+
+    expect(await controller().currentPersonView(), isNull);
+    expect(phone.container.read(familyFullViewProvider).allGifts, isEmpty);
+  });
+
+  test('una baja confirmada por el servicio descarta la vista RG 4', () async {
+    await install(assigned: 'nora');
+    final doc = (await ready()).doc;
+    final before = (await controller().currentPersonView())!;
+    expect(before.giftRecord('leo'), isNotNull);
+    expect(before.hasApprovedIdentity, isTrue);
+    await store().saveSyncV2State(
+      V2SyncState(health: V2Health(revokedByOthers: true)).toJson(),
+    );
+
+    final after = (await controller().currentPersonView())!;
+    expect((await ready()).doc, same(doc));
+    expect((await signedView()).selfApproved, isTrue);
+    expect(after, isNot(same(before)));
+    expect(after.hasApprovedIdentity, isFalse);
+    expect(after.canWrite, isFalse);
+    expect(after.giftRecord('leo'), isNull);
+  });
 
   test(
     'la primera ficha RG 4 conserva el material heredado y el historial',

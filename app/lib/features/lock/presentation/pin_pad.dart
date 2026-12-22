@@ -376,6 +376,82 @@ class PinDisplayState extends State<PinDisplay>
   );
 }
 
+/// Los avisos que pueden salir al probar un PIN, para que [PinTextSlot] guarde
+/// el sitio del más largo: intentos que quedan, erróneo sin más y la cuenta
+/// atrás de la espera (con las cifras más anchas).
+List<String> pinErrorTexts(AppLocalizations l10n) => [
+  l10n.lockWrongPin(1),
+  l10n.lockWrongPin(kPinFreeAttempts - 1),
+  l10n.lockWrongPinNow,
+  l10n.lockWait('88:88'),
+];
+
+/// Un texto que aparece, cambia o se va sin mover el teclado: su sitio mide
+/// desde el principio lo que el más alto de [texts] a este ancho y con esta
+/// letra.
+class PinTextSlot extends StatelessWidget {
+  /// Crea el hueco.
+  const PinTextSlot({
+    super.key,
+    required this.texts,
+    required this.style,
+    required this.child,
+    this.padding = EdgeInsets.zero,
+    this.minHeight = 0,
+  });
+
+  /// Todos los textos que pueden salir en el hueco.
+  final List<String> texts;
+
+  /// El estilo con el que [child] los escribe, centrados.
+  final TextStyle style;
+
+  /// El margen que [child] pone alrededor del texto.
+  final EdgeInsetsGeometry padding;
+
+  /// El alto del hueco aunque los textos midan menos.
+  final double minHeight;
+
+  /// Lo que se ve.
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    // Lo mismo que hace `Text` con el estilo.
+    var resolved = DefaultTextStyle.of(context).style.merge(style);
+    if (MediaQuery.boldTextOf(context)) {
+      resolved = resolved.merge(const TextStyle(fontWeight: FontWeight.bold));
+    }
+    final scaler = MediaQuery.textScalerOf(context);
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: minHeight),
+      child: Stack(
+        alignment: Alignment.topCenter,
+        children: [
+          // Solo miden: ni se ven, ni se leen, ni se tocan (`RichText` para
+          // que tampoco cuenten como texto de la pantalla).
+          for (final text in texts)
+            Visibility(
+              visible: false,
+              maintainSize: true,
+              maintainState: true,
+              maintainAnimation: true,
+              child: Padding(
+                padding: padding,
+                child: RichText(
+                  text: TextSpan(text: text, style: resolved),
+                  textAlign: TextAlign.center,
+                  textScaler: scaler,
+                ),
+              ),
+            ),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
 /// Coloca el bloque del PIN (título, puntos y teclado) en su pantalla
 /// (la guía de diseño para tablet, §3 «Bloqueo y PIN»).
 ///
@@ -418,6 +494,21 @@ class PinBlock extends StatelessWidget {
     vertical: 16,
   );
 
+  /// Con el sitio de menos de este alto (un móvil apaisado: 308 a 412 dp) el
+  /// teclado no cabe debajo del título, así que [PinSplit] los pone al lado.
+  static const double sideBySideMaxHeight = 480;
+
+  /// Ancho mínimo del sitio para poner el título y el teclado uno al lado del
+  /// otro: el teclado mide 288 y el texto necesita unos 240.
+  static const double sideBySideMinWidth = 560;
+
+  /// El margen del bloque con el teclado al lado del título: poco arriba y
+  /// abajo, porque el alto es lo que falta.
+  static const EdgeInsets sideBySidePadding = EdgeInsets.symmetric(
+    horizontal: 24,
+    vertical: 8,
+  );
+
   /// Si en esta ventana el bloque va centrado (ni compacta ni baja).
   static bool isCentered(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
@@ -437,15 +528,138 @@ class PinBlock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final centered = isCentered(context);
-    return Align(
-      alignment: centered ? wideAlignment : compactAlignment,
-      child: ContentWidth(
-        maxWidth: centered ? maxWidth : double.infinity,
-        child: SingleChildScrollView(
-          padding: centered ? widePadding : compactPadding,
-          child: child,
-        ),
-      ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Se mide el sitio que queda (bajo la barra de «volver», si la hay),
+        // no la ventana.
+        final sideBySide =
+            !centered &&
+            constraints.maxWidth >= sideBySideMinWidth &&
+            constraints.maxHeight < sideBySideMaxHeight;
+        return PinLayoutScope(
+          sideBySide: sideBySide,
+          child: Align(
+            alignment: centered
+                ? wideAlignment
+                : (sideBySide ? Alignment.center : compactAlignment),
+            child: ContentWidth(
+              maxWidth: centered ? maxWidth : double.infinity,
+              child: SingleChildScrollView(
+                padding: centered
+                    ? widePadding
+                    : (sideBySide ? sideBySidePadding : compactPadding),
+                child: child,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Le dice a [PinSplit] y a [PinPad] si el sitio es un móvil apaisado, donde
+/// el teclado va al lado del título y con las teclas más bajas.
+class PinLayoutScope extends InheritedWidget {
+  /// Crea el ámbito.
+  const PinLayoutScope({
+    super.key,
+    required this.sideBySide,
+    required super.child,
+  });
+
+  /// Si el título y el teclado van uno al lado del otro.
+  final bool sideBySide;
+
+  /// Si el sitio de [context] es de teclado al lado del título.
+  static bool sideBySideOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<PinLayoutScope>()
+          ?.sideBySide ??
+      false;
+
+  @override
+  bool updateShouldNotify(PinLayoutScope oldWidget) =>
+      sideBySide != oldWidget.sideBySide;
+}
+
+/// La parte del PIN que tiene teclado: el [header] (título, puntos y mensajes),
+/// el [pad] y un [footer] opcional (botones y avisos).
+///
+/// **En vertical y en tablet** es la columna de siempre: [header], 8 de hueco,
+/// [pad] y [footer]. **En un móvil apaisado** (`PinBlock` mide menos de 480 de
+/// alto) el teclado, que mide más que la pantalla, pasa a la derecha y el
+/// título y el pie quedan a su izquierda, así que se llega a todas las teclas
+/// sin desplazar. La columna del título tiene ancho fijo y el teclado va
+/// arriba de la fila: un aviso no lo mueve. Las tres piezas llevan una
+/// `GlobalKey`: al girar conservan lo escrito y el temblor de los puntos.
+class PinSplit extends StatefulWidget {
+  /// Crea la disposición.
+  const PinSplit({
+    super.key,
+    required this.header,
+    required this.pad,
+    this.footer,
+  });
+
+  /// Título, puntos y mensajes.
+  final Widget header;
+
+  /// El teclado ([PinPad]).
+  final Widget pad;
+
+  /// Lo que va debajo del teclado (con su propio hueco de arriba), si algo.
+  final Widget? footer;
+
+  @override
+  State<PinSplit> createState() => _PinSplitState();
+}
+
+class _PinSplitState extends State<PinSplit> {
+  final GlobalKey _headerKey = GlobalKey();
+  final GlobalKey _padKey = GlobalKey();
+  final GlobalKey _footerKey = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) {
+    final header = KeyedSubtree(key: _headerKey, child: widget.header);
+    final pad = KeyedSubtree(key: _padKey, child: widget.pad);
+    final footer = widget.footer == null
+        ? null
+        : KeyedSubtree(key: _footerKey, child: widget.footer!);
+    if (PinLayoutScope.sideBySideOf(context)) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        // Arriba: si el título crece más que el teclado (letra grande), las
+        // teclas se quedan a la vista.
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Flexible(
+            // Ancho fijo, no el de su texto: un aviso más largo que el título
+            // ensanchaba la columna y empujaba el teclado.
+            child: SizedBox(
+              width: 320,
+              // Centrada con el teclado mientras mida menos que él.
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minHeight: PinPad.compactHeight,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [header, ?footer],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 32),
+          pad,
+        ],
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [header, const SizedBox(height: 8), pad, ?footer],
     );
   }
 }
@@ -482,11 +696,21 @@ class PinPad extends StatelessWidget {
   /// debajo puede ocupar lo mismo para no cambiar de ancho al cambiar su texto.
   static const double width = 3 * (_keyWidth + 2 * _keyGap);
 
+  /// Lo que mide de alto en un móvil apaisado (cuatro filas).
+  static const double compactHeight =
+      4 * (_keyHeightCompact + 2 * _keyGapCompact);
+
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     final l10n = AppLocalizations.of(context);
+    // En un móvil apaisado las teclas son más bajas para que las cuatro filas
+    // quepan (4 × 56 = 224 dp).
+    final keyHeight = PinLayoutScope.sideBySideOf(context)
+        ? _keyHeightCompact
+        : _keyHeight;
     Widget digit(String d) => _Key(
+      height: keyHeight,
       label: d,
       onTap: enabled ? () => onDigit(d) : null,
       child: Text(
@@ -514,6 +738,7 @@ class PinPad extends StatelessWidget {
           children: [
             if (onBiometric != null)
               _Key(
+                height: keyHeight,
                 label: biometricKind.button(l10n),
                 onTap: enabled ? onBiometric : null,
                 filled: true,
@@ -530,6 +755,7 @@ class PinPad extends StatelessWidget {
               const SizedBox(width: _keyWidth + 2 * _keyGap),
             digit('0'),
             _Key(
+              height: keyHeight,
               label: l10n.lockBackspace,
               onTap: enabled ? onBackspace : null,
               child: StrokeIcon(
@@ -548,16 +774,24 @@ class PinPad extends StatelessWidget {
 
 const double _keyWidth = 84;
 const double _keyHeight = 66;
+
+/// El alto de las teclas con el teclado al lado del título (móvil apaisado):
+/// 50 dp más el hueco de 3 por arriba y por abajo; cabe en 308 dp y sigue por
+/// encima de los 48 de un objetivo táctil.
+const double _keyHeightCompact = 50;
 const double _keyGap = 6;
+const double _keyGapCompact = 3;
 
 class _Key extends StatefulWidget {
   const _Key({
     required this.label,
     required this.onTap,
     required this.child,
+    required this.height,
     this.filled = false,
   });
 
+  final double height;
   final String label;
   final VoidCallback? onTap;
   final Widget child;
@@ -579,7 +813,10 @@ class _KeyState extends State<_Key> {
     // vuelve con `soft`. Con «Reducir movimiento» el regreso es de 150 ms.
     final reduce = RegalosMotion.of(context).reduce;
     return Padding(
-      padding: const EdgeInsets.all(_keyGap),
+      padding: EdgeInsets.symmetric(
+        horizontal: _keyGap,
+        vertical: widget.height < _keyHeight ? _keyGapCompact : _keyGap,
+      ),
       child: Semantics(
         button: true,
         enabled: widget.onTap != null,
@@ -617,7 +854,7 @@ class _KeyState extends State<_Key> {
               curve: _pressed || reduce ? Curves.linear : RegalosCurves.soft,
               color: _pressed ? t.soft : t.soft.withValues(alpha: 0),
               width: _keyWidth,
-              height: _keyHeight,
+              height: widget.height,
               alignment: Alignment.center,
               child: widget.child,
             ),

@@ -1,4 +1,4 @@
-import 'dart:ui' show ImageFilter;
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -36,37 +36,80 @@ class _BlurredBars extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     final palette = personPalette(colorIndex);
-    final tint = palette.surfaceOf(t.isDark);
     return ExcludeSemantics(
-      child: ImageFiltered(
-        imageFilter: ImageFilter.blur(
-          sigmaX: 5,
-          sigmaY: 5,
-          tileMode: TileMode.decal,
-        ),
-        child: Padding(
-          padding: EdgeInsets.all(inset),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (var i = 0; i < bars; i++)
-                FractionallySizedBox(
-                  widthFactor: _kBars[i % _kBars.length],
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: i.isEven ? tint : t.track,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                    child: SizedBox(height: barHeight),
-                  ),
-                ),
-            ],
-          ),
+      child: CustomPaint(
+        painter: _BlurredBarsPainter(
+          tint: palette.surfaceOf(t.isDark),
+          track: t.track,
+          bars: bars,
+          barHeight: barHeight,
+          inset: inset,
+          direction: Directionality.of(context),
         ),
       ),
     );
   }
+}
+
+/// Las barras borrosas del fondo de un bloque en secreto, repartidas como en
+/// una columna con `spaceEvenly` dentro del margen [inset].
+///
+/// Cada barra se desenfoca al pintarse (`MaskFilter`, que no necesita capa ni
+/// filtro de imagen en cada fotograma); el aspecto es el de desenfocar el
+/// conjunto, que es lo que hacía antes un `ImageFiltered`.
+class _BlurredBarsPainter extends CustomPainter {
+  const _BlurredBarsPainter({
+    required this.tint,
+    required this.track,
+    required this.bars,
+    required this.barHeight,
+    required this.inset,
+    required this.direction,
+  });
+
+  final Color tint;
+  final Color track;
+  final int bars;
+  final double barHeight;
+  final double inset;
+  final TextDirection direction;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final width = math.max(0.0, size.width - inset * 2);
+    final gap =
+        math.max(0.0, size.height - inset * 2 - bars * barHeight) / (bars + 1);
+    const blur = MaskFilter.blur(BlurStyle.normal, 5);
+    var top = inset + gap;
+    for (var i = 0; i < bars; i++) {
+      final length = width * _kBars[i % _kBars.length];
+      final left = direction == TextDirection.rtl
+          ? size.width - inset - length
+          : inset;
+      canvas.drawRRect(
+        RRect.fromLTRBR(
+          left,
+          top,
+          left + length,
+          top + barHeight,
+          const Radius.circular(3),
+        ),
+        Paint()
+          ..color = i.isEven ? tint : track
+          ..maskFilter = blur,
+      );
+      top += barHeight + gap;
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BlurredBarsPainter old) =>
+      old.tint != tint ||
+      old.track != track ||
+      old.bars != bars ||
+      old.barHeight != barHeight ||
+      old.inset != inset ||
+      old.direction != direction;
 }
 
 /// La frase del bloque: «Este móvil no los muestra.» o, en la web ([web]),
@@ -240,8 +283,10 @@ class SecretBlockCard extends StatelessWidget {
 /// El candado y el título de una [SecretStrip]. El título nunca se parte a
 /// mitad de palabra (QA 1.0.7, c1: «Surp/rises» en la franja estrecha de la
 /// propia persona en Reparto): si la palabra más larga no cabe junto al
-/// candado, se quita el candado; si ni así cabe, se encoge un poco, y si aun así
-/// no, una sola línea con «…».
+/// candado, se quita el candado; si ni así cabe, se encoge, y si aun así no,
+/// una sola línea con «…». Con la letra grande (QA 1.0.9, m1: «Sor…» a 1,5×) se
+/// encoge más que con la letra normal, pero nunca por debajo del tamaño mínimo
+/// que tendría con la letra normal: la letra grande no acaba siendo más pequeña.
 class _StripLabel extends StatelessWidget {
   const _StripLabel({
     required this.text,
@@ -263,6 +308,14 @@ class _StripLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     final scaler = MediaQuery.textScalerOf(context);
     final direction = Directionality.of(context);
+    // Cuánto puede encogerse el título: con la letra normal, hasta 0,8; con la
+    // letra grande, hasta el mismo tamaño mínimo que con la letra normal, nunca
+    // por debajo (la letra grande no puede acabar más pequeña que la normal).
+    final base = style.fontSize ?? 12;
+    final scaled = scaler.scale(base);
+    final minScale = scaled > base
+        ? math.min(_minScale, base * _minScale / scaled)
+        : _minScale;
     double longest() {
       var widest = 0.0;
       for (final word in text.trim().split(RegExp(r'\s+'))) {
@@ -306,7 +359,7 @@ class _StripLabel extends StatelessWidget {
           );
         }
         if (word <= room) return label;
-        if (word * _minScale <= room) {
+        if (word * minScale <= room) {
           return FittedBox(
             fit: BoxFit.scaleDown,
             child: Text(
@@ -393,7 +446,13 @@ class SecretStrip extends StatelessWidget {
               child: ColoredBox(color: t.surface.withValues(alpha: 0.55)),
             ),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+              // Con la letra grande cada punto de ancho cuenta: el margen baja
+              // de 8 a 2 para que la palabra quepa sin «…».
+              padding: EdgeInsets.symmetric(
+                horizontal: MediaQuery.textScalerOf(context).scale(12) > 12
+                    ? 2
+                    : 8,
+              ),
               child: Center(
                 child: _StripLabel(
                   text: title ?? l10n.secretBlockTitle(name),

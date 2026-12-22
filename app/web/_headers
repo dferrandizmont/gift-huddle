@@ -27,3 +27,10 @@
 
 /build.json
   Cache-Control: no-cache
+
+# Service worker (ADR 0014): always revalidated, never cached by the SW itself.
+/sw.js
+  Cache-Control: no-cache
+
+/sw-manifest.json
+  Cache-Control: no-cache
