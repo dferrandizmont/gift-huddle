@@ -42,6 +42,7 @@ import '../domain/next_occasion.dart';
 import 'family_texts.dart';
 import 'giver_person_flow.dart';
 import 'giver_picker.dart';
+import 'occasion_chips.dart';
 import 'reparto_flight.dart';
 import 'reparto_fold.dart';
 import 'reparto_grid.dart' show RepartoAvatar, RepartoBoardMode, RepartoLayout;
@@ -49,14 +50,14 @@ import 'reparto_outside.dart';
 import 'secret_blocks.dart';
 import 'self_tag.dart';
 
-/// Clave de la fila de pestañas de ocasión de la vista por ocasión (para las
+/// Clave de la fila de chips de ocasión de la vista por ocasión (para las
 /// pruebas).
 const Key kRepartoOccasionTabsKey = ValueKey<String>('repartoOccasionTabs');
 
 /// El ancla de un regalo en la vista por ocasión (su fila).
 String repartoGiftAnchor(String giftId) => 'gift:$giftId';
 
-/// La vista C de Reparto, por ocasión: una pestaña por ocasión con su cuenta
+/// La vista C de Reparto, por ocasión: un chip por ocasión con su cuenta
 /// atrás, la franja con la fecha, cuántos paquetes abre cada persona y una
 /// tarjeta por persona con sus regalos. Cada regalo lleva un chip con quién lo
 /// regala que se despliega en línea para cambiarlo.
@@ -76,13 +77,13 @@ class RepartoOccasionView extends ConsumerStatefulWidget {
     required this.onOpenPerson,
   });
 
-  /// Las ocasiones, una pestaña cada una.
+  /// Las ocasiones, un chip cada una.
   final List<Occasion> occasions;
 
   /// La ocasión que se ve.
   final String selectedId;
 
-  /// Se llama al tocar otra pestaña.
+  /// Se llama al tocar otra ocasión.
   final ValueChanged<String> onSelect;
 
   /// El escenario del vuelo entre vistas.
@@ -150,7 +151,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
   final ScrollController _scroll = ScrollController();
 
   /// Las tarjetas que se ven, con las que se van plegándose (como las filas
-  /// de la rejilla). Se reinicia al cambiar de pestaña: otra ocasión no pliega
+  /// de la rejilla). Se reinicia al cambiar de ocasión: otra ocasión no pliega
   /// ni despliega nada, desliza todo el contenido.
   FoldTracker<_CardData>? _cards;
   String? _cardsFor;
@@ -197,8 +198,8 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
     }
   }
 
-  /// Al cambiar de pestaña, el contenido entra deslizándose de lado con el
-  /// muelle `snap` (de −1 a 0, hacia el lado de la pestaña nueva).
+  /// Al cambiar de ocasión, el contenido entra deslizándose de lado con el
+  /// muelle `snap` (de −1 a 0, hacia el lado del chip nuevo).
   late final AnimationController _slide = AnimationController.unbounded(
     vsync: this,
     value: 1,
@@ -322,7 +323,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
     }
   }
 
-  /// Termina ya lo que esté a medias (un segundo toque, otra pestaña).
+  /// Termina ya lo que esté a medias (un segundo toque, otra ocasión).
   void flush() {
     if (_pending == null) {
       return;
@@ -484,29 +485,56 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
       occasion,
       personName: full.recipientsById[occasion.recipientId]?.name,
     );
+    Widget card(int i) => FoldTransition(
+      key: ValueKey<String>('fold:${cards[i].item.recipient.id}'),
+      entering: cards[i].entering,
+      leaving: cards[i].leaving,
+      onGone: () => _cardGone(cards[i].item.recipient.id),
+      child: _RecipientCard(
+        index: 4 + i,
+        recipient: cards[i].item.recipient,
+        isSelf: cards[i].item.recipient.id == selfId,
+        occasion: occasion,
+        occasionTitle: title,
+        gifts: cards[i].item.gifts,
+        view: view,
+        stage: widget.stage,
+        openId: _openId,
+        pending: _pending,
+        onToggle: _toggle,
+        onPick: _pick,
+        onPickPerson: _pickPerson,
+        onOpenPerson: widget.onOpenPerson,
+      ),
+    );
     return Column(
       children: [
         RepartoBlock(
           index: 0,
-          // En una ventana ancha las pestañas ocupan la columna entera:
-          // empiezan donde empieza el contenido y la línea llega de lado a
-          // lado, quepan o no. En el móvil, como siempre: lo que midan.
+          // En una ventana ancha los chips empiezan donde empieza el
+          // contenido de la columna. En el móvil, como en la rejilla.
           child: ContentWidth(
             maxWidth: columnMax,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(minWidth: wide ? double.infinity : 0),
-              child: _Tabs(
-                occasions: occasions,
-                labels: [
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: OccasionChips(
+                scrollKey: kRepartoOccasionTabsKey,
+                fill: wide,
+                chips: [
                   for (final o in occasions)
-                    occasionTitle(
-                      l10n,
-                      o,
-                      personName: full.recipientsById[o.recipientId]?.name,
+                    (
+                      key: o.id,
+                      label: occasionTitle(
+                        l10n,
+                        o,
+                        personName: full.recipientsById[o.recipientId]?.name,
+                      ),
+                      dot: OccasionTheme.forOccasion(o)
+                          .mark(dark: RegalosTokens.of(context).isDark),
                     ),
                 ],
-                selectedId: occasion.id,
-                onSelect: widget.onSelect,
+                selectedKey: occasion.id,
+                onSelected: widget.onSelect,
               ),
             ),
           ),
@@ -515,23 +543,21 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
           child: AnimatedBuilder(
             animation: _slide,
             builder: (context, child) {
-              final v = _slide.value;
+              // El mismo árbol parado y en marcha: si no, la lista entera se
+              // volvía a montar al acabar de deslizarse.
+              final v = _slide.isAnimating ? _slide.value : 1.0;
               final reduce = RegalosMotion.of(context).reduce;
-              if (!_slide.isAnimating) {
-                return child!;
-              }
-              if (reduce) {
-                return Opacity(opacity: v.clamp(0.0, 1.0), child: child);
-              }
               return Opacity(
                 opacity: v.clamp(0.0, 1.0),
                 child: Transform.translate(
-                  offset: Offset(_slideFrom * (1 - v), 0),
+                  offset: Offset(reduce ? 0 : _slideFrom * (1 - v), 0),
                   child: child,
                 ),
               );
             },
             child: ListView(
+              // Otra ocasión es otra lista: nada de la de antes se anima.
+              key: ValueKey<String>(occasion.id),
               controller: _scroll,
               // El margen va en la lista (y no alrededor) para que se siga
               // desplazando al arrastrar por los lados.
@@ -582,46 +608,35 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                       itemWidth: wide ? _packetWidth : null,
                     ),
                   ),
-                  // Las tarjetas, en una columna o en dos: el mismo árbol en
-                  // los dos casos, así que girar no las vuelve a montar.
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: _CardColumns(
-                      columns: columns,
-                      gap: _columnGap,
-                      assignment: [
-                        for (final c in cards)
-                          _cardColumn[c.item.recipient.id] ?? 0,
-                      ],
-                      children: [
-                        for (var i = 0; i < cards.length; i++)
-                          FoldTransition(
-                            key: ValueKey<String>(
-                              'fold:${cards[i].item.recipient.id}',
-                            ),
-                            entering: cards[i].entering,
-                            leaving: cards[i].leaving,
-                            onGone: () => _cardGone(cards[i].item.recipient.id),
-                            child: _RecipientCard(
-                              index: 4 + i,
-                              recipient: cards[i].item.recipient,
-                              isSelf: cards[i].item.recipient.id == selfId,
-                              occasion: occasion,
-                              occasionTitle: title,
-                              gifts: cards[i].item.gifts,
-                              view: view,
-                              stage: widget.stage,
-                              openId: _openId,
-                              pending: _pending,
-                              onToggle: _toggle,
-                              onPick: _pick,
-                              onPickPerson: _pickPerson,
-                              onOpenPerson: widget.onOpenPerson,
-                            ),
-                          ),
-                      ],
+                  // En el móvil las tarjetas son hijas de la lista: solo se
+                  // montan las que se ven (con cien regalos, todas a la vez
+                  // eran un parón de 90 ms). En una ventana ancha, en una
+                  // columna o en varias, el mismo árbol: girar no las vuelve
+                  // a montar.
+                  if (!wide)
+                    for (var i = 0; i < cards.length; i++)
+                      Padding(
+                        key: ValueKey<String>(
+                          'card:${cards[i].item.recipient.id}',
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: card(i),
+                      )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: _CardColumns(
+                        columns: columns,
+                        gap: _columnGap,
+                        assignment: [
+                          for (final c in cards)
+                            _cardColumn[c.item.recipient.id] ?? 0,
+                        ],
+                        children: [
+                          for (var i = 0; i < cards.length; i++) card(i),
+                        ],
+                      ),
                     ),
-                  ),
                 ],
                 // Regalos en secreto: el bloque fijo, sin cifras, haya o no
                 // regalos a la vista.
@@ -670,226 +685,6 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
       ],
     );
   }
-}
-
-/// Las pestañas de ocasión, con un subrayado del color de la ocasión que se
-/// desliza con el muelle `snap`. Se desplazan en horizontal si no caben.
-class _Tabs extends StatefulWidget {
-  const _Tabs({
-    required this.occasions,
-    required this.labels,
-    required this.selectedId,
-    required this.onSelect,
-  });
-
-  final List<Occasion> occasions;
-  final List<String> labels;
-  final String selectedId;
-  final ValueChanged<String> onSelect;
-
-  @override
-  State<_Tabs> createState() => _TabsState();
-}
-
-class _TabsState extends State<_Tabs> {
-  static const double _gap = 22;
-  static const double _height = 56;
-  final ScrollController _scroll = ScrollController();
-
-  @override
-  void didUpdateWidget(_Tabs old) {
-    super.didUpdateWidget(old);
-    if (old.selectedId != widget.selectedId) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _reveal());
-    }
-  }
-
-  @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  /// Lleva la pestaña elegida al centro si no cabe entera.
-  void _reveal() {
-    if (!mounted || !_scroll.hasClients) {
-      return;
-    }
-    final widths = _widths(context);
-    final i = widget.occasions.indexWhere((o) => o.id == widget.selectedId);
-    if (i < 0) {
-      return;
-    }
-    final left = _left(widths, i);
-    final viewport = _scroll.position.viewportDimension;
-    final target = (left + widths[i] / 2 - viewport / 2).clamp(
-      0.0,
-      _scroll.position.maxScrollExtent,
-    );
-    final motion = RegalosMotion.of(context);
-    if (motion.reduce) {
-      _scroll.jumpTo(target);
-    } else {
-      _scroll.animateTo(
-        target,
-        duration: RegalosSprings.snapDuration,
-        curve: RegalosCurves.snap,
-      );
-    }
-  }
-
-  /// El estilo de una pestaña, con la familia del tema (el
-  /// `AnimatedDefaultTextStyle` no hereda la del `DefaultTextStyle` de arriba).
-  TextStyle _style(BuildContext context) =>
-      DefaultTextStyle.of(context).style.merge(
-        RegalosTokens.of(context).styles.label.copyWith(
-          fontSize: 15,
-          fontWeight: FontWeight.w600,
-          height: 1.2,
-        ),
-      );
-
-  /// El ancho de cada texto.
-  List<double> _widths(BuildContext context) {
-    final style = _style(context);
-    final scaler = MediaQuery.textScalerOf(context);
-    return [
-      for (final label in widget.labels)
-        (TextPainter(
-          text: TextSpan(text: label, style: style),
-          textDirection: Directionality.of(context),
-          textScaler: scaler,
-          maxLines: 1,
-        )..layout()).width,
-    ];
-  }
-
-  /// Dónde empieza el texto de la pestaña [i] (el margen es [_gap] / 2 más 5).
-  double _left(List<double> widths, int i) {
-    var x = 16 - _gap / 2;
-    for (var j = 0; j < i; j++) {
-      x += widths[j] + _gap;
-    }
-    return x + _gap / 2;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final t = RegalosTokens.of(context);
-    final motion = RegalosMotion.of(context);
-    final widths = _widths(context);
-    final style = _style(context);
-    final selected = widget.occasions.indexWhere(
-      (o) => o.id == widget.selectedId,
-    );
-    final theme = OccasionTheme.forOccasion(
-      widget.occasions[selected < 0 ? 0 : selected],
-    );
-    final underline = theme.mark(dark: t.isDark);
-    final total =
-        16 - _gap / 2 + widths.fold<double>(0, (a, w) => a + w + _gap);
-    return Semantics(
-      container: true,
-      explicitChildNodes: true,
-      label: AppLocalizations.of(context).navOccasions,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: t.separator)),
-        ),
-        child: SizedBox(
-          height: _height,
-          child: SingleChildScrollView(
-            key: kRepartoOccasionTabsKey,
-            controller: _scroll,
-            scrollDirection: Axis.horizontal,
-            child: SizedBox(
-              width: total + 16 - _gap / 2,
-              height: _height,
-              child: Stack(
-                children: [
-                  Row(
-                    children: [
-                      SizedBox(width: 16 - _gap / 2),
-                      for (var i = 0; i < widget.occasions.length; i++)
-                        _Tab(
-                          label: widget.labels[i],
-                          width: widths[i] + _gap,
-                          selected: i == selected,
-                          style: style.copyWith(
-                            color: i == selected ? t.text : t.textSecondary,
-                          ),
-                          onTap: () => widget.onSelect(widget.occasions[i].id),
-                        ),
-                    ],
-                  ),
-                  AnimatedPositioned(
-                    key: const ValueKey<String>('repartoTabUnderline'),
-                    duration: motion.reduce
-                        ? Duration.zero
-                        : RegalosSprings.snapDuration,
-                    curve: RegalosCurves.snap,
-                    left: selected < 0 ? 0 : _left(widths, selected),
-                    bottom: 0,
-                    width: selected < 0 ? 0 : widths[selected],
-                    height: 3,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: underline,
-                        borderRadius: const BorderRadius.all(
-                          Radius.circular(2),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _Tab extends StatelessWidget {
-  const _Tab({
-    required this.label,
-    required this.width,
-    required this.selected,
-    required this.style,
-    required this.onTap,
-  });
-
-  final String label;
-  final double width;
-  final bool selected;
-  final TextStyle style;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-    container: true,
-    button: true,
-    selected: selected,
-    label: label,
-    excludeSemantics: true,
-    onTap: onTap,
-    child: GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: SizedBox(
-        width: width,
-        height: _TabsState._height,
-        child: Center(
-          child: AnimatedDefaultTextStyle(
-            duration: RegalosMotion.fade,
-            style: style,
-            child: Text(label, maxLines: 1, softWrap: false),
-          ),
-        ),
-      ),
-    ),
-  );
 }
 
 /// La franja de la ocasión: su color, la fecha, los días que faltan y cuántos
@@ -1334,6 +1129,7 @@ class _RecipientCard extends StatelessWidget {
     final Widget name = RepartoAnchor(
       stage: stage,
       id: repartoNameAnchor(recipient.id),
+      background: t.surface,
       child: FitText(
         recipient.name,
         maxLines: large ? 2 : 1,
@@ -1393,6 +1189,7 @@ class _RecipientCard extends StatelessWidget {
                               RepartoAnchor(
                                 stage: stage,
                                 id: repartoAvatarAnchor(recipient.id),
+                                background: t.surface,
                                 child: RepartoAvatar(
                                   name: recipient.name,
                                   colorIndex: recipient.colorIndex,
@@ -1420,6 +1217,7 @@ class _RecipientCard extends StatelessWidget {
                                               id: repartoSelfAnchor(
                                                 recipient.id,
                                               ),
+                                              background: t.surface,
                                               child: const SelfTag(),
                                             ),
                                           ],
@@ -1691,6 +1489,8 @@ class _GiftRow extends ConsumerWidget {
           RepartoAnchor(
             stage: stage,
             id: repartoGiftAnchor(gift.id),
+            // La fila va pegada a los filetes de la tarjeta: el velo, justo.
+            margin: EdgeInsets.zero,
             child: ColoredBox(
               color: t.bg,
               child: ConstrainedBox(

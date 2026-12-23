@@ -334,6 +334,14 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
       for (final r in family?.fullView.recipients ?? const <Recipient>[])
         r.id: r.name.trim(),
     };
+    // Dos móviles con el mismo título llevan número, el mismo en su hoja.
+    final numbers = deviceNumbers(
+      l10n,
+      [for (final e in entries ?? const <FamilyDeviceEntry>[]) e.row],
+      people: people,
+      selfName: myName,
+      phoneOf: common4,
+    );
     // El móvil que tiene la sincronización en pausa ya sale en su propio aviso:
     // la tarjeta general cuenta solo los demás.
     final pausedBy = health?.commonPendingWriter;
@@ -474,6 +482,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                                 people: people,
                                 selfName: myName,
                                 common4: common4,
+                                number: numbers[entry.row.deviceId],
                                 formatPending:
                                     !common4 &&
                                     (health?.formatPendingDevices.contains(
@@ -634,19 +643,25 @@ Widget _v2DeviceRow(
   required VoidCallback onTap,
   bool common4 = false,
   bool formatPending = false,
+  int? number,
 }) {
   final row = entry.row;
-  final name = deviceTitle(
+  final title = deviceTitle(
     l10n,
     row,
     people: people,
     selfName: selfName,
     phoneOf: common4,
   );
+  // Con dos iguales, el número y el nombre propio de cada uno.
+  final name = numberedDeviceTitle(title, number);
+  final ownName = number == null
+      ? null
+      : deviceOwnName(row, title: title, selfName: selfName);
   final webHint = webDeviceStatusHint(l10n, row, common4: common4);
   final String? hint;
   if (row.isSelf) {
-    hint = name == l10n.devicesThisPhone ? null : l10n.devicesThisPhone;
+    hint = title == l10n.devicesThisPhone ? null : l10n.devicesThisPhone;
   } else if (webHint != null) {
     hint = webHint;
   } else if (common4) {
@@ -668,9 +683,12 @@ Widget _v2DeviceRow(
     };
   }
   final marked = formatPending && connectedPlainly(entry, common4: common4);
+  final state = marked ? l10n.devicesFormatPendingHint : hint;
   return _DeviceRow(
     name: name,
-    hint: marked ? l10n.devicesFormatPendingHint : hint,
+    hint: ownName == null
+        ? state
+        : (state == null ? ownName : '$ownName · $state'),
     onTap: onTap,
     isWeb: row.isWeb,
     marked: marked,

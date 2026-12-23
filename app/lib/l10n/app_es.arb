@@ -855,6 +855,8 @@
   "@giftsEmptyMessage": {
     "description": "Explicación del estado vacío de la lista de una persona."
   },
+  "giftsHiddenTitle": "Regalos ocultos",
+  "giftsHiddenBody": "Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.",
   "giftTagSurprise": "Sorpresa",
   "@giftTagSurprise": {
     "description": "Etiqueta de un regalo sorpresa."
@@ -2766,9 +2768,9 @@
   },
   "settingsSelf": "Este móvil es de",
   "@settingsSelf": {
-    "description": "Primera fila del grupo Este móvil en Ajustes; a su derecha va el nombre de la persona dueña de este móvil, o Nadie."
+    "description": "Primera fila del grupo Este móvil en Ajustes; a su derecha va el nombre de la persona dueña de este móvil, o Sin elegir."
   },
-  "settingsSelfNobody": "Nadie",
+  "settingsSelfNobody": "Sin elegir",
   "@settingsSelfNobody": {
     "description": "Valor de la fila Este móvil es de cuando no se ha elegido a nadie, y última opción de su hoja."
   },
@@ -3502,6 +3504,7 @@
   "@deviceDetailOwner": {
     "description": "Fila de la hoja de un móvil: la persona dueña."
   },
+  "deviceDetailName": "Nombre",
   "deviceDetailNoPerson": "Sin persona",
   "@deviceDetailNoPerson": {
     "description": "Valor de «De quién es» cuando el móvil no tiene persona."
@@ -4289,7 +4292,7 @@
   "@healthRevokedTitle": {
     "description": "Título del aviso persistente de Móviles de la familia cuando otro móvil ha quitado este."
   },
-  "healthRevokedBody": "Tus datos siguen en este móvil, y los cambios que no llegaron a subirse están solo aquí. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.",
+  "healthRevokedBody": "Los regalos quedan ocultos en este móvil. Tus datos siguen en él, y los cambios que no llegaron a subirse están solo aquí. Para verlos y volver a sincronizar, conéctalo de nuevo en persona con otro móvil de la familia.",
   "@healthRevokedBody": {
     "description": "Cuerpo del aviso de móvil quitado por otro."
   },
@@ -5169,9 +5172,17 @@
   "@recoveryAbsentTitle": {
     "description": "Título del estado sin código en la pantalla Código de recuperación."
   },
-  "recoveryAbsentBody": "Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.",
+  "recoveryAbsentBody": "Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil.",
   "@recoveryAbsentBody": {
-    "description": "Explicación del estado sin código: qué recupera y la copia cifrada con un solo móvil."
+    "description": "La frase siempre visible del estado sin código: al crearlo se guarda una copia cifrada, también con un solo móvil."
+  },
+  "recoveryAbsentHow": "Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.",
+  "@recoveryAbsentHow": {
+    "description": "Parte plegada en «Cómo funciona» del estado sin código: qué recuperan las 24 palabras."
+  },
+  "recoveryHowTitle": "Cómo funciona",
+  "@recoveryHowTitle": {
+    "description": "Fila que despliega el resto de la explicación en la pantalla Código de recuperación."
   },
   "recoveryAbsentWarn": "Quien tenga las palabras tendrá el mismo acceso a la lista que tienes en este móvil. Solo se puede recuperar lo que se haya sincronizado.",
   "@recoveryAbsentWarn": {
@@ -6670,6 +6681,10 @@
   "wishTag": "Deseo",
   "@wishTag": {
     "description": "Etiqueta pequeña de una fila que es un deseo."
+  },
+  "wishFreeHeading": "Deseos sin coger",
+  "@wishFreeHeading": {
+    "description": "Subrótulo, dentro de una ocasión con muchos deseos, del bloque de los que nadie ha cogido; a su lado va cuántos son."
   },
   "surprisesTitle": "Sorpresas",
   "@surprisesTitle": {

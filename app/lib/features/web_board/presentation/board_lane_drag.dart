@@ -27,16 +27,12 @@ class BoardCardDraggable extends StatefulWidget {
   const BoardCardDraggable({
     super.key,
     required this.gift,
-    required this.width,
     required this.card,
     this.onPointer,
   });
 
   /// El regalo que lleva.
   final Gift gift;
-
-  /// El ancho de la fila.
-  final double width;
 
   /// La tarjeta, para el sitio, la copia tenue y la que flota. Se construye
   /// con `floating` a verdadero para la que flota (sin toques ni vuelo).
@@ -56,32 +52,23 @@ class BoardCardDraggable extends StatefulWidget {
   State<BoardCardDraggable> createState() => _BoardCardDraggableState();
 }
 
-class _BoardCardDraggableState extends State<BoardCardDraggable> {
+class _BoardCardDraggableState extends State<BoardCardDraggable>
+    with AutomaticKeepAliveClientMixin {
   late final BoardDragData _data = BoardDragData(widget.gift);
-  double? _height;
-  bool _measureScheduled = false;
+
+  /// Lo que mide la fila, tomado al empezar a arrastrarla: es lo que mide la
+  /// tarjeta que flota.
+  Size? _size;
+
+  /// La fila de la que sale un arrastre no se desmonta aunque la lista se
+  /// desplace: el arrastre es suyo.
+  @override
+  bool get wantKeepAlive => _dragging;
 
   @override
   void didUpdateWidget(BoardCardDraggable oldWidget) {
     super.didUpdateWidget(oldWidget);
     _data.gift = widget.gift;
-  }
-
-  void _measureSoon() {
-    if (_measureScheduled) {
-      return;
-    }
-    _measureScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _measureScheduled = false;
-      if (!mounted) {
-        return;
-      }
-      final box = context.findRenderObject();
-      if (box is RenderBox && box.hasSize && box.size.height != _height) {
-        setState(() => _height = box.size.height);
-      }
-    });
   }
 
   // Si hay un arrastre en curso que sale de esta tarjeta.
@@ -101,6 +88,11 @@ class _BoardCardDraggableState extends State<BoardCardDraggable> {
       return;
     }
     _dragging = true;
+    updateKeepAlive();
+    final box = context.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      _size = box.size;
+    }
     final rect = globalRectOf(context);
     if (rect != null) {
       _data.size = rect.size;
@@ -119,23 +111,33 @@ class _BoardCardDraggableState extends State<BoardCardDraggable> {
     if (_dragging) {
       _dragging = false;
       widget.onPointer?.call(null);
+      if (mounted) {
+        updateKeepAlive();
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    _measureSoon();
+    super.build(context);
     final reduce = RegalosMotion.of(context).reduce;
     final t = RegalosTokens.of(context);
-    final feedback = _Floating(
-      width: widget.width,
-      height: _height,
-      reduce: reduce,
-      shadow: t.shadow,
-      child: widget.card(true),
+    final card = widget.card;
+    // La que flota y la copia tenue solo se construyen si se arrastra: una
+    // fila en reposo no carga con tres tarjetas.
+    final feedback = Builder(
+      builder: (_) => _Floating(
+        width: _size?.width,
+        height: _size?.height,
+        reduce: reduce,
+        shadow: t.shadow,
+        child: card(true),
+      ),
     );
-    final resting = widget.card(false);
-    final ghost = Opacity(opacity: 0.4, child: widget.card(false));
+    final resting = card(false);
+    final ghost = Builder(
+      builder: (_) => Opacity(opacity: 0.4, child: card(false)),
+    );
     // Con el ratón, de inmediato; con el dedo y el lápiz, tras una pulsación
     // larga. Cada uno atiende solo a los suyos.
     return _TouchDraggable(
@@ -241,7 +243,7 @@ class _Floating extends StatelessWidget {
     required this.child,
   });
 
-  final double width;
+  final double? width;
   final double? height;
   final bool reduce;
   final Color shadow;

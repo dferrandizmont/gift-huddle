@@ -212,7 +212,11 @@ class _WishRowState extends State<WishRow> {
                     children: [
                       WidgetSpan(
                         alignment: PlaceholderAlignment.middle,
-                        child: TagLabel(l10n.wishTag),
+                        // El texto que la contiene ya la amplía con la letra
+                        // del sistema: sin esto crecería dos veces.
+                        child: MediaQuery.withNoTextScaling(
+                          child: TagLabel(l10n.wishTag),
+                        ),
                       ),
                       if (detail != null) ...[
                         const WidgetSpan(child: SizedBox(width: 8)),

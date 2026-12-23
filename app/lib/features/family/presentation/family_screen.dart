@@ -20,7 +20,7 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/empty_state.dart';
-import '../../../core/widgets/filter_pill.dart';
+import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
@@ -28,10 +28,12 @@ import '../../../l10n/app_localizations.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
 import '../application/gift_logic.dart';
+import '../application/hidden_gifts.dart';
 import '../application/reparto_view_provider.dart';
 import '../application/self_recipient_provider.dart';
 import '../domain/next_occasion.dart';
 import 'family_texts.dart';
+import 'occasion_chips.dart';
 import 'reparto_flight.dart';
 import 'reparto_grid.dart';
 import 'reparto_occasion_view.dart';
@@ -165,13 +167,13 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
   /// ha elegido (sale «Todas»).
   String? _chosen;
 
-  /// La pestaña de la vista por ocasión; `null` mientras no ha elegido (sale
+  /// La opción de la vista por ocasión; `null` mientras no ha elegido (sale
   /// la más cercana).
   String? _occasionTab;
 
-  /// Si la persona tocó una pestaña de la vista por ocasión desde la última
+  /// Si la persona tocó una opción de la vista por ocasión desde la última
   /// vez que cambió de vista. Solo entonces la rejilla toma esa ocasión al
-  /// volver: una pestaña que salió sola (la más cercana) no es una elección y
+  /// volver: una opción que salió sola (la más cercana) no es una elección y
   /// la rejilla sigue donde estaba («Todas» la primera vez).
   bool _tabPicked = false;
 
@@ -182,9 +184,11 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
   RepartoStage _stage = RepartoStage();
 
   /// Mientras los regalos viajan de una vista a otra no se admite otro cambio.
+  /// No se ve en la pantalla: cambiarlo no la reconstruye.
   bool _busy = false;
 
-  /// Si la vista que acaba de llegar debe entrar escalonada.
+  /// Si la vista que acaba de llegar debe entrar escalonada. Lo leen los
+  /// bloques al montarse ([RepartoEntrance]): cambiarlo no reconstruye nada.
   bool _entering = false;
   OverlayEntry? _flight;
 
@@ -254,8 +258,8 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
 
     // 1. Los dos filtros se ponen de acuerdo.
     if (to == RepartoView.occasion) {
-      // La rejilla en una ocasión concreta: la lista abre esa pestaña. En
-      // «Todas» no hay nada que copiar y la pestaña se queda como estaba (la
+      // La rejilla en una ocasión concreta: la lista abre esa opción. En
+      // «Todas» no hay nada que copiar y la opción se queda como estaba (la
       // más cercana si nunca se eligió).
       final key = _selectedKey(groups);
       if (key != kAllOccasionsKey) {
@@ -265,7 +269,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
             ordered.where((o) => group.ids.contains(o.id)).firstOrNull?.id;
       }
     } else if (_tabPicked) {
-      // La persona eligió una pestaña a mano: la rejilla se filtra por ella.
+      // La persona eligió una opción a mano: la rejilla se filtra por ella.
       final tab = _selectedOccasion(ordered, next);
       if (tab != null) {
         _chosen = occasionGroupKey(tab);
@@ -496,12 +500,8 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
         onDone: () {
           _flight = null;
           incoming.hidden.value = const <String>{};
-          if (mounted) {
-            setState(() {
-              _busy = false;
-              _entering = false;
-            });
-          }
+          _busy = false;
+          _entering = false;
         },
       );
     });
@@ -509,11 +509,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
 
   /// Quita el aviso de entrada escalonada tras el primer fotograma.
   void _clearEntering() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        setState(() => _entering = false);
-      }
-    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _entering = false);
   }
 
   /// El rectángulo del cuerpo en pantalla.
@@ -625,8 +621,22 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                           grid: true,
                           givers: grid.givers.length,
                         );
-                        final chips = _OccasionChips(
-                          groups: groups,
+                        final dark = RegalosTokens.of(context).isDark;
+                        final chips = OccasionChips(
+                          scrollKey: kOccasionChipsKey,
+                          chips: [
+                            (
+                              key: kAllOccasionsKey,
+                              label: l10n.familyChipAll,
+                              dot: null,
+                            ),
+                            for (final g in groups)
+                              (
+                                key: g.key,
+                                label: g.label,
+                                dot: g.theme.mark(dark: dark),
+                              ),
+                          ],
                           selectedKey: selectedKey,
                           centered: wide && column == null && !widget.board,
                           fill: column != null || widget.board,
@@ -730,7 +740,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
       body = KeyedSubtree(
         key: _bodyKey,
         child: RepartoEntrance(
-          active: _entering,
+          active: () => _entering,
           child: AnimatedSwitcher(
             // La vista que se va se funde y se encoge a 0,985 en 200 ms; la
             // que llega ya está debajo y sus bloques entran escalonados.
@@ -821,6 +831,14 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                     : ContentWidth(maxWidth: column, child: header);
               },
             ),
+            if (!empty && ref.watch(giftsHiddenByRemovalProvider))
+              const ContentWidth(
+                maxWidth: RegalosLayout.listColumn,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(16, 0, 16, 4),
+                  child: HiddenGiftsNote(),
+                ),
+              ),
             Expanded(child: body),
           ],
         ),
@@ -1003,97 +1021,6 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
         ],
     };
   }
-}
-
-/// Los chips del selector de ocasión, en una fila que se desplaza.
-class _OccasionChips extends StatelessWidget {
-  const _OccasionChips({
-    required this.groups,
-    required this.selectedKey,
-    required this.onSelected,
-    this.centered = false,
-    this.fill = false,
-  });
-
-  final List<OccasionGroup> groups;
-  final String selectedKey;
-  final ValueChanged<String> onSelected;
-
-  /// En una ventana ancha los chips se centran, como la rejilla; si no
-  /// caben, empiezan a la izquierda y se desplazan como en el móvil.
-  final bool centered;
-
-  /// Si la franja ocupa todo el sitio que le dan aunque los chips midan menos
-  /// (empiezan a la izquierda): así su borde es el de la columna de la
-  /// rejilla y no el de lo que miden los chips.
-  final bool fill;
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context);
-    final t = RegalosTokens.of(context);
-    return Semantics(
-      container: true,
-      explicitChildNodes: true,
-      label: l10n.familyOccasionPickerLabel,
-      child: LayoutBuilder(
-        builder: (context, constraints) => SingleChildScrollView(
-          key: kOccasionChipsKey,
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-          child: ConstrainedBox(
-            // Con el ancho mínimo del hueco, la fila puede centrarse; sin él
-            // (el móvil) mide lo que sus chips.
-            constraints: BoxConstraints(
-              minWidth: (centered || fill) && constraints.hasBoundedWidth
-                  ? math.max(0, constraints.maxWidth - 32)
-                  : 0,
-            ),
-            child: Row(
-              mainAxisAlignment: centered
-                  ? MainAxisAlignment.center
-                  : MainAxisAlignment.start,
-              children: [
-                FilterPill(
-                  label: l10n.familyChipAll,
-                  selected: selectedKey == kAllOccasionsKey,
-                  solid: true,
-                  radius: RegalosShape.repartoChipRadius,
-                  onTap: () => onSelected(kAllOccasionsKey),
-                ),
-                for (final g in groups) ...[
-                  const SizedBox(width: 6),
-                  FilterPill(
-                    label: g.label,
-                    selected: selectedKey == g.key,
-                    solid: true,
-                    radius: RegalosShape.repartoChipRadius,
-                    leading: _Dot(color: g.theme.mark(dark: t.isDark)),
-                    onTap: () => onSelected(g.key),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _Dot extends StatelessWidget {
-  const _Dot({required this.color});
-
-  final Color color;
-  final double size = 8;
-
-  @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-    child: DecoratedBox(
-      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      child: SizedBox.square(dimension: size),
-    ),
-  );
 }
 
 class _DuplicateBanner extends StatelessWidget {

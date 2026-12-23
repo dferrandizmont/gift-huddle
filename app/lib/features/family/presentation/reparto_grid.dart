@@ -2,10 +2,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../../../core/format/money.dart';
 import '../../../core/layout/large_text.dart';
+import '../../../core/layout/touch_targets.dart';
 import '../../../core/layout/window_class.dart';
+import '../../../core/motion/flat_fade.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/theme/accent_palette.dart';
 import '../../../core/theme/regalos_motion.dart';
@@ -333,6 +336,47 @@ class RepartoLayout {
 
   /// …y máximo.
   static const double wideLeftMax = 220;
+
+  /// Alto máximo de una celda cuando las filas crecen en una tablet en
+  /// vertical.
+  static const double portraitCellMax = 112;
+
+  /// Lo más alta que puede quedar una celda respecto a su ancho al crecer:
+  /// más alargada deja de leerse como una rejilla.
+  static const double portraitCellAspect = 1.25;
+
+  /// El alto de celda con el que [rows] filas llenan [available]: entre el de
+  /// siempre (nunca encoge) y el menor de [portraitCellMax] y
+  /// [portraitCellAspect] veces su ancho.
+  double filledCellHeight({required double available, required int rows}) {
+    if (rows == 0) {
+      return cellHeight;
+    }
+    final top = math.max(
+      cellHeight,
+      math.min(portraitCellMax, cellWidth * portraitCellAspect),
+    );
+    return (available / rows - (rowHeight - cellHeight)).clamp(cellHeight, top);
+  }
+
+  /// La misma rejilla con celdas de [height]: las filas crecen lo mismo y lo
+  /// demás queda igual.
+  RepartoLayout _withCellHeight(double height) => height == cellHeight
+      ? this
+      : RepartoLayout._(
+          compact: compact,
+          pad: pad,
+          gap: gap,
+          slot: slot,
+          leftWidth: leftWidth,
+          cellHeight: height,
+          rowHeight: height + rowHeight - cellHeight,
+          headerHeight: headerHeight,
+          width: width,
+          scale: scale,
+          verticalNames: verticalNames,
+          nameLines: nameLines,
+        );
 
   /// Ancho máximo de una celda en el escritorio (ventana de dos paneles).
   static const double desktopCellWidth = 120;
@@ -693,9 +737,8 @@ class _RepartoGridState extends State<RepartoGrid> {
       );
       final l10n = AppLocalizations.of(context);
       final names = [for (final g in widget.givers) giverNameFor(l10n, g)];
-      var labelStyle = DefaultTextStyle.of(context).style.merge(
-        _giverLabelStyle(RegalosTokens.of(context), base.textScale),
-      );
+      var labelStyle = DefaultTextStyle.of(context).style
+          .merge(_giverLabelStyle(RegalosTokens.of(context), base.textScale));
       if (MediaQuery.boldTextOf(context)) {
         labelStyle = labelStyle.merge(
           const TextStyle(fontWeight: FontWeight.bold),
@@ -711,7 +754,36 @@ class _RepartoGridState extends State<RepartoGrid> {
         locale: Localizations.maybeLocaleOf(context),
       );
       final entries = _rows.entries;
-      return SliverMainAxisGroup(
+      // En una tablet en vertical sobra alto: las filas crecen hasta llenarlo.
+      // En el móvil, en horizontal y en la web todo queda como siempre.
+      final grows =
+          !widget.web &&
+          !RepartoBoardMode.of(context) &&
+          usesTouchTargets(context) &&
+          WindowClass.of(context).usesRail &&
+          MediaQuery.orientationOf(context) == Orientation.portrait;
+      // Lo que queda de la ventana para las filas: sin lo de encima (aviso de
+      // duplicado), la cabecera, los totales, la leyenda, el bloque de quienes
+      // no salen y el margen del final.
+      final footer =
+          layout.rowHeight +
+          4 +
+          14 * layout.textScale +
+          scaler.scale(18) +
+          (widget.outside.isEmpty ? 0 : 56) +
+          _kBottomAir;
+      final cellHeight = grows
+          ? layout.filledCellHeight(
+              available:
+                  constraints.viewportMainAxisExtent -
+                  constraints.precedingScrollExtent -
+                  layout.headerHeight -
+                  footer,
+              rows: widget.recipients.length,
+            )
+          : layout.cellHeight;
+      final motion = RegalosMotion.of(context);
+      Widget group(RepartoLayout rows) => SliverMainAxisGroup(
         slivers: [
           SliverPersistentHeader(
             pinned: true,
@@ -736,7 +808,7 @@ class _RepartoGridState extends State<RepartoGrid> {
                   index: i,
                   introOnMount: _fresh && !e.entering,
                   filterKey: widget.filterKey,
-                  layout: layout,
+                  layout: rows,
                   recipient: e.item,
                   givers: widget.givers,
                   stats: widget.stats,
@@ -772,6 +844,16 @@ class _RepartoGridState extends State<RepartoGrid> {
             ),
           ),
         ],
+      );
+      // Al entrar o salir alguien, el resto de filas se reparte el alto con
+      // movimiento (y sin él con «Reducir movimiento»).
+      return TweenAnimationBuilder<double>(
+        tween: Tween<double>(end: cellHeight),
+        duration: grows && !motion.reduce
+            ? RegalosSprings.snapDuration
+            : Duration.zero,
+        curve: RegalosCurves.snap,
+        builder: (context, height, _) => group(layout._withCellHeight(height)),
       );
     },
   );
@@ -833,6 +915,10 @@ bool _sameNames(List<String> a, List<String> b) {
 }
 
 const double _rotation = -58 * math.pi / 180;
+
+/// El margen que deja la rejilla al final (lo pone quien la usa) y que las
+/// filas que crecen no ocupan.
+const double _kBottomAir = 24;
 
 /// [style] con el tamaño de letra multiplicado por [scale] (1 no lo toca).
 TextStyle _scaled(TextStyle style, double scale) => scale == 1
@@ -2159,6 +2245,8 @@ class _RepartoCellState extends State<_RepartoCell> {
                   child: RepartoAnchor(
                     stage: widget.stage,
                     id: _anchor,
+                    // La marca de duplicado sobresale por la esquina.
+                    margin: EdgeInsets.fromLTRB(1, mark + 1, mark + 1, 1),
                     child: SizedBox(
                       key: _visual,
                       width: layout.cellWidth,
@@ -2181,7 +2269,10 @@ class _RepartoCellState extends State<_RepartoCell> {
   }
 }
 
-class _CellFace extends StatelessWidget {
+/// La cara de la celda. Cambia de forma fundiendo la vieja con la nueva sin
+/// capas fuera de pantalla: al filtrar por ocasión cambian casi todas a la vez,
+/// y dos capas por celda no caben en un fotograma de 120 Hz.
+class _CellFace extends StatefulWidget {
   const _CellFace({
     required this.layout,
     required this.recipient,
@@ -2195,7 +2286,79 @@ class _CellFace extends StatelessWidget {
   final bool duplicate;
 
   @override
+  State<_CellFace> createState() => _CellFaceState();
+}
+
+class _CellFaceState extends State<_CellFace> {
+  /// La forma que tenía antes del último cambio.
+  RepartoCellKind? _from;
+
+  static const Duration _change = Duration(milliseconds: 200);
+
+  /// Cuándo cambió de forma, y si entonces aún se iba la anterior.
+  Duration? _changedAt;
+  bool _overlap = false;
+
+  @override
+  void didUpdateWidget(_CellFace old) {
+    super.didUpdateWidget(old);
+    if (old.stats.kind != widget.stats.kind) {
+      _from = old.stats.kind;
+      final now = SchedulerBinding.instance.currentSystemFrameTimeStamp;
+      final last = _changedAt;
+      _overlap = last != null && now - last < _change;
+      _changedAt = now;
+    }
+  }
+
+  /// La celda sin regalos: el marco discontinuo y el «+», que se funden con su
+  /// color.
+  Widget _empty(RegalosTokens t, double opacity, {Key? key}) {
+    Color faded(Color c) => c.withValues(alpha: c.a * opacity.clamp(0.0, 1.0));
+    return DashedBox(
+      key: key,
+      color: faded(t.outline),
+      radius: RegalosShape.cardRadius,
+      strokeWidth: 1.2,
+      child: Center(
+        child: StrokeIcon(
+          AppIcons.plus,
+          size: widget.layout.plusSize,
+          color: faded(t.ideaStroke),
+        ),
+      ),
+    );
+  }
+
+  /// Si la cara nueva va debajo de la que se va. Solo cuando la que se va es
+  /// la vacía (cuatro trazos): así la que llega tiene detrás el fondo liso.
+  bool get _currentBelow =>
+      !_overlap &&
+      _from == RepartoCellKind.nothing &&
+      widget.stats.kind != RepartoCellKind.nothing;
+
+  Widget _fade(RegalosTokens t, Widget child, Animation<double> animation) {
+    final kind = (child.key! as ValueKey<RepartoCellKind>).value;
+    if (kind == RepartoCellKind.nothing) {
+      return AnimatedBuilder(
+        animation: animation,
+        builder: (_, _) => _empty(t, animation.value),
+      );
+    }
+    final below = !_overlap && (kind != widget.stats.kind || _currentBelow);
+    return FlatFade(
+      opacity: animation,
+      // Encima de otra cara no hay fondo liso (ni con dos cambios seguidos,
+      // que dejan más de una yéndose): se funde con capa.
+      color: below ? t.bg : null,
+      margin: const EdgeInsets.all(1),
+      child: child,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final _CellFace(:layout, :recipient, :stats, :duplicate) = widget;
     final t = RegalosTokens.of(context);
     final motion = RegalosMotion.of(context);
     final colors = repartoPersonColors(t, recipient.colorIndex);
@@ -2209,18 +2372,10 @@ class _CellFace extends StatelessWidget {
     );
     final scaler = MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.2);
     final Widget face = switch (kind) {
-      RepartoCellKind.nothing => DashedBox(
+      RepartoCellKind.nothing => _empty(
+        t,
+        1,
         key: const ValueKey<RepartoCellKind>(RepartoCellKind.nothing),
-        color: t.outline,
-        radius: RegalosShape.cardRadius,
-        strokeWidth: 1.2,
-        child: Center(
-          child: StrokeIcon(
-            AppIcons.plus,
-            size: layout.plusSize,
-            color: t.ideaStroke,
-          ),
-        ),
       ),
       _ => DecoratedBox(
         key: ValueKey<RepartoCellKind>(kind),
@@ -2242,24 +2397,31 @@ class _CellFace extends StatelessWidget {
                 reverseDuration: RegalosMotion.fade,
                 switchInCurve: motion.curve(RegalosCurves.snap),
                 switchOutCurve: Curves.easeIn,
-                transitionBuilder: (child, animation) => motion.reduce
-                    ? FadeTransition(opacity: animation, child: child)
-                    : FadeTransition(
-                        opacity: animation,
-                        child: SlideTransition(
+                // El número se funde con su color, sin una capa por celda.
+                transitionBuilder: (child, animation) {
+                  final number = AnimatedBuilder(
+                    animation: animation,
+                    builder: (_, _) => Text(
+                      (child as Text).data!,
+                      textScaler: scaler,
+                      style: numberStyle.copyWith(
+                        color: numberStyle.color!.withValues(
+                          alpha: animation.value.clamp(0.0, 1.0),
+                        ),
+                      ),
+                    ),
+                  );
+                  return motion.reduce
+                      ? number
+                      : SlideTransition(
                           position: Tween<Offset>(
                             begin: const Offset(0, 0.8),
                             end: Offset.zero,
                           ).animate(animation),
-                          child: child,
-                        ),
-                      ),
-                child: Text(
-                  '${stats.count}',
-                  key: ValueKey<int>(stats.count),
-                  textScaler: scaler,
-                  style: numberStyle,
-                ),
+                          child: number,
+                        );
+                },
+                child: Text('${stats.count}', key: ValueKey<int>(stats.count)),
               ),
             ),
             SizedBox(
@@ -2290,11 +2452,14 @@ class _CellFace extends StatelessWidget {
       children: [
         Positioned.fill(
           child: AnimatedSwitcher(
-            duration: motion.reduce
-                ? RegalosMotion.fade
-                : const Duration(milliseconds: 200),
-            layoutBuilder: (current, previous) =>
-                Stack(fit: StackFit.expand, children: [...previous, ?current]),
+            duration: motion.reduce ? RegalosMotion.fade : _change,
+            transitionBuilder: (child, animation) => _fade(t, child, animation),
+            layoutBuilder: (current, previous) => Stack(
+              fit: StackFit.expand,
+              children: _currentBelow
+                  ? [?current, ...previous]
+                  : [...previous, ?current],
+            ),
             child: face,
           ),
         ),
@@ -2496,9 +2661,8 @@ class _Footer extends StatelessWidget {
                                 '${perGiver[g.id]}',
                                 maxLines: 1,
                                 softWrap: false,
-                                textScaler: MediaQuery.textScalerOf(
-                                  context,
-                                ).clamp(maxScaleFactor: 1.2),
+                                textScaler: MediaQuery.textScalerOf(context)
+                                    .clamp(maxScaleFactor: 1.2),
                                 style: t.styles.metaStrong.copyWith(
                                   fontSize: math.min(
                                     15 * layout.textScale,

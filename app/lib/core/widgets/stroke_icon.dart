@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'dash_path.dart';
+
 /// Icono de trazo sobre una rejilla de 24 x 24, como los SVG de las maquetas.
 typedef StrokeIconBuilder = void Function(Path path);
 
@@ -292,15 +294,13 @@ void paintDashedCircle(
   required Paint paint,
   required double dash,
   required double gap,
-}) {
-  final circle = Path()
-    ..addArc(Rect.fromCircle(center: center, radius: radius), 0, 2 * math.pi);
-  for (final metric in circle.computeMetrics()) {
-    var d = 0.0;
-    while (d < metric.length) {
-      final end = (d + dash).clamp(0.0, metric.length);
-      canvas.drawPath(metric.extractPath(d, end), paint);
-      d += dash + gap;
-    }
-  }
-}
+}) => canvas.drawPath(
+  dashedPath(
+    (paintDashedCircle, center, radius, dash, gap),
+    () => Path()
+      ..addArc(Rect.fromCircle(center: center, radius: radius), 0, 2 * math.pi),
+    dash: dash,
+    gap: gap,
+  ),
+  paint,
+);

@@ -31,7 +31,7 @@ const kFastTiming = SyncTiming(
 /// Espera (en tiempo real) a que [condition] sea cierta.
 Future<void> eventually(
   FutureOr<bool> Function() condition, {
-  Duration timeout = const Duration(seconds: 8),
+  Duration timeout = const Duration(seconds: 20),
   String reason = 'la condición',
 }) async {
   final end = DateTime.now().add(timeout);

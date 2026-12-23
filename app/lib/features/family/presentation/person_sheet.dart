@@ -275,6 +275,7 @@ class ColorChoice extends StatelessWidget {
             Semantics(
               container: true,
               inMutuallyExclusiveGroup: true,
+              enabled: true,
               checked: i == selected,
               label: AccentId.values[i].label(l10n),
               onTap: () => select(i),

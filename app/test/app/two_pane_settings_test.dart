@@ -68,48 +68,50 @@ Future<void> _seed(WidgetTester tester, FakePhone phone) async {
 
 void main() {
   group('a 1280 × 800', () {
-    screenTest('lista y detalle a la vez, con el primer apartado elegido', (
-      tester,
-      phone,
-    ) async {
-      await _seed(tester, phone);
-      await pumpRegalos(tester, phone);
-      await openSettingsTab(tester);
-      expect(find.byType(SettingsScreen), findsOneWidget);
-      expect(find.byType(ManagePeopleScreen), findsOneWidget);
-      expect(_path(phone), '/settings/people');
-      expect(_selected(tester, RegExp(r'^Personas\.')), isTrue);
-      expect(_selected(tester, RegExp(r'^Apariencia\.')), isFalse);
-      // La lista a la izquierda (80 de raíl, 408, 1 de filete).
-      final list = _listPane(tester);
-      expect(list.left, 80);
-      expect(list.width, closeTo(408, 0.01));
-      expect(find.byType(PaneScope), findsNWidgets(3));
-      // Sin flecha de volver ni el «Ajustes» de encima en el apartado.
-      expect(find.bySemanticsLabel('Volver a Ajustes'), findsNothing);
-      final header = find.descendant(
-        of: find.byType(ManagePeopleScreen),
-        matching: find.byType(ScreenHeader),
-      );
-      expect(header, findsOneWidget);
-      expect(
-        find.descendant(of: header, matching: find.text('Ajustes')),
-        findsNothing,
-      );
-      // El apartado, en su columna de 640 alineada a la izquierda del panel
-      // de detalle, a 72 px del filete (no centrada).
-      final pane = tester.getRect(find.byType(ManagePeopleScreen));
-      final column = tester.getRect(header);
-      expect(column.width, 640);
-      expect(column.left, closeTo(pane.left + 72, 0.01));
-      // Las filas de la lista van con 8 px de margen, como las de Personas y
-      // Ocasiones.
-      expect(
-        tester.getRect(_row('Apariencia')).left,
-        closeTo(list.left + 8, 0.01),
-      );
-      expect(tester.takeException(), isNull);
-    }, size: _desktop);
+    screenTest(
+      'lista y detalle a la vez, con el primer apartado elegido',
+      (tester, phone) async {
+        await _seed(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openSettingsTab(tester);
+        expect(find.byType(SettingsScreen), findsOneWidget);
+        expect(find.byType(ManagePeopleScreen), findsOneWidget);
+        expect(_path(phone), '/settings/people');
+        expect(_selected(tester, RegExp(r'^Personas\.')), isTrue);
+        expect(_selected(tester, RegExp(r'^Apariencia\.')), isFalse);
+        // La lista a la izquierda (80 de raíl, 408, 1 de filete).
+        final list = _listPane(tester);
+        expect(list.left, 80);
+        expect(list.width, closeTo(408, 0.01));
+        expect(find.byType(PaneScope), findsNWidgets(3));
+        // Sin flecha de volver ni el «Ajustes» de encima en el apartado.
+        expect(find.bySemanticsLabel('Volver a Ajustes'), findsNothing);
+        final header = find.descendant(
+          of: find.byType(ManagePeopleScreen),
+          matching: find.byType(ScreenHeader),
+        );
+        expect(header, findsOneWidget);
+        expect(
+          find.descendant(of: header, matching: find.text('Ajustes')),
+          findsNothing,
+        );
+        // El apartado, en su columna de 640 alineada a la izquierda del panel
+        // de detalle, a 72 px del filete (no centrada).
+        final pane = tester.getRect(find.byType(ManagePeopleScreen));
+        final column = tester.getRect(header);
+        expect(column.width, 640);
+        expect(column.left, closeTo(pane.left + 72, 0.01));
+        // Las filas de la lista van con 8 px de margen, como las de Personas y
+        // Ocasiones.
+        expect(
+          tester.getRect(_row('Apariencia')).left,
+          closeTo(list.left + 8, 0.01),
+        );
+        expect(tester.takeException(), isNull);
+      },
+      size: _desktop,
+      platform: TargetPlatform.windows,
+    );
 
     screenTest('tocar otro apartado cambia la URL y el detalle, sin apilar', (
       tester,
@@ -146,42 +148,44 @@ void main() {
       expect(tester.takeException(), isNull);
     }, size: _desktop);
 
-    screenTest('cada apartado se abre en el detalle, en su columna de 640', (
-      tester,
-      phone,
-    ) async {
-      await _seed(tester, phone);
-      await pumpRegalos(tester, phone);
-      await openSettingsTab(tester);
-      for (final row in [
-        'Personas',
-        'Quién regala',
-        'Ocasiones',
-        'Archivo',
-        'Bloqueo',
-        'Apariencia',
-        'Móviles de la familia',
-        'Copia de seguridad',
-        'Acerca de Gift Huddle',
-      ]) {
-        await tester.ensureVisible(_row(row));
-        await tester.pump();
-        await tester.tap(_row(row));
-        await settle(tester);
-        final header = find.descendant(
-          of: find.byType(Scaffold).last,
-          matching: find.byType(ScreenHeader),
-        );
-        expect(header, findsOneWidget, reason: row);
-        expect(tester.getRect(header).width, 640, reason: row);
-        expect(
-          find.bySemanticsLabel(RegExp('^Volver a ')),
-          findsNothing,
-          reason: row,
-        );
-        expect(tester.takeException(), isNull, reason: row);
-      }
-    }, size: _desktop);
+    screenTest(
+      'cada apartado se abre en el detalle, en su columna de 640',
+      (tester, phone) async {
+        await _seed(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openSettingsTab(tester);
+        for (final row in [
+          'Personas',
+          'Quién regala',
+          'Ocasiones',
+          'Archivo',
+          'Bloqueo',
+          'Apariencia',
+          'Móviles de la familia',
+          'Copia de seguridad',
+          'Acerca de Gift Huddle',
+        ]) {
+          await tester.ensureVisible(_row(row));
+          await tester.pump();
+          await tester.tap(_row(row));
+          await settle(tester);
+          final header = find.descendant(
+            of: find.byType(Scaffold).last,
+            matching: find.byType(ScreenHeader),
+          );
+          expect(header, findsOneWidget, reason: row);
+          expect(tester.getRect(header).width, 640, reason: row);
+          expect(
+            find.bySemanticsLabel(RegExp('^Volver a ')),
+            findsNothing,
+            reason: row,
+          );
+          expect(tester.takeException(), isNull, reason: row);
+        }
+      },
+      size: _desktop,
+      platform: TargetPlatform.windows,
+    );
 
     screenTest('cambiar el tema repinta los dos paneles', (
       tester,
@@ -255,32 +259,37 @@ void main() {
       expect(tester.takeException(), isNull);
     }, size: _desktop);
 
-    screenTest('los márgenes de la columna del detalle también desplazan su '
-        'lista', (tester, phone) async {
-      await seedSample(tester, phone, extraPeople: 24);
-      await pumpRegalos(tester, phone);
-      await openSettingsTab(tester);
-      final scrollable = tester.state<ScrollableState>(
-        find
-            .descendant(
-              of: find.byType(ManagePeopleScreen),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      expect(scrollable.position.maxScrollExtent, greaterThan(0));
-      // El margen izquierdo del detalle: la columna empieza a 72 px del filete.
-      expect(
-        settingsColumn(tester).left,
-        closeTo(
-          tester.getRect(find.byType(ManagePeopleScreen)).left + 72,
-          0.01,
-        ),
-      );
-      await tester.dragFrom(const Offset(540, 500), const Offset(0, -120));
-      await settle(tester);
-      expect(scrollable.position.pixels, greaterThan(0));
-    }, size: _desktop);
+    screenTest(
+      'los márgenes de la columna del detalle también desplazan su '
+      'lista',
+      (tester, phone) async {
+        await seedSample(tester, phone, extraPeople: 24);
+        await pumpRegalos(tester, phone);
+        await openSettingsTab(tester);
+        final scrollable = tester.state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(ManagePeopleScreen),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        expect(scrollable.position.maxScrollExtent, greaterThan(0));
+        // El margen izquierdo del detalle: la columna empieza a 72 px del filete.
+        expect(
+          settingsColumn(tester).left,
+          closeTo(
+            tester.getRect(find.byType(ManagePeopleScreen)).left + 72,
+            0.01,
+          ),
+        );
+        await tester.dragFrom(const Offset(540, 500), const Offset(0, -120));
+        await settle(tester);
+        expect(scrollable.position.pixels, greaterThan(0));
+      },
+      size: _desktop,
+      platform: TargetPlatform.windows,
+    );
 
     screenTest('la fila del apartado elegido pierde el filete y las demás '
         'siguen con el suyo', (tester, phone) async {
@@ -331,38 +340,40 @@ void main() {
   });
 
   group('a 1536 × 864', () {
-    screenTest('el apartado va en una columna de 640 a 72 px del filete', (
-      tester,
-      phone,
-    ) async {
-      await _seed(tester, phone);
-      await pumpRegalos(tester, phone);
-      await openSettingsTab(tester);
-      await tester.tap(_row('Apariencia'));
-      await settle(tester);
-      final pane = tester.getRect(find.byType(AppearanceScreen));
-      final header = tester.getRect(
-        find.descendant(
-          of: find.byType(AppearanceScreen),
-          matching: find.byType(ScreenHeader),
-        ),
-      );
-      // A la izquierda, no centrada: la columna de 640 empieza a 72 px del
-      // filete y el resto del ancho queda a la derecha.
-      expect(header.width, 640);
-      expect(header.left, closeTo(pane.left + 72, 0.01));
-      expect(pane.right - header.right, greaterThan(72));
-      expect(settingsColumn(tester).left, closeTo(header.left, 0.01));
-      // Las filas del apartado llenan la columna, con el mismo inset.
-      expectFillsColumn(
-        tester,
-        find.descendant(
-          of: find.byType(AppearanceScreen),
-          matching: find.byType(SectionHeader),
-        ),
-      );
-      expect(tester.takeException(), isNull);
-    }, size: const Size(1536, 864));
+    screenTest(
+      'el apartado va en una columna de 640 a 72 px del filete',
+      (tester, phone) async {
+        await _seed(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openSettingsTab(tester);
+        await tester.tap(_row('Apariencia'));
+        await settle(tester);
+        final pane = tester.getRect(find.byType(AppearanceScreen));
+        final header = tester.getRect(
+          find.descendant(
+            of: find.byType(AppearanceScreen),
+            matching: find.byType(ScreenHeader),
+          ),
+        );
+        // A la izquierda, no centrada: la columna de 640 empieza a 72 px del
+        // filete y el resto del ancho queda a la derecha.
+        expect(header.width, 640);
+        expect(header.left, closeTo(pane.left + 72, 0.01));
+        expect(pane.right - header.right, greaterThan(72));
+        expect(settingsColumn(tester).left, closeTo(header.left, 0.01));
+        // Las filas del apartado llenan la columna, con el mismo inset.
+        expectFillsColumn(
+          tester,
+          find.descendant(
+            of: find.byType(AppearanceScreen),
+            matching: find.byType(SectionHeader),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+      },
+      size: const Size(1536, 864),
+      platform: TargetPlatform.windows,
+    );
 
     for (final brightness in Brightness.values) {
       screenTest(
@@ -445,24 +456,29 @@ void main() {
   });
 
   group('a 2560 × 1300', () {
-    screenTest('el apartado sigue en su columna de 640, a 72 px del filete '
-        'del panel de detalle', (tester, phone) async {
-      await _seed(tester, phone);
-      await pumpRegalos(tester, phone);
-      await openSettingsTab(tester);
-      await tester.tap(_row('Apariencia'));
-      await settle(tester);
-      final pane = tester.getRect(find.byType(AppearanceScreen));
-      expect(pane.width, greaterThan(1500));
-      final header = tester.getRect(
-        find.descendant(
-          of: find.byType(AppearanceScreen),
-          matching: find.byType(ScreenHeader),
-        ),
-      );
-      expect(header.width, 640);
-      expect(header.left, closeTo(pane.left + 72, 0.01));
-    }, size: _huge);
+    screenTest(
+      'el apartado sigue en su columna de 640, a 72 px del filete '
+      'del panel de detalle',
+      (tester, phone) async {
+        await _seed(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openSettingsTab(tester);
+        await tester.tap(_row('Apariencia'));
+        await settle(tester);
+        final pane = tester.getRect(find.byType(AppearanceScreen));
+        expect(pane.width, greaterThan(1500));
+        final header = tester.getRect(
+          find.descendant(
+            of: find.byType(AppearanceScreen),
+            matching: find.byType(ScreenHeader),
+          ),
+        );
+        expect(header.width, 640);
+        expect(header.left, closeTo(pane.left + 72, 0.01));
+      },
+      size: _huge,
+      platform: TargetPlatform.windows,
+    );
   });
 
   group('en la web', () {

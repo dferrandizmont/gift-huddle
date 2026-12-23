@@ -55,9 +55,32 @@ verdad en el móvil: el primer arranque la siembra y los demás leen y descifran
 
 ```sh
 flutter build apk --profile --target-platform android-arm64 -t lib/dev/main_store_demo.dart --android-project-arg=perfAppId=true \
-  --dart-define=DEMO_PERSIST=true --dart-define=DEMO_LOCK=true --dart-define=DEMO_PEOPLE=13 --dart-define=DEMO_SCALE=30 --dart-define=DEMO_PROTECT=3
+  --dart-define=DEMO_PERSIST=true --dart-define=DEMO_LOCK=true --dart-define=DEMO_PEOPLE=13 --dart-define=DEMO_SCALE=30 --dart-define=DEMO_PROTECT=3 --dart-define=DEMO_WISHES=8
 node tool/perf/recorrido.mjs <serial> antes.json 3
 node tool/perf/recorrido.mjs --tabla antes.json despues.json
 ```
 
+Al comparar versiones, a cada una lo mismo: `adb shell pm clear es.gifthuddle.android.perf` (el recorrido marca un regalo por vuelta),
+`adb shell cmd package compile -m speed -f es.gifthuddle.android.perf` y un arranque para que siembre. `CPU=<paso>` guarda las funciones
+más caras del hilo de la interfaz y `RASTER=<paso>` suma lo que hace el de pintura (`Canvas::saveLayer` es lo primero que hay que mirar).
+
 Se instala aparte («GH Perf», `es.gifthuddle.android.perf`): no toca la app de verdad. Al acabar, `adb uninstall es.gifthuddle.android.perf`.
+
+## Medir la fluidez de la web (23-12)
+
+`tool/perf/web.mjs` conduce la demo en el Chromium de Playwright sin ventana, con un perfil nuevo en la carpeta temporal (nunca el
+navegador del usuario). `DEMO_PERF=true` carga una familia de 300 regalos, 8 personas y 6 ocasiones y pone la sonda
+`web_perf_probe.dart`. Se niega a medir con el PC por encima del 70 % de CPU (`MAX_CPU`) y apunta la carga de antes y de después. El
+arranque se mide con la compilación de producción; la red se simula (`NET=<rtt ms>,<Mbps>`, 40 y 50) y el servidor comprime con brotli.
+
+```sh
+sh tool/build_web.sh -o build/web_perf -t lib/dev/main_demo.dart --dart-define=DEMO_PERF=true --no-strip-wasm
+node tool/perf/web.mjs pasos <ruta absoluta de build/web_perf> antes.json 3               # 3440x1300
+VIEW=390x844 node tool/perf/web.mjs pasos <ruta absoluta de build/web_perf> antes-movil.json 3
+sh tool/build_web.sh -o build/web_prod
+node tool/perf/web.mjs arranque <ruta absoluta de build/web_prod> arranque.json 3
+node tool/perf/web.mjs tabla antes.json despues.json
+```
+
+`CPU=<paso,paso…>` guarda qué funciones ocupan el hilo en esos pasos (por eso `--no-strip-wasm`) y `SHOTS=<carpeta>` hace capturas para
+comparar el aspecto.

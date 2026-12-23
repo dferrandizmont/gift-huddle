@@ -174,12 +174,23 @@ class _BoardOccasionStripState extends ConsumerState<BoardOccasionStrip> {
     final l10n = AppLocalizations.of(context);
     final texts = [for (final o in w.occasions) _cardTexts(ref, l10n, o)];
     final scaler = MediaQuery.textScalerOf(context);
+    // El ancho que pide el texto más largo: si no caben todas, la tira se
+    // desplaza, pero ningún nombre ni dato se corta. Se mide aquí, igual que se
+    // crean aquí las tarjetas, y no al repartir el ancho: mientras el editor
+    // empuja el tablero solo cambia el reparto.
+    final need = _cardNeed(context, t: t, scaler: scaler, texts: texts);
+    final cards = [
+      for (final o in w.occasions)
+        BoardOccasionCard(
+          key: ValueKey<String>('board-occasion-${o.id}'),
+          occasion: o,
+          selected: o.id == w.selectedId,
+          onTap: () => widget.onOpen(o),
+        ),
+    ];
     return LayoutBuilder(
       builder: (context, box) {
         const gap = BoardOccasionStrip.gap;
-        // El ancho que pide el texto más largo: si no caben todas, la tira se
-        // desplaza, pero ningún nombre ni dato se corta.
-        final need = _cardNeed(context, t: t, scaler: scaler, texts: texts);
         final width = math.min(
           math.max(BoardOccasionStrip.cardWidthFor(box.maxWidth, count), need),
           BoardOccasionStrip.maxSharedCardWidth,
@@ -190,17 +201,9 @@ class _BoardOccasionStripState extends ConsumerState<BoardOccasionStrip> {
         final row = Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            for (var i = 0; i < w.occasions.length; i++) ...[
+            for (var i = 0; i < cards.length; i++) ...[
               if (i > 0) SizedBox(width: gap),
-              SizedBox(
-                width: width,
-                child: BoardOccasionCard(
-                  key: ValueKey<String>('board-occasion-${w.occasions[i].id}'),
-                  occasion: w.occasions[i],
-                  selected: w.occasions[i].id == w.selectedId,
-                  onTap: () => w.onOpen(w.occasions[i]),
-                ),
-              ),
+              SizedBox(width: width, child: cards[i]),
             ],
             if (w.trailing != null) ...[
               if (w.occasions.isNotEmpty) SizedBox(width: gap),

@@ -9,6 +9,7 @@ import '../layout/window_class.dart';
 import '../theme/regalos_motion.dart';
 import '../theme/regalos_shape.dart';
 import '../theme/regalos_tokens.dart';
+import '../widgets/edge_swipe_back.dart';
 import 'haptics.dart';
 import 'sheet_motion.dart';
 
@@ -94,16 +95,19 @@ class CardSheetRoute<T> extends PopupRoute<T> {
     scopesRoute: true,
     explicitChildNodes: true,
     // La tarjeta, en su columna dentro del panel. El velo es de la ruta y
-    // cubre la ventana entera.
-    child: PaneAligned(
-      anchor: anchor,
-      maxWidth: maxWidth,
-      child: _CardSheetPage(
-        animation: animation,
-        reduce: reduce,
-        child: SheetPane(
-          anchor: anchor,
-          child: Builder(builder: builder),
+    // cubre la ventana entera. El gesto de volver de iOS, en el borde de la
+    // pantalla aunque la tarjeta quede lejos de él.
+    child: EdgeSwipeHost(
+      child: PaneAligned(
+        anchor: anchor,
+        maxWidth: maxWidth,
+        child: _CardSheetPage(
+          animation: animation,
+          reduce: reduce,
+          child: SheetPane(
+            anchor: anchor,
+            child: Builder(builder: builder),
+          ),
         ),
       ),
     ),

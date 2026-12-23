@@ -497,8 +497,8 @@ class AppShell extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final window = WindowClass.of(context);
     final web = ref.watch(webAppProvider);
-    final needsVoucher = web &&
-        ref.watch(webDeviceStateProvider.select((s) => s.needsVoucher));
+    final needsVoucher =
+        web && ref.watch(webDeviceStateProvider.select((s) => s.needsVoucher));
     // En la web, desde 1280, la app es el tablero «Hoy»: barra lateral, el
     // tablero y el editor como panel fijo a la derecha (`WebBoardGate`).
     final board = !needsVoucher && isWebBoard(context, ref);
@@ -590,45 +590,71 @@ class AppShell extends ConsumerWidget {
 
     // En la web, en una ventana más ancha que la columna de escritorio, todo
     // (raíl incluido) se centra en esa columna; en el móvil, no hace nada.
-    return SmoothWheel(
-      child: WebDesktopFrame(
-        child: Scaffold(
-          body: board
-              ? _BoardFrame(
-                  shell: shell,
-                  onSelected: onSelected,
-                  onBudget: openBudget,
-                  child: area,
-                )
-              : Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // Siempre dos hijos, para que el contenido no cambie de
-                    // sitio.
-                    if (rail)
-                      RegalosNavRail(
-                        semanticLabel: l10n.navMainLabel,
-                        selectedIndex: selectedIndex,
-                        destinations: destinations,
-                        onSelected: onSelected,
-                        // El estado de guardado de la web, abajo del raíl.
-                        footer: const WebRailStatus(),
-                      )
-                    else
-                      const SizedBox.shrink(),
-                    content,
-                  ],
-                ),
-          bottomNavigationBar: rail || board
-              ? null
-              : RegalosNavBar(
-                  semanticLabel: l10n.navMainLabel,
-                  selectedIndex: selectedIndex,
-                  destinations: destinations,
-                  onSelected: onSelected,
-                ),
+    return _SteadyWhenCovered(
+      child: SmoothWheel(
+        child: WebDesktopFrame(
+          child: Scaffold(
+            body: board
+                ? _BoardFrame(
+                    shell: shell,
+                    onSelected: onSelected,
+                    onBudget: openBudget,
+                    child: area,
+                  )
+                : Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Siempre dos hijos, para que el contenido no cambie de
+                      // sitio.
+                      if (rail)
+                        RegalosNavRail(
+                          semanticLabel: l10n.navMainLabel,
+                          selectedIndex: selectedIndex,
+                          destinations: destinations,
+                          onSelected: onSelected,
+                          // El estado de guardado de la web, abajo del raíl.
+                          footer: const WebRailStatus(),
+                        )
+                      else
+                        const SizedBox.shrink(),
+                      content,
+                    ],
+                  ),
+            bottomNavigationBar: rail || board
+                ? null
+                : RegalosNavBar(
+                    semanticLabel: l10n.navMainLabel,
+                    selectedIndex: selectedIndex,
+                    destinations: destinations,
+                    onSelected: onSelected,
+                  ),
+          ),
         ),
       ),
+    );
+  }
+}
+
+/// Las pantallas tapadas por una hoja o un diálogo no siguen a su teclado: la
+/// lista de detrás del editor encogía con él y, apaisado, se salía (QA 1.0.16).
+/// De paso no se recolocan en cada cuadro mientras el teclado sube.
+class _SteadyWhenCovered extends StatelessWidget {
+  const _SteadyWhenCovered({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final covered = !(ModalRoute.isCurrentOf(context) ?? true);
+    final data = MediaQuery.of(context);
+    return MediaQuery(
+      data: covered
+          ? data.copyWith(
+              viewInsets: EdgeInsets.zero,
+              padding: data.viewPadding,
+            )
+          : data,
+      child: child,
     );
   }
 }

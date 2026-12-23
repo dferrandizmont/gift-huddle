@@ -154,15 +154,11 @@ void main() {
       find.descendant(of: first, matching: find.text('Tió')),
       findsOneWidget,
     );
-    // Fecha y regalos comprados de la ocasión.
-    expect(
-      find.descendant(of: first, matching: find.text('24 de diciembre')),
-      findsOneWidget,
-    );
+    // Fecha y regalos comprados de la ocasión, en una línea en el móvil.
     expect(
       find.descendant(
         of: first,
-        matching: find.text('1 de 2 regalos comprados'),
+        matching: find.textContaining('24 de diciembre · 1 de 2 comprados'),
       ),
       findsOneWidget,
     );
@@ -188,8 +184,8 @@ void main() {
   });
 
   screenTest(
-    'las tarjetas del carrusel miden al menos 156 y las de persona 92, '
-    'con un segmento por regalo',
+    'las tarjetas del carrusel son bajas en el móvil y las de persona miden '
+    '92, con un segmento por regalo',
     (tester, phone) async {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
@@ -197,7 +193,11 @@ void main() {
         final h = tester
             .getSize(find.byElementPredicate((e) => e == card))
             .height;
-        expect(h, greaterThanOrEqualTo(156));
+        expect(h, greaterThanOrEqualTo(OccasionCountdownCard.lowHeight));
+        // La letra de prueba es mucho más ancha y los cumpleaños ocupan dos
+        // líneas; el alto con la letra de la app lo mide
+        // people_low_card_test.
+        expect(h, lessThan(RegalosSizes.carouselHeight));
       }
       final first = tester.getRect(find.byType(OccasionCountdownCard).first);
       expect(first.left, 16);

@@ -9,6 +9,7 @@ import 'package:regalos/features/family/presentation/self_tag.dart';
 
 import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
+import '../helpers/flat_fades.dart';
 import '../helpers/screens.dart';
 import 'family_grid_test.dart' show expectNoRoundShapes, openFamily;
 
@@ -42,15 +43,9 @@ void main() {
     matching: find.byType(Text),
   );
 
-  /// Las opacidades de los `FadeTransition` que envuelven la etiqueta.
-  Iterable<double> tagFades(WidgetTester tester) => tester
-      .widgetList<FadeTransition>(
-        find.ancestor(
-          of: find.byType(SelfTag),
-          matching: find.byType(FadeTransition),
-        ),
-      )
-      .map((f) => f.opacity.value);
+  /// Las opacidades de las anclas que envuelven la etiqueta.
+  Iterable<double> tagFades(WidgetTester tester) =>
+      anchorOpacitiesAbove(find.byType(SelfTag));
 
   /// Si la etiqueta «Yo» espera oculta (su nombre aún no ha llegado).
   bool tagHidden(WidgetTester tester) => tagFades(tester).any((o) => o == 0);

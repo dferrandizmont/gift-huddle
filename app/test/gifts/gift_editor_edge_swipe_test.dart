@@ -99,6 +99,40 @@ void main() {
     });
   });
 
+  // Con la tarjeta centrada (iPad, iPhone apaisado) su borde queda lejos del de
+  // la pantalla: desde el de la pantalla también pregunta (QA 1.0.16, N1).
+  for (final (name, size) in const [
+    ('iPad', Size(820, 1180)),
+    ('iPad apaisado', Size(1180, 820)),
+    ('iPhone apaisado', Size(844, 390)),
+  ]) {
+    for (final fromCard in const [false, true]) {
+      screenTest(
+        '$name: el gesto desde el borde de ${fromCard ? 'la tarjeta' : 'la '
+                  'pantalla'} pregunta',
+        (tester, phone) async {
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          await _open(tester, phone);
+          await tester.enterText(_title, 'Otro título');
+          await settle(tester);
+          final card = tester.getRect(
+            find.descendant(of: _editor, matching: find.byType(Scaffold)).first,
+          );
+          expect(card.left, greaterThan(EdgeSwipeBack.edgeWidth));
+          await tester.dragFrom(
+            Offset(fromCard ? card.left + 4 : 4, size.height / 2),
+            const Offset(220, 0),
+          );
+          await settle(tester);
+          expect(find.text(_question), findsOneWidget);
+          expect(_editor, findsOneWidget);
+          debugDefaultTargetPlatformOverride = null;
+        },
+        size: size,
+      );
+    }
+  }
+
   screenTest('en Android no hay franja: lo cubre el gesto del sistema', (
     tester,
     phone,

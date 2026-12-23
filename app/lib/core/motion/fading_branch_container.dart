@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import '../theme/regalos_motion.dart';
 import '../theme/regalos_tokens.dart';
@@ -15,6 +16,9 @@ import 'flat_fade.dart';
 /// entrada de sus paneles ya acabaron): solo se funde la pestaña entera. La
 /// primera pestaña aparece sin nada. Con «Reducir movimiento» el fundido es de
 /// 150 ms. Cambiar el tamaño de la ventana no lo dispara.
+///
+/// Las ramas que no se ven siguen al día de los datos, pero no del tamaño: se
+/// vuelven a medir al volver a ellas ([_HeldWhileHidden]).
 class FadingBranchContainer extends StatefulWidget {
   /// Crea el contenedor.
   const FadingBranchContainer({
@@ -74,11 +78,14 @@ class _FadingBranchContainerState extends State<FadingBranchContainer>
             child: TickerMode(
               enabled: i == widget.currentIndex,
               // Todas llevan el mismo envoltorio, para no perder su estado.
-              child: _BranchEntrance(
-                animation: i == widget.currentIndex
-                    ? _fade
-                    : kAlwaysCompleteAnimation,
-                child: widget.children[i],
+              child: _HeldWhileHidden(
+                shown: i == widget.currentIndex,
+                child: _BranchEntrance(
+                  animation: i == widget.currentIndex
+                      ? _fade
+                      : kAlwaysCompleteAnimation,
+                  child: widget.children[i],
+                ),
               ),
             ),
           ),
@@ -105,4 +112,71 @@ class _BranchEntrance extends StatelessWidget {
       child: child,
     ),
   );
+}
+
+/// Una rama escondida conserva el sitio y el `MediaQuery` que tenía al dejar de
+/// verse: `Offstage` no la pinta, pero la mediría entera en cada fotograma de
+/// un cambio de tamaño (la ventana, el teclado, el editor que empuja el
+/// tablero). Al volver a verse recibe los de ahora, en ese mismo fotograma.
+class _HeldWhileHidden extends StatefulWidget {
+  const _HeldWhileHidden({required this.shown, required this.child});
+
+  final bool shown;
+  final Widget child;
+
+  @override
+  State<_HeldWhileHidden> createState() => _HeldWhileHiddenState();
+}
+
+class _HeldWhileHiddenState extends State<_HeldWhileHidden> {
+  MediaQueryData? _held;
+
+  @override
+  Widget build(BuildContext context) {
+    final now = MediaQuery.of(context);
+    final data = widget.shown ? now : _held ?? now;
+    _held = data;
+    return MediaQuery(
+      data: data,
+      child: _HeldLayout(shown: widget.shown, child: widget.child),
+    );
+  }
+}
+
+class _HeldLayout extends SingleChildRenderObjectWidget {
+  const _HeldLayout({required this.shown, required super.child});
+
+  final bool shown;
+
+  @override
+  _RenderHeldLayout createRenderObject(BuildContext context) =>
+      _RenderHeldLayout(shown);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderHeldLayout box) =>
+      box.shown = shown;
+}
+
+class _RenderHeldLayout extends RenderProxyBox {
+  _RenderHeldLayout(this._shown);
+
+  bool _shown;
+  set shown(bool value) {
+    if (value != _shown) {
+      _shown = value;
+      markNeedsLayout();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    // Con el sitio fijado por fuera, la rama es su propio límite de
+    // maquetación: lo que cambie dentro se mide sin pasar por aquí.
+    if (_shown || child == null || !child.hasSize || !constraints.isTight) {
+      super.performLayout();
+    } else {
+      size = constraints.biggest;
+    }
+  }
 }

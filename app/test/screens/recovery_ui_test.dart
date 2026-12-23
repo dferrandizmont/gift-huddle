@@ -166,7 +166,9 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Crear código de recuperación'), findsOneWidget);
-      // Dice qué recupera y qué no, sin tecnicismos.
+      // Dice qué recupera y qué no, sin tecnicismos: el detalle de las 24
+      // palabras, al desplegar «Cómo funciona».
+      await tapVisible(tester, find.text('Cómo funciona'));
       expect(
         find.textContaining(
           'recuperar la lista sincronizada en otro móvil con los mismos permisos',

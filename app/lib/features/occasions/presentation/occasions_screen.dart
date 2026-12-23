@@ -28,6 +28,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/count_text.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/header_button.dart';
+import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/pane_list_row.dart';
 import '../../../core/widgets/pointer_surface.dart';
 import '../../../core/widgets/screen_header.dart';
@@ -37,6 +38,7 @@ import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/domain/occasion_order.dart';
@@ -447,6 +449,16 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                                       ),
                                     // El hueco que dejaba la cabecera del primer grupo.
                                     SizedBox(height: panes ? 4 : 12),
+                                    if (ref.watch(giftsHiddenByRemovalProvider))
+                                      const Padding(
+                                        padding: EdgeInsets.fromLTRB(
+                                          16,
+                                          0,
+                                          16,
+                                          12,
+                                        ),
+                                        child: HiddenGiftsNote(),
+                                      ),
                                     AnimatedRows(quiet: fromRemote, rows: rows),
                                     // Regalos en secreto que este móvil no ve:
                                     // el bloque fijo, sin cifras.
@@ -521,7 +533,10 @@ class _OccasionRow extends ConsumerWidget {
               ? l10n.occasionDaysLeft(0)
               : '$days ${l10n.daysUnit(days)}');
     // Una ocasión que solo tiene deseos dice cuántos, no «Sin regalos».
-    final giftsText = giftsAndWishesText(l10n, giftCountValue, wishCountValue);
+    final giftsText =
+        wishCountValue == 0 && ref.watch(giftsHiddenByRemovalProvider)
+        ? l10n.giftsHiddenTitle
+        : giftsAndWishesText(l10n, giftCountValue, wishCountValue);
     final spoken = [
       date,
       days == null ? l10n.occasionPassed : l10n.occasionDaysLeft(days),

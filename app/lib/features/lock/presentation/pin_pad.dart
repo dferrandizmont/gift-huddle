@@ -713,11 +713,16 @@ class PinPad extends StatelessWidget {
       height: keyHeight,
       label: d,
       onTap: enabled ? () => onDigit(d) : null,
-      child: Text(
-        d,
-        style: t.styles.screenTitle.copyWith(
-          fontSize: 26,
-          fontWeight: FontWeight.w600,
+      // Con la letra muy grande el dígito no cabe en la tecla baja (50 dp) y
+      // salía cortado: se encoge dentro, sin mover las teclas.
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          d,
+          style: t.styles.screenTitle.copyWith(
+            fontSize: 26,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
     );

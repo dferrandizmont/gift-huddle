@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/layout/window_class.dart';
@@ -11,8 +12,8 @@ import 'tablet.dart';
 
 // Ayudantes de la tanda T2 del plan de tablet (la guía de diseño para tablet,
 // §6): la columna de Ajustes y de Compartir mide 560 y va centrada en su
-// panel; en el detalle de un escritorio (desde 1280) mide 640 y va a 72 px del
-// filete.
+// panel; en el detalle de un escritorio (desde 1280 y con ratón) mide 640 y va
+// a 72 px del filete.
 
 /// Ancho del raíl en la ventana de la prueba (cero en compacto).
 double railWidth(WidgetTester tester) =>
@@ -44,7 +45,8 @@ double paneStart(WidgetTester tester, {bool rail = true}) {
 /// prueba: 560 como mucho, centrada en el área de contenido (la ventana menos
 /// el raíl). Con dos paneles, en el panel de detalle va alineada a la
 /// izquierda: en una tablet, a 95 px del filete como mucho; en un escritorio
-/// (desde 1280), de 640 y a 72 px. Con [rail] en `false`, centrada en la
+/// (desde 1280 y con ratón: la prueba con `platform:` de ordenador), de 640 y
+/// a 72 px. Con [rail] en `false`, centrada en la
 /// ventana: las pantallas que se abren por encima del marco (la invitación).
 ({double left, double right, double width}) settingsColumn(
   WidgetTester tester, {
@@ -54,7 +56,13 @@ double paneStart(WidgetTester tester, {bool rail = true}) {
   final start = paneStart(tester, rail: rail);
   final pane = window.width - start;
   final detail = rail && WindowClass.fromSize(window).usesTwoPanes;
-  final desktop = detail && RegalosLayout.isDesktop(window.width);
+  final mouse = switch (defaultTargetPlatform) {
+    TargetPlatform.windows ||
+    TargetPlatform.macOS ||
+    TargetPlatform.linux => true,
+    _ => false,
+  };
+  final desktop = detail && mouse && RegalosLayout.isDesktop(window.width);
   final width = math.min(
     pane,
     desktop ? kSettingsDesktopColumn : RegalosLayout.formColumn,

@@ -326,7 +326,9 @@ void main() {
         V2Health(revokedByOthers: true, frozenPeople: const ['nora']),
       );
       expect(find.text('Han quitado este móvil de la familia'), findsOneWidget);
-      expect(find.textContaining('siguen en este móvil'), findsOneWidget);
+      expect(find.textContaining('Tus datos siguen en él'), findsOneWidget);
+      // Y lo mismo que dicen las listas: los regalos están ocultos (1.0.17).
+      expect(find.textContaining('quedan ocultos'), findsOneWidget);
       expect(
         find.textContaining('conéctalo de nuevo en persona'),
         findsOneWidget,

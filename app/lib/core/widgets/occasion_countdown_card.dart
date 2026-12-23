@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../layout/large_text.dart';
 import '../motion/rolling_number.dart';
 import '../theme/app_typography.dart';
 import '../theme/occasion_theme.dart';
@@ -34,6 +35,7 @@ class OccasionCountdownCard extends StatelessWidget {
     this.iconBuilder,
     this.numberKey,
     this.compact = false,
+    this.low = false,
   });
 
   final int days;
@@ -44,6 +46,46 @@ class OccasionCountdownCard extends StatelessWidget {
 
   /// El alto mínimo de la tarjeta [compact].
   static const double compactHeight = 112;
+
+  /// La versión baja del carrusel en el teléfono, para que la lista de
+  /// Personas se vea desde el principio: el título y la cuenta atrás en una
+  /// línea y, debajo, la fecha y los regalos comprados (con el icono al lado,
+  /// para que el título tenga todo el ancho que deja la cifra). Con letra
+  /// grande el título no cabe junto a la cifra y va en su propia línea.
+  final bool low;
+
+  /// El alto mínimo de la tarjeta [low].
+  static const double lowHeight = 72;
+
+  static const double _lowPadV = 10;
+  static const double _lowIconSize = 20;
+  static const double _lowNumberSize = 32;
+
+  /// Con letra grande, en un móvil estrecho la fecha y los regalos comprados
+  /// necesitan una línea más.
+  static const int _lowDetailLinesLarge = 3;
+
+  /// Lo que crecen como mucho la cifra y «días» de la tarjeta [low] con la
+  /// letra grande (ya son grandes: el resto crece como el sistema pida).
+  static const double _lowMaxScale = 1.3;
+
+  /// El tamaño de letra que, con el escalado del sistema, no pasa de
+  /// [_lowMaxScale] veces [size]. Va en el estilo, y no en un `MediaQuery`,
+  /// para que el vuelo hasta el detalle pinte la cifra del mismo tamaño.
+  static double _lowFontSize(double size, TextScaler scaler) {
+    final factor = scaler.scale(size) / size;
+    return factor <= _lowMaxScale ? size : size * _lowMaxScale / factor;
+  }
+
+  static TextStyle _lowNumberStyle(RegalosTokens t, TextScaler scaler) =>
+      _numberStyle(t).copyWith(
+        fontSize: _lowFontSize(_lowNumberSize, scaler),
+        height: 1.1,
+        letterSpacing: -0.8,
+      );
+
+  static TextStyle _lowUnitStyle(RegalosTokens t, TextScaler scaler) =>
+      _unitStyle(t).copyWith(fontSize: _lowFontSize(15, scaler));
 
   /// Para medir dónde está el número (el vuelo hasta el detalle de la ocasión
   /// parte de ahí).
@@ -114,9 +156,14 @@ class OccasionCountdownCard extends StatelessWidget {
       )
       .copyWith(letterSpacing: compact ? -1 : -1.5, height: compact ? 1 : null);
 
-  /// El estilo del número grande, para el vuelo hasta el detalle.
-  static TextStyle numberStyleOf(RegalosTokens t, {bool compact = false}) =>
-      _numberStyle(t, compact: compact);
+  /// El estilo del número grande, para el vuelo hasta el detalle. El de la
+  /// tarjeta [low] depende del tamaño de letra: necesita [scaler].
+  static TextStyle numberStyleOf(
+    RegalosTokens t, {
+    bool compact = false,
+    bool low = false,
+    TextScaler scaler = TextScaler.noScaling,
+  }) => low ? _lowNumberStyle(t, scaler) : _numberStyle(t, compact: compact);
 
   /// El alto de una tarjeta de [width] px: lo que ocupa su contenido con el
   /// tamaño de letra del sistema, con [minHeight] como mínimo.
@@ -128,6 +175,8 @@ class OccasionCountdownCard extends StatelessWidget {
     required String date,
     required String meta,
     double minHeight = RegalosSizes.carouselHeight,
+    bool low = false,
+    String unit = '',
   }) {
     final t = RegalosTokens.of(context);
     final scaler = MediaQuery.textScalerOf(context);
@@ -147,6 +196,70 @@ class OccasionCountdownCard extends StatelessWidget {
     }
 
     final inner = width - 2 - 2 * _padH;
+    if (low) {
+      double widthOf(String text, TextStyle style) {
+        final painter = TextPainter(
+          text: TextSpan(text: text, style: base.merge(style)),
+          textDirection: direction,
+          textScaler: scaler,
+          maxLines: 1,
+        )..layout();
+        final w = painter.width;
+        painter.dispose();
+        return w;
+      }
+
+      final large = isLargeText(context);
+      final numberStyle = _lowNumberStyle(t, scaler);
+      // La primera línea va alineada por la línea base: su alto es lo que
+      // más sube más lo que más baja, no el del texto más alto.
+      var above = 0.0;
+      var below = 0.0;
+      void line(String text, TextStyle style, double max, int maxLines) {
+        final painter = TextPainter(
+          text: TextSpan(text: text, style: base.merge(style)),
+          textDirection: direction,
+          textScaler: scaler,
+          maxLines: maxLines,
+          ellipsis: '…',
+        )..layout(maxWidth: max);
+        final baseline = painter.computeDistanceToActualBaseline(
+          TextBaseline.alphabetic,
+        );
+        above = math.max(above, baseline);
+        below = math.max(below, painter.height - baseline);
+        painter.dispose();
+      }
+
+      line('$days', numberStyle, inner, 1);
+      line(unit, _lowUnitStyle(t, scaler), inner, 1);
+      var under = 0.0;
+      if (large) {
+        under = math.max(
+          _lowIconSize,
+          measure(title, _titleStyle(t), inner - _lowIconSize - 8, 2),
+        );
+      } else {
+        final room =
+            inner -
+            widthOf('$days', numberStyle) -
+            6 -
+            widthOf(unit, _lowUnitStyle(t, scaler)) -
+            12;
+        line(title, _titleStyle(t), math.max(0, room), 2);
+      }
+      final top = (above + below).ceilToDouble();
+      var bottom = measure(
+        '$date · $meta',
+        _dateStyle(t),
+        large ? inner : inner - _lowIconSize - 8,
+        large ? _lowDetailLinesLarge : 2,
+      );
+      if (!large) {
+        bottom = math.max(_lowIconSize, bottom);
+      }
+      return math.max(lowHeight, top + under + 2 + bottom + 2 * _lowPadV + 2);
+    }
     final top = math.max(
       _iconSize,
       measure(title, _titleStyle(t), inner - _iconSize - 8, 2),
@@ -160,6 +273,85 @@ class OccasionCountdownCard extends StatelessWidget {
 
   Widget _wrapIcon(Widget icon) =>
       iconBuilder == null ? icon : iconBuilder!(icon);
+
+  /// El contenido de la tarjeta [low].
+  Widget _low(BuildContext context, RegalosTokens t) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final large = isLargeText(context);
+    final name = Text(
+      title,
+      style: _titleStyle(t),
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+    );
+    final countdown = Row(
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        if (!large) ...[Flexible(child: name), const SizedBox(width: 12)],
+        KeyedSubtree(
+          key: numberKey,
+          child: RollingNumber(
+            value: days,
+            style: _lowNumberStyle(t, scaler),
+            rollFromEmpty: rollFromEmpty,
+            delay: rollDelay,
+            cue: rollCue,
+            cueFrom: rollFrom,
+            background: t.soft,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(unit, style: _lowUnitStyle(t, scaler), maxLines: 1),
+      ],
+    );
+    final detail = Text.rich(
+      TextSpan(
+        children: [
+          TextSpan(text: '$date · ', style: _dateStyle(t)),
+          TextSpan(text: meta, style: _metaStyle(t)),
+        ],
+      ),
+      maxLines: large ? _lowDetailLinesLarge : 2,
+      overflow: TextOverflow.ellipsis,
+    );
+    final drawing = icon == null
+        ? null
+        : _wrapIcon(
+            StrokeIcon(
+              icon!,
+              size: _lowIconSize,
+              color: t.ink.withValues(alpha: t.isDark ? 0.85 : 0.62),
+              strokeWidth: 1.5,
+            ),
+          );
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (large) ...[
+          Row(
+            children: [
+              Expanded(child: name),
+              if (drawing != null) ...[const SizedBox(width: 8), drawing],
+            ],
+          ),
+          countdown,
+          const SizedBox(height: 2),
+          detail,
+        ] else ...[
+          countdown,
+          const SizedBox(height: 2),
+          Row(
+            children: [
+              Expanded(child: detail),
+              if (drawing != null) ...[const SizedBox(width: 8), drawing],
+            ],
+          ),
+        ],
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -175,11 +367,19 @@ class OccasionCountdownCard extends StatelessWidget {
       child: Container(
         height: compact ? null : height,
         constraints: BoxConstraints(
-          minHeight: compact ? compactHeight : minHeight,
+          minHeight: compact
+              ? compactHeight
+              : low
+              ? lowHeight
+              : minHeight,
         ),
         padding: EdgeInsets.symmetric(
           horizontal: _padH,
-          vertical: compact ? 12 : _padV,
+          vertical: compact
+              ? 12
+              : low
+              ? _lowPadV
+              : _padV,
         ),
         // Nada se sale de su tarjeta: el dibujo se desplaza con el paralaje del
         // carrusel y, en la tarjeta que asoma, se recorta en el borde.
@@ -189,86 +389,90 @@ class OccasionCountdownCard extends StatelessWidget {
           borderRadius: RegalosShape.card,
           border: Border.all(color: t.cardBorder ?? t.separator),
         ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Text(
-                    title,
-                    style: _titleStyle(t),
-                    maxLines: compact ? 1 : 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (icon != null) ...[
-                  const SizedBox(width: 8),
-                  _wrapIcon(
-                    StrokeIcon(
-                      icon!,
-                      size: iconSize,
-                      color: t.ink.withValues(alpha: t.isDark ? 0.85 : 0.62),
-                      strokeWidth: 1.5,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            // Con letra muy grande el número y «días» no caben en el ancho de
-            // la tarjeta: se encogen juntos en vez de salirse.
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: AlignmentDirectional.centerStart,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.baseline,
-                  textBaseline: TextBaseline.alphabetic,
-                  children: [
-                    KeyedSubtree(
-                      key: numberKey,
-                      child: RollingNumber(
-                        value: days,
-                        style: _numberStyle(t, compact: compact),
-                        rollFromEmpty: rollFromEmpty,
-                        delay: rollDelay,
-                        cue: rollCue,
-                        cueFrom: rollFrom,
-                        background: t.soft,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(unit, style: _unitStyle(t), maxLines: 1),
-                  ],
-                ),
-              ),
-            ),
-            if (compact)
-              Text(
-                '$date · $meta',
-                style: _dateStyle(t),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              )
-            else
-              Column(
+        child: low
+            ? _low(context, t)
+            : Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(date, style: _dateStyle(t), maxLines: 1),
-                  Text(
-                    meta,
-                    style: _metaStyle(t),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: _titleStyle(t),
+                          maxLines: compact ? 1 : 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (icon != null) ...[
+                        const SizedBox(width: 8),
+                        _wrapIcon(
+                          StrokeIcon(
+                            icon!,
+                            size: iconSize,
+                            color: t.ink.withValues(
+                              alpha: t.isDark ? 0.85 : 0.62,
+                            ),
+                            strokeWidth: 1.5,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
+                  // Con letra muy grande el número y «días» no caben en el ancho de
+                  // la tarjeta: se encogen juntos en vez de salirse.
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          KeyedSubtree(
+                            key: numberKey,
+                            child: RollingNumber(
+                              value: days,
+                              style: _numberStyle(t, compact: compact),
+                              rollFromEmpty: rollFromEmpty,
+                              delay: rollDelay,
+                              cue: rollCue,
+                              cueFrom: rollFrom,
+                              background: t.soft,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(unit, style: _unitStyle(t), maxLines: 1),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (compact)
+                    Text(
+                      '$date · $meta',
+                      style: _dateStyle(t),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    )
+                  else
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(date, style: _dateStyle(t), maxLines: 1),
+                        Text(
+                          meta,
+                          style: _metaStyle(t),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
                 ],
               ),
-          ],
-        ),
       ),
     );
   }

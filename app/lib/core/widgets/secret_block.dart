@@ -304,6 +304,10 @@ class _StripLabel extends StatelessWidget {
   /// Hasta cuánto se encoge el título antes de pasar a «…».
   static const double _minScale = 0.8;
 
+  /// Con la letra grande, cuántas veces la normal tiene que seguir midiendo
+  /// una palabra encogida para hacerle sitio al candado.
+  static const double _lockedSize = 1.5;
+
   @override
   Widget build(BuildContext context) {
     final scaler = MediaQuery.textScalerOf(context);
@@ -316,11 +320,18 @@ class _StripLabel extends StatelessWidget {
     final minScale = scaled > base
         ? math.min(_minScale, base * _minScale / scaled)
         : _minScale;
-    double longest() {
+    // Se mide con lo que pintará `Text`, que hereda el espaciado y la letra
+    // gruesa: medida sin ellos, la palabra «cabía» y salía partida.
+    var effective = DefaultTextStyle.of(context).style.merge(style);
+    if (MediaQuery.boldTextOf(context)) {
+      effective = effective.merge(const TextStyle(fontWeight: FontWeight.bold));
+    }
+    final words = text.trim().split(RegExp(r'\s+'));
+    double longest(TextStyle measured) {
       var widest = 0.0;
-      for (final word in text.trim().split(RegExp(r'\s+'))) {
+      for (final word in words) {
         final painter = TextPainter(
-          text: TextSpan(text: word, style: style),
+          text: TextSpan(text: word, style: measured),
           textDirection: direction,
           textScaler: scaler,
           maxLines: 1,
@@ -333,9 +344,8 @@ class _StripLabel extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, box) {
-        final word = longest();
+        final word = longest(effective);
         final room = box.maxWidth;
-        final withIcon = word + _icon + _gap <= room;
         final label = Text(
           text,
           maxLines: 2,
@@ -343,34 +353,42 @@ class _StripLabel extends StatelessWidget {
           textAlign: TextAlign.center,
           style: style,
         );
-        if (withIcon) {
-          return Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              StrokeIcon(
-                SettingsIcons.lock,
-                size: _icon,
-                color: iconColor,
-                strokeWidth: 1.9,
-              ),
-              const SizedBox(width: _gap),
-              Flexible(child: label),
-            ],
-          );
+        final shrunk = FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            text,
+            maxLines: 1,
+            softWrap: false,
+            textAlign: TextAlign.center,
+            style: style,
+          ),
+        );
+        Widget locked(Widget title) => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            StrokeIcon(
+              SettingsIcons.lock,
+              size: _icon,
+              color: iconColor,
+              strokeWidth: 1.9,
+            ),
+            const SizedBox(width: _gap),
+            Flexible(child: title),
+          ],
+        );
+        if (word + _icon + _gap <= room) return locked(label);
+        // Una sola palabra con la letra grande: antes que soltar el candado,
+        // se encoge un poco.
+        if (words.length == 1 &&
+            scaled > base &&
+            word * math.min(1, base * _lockedSize / scaled) + _icon + _gap <=
+                room) {
+          return locked(shrunk);
         }
         if (word <= room) return label;
-        if (word * minScale <= room) {
-          return FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              text,
-              maxLines: 1,
-              softWrap: false,
-              textAlign: TextAlign.center,
-              style: style,
-            ),
-          );
-        }
+        // El suelo del encogido se mide sin lo heredado: `FittedBox` encoge lo
+        // que haga falta y en la franja más estrecha no debe pasar a «…».
+        if (longest(style) * minScale <= room) return shrunk;
         return Text(
           text,
           maxLines: 1,

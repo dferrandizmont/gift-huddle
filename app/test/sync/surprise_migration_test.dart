@@ -1,3 +1,9 @@
+// Whole migrations with real encryption. On a busy machine several pass the
+// default 30 s, and one that times out goes on running over the worker of the
+// next test. The limits here only catch a hang; none of them is a check.
+@Timeout(Duration(minutes: 5))
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
@@ -121,6 +127,48 @@ class _WatchingWorker extends MigrationTestWorker {
   }
 }
 
+/// Runs [beforeNext] right before a transaction, after leaving [skip] pass.
+class _GapLock extends V2FamilyLock {
+  Future<void> Function()? beforeNext;
+  int skip = 0;
+  int runs = 0;
+
+  @override
+  Future<T> run<T>(Future<T> Function() action) async {
+    runs++;
+    final hook = beforeNext;
+    if (hook != null && skip-- == 0) {
+      beforeNext = null;
+      await hook();
+    }
+    return super.run(action);
+  }
+}
+
+/// Calls [onRead] before each read, which waits for it.
+class _HookedSecrets extends MemorySecretStore {
+  Future<void> Function(String key)? onRead;
+
+  @override
+  Future<String?> read(String key) async {
+    await onRead?.call(key);
+    return super.read(key);
+  }
+}
+
+/// Runs [beforeWrite] once, before the next file is replaced.
+class _HookedFiles extends MemoryFileStore {
+  Future<void> Function()? beforeWrite;
+
+  @override
+  Future<void> writeAtomic(String name, Uint8List bytes) async {
+    final hook = beforeWrite;
+    beforeWrite = null;
+    if (hook != null) await hook();
+    return super.writeAtomic(name, bytes);
+  }
+}
+
 class _UncertainInventoryWorker extends MigrationTestWorker {
   bool loseInventoryResponse = false;
   bool closeAfterInventory = false;
@@ -232,6 +280,13 @@ class _MeasuredCryptography extends DartCryptography {
   @override
   Ed25519 ed25519() => signatures;
 }
+
+const _hangLimit = Duration(minutes: 1);
+
+// See «an edit that lands during the comparison is not dropped».
+const _sweepLead = 40;
+const _sweepFrom = 30;
+const _sweepTo = 70;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -352,12 +407,14 @@ void main() {
     bool withController = false,
     SyncTiming timing = const SyncTiming(debounce: Duration(hours: 1)),
     MigrationTestPhone? source,
+    V2FamilyLock? lock,
   }) async {
     final phone = FakePhone(
       files: files,
       secrets: secrets,
       prefs: withController ? await mockPrefs() : null,
       extraOverrides: [
+        if (lock != null) v2FamilyLockProvider.overrideWithValue(lock),
         if (withController) ...[
           syncTransportProvider.overrideWithValue(FakeSyncServer().connect()),
           syncV2TransportProvider.overrideWithValue(worker),
@@ -814,7 +871,7 @@ void main() {
             });
           },
         ),
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(_hangLimit);
       expect(waits, isNotEmpty);
       expect(
         result.migrationStatus,
@@ -3224,10 +3281,8 @@ void main() {
       final controller = phone.container.read(syncControllerProvider.notifier);
 
       unawaited(controller.syncNow());
-      await blocked.requestStarted.future.timeout(const Duration(seconds: 5));
-      await controller.acceptSurpriseMigrationNotice().timeout(
-        const Duration(seconds: 2),
-      );
+      await blocked.requestStarted.future.timeout(_hangLimit);
+      await controller.acceptSurpriseMigrationNotice().timeout(_hangLimit);
 
       expect(
         SurpriseMigration.accepted(local, await local.readMigrationJournal()),
@@ -3300,7 +3355,7 @@ void main() {
       )).gifts;
       expect(pending.single.gift.id, record.id);
       expect(pending.single.reason, ProtectedPersonReason.pendingShare);
-      await retryStarted.future.timeout(const Duration(seconds: 5));
+      await retryStarted.future.timeout(_hangLimit);
       expect(await store.readOverflow('nora'), hasLength(1));
       finishRetry.complete();
       await eventually(() async => (await store.readOverflow('nora')).isEmpty);
@@ -3891,6 +3946,667 @@ void main() {
       );
     },
   );
+
+  group('RG 4 scheduled upload', () {
+    const debounce = Duration(milliseconds: 100);
+    late _WatchingWorker watching;
+    late _GapLock lock;
+    late FakePhone phone;
+    late AppSyncV2Local local;
+    late SyncController controller;
+
+    // Leaves the phone synced and with no upload scheduled.
+    Future<void> settle({
+      SyncTiming timing = const SyncTiming(debounce: debounce),
+      MemoryFileStore? files,
+      MemorySecretStore? secrets,
+    }) async {
+      watching = _WatchingWorker();
+      worker = watching;
+      addTearDown(watching.events.close);
+      await start();
+      await acceptAll();
+      await converge();
+      expect(worker.floor, 4);
+      lock = _GapLock();
+      (phone, local) = await appPhone(
+        withController: true,
+        timing: timing,
+        lock: lock,
+        files: files,
+        secrets: secrets,
+        initial: common.set(
+          HlcClock(node: leo.node),
+          Collections.occasions,
+          'occasion',
+          {Occasion.budgetField: 50},
+        ),
+      );
+      await phone.container.read(familyStoreProvider).enableRemoteSync();
+      controller = phone.container.read(syncControllerProvider.notifier);
+      await controller.acceptSurpriseMigrationNotice();
+      await controller.syncNow();
+      await eventually(() => watching.events.hasListener);
+      await Future<void>.delayed(debounce * 3);
+      await controller.waitForCurrentSync();
+    }
+
+    int reads() => worker.snapshotReads + worker.unchangedReads;
+
+    Future<void> budget(int cents) => phone.container
+        .read(familyControllerProvider.notifier)
+        .setOccasionBudget('occasion', cents);
+
+    Future<Object?> publishedBudget() async => (await openCommonEnvelopeV4Simple(
+      worker.common!,
+      expectedListId: _Legacy.listId,
+      expectedSyncId: _Legacy.syncId,
+      familyKey: local.familyKey,
+      purpose: FamilyDocPurpose.sync,
+    )).doc.record(Collections.occasions, 'occasion')?[Occasion.budgetField];
+
+    test('a change from another phone takes one request', () async {
+      await settle();
+      nora.doc = nora.doc.set(nora.clock, Collections.occasions, 'occasion', {
+        Occasion.budgetField: 700,
+      });
+      expect((await nora.engine(worker).sync()).remoteConfirmed, isTrue);
+      final before = reads();
+      final writes = worker.fullWrites;
+      watching.events.add(SyncVersionEvent(worker.version));
+      await eventually(
+        () async =>
+            (await local.common()).record(
+              Collections.occasions,
+              'occasion',
+            )?[Occasion.budgetField] ==
+            700,
+      );
+      await Future<void>.delayed(debounce * 4);
+      await controller.waitForCurrentSync();
+      expect(reads() - before, 1);
+      expect(worker.fullWrites, writes);
+    });
+
+    test('an edit made during a round leaves with it once', () async {
+      await settle();
+      final uploading = Completer<void>();
+      final release = Completer<void>();
+      worker.beforePut = (_) async {
+        uploading.complete();
+        await release.future;
+      };
+      final writes = worker.fullWrites;
+      await budget(100);
+      await uploading.future;
+      await budget(250);
+      // The upload scheduled by the second edit comes due during the round.
+      await Future<void>.delayed(debounce * 3);
+      final before = reads();
+      release.complete();
+      await controller.waitForCurrentSync();
+      expect(await publishedBudget(), 250);
+      await Future<void>.delayed(debounce * 4);
+      await controller.waitForCurrentSync();
+      expect(worker.fullWrites - writes, 2);
+      expect(reads() - before, 2);
+    });
+
+    test('an edit made as the round closes still leaves by itself', () async {
+      await settle();
+      final writes = worker.fullWrites;
+      // One transaction prepares the round and another applies the snapshot.
+      lock
+        ..skip = 2
+        ..beforeNext = () => budget(300);
+      await controller.syncNow();
+      expect(lock.beforeNext, isNull);
+      await eventually(() async => await publishedBudget() == 300);
+      await controller.waitForCurrentSync();
+      expect(worker.fullWrites - writes, 1);
+    });
+
+    test('an edit stays scheduled when the round could not confirm it', () async {
+      await settle();
+      final writes = worker.fullWrites;
+      // The edit gets into the snapshot of this round, and the service
+      // rejects its size. Nothing else will ask for another round.
+      lock
+        ..skip = 1
+        ..beforeNext = () => budget(400);
+      worker.beforePut = (_) async => throw const SyncTransportException(
+        SyncFailure.tooLarge,
+        'too_large',
+      );
+      await controller.syncNow();
+      expect(worker.beforePut, isNull);
+      await eventually(() async => await publishedBudget() == 400);
+      await controller.waitForCurrentSync();
+      expect(worker.fullWrites - writes, 1);
+    });
+
+    test('a change beyond the document keeps its round', () async {
+      final secrets = MemorySecretStore();
+      // Long enough for the upload to be still waiting when the round closes,
+      // as in the app.
+      const wait = Duration(seconds: 1);
+      await settle(
+        secrets: secrets,
+        timing: const SyncTiming(debounce: wait),
+      );
+      await Future<void>.delayed(wait * 1.5);
+      await controller.waitForCurrentSync();
+      int revision() => phone.container
+          .read(familyControllerProvider)
+          .value!
+          .protectionRevision;
+      final before = revision();
+      final requests = reads();
+      // An interrupted change of person finishes as the round closes, with
+      // the same document. That round read the registry before it.
+      lock
+        ..skip = 2
+        ..beforeNext = () async => secrets.values['family.selfPersonChange'] =
+            jsonEncode({'scope': 'interrupted'});
+      await controller.syncNow();
+      expect(revision(), before + 1);
+      await eventually(
+        () => reads() - requests == 2,
+        reason: 'the round of the finished change',
+      );
+    });
+
+    // Reading the list and comparing it are a few microtasks apart, and an edit
+    // can land between them. The sweep crosses that gap one step at a time.
+    test('an edit that lands during the comparison is not dropped', () async {
+      final secrets = _HookedSecrets();
+      final files = _HookedFiles();
+      await settle(secrets: secrets, files: files);
+      Future<void> steps(int count) async {
+        for (var i = 0; i < count; i++) {
+          await Future<void>.value();
+        }
+      }
+
+      final order = <String>[];
+      phone.container.listen(familyControllerProvider, (previous, next) {
+        if (!identical(previous?.value?.doc, next.value?.doc)) {
+          order.add('edit');
+        }
+      });
+      final landed = <bool>[];
+      for (var step = _sweepFrom; step < _sweepTo; step++) {
+        final cents = 1000 + step;
+        order.clear();
+        late Future<void> saving;
+        lock
+          ..skip = 2
+          ..beforeNext = () async {
+            secrets.onRead = (key) async {
+              if (!key.contains('recoveryActivation')) return;
+              secrets.onRead = null;
+              final writing = Completer<void>();
+              final release = Completer<void>();
+              files.beforeWrite = () {
+                writing.complete();
+                return release.future;
+              };
+              saving = budget(cents);
+              await writing.future;
+              unawaited(steps(step).then((_) => release.complete()));
+              await steps(_sweepLead);
+              secrets.onRead = (key) async {
+                if (key.contains('commonFormatFloor')) return;
+                secrets.onRead = null;
+                order.add('closing');
+              };
+            };
+          };
+        await controller.syncNow();
+        await saving;
+        secrets.onRead = null;
+        landed.add(order.first == 'edit');
+        await eventually(
+          () async => await publishedBudget() == cents,
+          reason: 'the edit of step $step',
+        );
+        await controller.waitForCurrentSync();
+      }
+      expect(landed.first, isTrue, reason: 'the sweep starts before the gap');
+      expect(landed.last, isFalse, reason: 'the sweep ends after the gap');
+    });
+
+    for (final every in [Duration.zero, const Duration(days: 1)]) {
+      test('an edit on its own leaves early and quick ones leave together, '
+          'again after $every', () async {
+        const first = Duration(seconds: 600);
+        const later = Duration(seconds: 2000);
+        final timers = <(Duration, _MigrationPollTimer)>[];
+        await runZoned(
+          () async {
+            await settle(
+              timing: SyncTiming(
+                debounce: later,
+                firstDebounce: first,
+                firstDebounceEvery: every,
+              ),
+            );
+            Iterable<(Duration, _MigrationPollTimer)> scheduled() =>
+                timers.where((timer) => timer.$2.isActive);
+            // Accepting the notice and the first round are not edits.
+            expect(scheduled(), isEmpty);
+            final writes = worker.fullWrites;
+
+            await budget(100);
+            expect(scheduled().single.$1, first);
+            scheduled().single.$2.fire();
+            await controller.waitForCurrentSync();
+            expect(await publishedBudget(), 100);
+            expect(worker.fullWrites - writes, 1);
+
+            await budget(200);
+            expect(
+              scheduled().single.$1,
+              every == Duration.zero ? first : later,
+            );
+            await budget(300);
+            expect(scheduled().single.$1, later);
+            await budget(400);
+            expect(scheduled().single.$1, later);
+            scheduled().single.$2.fire();
+            await controller.waitForCurrentSync();
+            expect(await publishedBudget(), 400);
+            expect(worker.fullWrites - writes, 2);
+            expect(scheduled(), isEmpty);
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (_, parent, zone, delay, callback) {
+              if (delay != first && delay != later) {
+                return parent.createTimer(zone, delay, callback);
+              }
+              final timer = _MigrationPollTimer(callback);
+              timers.add((delay, timer));
+              return timer;
+            },
+          ),
+        );
+      });
+    }
+  });
+
+  for (final lost in [false, true]) {
+    test('an RG 4 upload in flight does not hold back an edit '
+        '${lost ? 'and a restart sends it after a lost response' : 'and the same round sends it'}', () async {
+      await start();
+      await acceptAll();
+      await converge();
+      expect(worker.floor, 4);
+      final files = MemoryFileStore();
+      final secrets = MemorySecretStore();
+      final (phone, local) = await appPhone(files: files, secrets: secrets);
+      await SurpriseMigration.accept(local);
+      await appEngine(phone, local).sync();
+
+      Gift gift(String id) => Gift(
+        id: id,
+        recipientId: 'nora',
+        title: id,
+        status: GiftStatus.idea,
+        rawStatus: 'idea',
+        surprise: false,
+        year: 2026,
+      );
+      final controller = phone.container.read(
+        familyControllerProvider.notifier,
+      );
+      expect(await controller.upsertGift(gift('before')), isTrue);
+      final uploading = Completer<void>();
+      final release = Completer<void>();
+      worker.beforePut = (_) async {
+        uploading.complete();
+        await release.future;
+        if (lost) {
+          throw const SyncTransportException(SyncFailure.unauthorized, 'lost');
+        }
+      };
+      final round = appEngine(phone, local).sync();
+      final outcome = lost
+          ? expectLater(round, throwsA(isA<SyncTransportException>()))
+          : round;
+      await uploading.future;
+      expect(
+        await controller
+            .upsertGift(gift('during'))
+            .timeout(_hangLimit),
+        isTrue,
+        reason: 'the edit finishes while the request is still open',
+      );
+      // Already on disk: closing the app here cannot lose it.
+      Iterable<Object?> titles(FamilyDoc doc) => [
+        for (final collection in [Collections.gifts, Collections.surprises])
+          ...doc.recordsIn(collection).map((r) => r['title']),
+      ];
+      expect(
+        titles((await phone.container.read(familyStoreProvider).load())!.doc),
+        containsAll(['before', 'during']),
+      );
+      release.complete();
+      await outcome;
+      if (lost) {
+        final (reopened, again) = await appPhone(
+          files: files,
+          secrets: secrets,
+          initial: (await phone.container.read(familyStoreProvider).load())!
+              .doc,
+        );
+        final result = await appEngine(reopened, again).sync();
+        expect(result.remoteConfirmed, isTrue);
+      } else {
+        expect((await round).remoteConfirmed, isTrue);
+      }
+      final published = await openCommonEnvelopeV4Simple(
+        worker.common!,
+        expectedListId: _Legacy.listId,
+        expectedSyncId: _Legacy.syncId,
+        familyKey: local.familyKey,
+        purpose: FamilyDocPurpose.sync,
+      );
+      expect(titles(published.doc), containsAll(['before', 'during']));
+    });
+  }
+
+  test('before RG 4 a surprise saved as the round closes leaves by itself', () async {
+    final watching = _WatchingWorker();
+    worker = watching;
+    addTearDown(watching.events.close);
+    await start(branches: true, withWeb: false);
+    final lock = _GapLock();
+    final (phone, local) = await appPhone(
+      withController: true,
+      timing: const SyncTiming(debounce: Duration(milliseconds: 100)),
+      lock: lock,
+    );
+    await phone.container.read(familyStoreProvider).enableRemoteSync();
+    final controller = phone.container.read(syncControllerProvider.notifier);
+    for (var i = 0; i < 3; i++) {
+      await controller.syncNow();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await controller.waitForCurrentSync();
+    }
+    final idle = lock.runs;
+    await controller.syncNow();
+    final transactions = lock.runs - idle;
+    expect(await local.commonFormatFloor(), lessThan(4));
+    Map<String, int> written() => {
+      for (final entry in worker.slots.entries)
+        if (entry.value.$1.header.writer == leo.node) entry.key: entry.value.$2,
+    };
+    final slots = written();
+    final family = phone.container.read(familyControllerProvider.notifier);
+    int revision() => phone.container
+        .read(familyControllerProvider)
+        .value!
+        .protectionRevision;
+    final before = revision();
+    lock
+      ..skip = transactions - 1
+      ..beforeNext = () async => expect(
+        await family.upsertGift(
+          Gift(
+            id: 'late-surprise',
+            recipientId: 'nora',
+            title: 'Libro',
+            status: GiftStatus.idea,
+            rawStatus: 'idea',
+            surprise: false,
+            year: 2026,
+          ),
+        ),
+        isTrue,
+      );
+    await controller.syncNow();
+    expect(lock.beforeNext, isNull);
+    expect(revision(), greaterThan(before));
+    expect(written(), slots, reason: 'the round had already uploaded');
+    await eventually(
+      () => written().entries.any((slot) => slots[slot.key] != slot.value),
+      reason: 'the surprise on the server',
+    );
+    await controller.waitForCurrentSync();
+  });
+
+  group('RG 4 edit during an upload', () {
+    late _WatchingWorker watching;
+    late FakePhone phone;
+    late AppSyncV2Local local;
+    late SyncController controller;
+
+    Gift gift(String title) => Gift(
+      id: title,
+      recipientId: 'nora',
+      title: title,
+      status: GiftStatus.idea,
+      rawStatus: 'idea',
+      surprise: false,
+      year: 2026,
+    );
+    Future<void> save(String title) async => expect(
+      await phone.container
+          .read(familyControllerProvider.notifier)
+          .upsertGift(gift(title)),
+      isTrue,
+    );
+    List<Object?> titles(FamilyDoc doc) => [
+      for (final collection in [Collections.gifts, Collections.surprises])
+        for (final record in doc.recordsIn(collection))
+          if (!record.isDeleted &&
+              const {'before', 'during', 'other'}.contains(record['title']))
+            record['title'],
+    ];
+    Future<List<Object?>> stored() async =>
+        titles((await phone.container.read(familyStoreProvider).load())!.doc);
+    Future<List<Object?>> published() async => titles(
+      (await openCommonEnvelopeV4Simple(
+        worker.common!,
+        expectedListId: _Legacy.listId,
+        expectedSyncId: _Legacy.syncId,
+        familyKey: nora.familyKey,
+        purpose: FamilyDocPurpose.sync,
+      )).doc,
+    );
+
+    setUp(() async {
+      watching = _WatchingWorker();
+      worker = watching;
+      addTearDown(watching.events.close);
+      await start();
+      await acceptAll();
+      await converge();
+      expect(worker.floor, 4);
+      (phone, local) = await appPhone(
+        withController: true,
+        timing: const SyncTiming(
+          debounce: Duration(milliseconds: 100),
+          backoff: [Duration(milliseconds: 100)],
+        ),
+      );
+      await phone.container.read(familyStoreProvider).enableRemoteSync();
+      controller = phone.container.read(syncControllerProvider.notifier);
+      await controller.acceptSurpriseMigrationNotice();
+      await controller.syncNow();
+      await eventually(() => watching.events.hasListener);
+      await controller.waitForCurrentSync();
+    });
+
+    // Without any other help: no request to synchronize and no version event.
+    Future<void> settles(List<String> expected) async {
+      await eventually(
+        () async => (await published()).toSet().containsAll(expected),
+        reason: 'the edits on the server',
+      );
+      await eventually(
+        () =>
+            phone.container.read(syncControllerProvider).phase ==
+            SyncPhase.synced,
+      );
+      await controller.waitForCurrentSync();
+      expect(await published(), unorderedEquals(expected));
+      expect(await stored(), unorderedEquals(expected));
+    }
+
+    test('412 with two phones keeps the three edits', () async {
+      worker.beforePut = (_) async {
+        await save('during');
+        nora.doc = nora.doc.set(nora.clock, Collections.surprises, 'other', {
+          ...gift('other').toFields(),
+          'recipientId': 'aritz',
+          'surprise': true,
+        });
+        expect((await nora.engine(worker).sync()).remoteConfirmed, isTrue);
+      };
+      final stale = worker.staleWrites;
+      await save('before');
+      await settles(['before', 'during', 'other']);
+      expect(worker.staleWrites, stale + 1);
+      expect((await nora.engine(worker).sync()).remoteConfirmed, isTrue);
+      expect(titles(nora.doc), unorderedEquals(['before', 'during', 'other']));
+    });
+
+    for (final (name, failure, retryAfter) in [
+      ('no network', SyncFailure.network, null),
+      ('5xx', SyncFailure.server, null),
+      (
+        '5xx with a wait',
+        SyncFailure.server,
+        const Duration(milliseconds: 100),
+      ),
+      ('429', SyncFailure.rateLimited, const Duration(milliseconds: 100)),
+    ]) {
+      for (final applied in [false, true]) {
+        test('$name ${applied ? 'after' : 'before'} the server applied it', () async {
+          var failures = 0;
+          Future<void> fail() async {
+            failures++;
+            await save('during');
+            expect(await stored(), unorderedEquals(['before', 'during']));
+            throw SyncTransportException(failure, name, retryAfter: retryAfter);
+          }
+
+          if (applied) {
+            watching.afterPut = (_) async {
+              watching.afterPut = null;
+              await fail();
+            };
+          } else {
+            worker.beforePut = (_) => fail();
+          }
+          await save('before');
+          await settles(['before', 'during']);
+          expect(failures, 1);
+        });
+      }
+    }
+
+    test('another operation confirming the upload first changes nothing', () async {
+      late Map<String, SurpriseMigrationAttempt> sent;
+      watching.afterPut = (_) async {
+        watching.afterPut = null;
+        sent = (await local.readMigrationJournal()).attempts;
+        await save('during');
+        // For example, removing a phone or preparing an invitation.
+        await appEngine(phone, local).sync();
+        expect(
+          (await local.readMigrationJournal()).attempts.keys,
+          isNot(contains(sent.keys.last)),
+        );
+      };
+      final phases = <SyncPhase>[];
+      final subscription = phone.container.listen(
+        syncControllerProvider,
+        (_, next) => phases.add(next.phase),
+      );
+      addTearDown(subscription.close);
+      await save('before');
+      await settles(['before', 'during']);
+      expect(sent, isNotEmpty);
+      expect(phases, isNot(contains(SyncPhase.error)));
+    });
+
+    test('a revoked phone keeps the edit and sends nothing more', () async {
+      final others = worker.common;
+      worker.beforePut = (_) async {
+        await save('during');
+        await worker.revoke(aritz.auth, leo.node);
+        throw const V2ForbiddenException('revoked');
+      };
+      await save('before');
+      await eventually(
+        () async => (await local.readState()).health?.revokedByOthers ?? false,
+      );
+      await controller.waitForCurrentSync();
+      final attempts = Map.of(worker.writeAttempts);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await controller.waitForCurrentSync();
+      expect(worker.writeAttempts, attempts);
+      expect(worker.common, others);
+      expect(await stored(), unorderedEquals(['before', 'during']));
+    });
+
+    test('a new generation takes the edits and ignores the late response', () async {
+      final generations = phone.container.read(generationStoreProvider);
+      final uploading = Completer<void>();
+      final release = Completer<void>();
+      worker.beforePut = (_) async {
+        uploading.complete();
+        await release.future;
+      };
+      await save('before');
+      await uploading.future;
+      await save('during');
+      final round = controller.waitForCurrentSync();
+      await phone.container
+          .read(v2FamilyLockProvider)
+          .run(
+            () => phone.container
+                .read(familyControllerProvider.notifier)
+                .switchStoredGenerationWithinLock(
+                  generations.startLocalGeneration,
+                ),
+          );
+      final target = await generations.open(
+        (await generations.activeSyncId())!,
+      );
+      final identity = (await target.family.readSyncV2())!;
+      expect(identity.syncId, isNot(_Legacy.syncId));
+      release.complete();
+      await round;
+
+      expect(await stored(), unorderedEquals(['before', 'during']));
+      final saved = (await target.family.load())!;
+      final next = StoredSyncV2Local(
+        store: target.family,
+        deviceKeys: target.deviceKeys,
+        identity: identity,
+        keys: (await target.deviceKeys.read())!,
+        familyKey: saved.key,
+      );
+      expect((await next.readMigrationJournal()).attempts, isEmpty);
+      // And they leave with the new list.
+      final list = MigrationTestWorker();
+      await SurpriseMigration.accept(next);
+      final engine = SyncV2Engine(transport: list, local: next);
+      await engine.ensureCreated();
+      expect((await engine.sync()).remoteConfirmed, isTrue);
+      final sent = await openCommonEnvelopeV4Simple(
+        list.common!,
+        expectedListId: identity.listId,
+        expectedSyncId: identity.syncId,
+        familyKey: saved.key,
+        purpose: FamilyDocPurpose.sync,
+      );
+      expect(titles(sent.doc), unorderedEquals(['before', 'during']));
+    });
+  });
 
   test(
     'a second phone cannot cut while another phone has pending Undo',

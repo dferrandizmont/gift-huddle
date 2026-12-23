@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
@@ -293,6 +294,7 @@ class SliverAnimatedRows extends StatefulWidget {
     this.exitChildren = const <String, WidgetBuilder>{},
     this.leaveDelay = const Duration(milliseconds: 250),
     this.highlight,
+    this.reveal,
     this.semanticIndexOffset = 0,
   });
 
@@ -316,6 +318,10 @@ class SliverAnimatedRows extends StatefulWidget {
 
   /// Los avisos de «ilumina esta fila» a los que hay que llevar la lista.
   final HighlightSignal? highlight;
+
+  /// Como [highlight], pero solo para llevar la lista hasta la fila: nadie más
+  /// escucha este canal y la fila no brilla (la marca del teclado).
+  final HighlightSignal? reveal;
 
   /// Cuántos elementos de la lista van delante (para el lector de pantalla).
   final int semanticIndexOffset;
@@ -344,6 +350,7 @@ class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
   void initState() {
     super.initState();
     widget.highlight?.addListener(_scheduleReveal);
+    widget.reveal?.addListener(_scheduleReveal);
   }
 
   @override
@@ -352,6 +359,10 @@ class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
     if (oldWidget.highlight != widget.highlight) {
       oldWidget.highlight?.removeListener(_scheduleReveal);
       widget.highlight?.addListener(_scheduleReveal);
+    }
+    if (oldWidget.reveal != widget.reveal) {
+      oldWidget.reveal?.removeListener(_scheduleReveal);
+      widget.reveal?.addListener(_scheduleReveal);
     }
     final before = _entries;
     final known = {for (final e in before) e.id};
@@ -366,7 +377,7 @@ class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
     );
     _dropOffscreen(known, atStart: atStart);
     _scheduleSweep();
-    if (widget.highlight?.pending != null) {
+    if ((widget.reveal?.pending ?? widget.highlight?.pending) != null) {
       _scheduleReveal();
     }
   }
@@ -482,7 +493,8 @@ class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
   /// Lleva la lista hasta la fila que hay que iluminar si aún no está
   /// construida; al construirse, ella misma afina el sitio y brilla.
   Future<void> _reveal() async {
-    final signal = widget.highlight;
+    final reveal = widget.reveal;
+    final signal = reveal?.pending != null ? reveal : widget.highlight;
     final cue = signal?.pending;
     if (!mounted || signal == null || cue == null || _revealing == cue) {
       return;
@@ -501,7 +513,25 @@ class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
       );
       // Si ya está construida se ilumina sola; si todavía no ha llegado, se
       // vuelve a mirar cuando cambien las filas.
-      if (index < 0 || _built.containsKey(_entries[index].id)) {
+      final row = index < 0 ? null : _built[_entries[index].id];
+      if (index < 0 || row != null) {
+        if (row != null && signal == reveal) {
+          signal.reached(cue);
+          // Aquí nadie brilla, así que nadie afina: si hubo que saltar, la
+          // lista acaba con la fila en el medio.
+          if (attempt > 0) {
+            final motion = RegalosMotion.of(context);
+            unawaited(
+              Scrollable.ensureVisible(
+                row.context,
+                alignment: 0.5,
+                duration: motion.reduce
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150),
+              ),
+            );
+          }
+        }
         break;
       }
       final position = Scrollable.maybeOf(context)?.position;
@@ -568,6 +598,7 @@ class _SliverAnimatedRowsState extends State<SliverAnimatedRows> {
   @override
   void dispose() {
     widget.highlight?.removeListener(_scheduleReveal);
+    widget.reveal?.removeListener(_scheduleReveal);
     super.dispose();
   }
 

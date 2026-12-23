@@ -53,6 +53,60 @@ String deviceTitle(
   return deviceName != null && deviceName.isNotEmpty ? deviceName : fallback;
 }
 
+/// Los móviles (o webs) que saldrían con el mismo título —dos «Móvil de
+/// Nora»—, numerados desde 1 por cuándo llegó su nombre a la familia y, a
+/// igualdad o sin él, por id: cada móvil de la familia les da el mismo número.
+/// Los de título único no están.
+Map<String, int> deviceNumbers(
+  AppLocalizations l10n,
+  Iterable<FamilyDeviceRow> rows, {
+  required Map<String, String> people,
+  required String selfName,
+  bool phoneOf = false,
+}) {
+  final byTitle = <String, List<FamilyDeviceRow>>{};
+  for (final row in rows) {
+    final title = deviceTitle(
+      l10n,
+      row,
+      people: people,
+      selfName: selfName,
+      phoneOf: phoneOf,
+    );
+    (byTitle[title] ??= []).add(row);
+  }
+  final numbers = <String, int>{};
+  for (final same in byTitle.values) {
+    if (same.length < 2) continue;
+    same.sort((a, b) {
+      final at = a.namedAt, bt = b.namedAt;
+      final byTime = at != null && bt != null
+          ? at.compareTo(bt)
+          : (at != null ? -1 : (bt != null ? 1 : 0));
+      return byTime != 0 ? byTime : a.deviceId.compareTo(b.deviceId);
+    });
+    for (final (index, row) in same.indexed) {
+      numbers[row.deviceId] = index + 1;
+    }
+  }
+  return numbers;
+}
+
+/// El título con su número, si lo lleva: «Móvil de Nora · 2».
+String numberedDeviceTitle(String title, int? number) =>
+    number == null ? title : '$title · $number';
+
+/// El nombre propio del móvil (su modelo o el que se escribió) cuando el
+/// título no lo dice ya: para distinguir dos móviles de la misma persona.
+String? deviceOwnName(
+  FamilyDeviceRow row, {
+  required String title,
+  required String selfName,
+}) {
+  final name = (row.isSelf ? selfName : row.deviceName)?.trim();
+  return name == null || name.isEmpty || name == title ? null : name;
+}
+
 /// La frase del estado de un móvil en la lista y en su hoja.
 String deviceStatusLabel(
   AppLocalizations l10n,
@@ -709,13 +763,25 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
                 currentReview,
               ).where((entry) => entry.row.deviceId == deviceId).firstOrNull ??
               widget.entry;
-    final name = deviceTitle(
+    final title = deviceTitle(
       l10n,
       entry.row,
       people: widget.people,
       selfName: widget.selfName,
       phoneOf: common4,
     );
+    // Si otro se llama igual, el número de la lista y su propio nombre.
+    final number = deviceNumbers(
+      l10n,
+      rows ?? const <FamilyDeviceRow>[],
+      people: widget.people,
+      selfName: widget.selfName,
+      phoneOf: common4,
+    )[deviceId];
+    final name = numberedDeviceTitle(title, number);
+    final ownName = number == null
+        ? null
+        : deviceOwnName(entry.row, title: title, selfName: widget.selfName);
     final webHint = webDeviceStatusHint(l10n, entry.row, common4: common4);
     // Antes del corte al formato nuevo de las sorpresas: este dispositivo aún
     // no lo ha anunciado. Solo depende de credenciales y formato.
@@ -759,6 +825,14 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
         children = [
           SheetHeading(title: name, subtitle: status),
           Divider(height: 1, thickness: 1, color: t.separator),
+          if (ownName != null)
+            MergeSemantics(
+              child: SettingsRow(
+                title: l10n.deviceDetailName,
+                value: ownName,
+                chevron: false,
+              ),
+            ),
           // «De quién es» y «Estado» solo informan: la persona de un móvil la
           // firma ese móvil (aquí no se cambia; con las reglas nuevas queda
           // fija al unirse y la propia se cambia en Ajustes), así que no

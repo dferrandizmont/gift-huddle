@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -41,6 +42,7 @@ void screenTest(
   String? syncHost = '',
   Map<String, Object> prefs = const <String, Object>{},
   bool asksSelfPerson = false,
+  TargetPlatform? platform,
 }) {
   // Por defecto la guía «Cómo funciona» ya está vista: si no, al terminar la
   // bienvenida se abriría sola y su demostración en bucle impediría que
@@ -48,6 +50,9 @@ void screenTest(
   // de la guía piden lo contrario con `prefs: {kTourSeenKey: false}`.
   final initialPrefs = <String, Object>{kTourSeenKey: true, ...prefs};
   testWidgets(description, (tester) async {
+    // La plataforma de la prueba (Android si no se pide otra): un escritorio
+    // con ratón se pide con `TargetPlatform.windows`.
+    if (platform != null) debugDefaultTargetPlatformOverride = platform;
     tester.view
       ..physicalSize = size
       ..devicePixelRatio = 1;
@@ -99,6 +104,7 @@ void screenTest(
         // La prueba ya falló por otra cosa: no se esconde con otro error.
       }
       semantics.dispose();
+      if (platform != null) debugDefaultTargetPlatformOverride = null;
     }
   });
 }

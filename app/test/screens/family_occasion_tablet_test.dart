@@ -9,6 +9,7 @@ import 'package:regalos/features/family/presentation/reparto_view_toggle.dart';
 import 'package:regalos/features/family/presentation/self_tag.dart';
 
 import '../helpers/legacy_family_fixture.dart';
+import '../helpers/flat_fades.dart';
 import '../helpers/screens.dart';
 import '../helpers/tablet.dart';
 import 'family_grid_tablet_test.dart' show anchorOf, cellOf, chooseSelf, kRail;
@@ -54,14 +55,8 @@ List<Rect> _anchors(WidgetTester tester) => [
 ];
 
 /// Si queda alguna ancla oculta (esperando un vuelo).
-bool _anyHidden(WidgetTester tester) => tester
-    .widgetList<FadeTransition>(
-      find.descendant(
-        of: find.byType(RepartoAnchor),
-        matching: find.byType(FadeTransition),
-      ),
-    )
-    .any((f) => f.opacity.value == 0);
+bool _anyHidden(WidgetTester tester) =>
+    anchorOpacities(find.byType(RepartoAnchor)).any((o) => o == 0);
 
 /// Lleva el vuelo hasta su último fotograma y devuelve dónde estaba cada
 /// cosa justo antes de retirarse la capa.
@@ -365,14 +360,7 @@ void main() {
     await chooseSelf(tester, phone, 'aritz');
     await pumpRegalos(tester, phone);
     await openFamily(tester, all: false);
-    Iterable<double> fades() => tester
-        .widgetList<FadeTransition>(
-          find.ancestor(
-            of: find.byType(SelfTag),
-            matching: find.byType(FadeTransition),
-          ),
-        )
-        .map((f) => f.opacity.value);
+    Iterable<double> fades() => anchorOpacitiesAbove(find.byType(SelfTag));
     expect(find.byType(SelfTag), findsOneWidget);
     expect(fades().every((o) => o == 1), isTrue);
 

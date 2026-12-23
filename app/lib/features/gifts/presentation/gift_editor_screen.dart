@@ -31,6 +31,7 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/danger_button.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/edge_swipe_back.dart';
+import '../../../core/widgets/editor_sheet_body.dart';
 import '../../../core/widgets/link_icon_button.dart';
 import '../../../core/widgets/more_details.dart';
 import '../../../core/widgets/occasion_icons.dart';
@@ -2179,9 +2180,12 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
               ? const EdgeInsets.fromLTRB(20, 8, 20, 24)
               : (dialog
                     ? const EdgeInsets.fromLTRB(24, 8, 24, 24)
-                    : const EdgeInsets.fromLTRB(16, 16, 16, 24)),
+                    // En la hoja, el margen de arriba lo pone
+                    // [ShortSheetHeader].
+                    : const EdgeInsets.fromLTRB(16, 0, 16, 24)),
           children: two
               ? [
+                  const ShortSheetHeader(),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -2201,7 +2205,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                     ],
                   ),
                 ]
-              : [...identity, gap, ...details],
+              : [const ShortSheetHeader(), ...identity, gap, ...details],
         );
       },
     );
@@ -2349,36 +2353,15 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             : EdgeSwipeBack(
                 onBack: () => unawaited(_requestClose()),
                 enabled: !_closeBlocked,
-                child: Scaffold(
-                  body: SafeArea(
-                    top: false,
-                    child: Column(
-                      children: [
-                        CardSheetHandle(
-                          child: ScreenHeader(
-                            title: title,
-                            onBack: () => unawaited(_requestClose()),
-                            backLabel: l10n.actionClose,
-                            compactTitle: true,
-                          ),
-                        ),
-                        Expanded(child: body),
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                          decoration: BoxDecoration(
-                            border: Border(top: BorderSide(color: t.separator)),
-                          ),
-                          child: SizedBox(
-                            width: double.infinity,
-                            child: FilledButton(
-                              onPressed: onSave,
-                              child: saveChild,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+                child: EditorSheetBody(
+                  header: ScreenHeader(
+                    title: title,
+                    onBack: () => unawaited(_requestClose()),
+                    backLabel: l10n.actionClose,
+                    compactTitle: true,
                   ),
+                  body: body,
+                  primary: FilledButton(onPressed: onSave, child: saveChild),
                 ),
               ),
       ),

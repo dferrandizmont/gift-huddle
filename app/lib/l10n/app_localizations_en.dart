@@ -665,6 +665,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Note down an idea, even if you don\'t know what to buy yet.';
 
   @override
+  String get giftsHiddenTitle => 'Gifts hidden';
+
+  @override
+  String get giftsHiddenBody =>
+      'This phone is no longer in the family. To see them, reconnect it to another phone in the family in person.';
+
+  @override
   String get giftTagSurprise => 'Surprise';
 
   @override
@@ -2052,7 +2059,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsSelf => 'This phone belongs to';
 
   @override
-  String get settingsSelfNobody => 'No one';
+  String get settingsSelfNobody => 'Not chosen';
 
   @override
   String get settingsSelfSheetTitle => 'Whose phone is this?';
@@ -2627,6 +2634,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceDetailOwner => 'Belongs to';
+
+  @override
+  String get deviceDetailName => 'Name';
 
   @override
   String get deviceDetailNoPerson => 'No person';
@@ -3301,7 +3311,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get healthRevokedBody =>
-      'Your data is still on this phone, and changes that weren\'t uploaded are only here. To sync again, reconnect it to another phone in the family in person.';
+      'Gifts are hidden on this phone. Your data is still on it, and changes that weren\'t uploaded are only here. To see them and sync again, reconnect it to another phone in the family in person.';
 
   @override
   String get healthRevokedAction => 'Connect again';
@@ -3931,7 +3941,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryAbsentBody =>
-      'Creating a code saves an encrypted copy for syncing, even if this is your only phone. The 24 words let you recover the synced list on another phone with the same permissions.';
+      'Creating a code saves an encrypted copy for syncing, even if this is your only phone.';
+
+  @override
+  String get recoveryAbsentHow =>
+      'The 24 words let you recover the synced list on another phone with the same permissions.';
+
+  @override
+  String get recoveryHowTitle => 'How it works';
 
   @override
   String get recoveryAbsentWarn =>
@@ -5104,6 +5121,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wishTag => 'Wish';
+
+  @override
+  String get wishFreeHeading => 'Unclaimed wishes';
 
   @override
   String get surprisesTitle => 'Surprises';

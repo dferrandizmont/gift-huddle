@@ -22,6 +22,7 @@ import '../../../core/widgets/choice_grid.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/danger_button.dart';
 import '../../../core/widgets/edge_swipe_back.dart';
+import '../../../core/widgets/editor_sheet_body.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/picker_field.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
@@ -326,36 +327,18 @@ class _EditorFrame extends StatelessWidget {
         ],
       );
     }
-    final card = Scaffold(
-      body: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            CardSheetHandle(
-              child: ScreenHeader(
-                title: title,
-                onBack: onClose,
-                backLabel: l10n.actionClose,
-                compactTitle: true,
-              ),
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-                children: children,
-              ),
-            ),
-            if (primary != null)
-              Container(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                decoration: BoxDecoration(
-                  border: Border(top: BorderSide(color: t.separator)),
-                ),
-                child: SizedBox(width: double.infinity, child: primary),
-              ),
-          ],
-        ),
+    final card = EditorSheetBody(
+      header: ScreenHeader(
+        title: title,
+        onBack: onClose,
+        backLabel: l10n.actionClose,
+        compactTitle: true,
       ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+        children: [const ShortSheetHeader(), ...children],
+      ),
+      primary: primary,
     );
     // El gesto de volver de iOS (borde izquierdo) pasa por el mismo cierre
     // que la flecha: con cambios sin guardar pregunta antes.

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'dash_path.dart';
+
 /// Marco de trazo discontinuo («nada aún», «sin asignar»).
 class DashedBox extends StatelessWidget {
   const DashedBox({
@@ -31,31 +33,31 @@ class _DashedBoxPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final inset = strokeWidth / 2;
-    final path = Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromLTWH(
-            inset,
-            inset,
-            size.width - strokeWidth,
-            size.height - strokeWidth,
-          ),
-          Radius.circular(radius),
-        ),
-      );
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..color = color
-      ..strokeWidth = strokeWidth;
-    for (final metric in path.computeMetrics()) {
-      var d = 0.0;
-      while (d < metric.length) {
-        final end = (d + 4).clamp(0.0, metric.length);
-        canvas.drawPath(metric.extractPath(d, end), paint);
-        d += 7;
-      }
-    }
+    canvas.drawPath(
+      dashedPath(
+        (DashedBox, size, radius, strokeWidth),
+        () {
+          final inset = strokeWidth / 2;
+          return Path()..addRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTWH(
+                inset,
+                inset,
+                size.width - strokeWidth,
+                size.height - strokeWidth,
+              ),
+              Radius.circular(radius),
+            ),
+          );
+        },
+        dash: 4,
+        gap: 3,
+      ),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..color = color
+        ..strokeWidth = strokeWidth,
+    );
   }
 
   @override

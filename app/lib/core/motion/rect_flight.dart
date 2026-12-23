@@ -86,6 +86,7 @@ class FlightTarget extends ConsumerStatefulWidget {
     required this.flightKey,
     required this.child,
     this.ghost,
+    this.onLanded,
   });
 
   /// La clave que une la salida con la llegada.
@@ -97,6 +98,9 @@ class FlightTarget extends ConsumerStatefulWidget {
   /// Lo que vuela, con el tamaño que lleva en cada fotograma; sin él vuela
   /// [child].
   final Widget Function(BuildContext context, Size size)? ghost;
+
+  /// Se llama al llegar el vuelo.
+  final VoidCallback? onLanded;
 
   /// Lo mínimo que tiene que haberse movido el destino para que haya vuelo.
   static const double minDistance = 24;
@@ -232,6 +236,7 @@ class _FlightTargetState extends ConsumerState<FlightTarget>
       _controller = null;
       if (mounted) {
         setState(() => _hidden = false);
+        widget.onLanded?.call();
       }
     });
   }

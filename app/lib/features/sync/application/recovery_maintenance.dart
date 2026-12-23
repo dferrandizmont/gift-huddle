@@ -265,11 +265,18 @@ class RecoveryMaintenance {
 
   /// Called after sync, on startup and after reconnect. Dirty intent is written
   /// by the real stores before key/registry/context/credential changes.
-  Future<void> maintain() async {
+  ///
+  /// With [localEditsPending] the list has edits made after the round that has
+  /// just finished. A capture would find them missing from the server and
+  /// record a failure that is only an upload on its way, so it waits for the
+  /// round those edits have already requested.
+  Future<void> maintain({bool localEditsPending = false}) async {
     final pending = await store.readMaintenance(sid);
     final material = await store.readMaterial(sid);
     if (material == null || material['retired'] == true) {
-      if (pending != null) await resume();
+      if (pending != null) {
+        await resume(localEditsPending: localEditsPending);
+      }
       return;
     }
     final identity = (await family.load())!.identity;
@@ -306,7 +313,8 @@ class RecoveryMaintenance {
       await resume();
       return;
     }
-    if (pending != null) return resume();
+    if (pending != null) return resume(localEditsPending: localEditsPending);
+    if (localEditsPending) return;
     final floor = await family.readCommonFormatFloor();
     final formatAdvanced = floor > (material['commonFormatFloor'] as int? ?? 2);
     if (formatAdvanced || await family.recoveryDirty() != null) {
@@ -341,7 +349,7 @@ class RecoveryMaintenance {
     }
   }
 
-  Future<void> resume() async {
+  Future<void> resume({bool localEditsPending = false}) async {
     for (var step = 0; step < 8; step++) {
       final record = await store.readMaintenance(sid);
       if (record == null) return;
@@ -375,6 +383,7 @@ class RecoveryMaintenance {
               });
               continue;
             }
+            if (localEditsPending) return;
             final token = await family.recoveryDirty();
             final payload = await exporter.capture(sid);
             final fingerprint = encodeBase64Url(

@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/theme/accent_palette.dart';
 import 'package:regalos/core/widgets/gift_row.dart';
+import 'package:regalos/core/widgets/tag_label.dart';
 import 'package:regalos/core/widgets/wish_row.dart';
 
 import '../helpers/fonts.dart';
@@ -126,6 +127,23 @@ void main() {
       expect(label.height, lessThan(40 * scale));
       expect(tester.takeException(), isNull, reason: 'x$scale');
     }
+  });
+
+  testWidgets('la etiqueta «Deseo» crece con la letra una sola vez', (
+    tester,
+  ) async {
+    double shown() => tester
+        .getRect(
+          find.descendant(
+            of: find.byType(TagLabel),
+            matching: find.byType(Text),
+          ),
+        )
+        .height;
+    await pumpThemed(tester, _row());
+    final normal = shown();
+    await pumpThemed(tester, _row(), textScale: 2);
+    expect(shown(), closeTo(normal * 2, normal * 0.15));
   });
 
   testWidgets('con poco ancho (320) y letra normal el botón sigue sin '

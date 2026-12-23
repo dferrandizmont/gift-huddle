@@ -143,6 +143,7 @@ class CheckOptionRow extends StatelessWidget {
       container: true,
       button: true,
       inMutuallyExclusiveGroup: true,
+      enabled: true,
       checked: selected,
       label: hint == null ? title : '$title. $hint',
       onTap: onTap,

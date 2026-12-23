@@ -1,8 +1,35 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/motion/highlight_flash.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../application/board_metrics.dart';
+
+/// El aviso con el que la marca del teclado lleva una lista perezosa hasta su
+/// fila cuando aún no está construida (`SliverAnimatedRows.reveal`). Con la fila
+/// ya construida no hace nada: de eso se encarga [BoardCursorTarget].
+class BoardCursorReveal extends HighlightSignal {
+  /// Crea el aviso, atento a [cursor].
+  BoardCursorReveal(this.cursor) {
+    cursor.addListener(_onCursor);
+  }
+
+  /// La marca que sigue.
+  final BoardGiftCursor cursor;
+
+  void _onCursor() {
+    final id = cursor.current;
+    if (id != null) {
+      highlight(id);
+    }
+  }
+
+  @override
+  void dispose() {
+    cursor.removeListener(_onCursor);
+    super.dispose();
+  }
+}
 
 /// Una fila de regalo que sabe si es la marcada con el teclado (↑ y ↓ recorren
 /// los regalos de la pantalla). Al marcarse se desplaza hasta verse.

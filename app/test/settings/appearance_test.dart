@@ -166,6 +166,8 @@ void main() {
           tester.getSemantics(find.bySemanticsLabel('Rose')),
           matchesSemantics(
             label: 'Rose',
+            hasEnabledState: true,
+            isEnabled: true,
             hasCheckedState: true,
             isChecked: true,
             isInMutuallyExclusiveGroup: true,

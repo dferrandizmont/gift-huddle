@@ -397,6 +397,7 @@ class _AccentSwatchState extends State<_AccentSwatch>
     return Semantics(
       container: true,
       inMutuallyExclusiveGroup: true,
+      enabled: true,
       checked: widget.selected,
       label: name,
       onTap: widget.onTap,
@@ -705,6 +706,7 @@ class _Segment extends StatelessWidget {
     return Semantics(
       container: true,
       inMutuallyExclusiveGroup: true,
+      enabled: true,
       checked: selected,
       label: label,
       onTap: onTap,

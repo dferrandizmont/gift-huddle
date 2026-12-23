@@ -136,12 +136,12 @@ void main() {
     expect(find.text(_pendingTitle), findsNothing);
   }, overrides: _overrides);
 
-  screenTest('v2: elegir «Nadie» usa el texto sin persona', (
+  screenTest('v2: elegir «Sin elegir» usa el texto sin persona', (
     tester,
     phone,
   ) async {
     await _open(tester, phone, self: 'nora');
-    await _pick(tester, 'Nadie');
+    await _pick(tester, 'Sin elegir');
     expect(
       find.text(
         'Este móvil se quedará sin persona asignada y no podrá ver sorpresas '

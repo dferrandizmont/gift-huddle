@@ -349,12 +349,13 @@ void main() {
     expect(find.byType(RepartoGrid), findsOneWidget);
     expect(find.byWidgetPredicate(_isHorizontalScroll), findsNothing);
 
-    // Tres personas y seis que regalan: a 800 las celdas miden 85 × 52 y a
+    // Tres personas y seis que regalan: a 800 las celdas miden 85 de ancho y,
+    // en vertical, crecen hasta 1,25 veces su ancho para usar el alto; a
     // 1280 (dos paneles, 1200 de contenido), 161,67 × 75,45: caben los nombres
     // a 180 y la rejilla llena el ancho ((1168 - 180) / 6 - 3); el alto crece
     // con la celda (56 × 161,67 / 120). La rejilla va a la izquierda, con el margen de siempre.
     final expected = size == kTabletPortrait
-        ? const Size(85, 52)
+        ? const Size(85, 85 * RepartoLayout.portraitCellAspect)
         : const Size(161.67, 56 * 161.67 / 120);
     for (final person in _people) {
       for (final giver in _givers) {
@@ -447,7 +448,11 @@ void main() {
       if (size == kTabletPortrait) {
         expect(cell.width, greaterThan(44));
         expect(cell.width, lessThan(68));
-        expect(cell.height, 44);
+        // En vertical las filas crecen para usar el alto.
+        expect(
+          cell.height,
+          closeTo(cell.width * RepartoLayout.portraitCellAspect, 0.01),
+        );
       } else {
         // Nueve en 1168 útiles con los nombres a 180: 106,8 × 56.
         expect(cell.width, closeTo((1168 - 180) / 9 - 3, 0.01));
@@ -487,7 +492,12 @@ void main() {
     await openFamily(tester);
     expect(
       tester.getRect(cellOf('aritz', 'us')).height,
-      closeTo(size == kTabletPortrait ? 52 : 56 * 161.67 / 120, 0.02),
+      closeTo(
+        size == kTabletPortrait
+            ? 85 * RepartoLayout.portraitCellAspect
+            : 56 * 161.67 / 120,
+        0.02,
+      ),
     );
     await tester.tap(cellOf('aritz', 'us'));
     await tester.pump();

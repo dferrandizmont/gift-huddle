@@ -874,16 +874,44 @@ const bool _perfPersist = bool.fromEnvironment('DEMO_PERSIST');
 const _seededKey = 'perf.seeded';
 const int _perfPeople = int.fromEnvironment('DEMO_PEOPLE');
 const int _perfScale = int.fromEnvironment('DEMO_SCALE');
+
+/// `DEMO_WISHES=N`: N deseos sin coger más para el cumpleaños de Nora.
+const int _perfWishes = int.fromEnvironment('DEMO_WISHES');
 const int _perfSecret = int.fromEnvironment('DEMO_SECRET');
 const int _perfProtect = int.fromEnvironment('DEMO_PROTECT');
 String _perfPersonId(int i) => 'perf-person-$i';
 
 const _perfNouns = [
-  'Puzle', 'Bicicleta', 'Cuento', 'Mochila', 'Zapatillas', 'Robot', 'Lego',
-  'Pijama', 'Peluche', 'Tablero', 'Juego de mesa', 'Gorro', 'Abrigo',
-  'Linterna', 'Xilófono', 'Muñeca', 'Coche teledirigido', 'Acuarelas',
-  'Enciclopedia', 'Patinete', 'Casco', 'Reloj', 'Auriculares', 'Tienda de campaña',
-  'Kit de ciencia', 'Disfraz', 'Balón', 'Raqueta', 'Cometa', 'Telescopio',
+  'Puzle',
+  'Bicicleta',
+  'Cuento',
+  'Mochila',
+  'Zapatillas',
+  'Robot',
+  'Lego',
+  'Pijama',
+  'Peluche',
+  'Tablero',
+  'Juego de mesa',
+  'Gorro',
+  'Abrigo',
+  'Linterna',
+  'Xilófono',
+  'Muñeca',
+  'Coche teledirigido',
+  'Acuarelas',
+  'Enciclopedia',
+  'Patinete',
+  'Casco',
+  'Reloj',
+  'Auriculares',
+  'Tienda de campaña',
+  'Kit de ciencia',
+  'Disfraz',
+  'Balón',
+  'Raqueta',
+  'Cometa',
+  'Telescopio',
 ];
 const _perfAdj = ['azul', 'de madera', 'grande', 'de viaje', 'con luces'];
 
@@ -963,6 +991,13 @@ Future<void> _seedWishes(FamilyController c, FamilyState family) async {
     'Llibre «El monstre de colors»',
     'Book «The Colour Monster»',
   ]);
+  // Perfilado (22-12): el bloque «Deseos sin coger» sale desde seis.
+  for (var i = 0; i < _perfWishes; i++) {
+    final title =
+        'Deseo ${i + 1}: ${_perfNouns[i % _perfNouns.length]} '
+        '${_perfAdj[i % _perfAdj.length]}';
+    wish([title, title, title], occasion: 'birthday-nora');
+  }
   await c.mergeCommon(doc, fromNode: node);
 
   await c.upsertGift(

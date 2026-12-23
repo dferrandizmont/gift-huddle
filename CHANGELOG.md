@@ -4,6 +4,34 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 
 ## Unreleased
 
+## 1.0.17 · 2026-12-23
+
+- Long occasions are easier to read: with six or more unclaimed wishes, the gifts come first and the free wishes sit together under "Unclaimed wishes".
+- Tablets in landscape: settings pages keep the same comfortable width as elsewhere, so actions are no longer far from the names.
+- Tablets in portrait: the "Who gives what" grid now uses the height of the screen, with taller rows.
+- Phones: the upcoming occasion card on People is much lower, so the list is visible right away.
+- "By occasion" in "Who gives what" now picks the occasion with the same buttons as the grid.
+- "This phone belongs to" now says "Not chosen" instead of "No one".
+- The recovery code screen is shorter: the security warning stays visible and the rest of the explanation is under "How it works".
+- With a large system font, the "Wish" tag no longer grows bigger than the wish itself, and the line under each section goes all the way across.
+- On a phone removed from the family, empty lists now say the gifts are hidden because the phone is no longer in the family, instead of "No gifts".
+- Two phones of the same person in "Family phones" now carry a number, so they no longer look identical.
+- Quick taps while a person's sheet in "Who gives what" opens or closes no longer change anything by accident.
+- Web: a slow double click on a status circle in "Today" no longer advances the card that moves under the pointer.
+- Web: closing the "Who gives what" sheet right after changing a status keeps the "Undo" notice.
+- In landscape with the keyboard open, the gift and wish editors now scroll, so you can see more of the field you are typing in.
+- With very large text in landscape, PIN digits are no longer cut off inside their keys.
+- iPad and iPhone in landscape: swiping back from the screen edge in an editor now works and asks before discarding changes.
+- With very large text, "Surprises" in "Who gives what" no longer splits in two lines and keeps its padlock.
+- VoiceOver: the checkboxes in a person's "Who gives what" sheet are no longer announced as disabled.
+- After several very quick taps on a status circle, the notice now only names the final status.
+- The recovery backup no longer says it is incomplete when the only thing missing is an edit that is still on its way to the service.
+- Saving a gift no longer waits when the previous change is still uploading over a slow connection.
+- A single change reaches the other phones and the browser over a second sooner. Several quick changes still travel together.
+- "Who gives what" moves more smoothly: opening it, filtering by occasion and switching between the grid and "By occasion" no longer stutter, even with many gifts.
+- Searching gifts no longer freezes for a moment while you type.
+- The web app is much smoother with a large family on a computer: marking a gift, opening the editor, opening a person and resizing the window respond right away, and changes arriving from a phone no longer make the board stick while you scroll.
+
 ## 1.0.16 · 2026-12-22
 
 - The app feels smoother: long lists and occasions open with far less stutter, changes arriving from another phone no longer make the list stick while you scroll, and the circle changes the moment you mark a gift.

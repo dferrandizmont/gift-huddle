@@ -668,6 +668,13 @@ class AppLocalizationsEs extends AppLocalizations {
       'Apunta una idea, aunque todavía no sepas qué comprar.';
 
   @override
+  String get giftsHiddenTitle => 'Regalos ocultos';
+
+  @override
+  String get giftsHiddenBody =>
+      'Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.';
+
+  @override
   String get giftTagSurprise => 'Sorpresa';
 
   @override
@@ -2062,7 +2069,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get settingsSelf => 'Este móvil es de';
 
   @override
-  String get settingsSelfNobody => 'Nadie';
+  String get settingsSelfNobody => 'Sin elegir';
 
   @override
   String get settingsSelfSheetTitle => '¿De quién es este móvil?';
@@ -2640,6 +2647,9 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get deviceDetailOwner => 'De quién es';
+
+  @override
+  String get deviceDetailName => 'Nombre';
 
   @override
   String get deviceDetailNoPerson => 'Sin persona';
@@ -3320,7 +3330,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get healthRevokedBody =>
-      'Tus datos siguen en este móvil, y los cambios que no llegaron a subirse están solo aquí. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.';
+      'Los regalos quedan ocultos en este móvil. Tus datos siguen en él, y los cambios que no llegaron a subirse están solo aquí. Para verlos y volver a sincronizar, conéctalo de nuevo en persona con otro móvil de la familia.';
 
   @override
   String get healthRevokedAction => 'Conectar otra vez';
@@ -3955,7 +3965,14 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get recoveryAbsentBody =>
-      'Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.';
+      'Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil.';
+
+  @override
+  String get recoveryAbsentHow =>
+      'Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.';
+
+  @override
+  String get recoveryHowTitle => 'Cómo funciona';
 
   @override
   String get recoveryAbsentWarn =>
@@ -5139,6 +5156,9 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get wishTag => 'Deseo';
+
+  @override
+  String get wishFreeHeading => 'Deseos sin coger';
 
   @override
   String get surprisesTitle => 'Sorpresas';

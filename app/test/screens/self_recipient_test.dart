@@ -43,105 +43,114 @@ void main() {
   // nuevas (RG 4) la fila solo se lee (`test/screens/who_are_you_rg4_test.dart`).
   setUp(useLegacyFamilyFormat);
 
-  screenTest('la fila es la primera de Este móvil y dice «Nadie» si no se ha '
-      'elegido', (tester, phone) async {
-    await seedSample(tester, phone);
-    await pumpRegalos(tester, phone);
-    await _openSettings(tester);
-    expect(find.bySemanticsLabel('$_row. Nadie'), findsOneWidget);
-    final y = tester.getTopLeft(find.text(_row)).dy;
-    expect(y, greaterThan(tester.getTopLeft(find.text('Este móvil')).dy));
-    expect(y, lessThan(tester.getTopLeft(find.text('Bloqueo')).dy));
-    expect(find.byType(BottomSheet), findsNothing);
-    expect(await _self(tester, phone), (null, null));
-  });
+  screenTest(
+    'la fila es la primera de Este móvil y dice «Sin elegir» si no se ha '
+    'elegido',
+    (tester, phone) async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _openSettings(tester);
+      expect(find.bySemanticsLabel('$_row. Sin elegir'), findsOneWidget);
+      final y = tester.getTopLeft(find.text(_row)).dy;
+      expect(y, greaterThan(tester.getTopLeft(find.text('Este móvil')).dy));
+      expect(y, lessThan(tester.getTopLeft(find.text('Bloqueo')).dy));
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(await _self(tester, phone), (null, null));
+    },
+  );
 
-  screenTest('la hoja lista a las personas con su avatar y «Nadie», con un '
-      'visto en la elegida; elegir, cambiar y quitar', (tester, phone) async {
-    await seedSample(tester, phone);
-    await pumpRegalos(tester, phone);
-    await _openSettings(tester);
-    await _openSheet(tester);
+  screenTest(
+    'la hoja lista a las personas con su avatar y «Sin elegir», con un '
+    'visto en la elegida; elegir, cambiar y quitar',
+    (tester, phone) async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _openSettings(tester);
+      await _openSheet(tester);
 
-    // Título, la frase que dice que solo vale aquí y nada sobre sorpresas.
-    expect(find.text(_sheetTitle), findsOneWidget);
-    expect(
-      find.text('Solo vale en este móvil; no se comparte.'),
-      findsOneWidget,
-    );
-    expect(find.textContaining('sorpresa'), findsNothing);
-    // Las tres personas, por orden, con su avatar cuadrado, y «Nadie» al
-    // final.
-    final names = [
-      for (final row in tester.widgetList<CheckOptionRow>(
-        find.byType(CheckOptionRow),
-      ))
-        row.title,
-    ];
-    expect(names, ['Aritz', 'Leo', 'Nora', 'Nadie']);
-    for (final name in ['Aritz', 'Leo', 'Nora']) {
-      final avatar = tester.widget<PersonAvatar>(
-        find.descendant(of: _option(name), matching: find.byType(PersonAvatar)),
+      // Título, la frase que dice que solo vale aquí y nada sobre sorpresas.
+      expect(find.text(_sheetTitle), findsOneWidget);
+      expect(
+        find.text('Solo vale en este móvil; no se comparte.'),
+        findsOneWidget,
       );
-      expect(avatar.name, name);
-      expect(PersonAvatar.radiusFor(avatar.size), lessThanOrEqualTo(8));
-    }
-    expect(
-      find.descendant(
-        of: _option('Nadie'),
-        matching: find.byType(PersonAvatar),
-      ),
-      findsNothing,
-    );
-    // Un solo visto, en «Nadie».
-    expect(find.byType(DrawnCheck), findsOneWidget);
-    expect(
-      tester.getSemantics(find.bySemanticsLabel('Nadie').last),
-      isSemantics(
-        hasCheckedState: true,
-        isChecked: true,
-        isInMutuallyExclusiveGroup: true,
-      ),
-    );
-    expect(
-      tester.getSemantics(find.bySemanticsLabel('Nora')),
-      isSemantics(hasCheckedState: true, isChecked: false),
-    );
+      expect(find.textContaining('sorpresa'), findsNothing);
+      // Las tres personas, por orden, con su avatar cuadrado, y «Sin elegir» al
+      // final.
+      final names = [
+        for (final row in tester.widgetList<CheckOptionRow>(
+          find.byType(CheckOptionRow),
+        ))
+          row.title,
+      ];
+      expect(names, ['Aritz', 'Leo', 'Nora', 'Sin elegir']);
+      for (final name in ['Aritz', 'Leo', 'Nora']) {
+        final avatar = tester.widget<PersonAvatar>(
+          find.descendant(
+            of: _option(name),
+            matching: find.byType(PersonAvatar),
+          ),
+        );
+        expect(avatar.name, name);
+        expect(PersonAvatar.radiusFor(avatar.size), lessThanOrEqualTo(8));
+      }
+      expect(
+        find.descendant(
+          of: _option('Sin elegir'),
+          matching: find.byType(PersonAvatar),
+        ),
+        findsNothing,
+      );
+      // Un solo visto, en «Sin elegir».
+      expect(find.byType(DrawnCheck), findsOneWidget);
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('Sin elegir').last),
+        isSemantics(
+          hasCheckedState: true,
+          isChecked: true,
+          isInMutuallyExclusiveGroup: true,
+        ),
+      );
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('Nora')),
+        isSemantics(hasCheckedState: true, isChecked: false),
+      );
 
-    // Elegir: el visto se dibuja en la persona tocada y la hoja baja sola.
-    await tester.tap(_option('Nora'));
-    await tester.pump();
-    expect(find.byType(DrawnCheck), findsOneWidget);
-    expect(
-      find.descendant(of: _option('Nora'), matching: find.byType(DrawnCheck)),
-      findsOneWidget,
-    );
-    await settleSaved(tester);
-    expect(find.byType(BottomSheet), findsNothing);
-    expect(find.bySemanticsLabel('$_row. Nora'), findsOneWidget);
-    expect(await _self(tester, phone), ('nora', 'nora'));
+      // Elegir: el visto se dibuja en la persona tocada y la hoja baja sola.
+      await tester.tap(_option('Nora'));
+      await tester.pump();
+      expect(find.byType(DrawnCheck), findsOneWidget);
+      expect(
+        find.descendant(of: _option('Nora'), matching: find.byType(DrawnCheck)),
+        findsOneWidget,
+      );
+      await settleSaved(tester);
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.bySemanticsLabel('$_row. Nora'), findsOneWidget);
+      expect(await _self(tester, phone), ('nora', 'nora'));
 
-    // Cambiar: al abrir, el visto está en Nora; se pasa a Leo.
-    await _openSheet(tester);
-    expect(
-      find.descendant(of: _option('Nora'), matching: find.byType(DrawnCheck)),
-      findsOneWidget,
-    );
-    expect(find.byType(DrawnCheck), findsOneWidget);
-    await tester.tap(_option('Leo'));
-    await settleSaved(tester);
-    expect(find.byType(BottomSheet), findsNothing);
-    expect(find.bySemanticsLabel('$_row. Leo'), findsOneWidget);
-    expect(await _self(tester, phone), ('leo', 'leo'));
+      // Cambiar: al abrir, el visto está en Nora; se pasa a Leo.
+      await _openSheet(tester);
+      expect(
+        find.descendant(of: _option('Nora'), matching: find.byType(DrawnCheck)),
+        findsOneWidget,
+      );
+      expect(find.byType(DrawnCheck), findsOneWidget);
+      await tester.tap(_option('Leo'));
+      await settleSaved(tester);
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.bySemanticsLabel('$_row. Leo'), findsOneWidget);
+      expect(await _self(tester, phone), ('leo', 'leo'));
 
-    // Quitar: «Nadie».
-    await _openSheet(tester);
-    await tester.tap(_option('Nadie'));
-    await settleSaved(tester);
-    expect(find.byType(BottomSheet), findsNothing);
-    expect(find.bySemanticsLabel('$_row. Nadie'), findsOneWidget);
-    expect(await _self(tester, phone), (null, null));
-  });
+      // Quitar: «Sin elegir».
+      await _openSheet(tester);
+      await tester.tap(_option('Sin elegir'));
+      await settleSaved(tester);
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.bySemanticsLabel('$_row. Sin elegir'), findsOneWidget);
+      expect(await _self(tester, phone), (null, null));
+    },
+  );
 
   screenTest('cerrar la hoja sin elegir no cambia nada', (tester, phone) async {
     await seedSample(tester, phone);
@@ -159,7 +168,7 @@ void main() {
   });
 
   screenTest('si otro móvil elimina a la persona elegida, la fila vuelve a '
-      '«Nadie» y la hoja ya no la lista', (tester, phone) async {
+      '«Sin elegir» y la hoja ya no la lista', (tester, phone) async {
     await seedSample(tester, phone);
     await pumpRegalos(tester, phone);
     await _openSettings(tester);
@@ -171,13 +180,16 @@ void main() {
     // Aquí no se puede eliminar a «Yo»: llega de otro móvil.
     await driveAsync(tester, () => deletedElsewhere(phone, 'nora'));
     await settle(tester);
-    expect(find.bySemanticsLabel('$_row. Nadie'), findsOneWidget);
+    expect(find.bySemanticsLabel('$_row. Sin elegir'), findsOneWidget);
     expect(await _self(tester, phone), (null, null));
 
     await _openSheet(tester);
     expect(_option('Nora'), findsNothing);
     expect(
-      find.descendant(of: _option('Nadie'), matching: find.byType(DrawnCheck)),
+      find.descendant(
+        of: _option('Sin elegir'),
+        matching: find.byType(DrawnCheck),
+      ),
       findsOneWidget,
     );
     expect(find.byType(DrawnCheck), findsOneWidget);
@@ -208,17 +220,17 @@ void main() {
     expect(_option('Leo'), findsNothing);
   });
 
-  screenTest('sin personas, la hoja solo ofrece «Nadie»', (
+  screenTest('sin personas, la hoja solo ofrece «Sin elegir»', (
     tester,
     phone,
   ) async {
     await bareFamily(tester, phone);
     await pumpRegalos(tester, phone);
     await _openSettings(tester);
-    expect(find.bySemanticsLabel('$_row. Nadie'), findsOneWidget);
+    expect(find.bySemanticsLabel('$_row. Sin elegir'), findsOneWidget);
     await _openSheet(tester);
     expect(find.byType(CheckOptionRow), findsOneWidget);
-    expect(_option('Nadie'), findsOneWidget);
+    expect(_option('Sin elegir'), findsOneWidget);
   });
 
   screenTest('con «Reducir movimiento» la hoja también elige y se cierra', (
@@ -248,7 +260,10 @@ void main() {
 
     locale.setLocale(const Locale('ca'));
     await settle(tester);
-    expect(find.bySemanticsLabel('Aquest mòbil és de. Ningú'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel('Aquest mòbil és de. Sense triar'),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Aquest mòbil és de'));
     await settle(tester);
     expect(find.text('De qui és aquest mòbil?'), findsOneWidget);
@@ -262,7 +277,7 @@ void main() {
     locale.setLocale(const Locale('en'));
     await settle(tester);
     expect(
-      find.bySemanticsLabel('This phone belongs to. No one'),
+      find.bySemanticsLabel('This phone belongs to. Not chosen'),
       findsOneWidget,
     );
     await tester.tap(find.text('This phone belongs to'));

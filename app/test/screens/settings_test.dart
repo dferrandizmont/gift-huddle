@@ -174,7 +174,7 @@ void main() {
     row('Quién regala. 6');
     row('Ocasiones. $occasions');
     row('Archivo. 0');
-    row('Este móvil es de. Nadie');
+    row('Este móvil es de. Sin elegir');
     row('Bloqueo. PIN');
     row('Idioma. Sistema');
     row('Apariencia. Lavanda · Sistema');

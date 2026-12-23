@@ -2,6 +2,7 @@
 //   node tool/perf/recorrido.mjs <serial> <salida.json> [vueltas=3] [paso,paso…]
 //   CPU=<paso> además guarda las funciones que más ocupan el hilo de la interfaz en ese paso.
 //   BUILDS=<paso> cuenta los widgets reconstruidos en ese paso (sus tiempos no valen: la cuenta los infla).
+//   RASTER=<paso> suma los eventos del hilo de pintura del motor en ese paso (capas, atlas de letras, trazados…).
 //   node tool/perf/recorrido.mjs --tabla antes.json despues.json
 // La build (una por versión que se compare) y su instalación, en lib/dev/README.md. Reserva el móvil con
 // device-lock.sh antes; solo toca es.gifthuddle.android.perf.
@@ -105,12 +106,22 @@ async function step(name, act, settle = 1000) {
     await call('setVMTimelineFlags', { recordedStreams: ['Dart'] });
     await call('clearVMTimeline');
   }
+  const raster = (process.env.RASTER ?? '').split(',').includes(name);
+  if (raster) {
+    await call('setVMTimelineFlags', { recordedStreams: ['Embedder'] });
+    await call('clearVMTimeline');
+  }
   if (cpu) { await call('setFlag', { name: 'profiler', value: 'true' }); await call('clearCpuSamples', { isolateId: iso }); }
   const { now: startedAt } = await ext('ext.gh.start');
   await act();
   await sleep(settle);
   const res = await ext('ext.gh.stop');
   if (cpu) await saveCpu(name, startedAt, (await call('getVMTimelineMicros')).timestamp);
+  if (raster) {
+    const { traceEvents } = await call('getVMTimeline');
+    await call('setVMTimelineFlags', { recordedStreams: [] });
+    saveRaster(name, traceEvents);
+  }
   if (builds) {
     const { traceEvents } = await call('getVMTimeline');
     await call('setVMTimelineFlags', { recordedStreams: [] });
@@ -128,6 +139,25 @@ async function step(name, act, settle = 1000) {
   (steps[name] ??= []).push({
     frames: res.frames, tapMs: first ? (first[4] - up) / 1000 : null, dataMs: painted ? (painted[4] - up) / 1000 : null, providers: res.providers,
   });
+}
+
+function saveRaster(name, events) {
+  const open = {}; const sums = {}; const frames = []; const names = {};
+  for (const e of events) if (e.name === 'thread_name') names[e.tid] = e.args.name;
+  const tid = Object.keys(names).find((k) => names[k].includes('raster'));
+  for (const e of events.filter((x) => String(x.tid) === tid && 'BEX'.includes(x.ph)).sort((x, y) => x.ts - y.ts)) {
+    const stack = (open[e.tid] ??= []);
+    if (e.ph === 'B') { stack.push(e); continue; }
+    const b = e.ph === 'X' ? e : stack.pop();
+    if (!b) continue;
+    const ms = (e.ph === 'X' ? e.dur : e.ts - b.ts) / 1000;
+    const s = (sums[b.name] ??= { n: 0, ms: 0, max: 0 });
+    s.n++; s.ms += ms; s.max = Math.max(s.max, ms);
+    if (b.name === 'GPURasterizer::Draw') frames.push(ms);
+  }
+  console.log(`--- raster en «${name}» (${frames.length} fotogramas)`);
+  for (const [k, v] of Object.entries(sums).sort((x, y) => y[1].ms - x[1].ms).slice(0, 30)) console.log(`${v.ms.toFixed(1).padStart(8)} ms ×${String(v.n).padEnd(6)} máx ${v.max.toFixed(1).padStart(5)}  ${k}`);
+  fs.writeFileSync(`${out}.${name.replace(/\W+/g, '_')}.raster.json`, JSON.stringify(events));
 }
 
 async function saveCpu(name, from, to) {
@@ -191,12 +221,14 @@ for (let round = 0; round < Number(rounds); round++) {
   }, 700));
   fling('up', 3);
   await guard('marcar un regalo', async () => {
-    const [, y] = await find('Abrigo azul', { contains: true });
+    // Siempre una idea sin tocar, para que el paso sea el mismo en cada vuelta. Cada una gasta una idea de las que se
+    // ven: antes de medir una versión, `pm clear` de «GH Perf» y un arranque, que vuelve a sembrar.
+    const [, y] = await find('Idea', { contains: true });
     await step('marcar un regalo', async () => tap([Math.round(W * 0.065), y]), 1500);
   });
   await guard('abrir el editor', async () => {
-    const row = await find('Abrigo azul', { contains: true });
-    await step('abrir el editor', async () => tap(row), 1200);
+    const [, y] = await find('azul', { contains: true }); // en el centro: el primer hallazgo es la casilla
+    await step('abrir el editor', async () => tap([X, y]), 1200);
     await step('cerrar el editor', async () => back(), 900);
   });
   await guard('ir a Reparto', async () => {
@@ -214,6 +246,54 @@ for (let round = 0; round < Number(rounds); round++) {
     const card = await find('Reyes', { contains: true });
     await step('abrir una ocasión', async () => tap(card), 1300);
     await step('desplazar la ocasión', async () => { fling('down', 3); fling('up', 2); }, 700);
+  });
+  // Lo de abajo (22-12, segunda vuelta) va al final para que lo de arriba se compare con las medidas de antes.
+  const top = async () => { for (let i = 0; i < 3 && !(await ext('ext.gh.find', { text: 'Ajustes', contains: '0' })).hits.length; i++) { back(); await sleep(900); } };
+  await guard('Reparto por dentro', async () => {
+    await top();
+    tap(await find('Reparto', { pick: -1 })); await sleep(1200);
+    await step('filtrar Reparto', async () => tap(await find('Navidad')), 1200);
+    await step('desplazar Reparto', async () => { fling('down', 2); fling('up', 2); }, 700);
+    await step('Reparto por ocasión', async () => tap(await find('Por ocasión')), 1800);
+    await step('filtrar por ocasión', async () => tap(await find('Tió')), 1200);
+    await step('desplazar por ocasión', async () => { fling('down', 2); fling('up', 2); }, 700);
+    await step('volver a la rejilla', async () => tap(await find('Rejilla')), 1800);
+    tap(await find('Todas')); await sleep(1200);
+    const spot = await find('Nosotros para Aritz', { contains: true });
+    await step('abrir una celda', async () => tap(spot), 1200);
+    await step('cerrar la celda', async () => back(), 900);
+  });
+  await guard('ir a Ajustes', async () => {
+    await top();
+    const tab = await find('Ajustes', { pick: -1 });
+    await step('ir a Ajustes', async () => tap(tab), 1200);
+  });
+  await guard('carrusel', async () => {
+    await top();
+    for (let i = 0; i < 2; i++) { tap(await find('Personas', { pick: -1 })); await sleep(900); } // la segunda vuelve a la lista de personas
+    fling('up', 1);
+    const [, y] = await find('comprados', { contains: true });
+    await step('carrusel de ocasiones', async () => {
+      const to = (a, b) => `input swipe ${Math.round(W * a)} ${y} ${Math.round(W * b)} ${y} 90; sleep 0.6`;
+      sh([to(.8, .2), to(.8, .2), to(.2, .8), to(.2, .8)].join('; '));
+    }, 700);
+  });
+  await guard('buscar', async () => {
+    const lens = await find('Buscar regalos');
+    await step('abrir el buscador', async () => tap(lens), 1300);
+    await step('escribir en el buscador', async () => { for (const c of 'azul') { sh(`input text ${c}`); await sleep(120); } }, 900);
+    await step('desplazar la búsqueda', async () => { fling('down', 1); fling('up', 1); }, 700);
+    const cancel = await find('Cancelar');
+    await step('cerrar el buscador', async () => tap(cancel), 1200);
+  });
+  await guard('editor con teclado', async () => {
+    tap(await find('Nora')); await sleep(1300);
+    tap([X, (await find('azul', { contains: true }))[1]]); await sleep(1300);
+    const [, y] = await find('Editar regalo'); // el campo del título queda justo debajo
+    await step('teclado en el editor', async () => tap([X, y + 202]), 1200);
+    await step('escribir en el editor', async () => { for (const c of 'xyz') { sh(`input text ${c}`); await sleep(120); } }, 600);
+    await step('desplazar el editor', async () => { fling('down', 1); fling('up', 1); }, 700);
+    back(); await sleep(700);
   });
   adb('forward', '--remove', `tcp:${local}`);
 }

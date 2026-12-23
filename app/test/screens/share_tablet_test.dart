@@ -238,11 +238,11 @@ void main() {
     expectFillsColumn(tester, find.text(_intro), inset: 20, rail: false);
 
     // De vuelta en Móviles de la familia, ya en horizontal: con dos paneles va
-    // a la derecha, en su columna de 640 a 72 px del filete del detalle (a
-    // 1280 ya es un escritorio).
+    // a la derecha, en su columna de 560 a 95 px del filete del detalle (a
+    // 1280 sigue siendo una tablet, no un escritorio).
     await tapLabel(tester, 'Volver a Móviles de la familia');
     expect(find.byType(InviteScreen), findsNothing);
-    expect(settingsColumn(tester).left, closeTo(561, 0.01));
+    expect(settingsColumn(tester).left, closeTo(584, 0.01));
     final header = tester.getRect(
       find.descendant(
         of: find.byType(ShareScreen),
@@ -250,6 +250,6 @@ void main() {
       ),
     );
     expect(header.left, closeTo(settingsColumn(tester).left, 0.01));
-    expect(header.width, 640);
+    expect(header.width, 560);
   }, size: kTabletPortrait);
 }

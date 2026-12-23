@@ -80,7 +80,7 @@ void main() {
     expect(tester.takeException(), isNull);
   }, size: tall);
 
-  screenTest('las pestañas de ocasión de la lista miden 56 de alto', (
+  screenTest('la lista elige ocasión con los mismos chips que la rejilla', (
     tester,
     phone,
   ) async {
@@ -88,18 +88,47 @@ void main() {
     await pumpRegalos(tester, phone);
     await openFamily(tester, all: false);
     await toOccasion(tester);
-    final tabs = tester.getRect(find.byKey(kRepartoOccasionTabsKey));
-    expect(tabs.height, 56);
-    // Cada pestaña llena el alto de la banda: es el área que se pulsa.
-    final reyes = find.descendant(
+    final chips = find.descendant(
       of: find.byKey(kRepartoOccasionTabsKey),
-      matching: find.ancestor(
-        of: find.text('Reyes'),
-        matching: find.byType(GestureDetector),
-      ),
+      matching: find.byType(FilterPill),
     );
-    expect(tester.getSize(reyes.first).height, 56);
+    expect(chips, findsWidgets);
+    // La zona que se pulsa mide 44, como en la rejilla.
+    expect(tester.getSize(chips.first).height, 44);
+    // Aquí no hay «Todas»: la lista es de una ocasión.
+    expect(find.widgetWithText(FilterPill, 'Todas'), findsNothing);
+    FilterPill pill(String label) =>
+        tester.widget(find.widgetWithText(FilterPill, label));
+    await tester.tap(find.widgetWithText(FilterPill, 'Reyes'));
+    await settle(tester);
+    expect(pill('Reyes').selected, isTrue);
+    expect(find.text('6 de enero'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  }, size: tall);
+
+  screenTest('al pasar a la lista, el chip elegido sale entero a la vista', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    await openFamily(tester, all: false);
+    final last = find
+        .descendant(
+          of: find.byKey(kOccasionChipsKey),
+          matching: find.byType(FilterPill),
+        )
+        .last;
+    await tester.ensureVisible(last);
+    await tester.pumpAndSettle();
+    await tester.tap(last);
+    await settle(tester);
+    await toOccasion(tester);
+    // En la lista cada cumpleaños lleva su nombre: se busca el elegido.
+    final chip = find.byWidgetPredicate((w) => w is FilterPill && w.selected);
+    final box = tester.getRect(chip);
+    expect(box.left, greaterThanOrEqualTo(0));
+    expect(box.right, lessThanOrEqualTo(tall.width));
   }, size: tall);
 
   screenTest('la lista abre la ocasión filtrada y la rejilla vuelve con la '
@@ -244,30 +273,14 @@ void main() {
     // A mitad del vuelo, el nombre que viaja se suma al de la tarjeta, que
     // sigue oculto hasta que aterriza.
     final flying = find.text('Nora').evaluate().length;
-    final hidden = tester
-        .widgetList<FadeTransition>(
-          find.ancestor(
-            of: find.text('Nora'),
-            matching: find.byType(FadeTransition),
-          ),
-        )
-        .where((f) => f.opacity.value == 0)
+    final hidden = anchorOpacitiesAbove(find.text('Nora'))
+        .where((o) => o == 0)
         .length;
     expect(hidden, 1, reason: 'el destino espera a que aterrice el nombre');
     await settle(tester);
     final settled = find.text('Nora').evaluate().length;
     expect(flying, settled + 1);
-    expect(
-      tester
-          .widgetList<FadeTransition>(
-            find.ancestor(
-              of: find.text('Nora'),
-              matching: find.byType(FadeTransition),
-            ),
-          )
-          .where((f) => f.opacity.value == 0),
-      isEmpty,
-    );
+    expect(anchorOpacitiesAbove(find.text('Nora')), everyElement(1));
     expect(tester.takeException(), isNull);
 
     // Y de vuelta, el nombre regresa a su fila.
@@ -312,11 +325,9 @@ void main() {
     }
 
     /// Si la celda [cell] espera oculta a que aterrice su regalo.
-    bool awaitsFlight(WidgetTester tester, Finder cell) => tester
-        .widgetList<FadeTransition>(
-          find.descendant(of: cell, matching: find.byType(FadeTransition)),
-        )
-        .any((f) => f.opacity.value == 0);
+    bool awaitsFlight(WidgetTester tester, Finder cell) => anchorOpacities(
+      find.descendant(of: cell, matching: find.byType(RepartoAnchor)),
+    ).any((o) => o == 0);
 
     screenTest('de la rejilla a la lista vuelan regalos, nombres y avatares, '
         'y la rejilla que se va no se monta de nuevo ni repite su entrada', (
@@ -360,14 +371,7 @@ void main() {
         of: find.byType(RepartoOccasionView),
         matching: find.text(title),
       );
-      expect(
-        tester
-            .widgetList<FadeTransition>(
-              find.ancestor(of: row, matching: find.byType(FadeTransition)),
-            )
-            .where((f) => f.opacity.value == 0),
-        isNotEmpty,
-      );
+      expect(anchorOpacitiesAbove(row), contains(0));
 
       await settle(tester);
       expect(flight, findsNothing);

@@ -18,12 +18,14 @@ import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/budget_meter.dart';
 import '../../../core/widgets/empty_state.dart';
+import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/pointer_surface.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/presentation/family_texts.dart';
 import 'budget_parts.dart';
 import 'budget_sheet.dart';
@@ -158,6 +160,7 @@ class BudgetScreen extends ConsumerWidget {
         total.plannedCents == 0 &&
         total.spentCents == 0 &&
         !occasionRows.any((row) => row.occasion.archived);
+    final hidden = ref.watch(giftsHiddenByRemovalProvider);
     // Los bloques entran de arriba abajo una sola vez por visita (§1.6).
     var order = 0;
     Widget block(Widget child) => StaggerItem(index: order++, child: child);
@@ -268,14 +271,14 @@ class BudgetScreen extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            l10n.budgetTitle,
+                            hidden ? l10n.giftsHiddenTitle : l10n.budgetTitle,
                             style: t.styles.rowTitle.copyWith(
                               fontWeight: FontWeight.w600,
                             ),
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            l10n.budgetEmpty,
+                            hidden ? l10n.giftsHiddenBody : l10n.budgetEmpty,
                             style: t.styles.body.copyWith(
                               color: t.textSecondary,
                             ),
@@ -296,8 +299,12 @@ class BudgetScreen extends ConsumerWidget {
                         height: 280,
                         child: EmptyState(
                           icon: AppIcons.occasions,
-                          title: l10n.budgetTitle,
-                          message: l10n.budgetEmpty,
+                          title: hidden
+                              ? l10n.giftsHiddenTitle
+                              : l10n.budgetTitle,
+                          message: hidden
+                              ? l10n.giftsHiddenBody
+                              : l10n.budgetEmpty,
                           color: t.bg,
                         ),
                       ),
@@ -306,6 +313,15 @@ class BudgetScreen extends ConsumerWidget {
                   ),
                 )
               else ...[
+                // Con presupuestos puestos, las cifras a cero son de regalos
+                // ocultos: se dice antes de ellas.
+                if (hidden)
+                  block(
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+                      child: HiddenGiftsNote(),
+                    ),
+                  ),
                 block(
                   // Pasarse del presupuesto tiñe la tarjeta de aviso con un filete,
                   // como en la web.

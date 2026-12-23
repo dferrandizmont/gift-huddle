@@ -3,7 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:regalos/core/sync/model.dart' show Recipient;
+import 'package:regalos/core/sync/model.dart' show Gift, GiftStatus, Recipient;
 import 'package:regalos/features/gifts/presentation/gift_search.dart';
 
 import '../helpers/screens.dart';
@@ -171,6 +171,55 @@ void main() {
     expect(find.byType(GiftSearchResults), findsNothing);
     expect(find.byTooltip('Borrar la búsqueda'), findsNothing);
     expect(find.text('Aritz'), findsWidgets);
+  });
+
+  screenTest('con muchos resultados solo se montan las filas que se ven', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await driveAsync(tester, () async {
+      for (var i = 0; i < 60; i++) {
+        await familyOf(phone).upsertGift(
+          Gift(
+            id: 'many-$i',
+            recipientId: 'nora',
+            title: 'Cometa ${100 + i}',
+            status: GiftStatus.idea,
+            rawStatus: GiftStatus.idea.name,
+            surprise: false,
+            year: 2026,
+          ),
+        );
+      }
+    });
+    await pumpRegalos(tester, phone);
+    await _openSearch(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey<String>('people-gift-search')),
+      'cometa',
+    );
+    await settle(tester);
+    expect(_inResults('Cometa 100'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(GiftSearchResults),
+        matching: find.textContaining('Cometa', skipOffstage: false),
+        skipOffstage: false,
+      ),
+      findsAtLeastNWidgets(8),
+    );
+    expect(find.text('Cometa 159', skipOffstage: false), findsNothing);
+    // Y se llega a la última desplazando.
+    await tester.scrollUntilVisible(
+      find.text('Cometa 159'),
+      400,
+      scrollable: find.descendant(
+        of: find.byType(GiftSearchResults),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(find.text('Cometa 159'), findsOneWidget);
   });
 
   screenTest('el importe acepta punto y coma y se deja como lo escribe el '

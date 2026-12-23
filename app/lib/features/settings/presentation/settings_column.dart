@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/pane_scope.dart';
+import '../../../core/layout/touch_targets.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/theme/regalos_tokens.dart';
 
@@ -21,11 +22,13 @@ const double kSettingsDesktopColumn = 640;
 const double kSettingsDesktopLeading = 72;
 
 /// Si [context] es el panel de detalle de un escritorio (desde 1280 de
-/// ventana): la única situación en la que la columna mide 640 y va a la
-/// izquierda con 72 px de margen.
+/// ventana y manejado con ratón): la única situación en la que la columna mide
+/// 640 y va a la izquierda con 72 px de margen. Una tablet en horizontal llega
+/// a ese ancho, pero sigue siendo una tablet: 560.
 bool _desktopDetail(BuildContext context) =>
     PaneScope.roleOf(context) == PaneRole.detail &&
-    RegalosLayout.isDesktop(MediaQuery.sizeOf(context).width);
+    RegalosLayout.isDesktop(MediaQuery.sizeOf(context).width) &&
+    !usesTouchTargets(context);
 
 /// El ancho de la columna de Ajustes en el panel de [context]: 640 en el
 /// detalle de un escritorio y 560 (`RegalosLayout.formColumn`) en cualquier
@@ -48,8 +51,9 @@ double settingsGutterOf(BuildContext context) =>
 /// Centrada en su panel, salvo en el panel de detalle de dos paneles: ahí va
 /// alineada a la izquierda y el resto del ancho queda a la derecha. En un
 /// escritorio mide 640 y empieza a [kSettingsDesktopLeading] (72) px del
-/// filete; en una tablet, 560 y [kSettingsDetailLeading] (95). En el móvil y
-/// en un panel único, como siempre.
+/// filete; en una tablet (también en horizontal), 560 y
+/// [kSettingsDetailLeading] (95). En el móvil y en un panel único, como
+/// siempre.
 ({double left, double right}) settingsGuttersOf(BuildContext context) {
   final available =
       PaneScope.widthOf(context) - MediaQuery.paddingOf(context).horizontal;

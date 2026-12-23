@@ -21,8 +21,14 @@ import 'package:regalos/features/web_device/application/web_sync_engine.dart'
 import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'web_perf_probe.dart';
+
 /// Personas de relleno (nombres inventados) y regalos de cada una.
-const int _extraPeople = 12;
+const int _extraPeople = _perf ? 5 : 12;
+
+/// Con `--dart-define=DEMO_PERF=true`, una familia grande (8 personas y 300
+/// regalos) y la sonda de `web_perf_probe.dart`, para `tool/perf/web.mjs`.
+const bool _perf = bool.fromEnvironment('DEMO_PERF');
 
 /// Con `--dart-define=DEMO_LARGE=true`, la lista larga (8 regalos por
 /// persona) para medir el rendimiento; sin él, una familia del tamaño de la
@@ -57,7 +63,18 @@ const List<String> _giftTitles = [
   'Set de acuarelas',
 ];
 
-int _giftsFor(int i) => _large ? 8 : (i == 0 ? 10 : (i < 6 ? 2 : 1));
+/// Para que 58 regalos de una persona no se llamen igual.
+const List<String> _variants = [
+  '',
+  ' de color verde oliva',
+  ' para viajes largos',
+  ' con funda y correa',
+  ' edición coleccionista',
+  ' tamaño familiar',
+];
+
+int _giftsFor(int i) =>
+    _perf ? 58 : (_large ? 8 : (i == 0 ? 10 : (i < 6 ? 2 : 1)));
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -90,6 +107,7 @@ Future<void> main() async {
     ],
   );
   await _seed(container);
+  if (_perf) installWebPerfProbe(container);
   runApp(
     UncontrolledProviderScope(
       container: container,
@@ -325,7 +343,8 @@ Future<void> _seed(ProviderContainer container) async {
         gift(
           'x${i}_$j',
           'extra$i',
-          _giftTitles[(i + j) % _giftTitles.length],
+          _giftTitles[(i + j) % _giftTitles.length] +
+              _variants[j ~/ _giftTitles.length % _variants.length],
           giver: const ['us', 'yayos', 'avis', 'marta', 'pere', 'anna'][j % 6],
           occasion: j.isEven ? 'seed-kings' : 'seed-santa',
           status: GiftStatus.values[(i + j) % GiftStatus.values.length],

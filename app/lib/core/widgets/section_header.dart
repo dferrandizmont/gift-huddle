@@ -1,11 +1,16 @@
 import 'package:flutter/material.dart';
 
 import '../layout/pane_scope.dart';
+import '../motion/rolling_number.dart';
 import '../theme/regalos_tokens.dart';
 
 /// Cabecera de sección: título en negrita a la izquierda y un dato opcional a
 /// la derecha («24 dic», «4 regalos»). Con [bordered] lleva el filete inferior
 /// de las listas.
+///
+/// [SectionHeader.sub] es el subrótulo de un bloque dentro de una sección
+/// («Deseos sin coger · 7»): letra menor y atenuada, y a la derecha cuántos
+/// son, que ruedan al cambiar.
 class SectionHeader extends StatelessWidget {
   const SectionHeader({
     super.key,
@@ -13,10 +18,22 @@ class SectionHeader extends StatelessWidget {
     this.trailing,
     this.bordered = true,
     this.padding = const EdgeInsets.fromLTRB(16, 10, 16, 6),
-  });
+  }) : count = null;
+
+  /// El subrótulo de un bloque: [title] y cuántos elementos tiene.
+  const SectionHeader.sub({
+    super.key,
+    required this.title,
+    required int this.count,
+    this.padding = const EdgeInsets.fromLTRB(16, 14, 16, 6),
+  }) : trailing = null,
+       bordered = true;
 
   final String title;
   final String? trailing;
+
+  /// En un subrótulo, cuántos elementos tiene su bloque.
+  final int? count;
   final bool bordered;
   final EdgeInsetsGeometry padding;
 
@@ -28,7 +45,18 @@ class SectionHeader extends StatelessWidget {
     // Con letra muy grande el título y lo de la derecha no caben a la vez: se
     // apilan en vez de partir el título letra a letra.
     final stacked = MediaQuery.textScalerOf(context).scale(16) > 16 * 1.5;
+    final count = this.count;
+    final titleStyle = count == null
+        ? t.styles.sectionTitle
+        : t.styles.label.copyWith(color: t.textSecondary);
+    final Widget? end = count != null
+        ? RollingNumber(value: count, style: t.styles.meta, background: t.bg)
+        : trailing == null
+        ? null
+        : Text(trailing!, style: t.styles.meta, textAlign: TextAlign.end);
     return Container(
+      // El filete cruza todo el ancho también con el título apilado.
+      width: double.infinity,
       padding: padding,
       decoration: bordered
           ? BoxDecoration(
@@ -39,11 +67,8 @@ class SectionHeader extends StatelessWidget {
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Semantics(
-                  header: true,
-                  child: Text(title, style: t.styles.sectionTitle),
-                ),
-                if (trailing != null) Text(trailing!, style: t.styles.meta),
+                Semantics(header: true, child: Text(title, style: titleStyle)),
+                ?end,
               ],
             )
           : Row(
@@ -53,18 +78,14 @@ class SectionHeader extends StatelessWidget {
                 Expanded(
                   child: Semantics(
                     header: true,
-                    child: Text(title, style: t.styles.sectionTitle),
+                    child: Text(title, style: titleStyle),
                   ),
                 ),
-                if (trailing != null) ...[
+                if (end != null) ...[
                   const SizedBox(width: 12),
                   ConstrainedBox(
                     constraints: BoxConstraints(maxWidth: width * 0.55),
-                    child: Text(
-                      trailing!,
-                      style: t.styles.meta,
-                      textAlign: TextAlign.end,
-                    ),
+                    child: end,
                   ),
                 ],
               ],

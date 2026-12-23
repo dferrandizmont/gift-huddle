@@ -30,6 +30,7 @@ import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/application/migration_v2.dart';
+import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/application/v2_health.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/data/sync_endpoint.dart';
@@ -78,6 +79,20 @@ class AuditWorker extends RecoveryWorker {
       }
     }
     return super.send(request);
+  }
+}
+
+/// Runs [beforeNext] ahead of a transaction, as an edit queued first would.
+class _GapLock extends V2FamilyLock {
+  Future<void> Function()? beforeNext;
+  int skip = 0;
+
+  @override
+  Future<T> run<T>(Future<T> Function() transaction) {
+    final before = beforeNext;
+    if (before == null || skip-- > 0) return super.run(transaction);
+    beforeNext = null;
+    return before().then((_) => super.run(transaction));
   }
 }
 
@@ -135,6 +150,7 @@ void main() {
     MemoryFileStore? files,
     SyncTransport? v1,
     bool Function()? recoveryAvailable,
+    V2FamilyLock? lock,
   }) async {
     final p = FakePhone(
       temp: temp,
@@ -151,6 +167,7 @@ void main() {
           (ref) => recoveryAvailable?.call() == false ? null : w,
         ),
         syncTimingProvider.overrideWithValue(kFastTiming),
+        if (lock != null) v2FamilyLockProvider.overrideWithValue(lock),
       ],
     );
     addTearDown(p.dispose);
@@ -1744,12 +1761,94 @@ void main() {
             V2SyncState.fromJson(await family.readSyncV2State()).version! >
             before,
       );
+      // The version moves in the middle of the round and the maintenance runs
+      // at its end.
       await eventually(
-        () =>
-            p.container.read(syncControllerProvider).phase == SyncPhase.synced,
+        () => p.container.read(recoveryStatusProvider).cause == 'network',
+        reason: 'the maintenance failure',
       );
-      expect(p.container.read(recoveryStatusProvider).cause, 'network');
+      expect(p.container.read(syncControllerProvider).phase, SyncPhase.synced);
       expect(await recovery.readMaintenance(sid), isNotNull);
     },
   );
+
+  for (final pending in [false, true]) {
+    test('M1 an edit after the round waits for its upload '
+        '(${pending ? 'pending' : 'new'} update)', () async {
+      final lock = _GapLock();
+      final p = await phone(lock: lock);
+      await create(p);
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      await app.confirmCreatedCode(await app.createCode());
+      final sync = p.container.read(syncControllerProvider.notifier);
+      await sync.waitForCurrentSync();
+      final family = p.container.read(familyStoreProvider);
+      final sid = (await family.readSyncV2())!.syncId;
+      final recovery = p.container.read(recoveryStoreProvider);
+      final old = (await recovery.readMaterial(sid))!;
+      await recovery.finishMaintenance(sid, {...old, 'uploadedAt': 0});
+      await family.saveIdentity(
+        (await family.load())!.identity.copyWith(deviceName: 'Nora'),
+      );
+      Future<Never> offline() async =>
+          throw const SyncTransportException(SyncFailure.network, 'offline');
+      // The first transaction after the request applies this snapshot. The next
+      // one closes the round, and [action] gets there before it.
+      void beforeRoundCloses(Future<void> Function() action) {
+        var asked = false;
+        w.interceptSync = (method, uri) async {
+          if (method == 'GET' && uri.path == '/v2/lists/$sid' && !asked) {
+            asked = true;
+            lock
+              ..skip = 1
+              ..beforeNext = action;
+          }
+          return null;
+        };
+      }
+
+      if (pending) {
+        // An update that could not even read the list it has to describe.
+        beforeRoundCloses(() async => w.interceptSync = (_, _) => offline());
+        await sync.syncNow();
+        expect(lock.beforeNext, isNull);
+        final intent = (await recovery.readMaintenance(sid))!['intent'] as Map;
+        expect(intent['phase'], 'capture');
+        expect(p.container.read(recoveryStatusProvider).cause, 'network');
+      }
+
+      final causes = <String?>{};
+      final subscription = p.container.listen(
+        recoveryStatusProvider,
+        (_, next) => causes.add(next.cause),
+      );
+      addTearDown(subscription.close);
+      final before = w.worker.versionOf(sid)!;
+      beforeRoundCloses(() async {
+        await edit(p, 1);
+        // From here on nothing can be uploaded.
+        w.interceptSync = (method, _) async =>
+            method == 'PUT' ? await offline() : null;
+      });
+      await sync.syncNow();
+      expect(lock.beforeNext, isNull);
+      expect(w.worker.versionOf(sid), before, reason: 'nothing uploaded yet');
+
+      await app.refresh();
+      final waiting = p.container.read(recoveryStatusProvider);
+      expect(waiting.readiness, RecoveryReadiness.updatePending);
+      expect(waiting.cause, isNull);
+
+      w.interceptSync = null;
+      await sync.syncNow();
+      await eventually(
+        () async => (await recovery.readMaintenance(sid)) == null,
+        reason: 'the capsule update',
+      );
+      expect(w.worker.versionOf(sid), greaterThan(before));
+      expect((await recovery.readMaterial(sid))!['uploadedAt'], isNot(0));
+      expect(await family.recoveryDirty(), isNull);
+      expect(causes, isNot(contains('local_resources_pending')));
+    });
+  }
 }

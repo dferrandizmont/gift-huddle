@@ -809,7 +809,13 @@ class V2SyncOutcome {
     this.published,
     this.migrationStatus = SurpriseMigrationStatus.idle,
     this.remoteConfirmed = true,
+    this.syncedDoc,
   });
+
+  /// The local common this round finished with, already in the server except
+  /// for what [remoteConfirmed] or [commonStatus] say. Null if the round could
+  /// not compare it.
+  final FamilyDoc? syncedDoc;
 
   final SurpriseMigrationStatus migrationStatus;
 
@@ -2662,14 +2668,14 @@ class SyncV2Engine {
         : null;
     if (full) {
       if (migration == null) throw _laterFloor;
-      final outcome = await migration.synchronizeFull(
+      return migration.synchronizeFull(
         state,
         common,
         remoteRegistry: remoteRegistry,
         readOnly: readOnly,
+        withinLock: _runLocked,
         handoffWebCommon: handoffWebCommon,
       );
-      return () async => outcome;
     }
     var migrationStatus = SurpriseMigrationStatus.idle;
 
@@ -3596,6 +3602,7 @@ class SyncV2Engine {
         commonPackagesFull: commonPackagesFull,
         commonCutover: cutover,
         migrationStatus: migrationStatus,
+        syncedDoc: common,
         published: V2Published(
           common: snap.common,
           registry: snap.registry,
@@ -3734,6 +3741,7 @@ class SyncV2Engine {
               commonReplaced: plan?.replaced ?? false,
               commonPackagesFull: commonPackagesFull,
               migrationStatus: migrationStatus,
+              syncedDoc: common,
               commonCutover: cutover,
               published: V2Published(
                 common: upload.common,

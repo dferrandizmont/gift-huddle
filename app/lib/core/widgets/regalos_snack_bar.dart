@@ -105,8 +105,12 @@ SnackBar regalosSnackBar(
   );
 }
 
+/// Una copia de [snackBar] con otra [action] y todo lo demás igual.
+SnackBar snackBarWithAction(SnackBar snackBar, SnackBarAction action) =>
+    _resized(snackBar, width: snackBar.width, action: action);
+
 /// Una copia de [snackBar] con otro ancho y, si se dan, otra forma, otro
-/// contenido y otra manera de recibir toques.
+/// contenido, otra acción y otra manera de recibir toques.
 SnackBar _resized(
   SnackBar snackBar, {
   double? width,
@@ -114,6 +118,7 @@ SnackBar _resized(
   ShapeBorder? shape,
   Widget? content,
   HitTestBehavior? hitTestBehavior,
+  SnackBarAction? action,
 }) => SnackBar(
   key: snackBar.key,
   content: content ?? snackBar.content,
@@ -125,7 +130,7 @@ SnackBar _resized(
   shape: shape ?? snackBar.shape,
   hitTestBehavior: hitTestBehavior ?? snackBar.hitTestBehavior,
   behavior: snackBar.behavior,
-  action: snackBar.action,
+  action: action ?? snackBar.action,
   actionOverflowThreshold: snackBar.actionOverflowThreshold,
   showCloseIcon: snackBar.showCloseIcon,
   closeIconColor: snackBar.closeIconColor,

@@ -27,6 +27,7 @@ import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/count_text.dart';
 import '../../../core/widgets/empty_state.dart';
+import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/gift_segments.dart';
 import '../../../core/widgets/regalos_snack_bar.dart' show SnackBarClearance;
 import '../../../core/motion/unfold_section.dart';
@@ -41,6 +42,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../gifts/application/person_completion.dart';
@@ -480,6 +482,13 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                               children: [
                                 // Regalos en secreto guardados solo en este móvil.
                                 const PendingGiftsNotice(),
+                                // En un móvil quitado de la familia, por qué
+                                // las filas no llevan regalos.
+                                if (ref.watch(giftsHiddenByRemovalProvider))
+                                  const Padding(
+                                    padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
+                                    child: HiddenGiftsNote(),
+                                  ),
                                 if (upcoming.isNotEmpty &&
                                     widget.upcomingStyle == UpcomingStyle.row)
                                   StaggerItem(
@@ -658,19 +667,18 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         ),
         Expanded(
           child: searching
-              ? ContentListView(
+              ? ContentGutter(
                   maxWidth: RegalosLayout.listColumn,
-                  padding: EdgeInsets.only(
-                    bottom: addGiftButtonClearance(context),
-                  ),
-                  children: [
-                    GiftSearchResults(
-                      query: _query.text,
-                      scrollable: false,
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                      onOpen: (g) => openGiftEditor(context, gift: g),
+                  builder: (context, gutter) => GiftSearchResults(
+                    query: _query.text,
+                    padding: EdgeInsets.fromLTRB(
+                      16 + gutter,
+                      0,
+                      16 + gutter,
+                      8 + addGiftButtonClearance(context),
                     ),
-                  ],
+                    onOpen: (g) => openGiftEditor(context, gift: g),
+                  ),
                 )
               : child,
         ),
@@ -730,6 +738,7 @@ class _PersonRow extends ConsumerWidget {
         : (pending > 0 ? l10n.personPendingBuy(pending) : l10n.personAllBought);
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1).
     final freeWishes = ref.watch(freeWishCountsProvider).ofPerson(person.id);
+    final hidden = ref.watch(giftsHiddenByRemovalProvider);
     final meta = <String>[
       ?person.relation,
       ?ageText(l10n, person, now),
@@ -737,7 +746,9 @@ class _PersonRow extends ConsumerWidget {
         l10n.personNoGiftsLabel
       else if (!locked) ...[
         // Sin regalos pero con deseos: solo «4 deseos» (QA 1.0.7, m11).
-        giftsAndWishesText(l10n, total, freeWishes),
+        hidden && freeWishes == 0
+            ? l10n.giftsHiddenTitle
+            : giftsAndWishesText(l10n, total, freeWishes),
       ],
     ].join(' · ');
     final semanticLabel =

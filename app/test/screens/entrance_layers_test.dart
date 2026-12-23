@@ -6,6 +6,10 @@ import 'package:regalos/app/app.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/motion/flat_fade.dart';
 import 'package:regalos/core/motion/rolling_number.dart';
+import 'package:regalos/core/widgets/dashed_box.dart';
+import 'package:regalos/core/widgets/filter_pill.dart';
+import 'package:regalos/features/family/presentation/family_screen.dart';
+import 'package:regalos/features/family/presentation/reparto_grid.dart';
 
 import '../helpers/screens.dart';
 
@@ -129,5 +133,57 @@ void main() {
     // fotograma.
     expect(paints, isNotEmpty);
     expect(paints.values, everyElement(lessThanOrEqualTo(2)));
+  });
+
+  screenTest('filtrar Reparto por ocasión y volver a «Todas» cambia las celdas '
+      'sin capas de opacidad', (tester, phone) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    phone.container.read(routerProvider).go('/family');
+    await tester.pumpAndSettle();
+    final empty = find.descendant(
+      of: find.byType(RepartoGrid),
+      matching: find.byType(DashedBox),
+    );
+    final before = tester.widgetList(empty).length;
+    // «Reyes» no tiene los mismos regalos que «Todas»: hay celdas que se
+    // vacían y, a la vuelta, celdas que se llenan.
+    Finder chip(String label) => find.descendant(
+      of: find.byKey(kOccasionChipsKey),
+      matching: find.widgetWithText(FilterPill, label),
+    );
+    await tester.ensureVisible(chip('Reyes'));
+    await tester.pumpAndSettle();
+    await tester.tap(chip('Reyes'));
+    await tester.pump();
+    expect(await _watchEntrance(tester), greaterThan(0));
+    final filtered = tester.widgetList(empty).length;
+    expect(filtered, greaterThan(before));
+    await tester.ensureVisible(chip('Todas'));
+    await tester.pumpAndSettle();
+    await tester.tap(chip('Todas'));
+    await tester.pump();
+    expect(await _watchEntrance(tester), greaterThan(0));
+    expect(tester.widgetList(empty), hasLength(before));
+  });
+
+  screenTest('la vuelta a la rejilla solo usa la capa de la vista que se va: '
+      'los nombres que no vuelan se funden sin ella', (tester, phone) async {
+    await seedSample(tester, phone, extraPeople: 10);
+    await pumpRegalos(tester, phone);
+    phone.container.read(routerProvider).go('/family');
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsLabel('Por ocasión'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsLabel('Rejilla'));
+    await tester.pump();
+    var fading = 0;
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(_layeredFades(tester), lessThanOrEqualTo(1), reason: '$i');
+      fading += _fading(tester);
+    }
+    expect(fading, greaterThan(50));
+    await tester.pumpAndSettle();
   });
 }

@@ -94,6 +94,8 @@ Future<void> advanceGiftStatus(
     showRegalosSnackBar(context, SnackBar(content: Text(failure)));
     return;
   }
+  if (_superseded(ref, gift.id, next)) return;
+  _dropCurrentNotice(context);
   showRegalosSnackBar(
     context,
     SnackBar(
@@ -117,6 +119,19 @@ Future<void> advanceGiftStatus(
     ),
   );
 }
+
+/// Si, con toques muy seguidos, [saved] es ya un estado de paso: lo dirá el
+/// aviso del último.
+bool _superseded(WidgetRef ref, String id, GiftStatus saved) {
+  final shown = ref.read(pendingGiftStatusProvider)[id];
+  return shown != null && shown != saved;
+}
+
+/// Quita de golpe el aviso que haya antes de poner el de un cambio de estado:
+/// si solo se le pide que se vaya, los siguientes hacen cola detrás y salen
+/// después nombrando estados ya pasados (QA 1.0.16, N3).
+void _dropCurrentNotice(BuildContext context) =>
+    ScaffoldMessenger.of(context).removeCurrentSnackBar();
 
 /// Devuelve el aviso si no se guardó el cambio. `savedLocally` cuenta como
 /// guardado: el cambio ya está cifrado en este móvil.
@@ -301,6 +316,8 @@ Future<void> advancePlanStatus(
     showWishProblem(context, ref, result);
     return;
   }
+  if (_superseded(ref, plan.planId, next)) return;
+  _dropCurrentNotice(context);
   showRegalosSnackBar(
     context,
     SnackBar(

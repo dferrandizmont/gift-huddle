@@ -8,6 +8,7 @@ import '../../../core/layout/pane_scope.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/more_details.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/settings_icons.dart';
@@ -45,6 +46,9 @@ class RecoveryScreen extends ConsumerStatefulWidget {
 
 class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
   bool _busy = false;
+
+  /// Si «Cómo funciona» está desplegado.
+  bool _how = false;
 
   @override
   void initState() {
@@ -260,6 +264,17 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
             FilledButton(
               onPressed: _busy ? null : () => _open(rotate: false),
               child: Text(l10n.recoveryCreate),
+            ),
+            const SizedBox(height: 16),
+            // Debajo del botón: al desplegarse no mueve nada de lo de arriba.
+            MoreDetails(
+              title: l10n.recoveryHowTitle,
+              open: _how,
+              onToggle: () => setState(() => _how = !_how),
+              child: Text(
+                l10n.recoveryAbsentHow,
+                style: t.styles.body.copyWith(color: t.textSecondary),
+              ),
             ),
           ],
         );

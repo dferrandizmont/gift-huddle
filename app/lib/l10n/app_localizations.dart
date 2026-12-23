@@ -1180,6 +1180,18 @@ abstract class AppLocalizations {
   /// **'Apunta una idea, aunque todavía no sepas qué comprar.'**
   String get giftsEmptyMessage;
 
+  /// No description provided for @giftsHiddenTitle.
+  ///
+  /// In es, this message translates to:
+  /// **'Regalos ocultos'**
+  String get giftsHiddenTitle;
+
+  /// No description provided for @giftsHiddenBody.
+  ///
+  /// In es, this message translates to:
+  /// **'Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.'**
+  String get giftsHiddenBody;
+
   /// Etiqueta de un regalo sorpresa.
   ///
   /// In es, this message translates to:
@@ -3352,7 +3364,7 @@ abstract class AppLocalizations {
   /// **'Este móvil'**
   String get settingsSectionDevice;
 
-  /// Primera fila del grupo Este móvil en Ajustes; a su derecha va el nombre de la persona dueña de este móvil, o Nadie.
+  /// Primera fila del grupo Este móvil en Ajustes; a su derecha va el nombre de la persona dueña de este móvil, o Sin elegir.
   ///
   /// In es, this message translates to:
   /// **'Este móvil es de'**
@@ -3361,7 +3373,7 @@ abstract class AppLocalizations {
   /// Valor de la fila Este móvil es de cuando no se ha elegido a nadie, y última opción de su hoja.
   ///
   /// In es, this message translates to:
-  /// **'Nadie'**
+  /// **'Sin elegir'**
   String get settingsSelfNobody;
 
   /// Título de la hoja donde se elige la persona dueña de este móvil.
@@ -4334,6 +4346,12 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'De quién es'**
   String get deviceDetailOwner;
+
+  /// No description provided for @deviceDetailName.
+  ///
+  /// In es, this message translates to:
+  /// **'Nombre'**
+  String get deviceDetailName;
 
   /// Valor de «De quién es» cuando el móvil no tiene persona.
   ///
@@ -5418,7 +5436,7 @@ abstract class AppLocalizations {
   /// Cuerpo del aviso de móvil quitado por otro.
   ///
   /// In es, this message translates to:
-  /// **'Tus datos siguen en este móvil, y los cambios que no llegaron a subirse están solo aquí. Para que vuelva a sincronizarse, conéctalo de nuevo en persona con otro móvil de la familia.'**
+  /// **'Los regalos quedan ocultos en este móvil. Tus datos siguen en él, y los cambios que no llegaron a subirse están solo aquí. Para verlos y volver a sincronizar, conéctalo de nuevo en persona con otro móvil de la familia.'**
   String get healthRevokedBody;
 
   /// Botón del aviso de móvil quitado: lleva a unirse a la familia desde otro móvil.
@@ -6399,11 +6417,23 @@ abstract class AppLocalizations {
   /// **'Prepara un código para recuperar la lista si pierdes este móvil'**
   String get recoveryAbsentTitle;
 
-  /// Explicación del estado sin código: qué recupera y la copia cifrada con un solo móvil.
+  /// La frase siempre visible del estado sin código: al crearlo se guarda una copia cifrada, también con un solo móvil.
   ///
   /// In es, this message translates to:
-  /// **'Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil. Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.'**
+  /// **'Al crear el código, la app guarda una copia cifrada para sincronizar, aunque solo tengas este móvil.'**
   String get recoveryAbsentBody;
+
+  /// Parte plegada en «Cómo funciona» del estado sin código: qué recuperan las 24 palabras.
+  ///
+  /// In es, this message translates to:
+  /// **'Con las 24 palabras puedes recuperar la lista sincronizada en otro móvil con los mismos permisos.'**
+  String get recoveryAbsentHow;
+
+  /// Fila que despliega el resto de la explicación en la pantalla Código de recuperación.
+  ///
+  /// In es, this message translates to:
+  /// **'Cómo funciona'**
+  String get recoveryHowTitle;
 
   /// Aviso del estado sin código.
   ///
@@ -8288,6 +8318,12 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Deseo'**
   String get wishTag;
+
+  /// Subrótulo, dentro de una ocasión con muchos deseos, del bloque de los que nadie ha cogido; a su lado va cuántos son.
+  ///
+  /// In es, this message translates to:
+  /// **'Deseos sin coger'**
+  String get wishFreeHeading;
 
   /// Título del bloque fijo de la propia persona; sin cifras, fechas ni ocasión.
   ///

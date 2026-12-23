@@ -21,7 +21,8 @@ import '../../sync/application/family_devices.dart' show FamilyDeviceRow;
 import '../../sync/application/v2_health_provider.dart';
 import '../../sync/application/sync_v2_engine.dart' show UnbackedRevocation;
 import '../../sync/application/v2_resolution_actions.dart';
-import 'device_sheets.dart' show connectedPlainly, deviceTitle;
+import 'device_sheets.dart'
+    show connectedPlainly, deviceNumbers, deviceTitle, numberedDeviceTitle;
 
 // Avisos persistentes de Móviles de la familia que salen del estado v2 (fase 3,
 // lote 3b): otro móvil quitó este, sorpresas en pausa, la sincronización en
@@ -536,13 +537,23 @@ class _V2ResolutionSectionState extends ConsumerState<V2ResolutionSection> {
   }
 
   String _nameOf(AppLocalizations l10n, String deviceId) {
-    for (final row in widget.devices ?? const <FamilyDeviceRow>[]) {
+    final rows = widget.devices ?? const <FamilyDeviceRow>[];
+    for (final row in rows) {
       if (row.deviceId == deviceId) {
-        return deviceTitle(
+        final number = deviceNumbers(
           l10n,
-          row,
+          rows,
           people: widget.people,
           selfName: widget.selfName,
+        )[deviceId];
+        return numberedDeviceTitle(
+          deviceTitle(
+            l10n,
+            row,
+            people: widget.people,
+            selfName: widget.selfName,
+          ),
+          number,
         );
       }
     }

@@ -21,6 +21,8 @@ class SyncTiming {
   /// Crea los tiempos.
   const SyncTiming({
     this.debounce = const Duration(seconds: 2),
+    this.firstDebounce,
+    this.firstDebounceEvery = const Duration(seconds: 10),
     this.backoff = const [
       Duration(seconds: 5),
       Duration(seconds: 15),
@@ -48,6 +50,15 @@ class SyncTiming {
 
   /// Espera tras un cambio local para agrupar varios en una sola subida.
   final Duration debounce;
+
+  /// A shorter wait for an edit on its own, so that it reaches the other
+  /// phones sooner. A second edit within it goes back to [debounce], and so do
+  /// the ones that follow for [firstDebounceEvery], to keep several quick
+  /// edits in one or two uploads. Without it every edit waits [debounce].
+  final Duration? firstDebounce;
+
+  /// The least time between two uploads with [firstDebounce].
+  final Duration firstDebounceEvery;
 
   /// Esperas crecientes entre reintentos cuando falla la red; la última se
   /// repite.
@@ -147,7 +158,9 @@ final syncV2TransportProvider = Provider<SyncV2Transport?>((ref) {
 });
 
 /// Tiempos de la sincronización.
-final syncTimingProvider = Provider<SyncTiming>((ref) => const SyncTiming());
+final syncTimingProvider = Provider<SyncTiming>(
+  (ref) => const SyncTiming(firstDebounce: Duration(milliseconds: 600)),
+);
 
 /// Si conviene decir que quizá el operador bloquea el servicio: no se ha
 /// podido conectar con ningún host [kSyncBlockedHintAfter] veces seguidas

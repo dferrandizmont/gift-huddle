@@ -151,6 +151,19 @@ class SyncController extends Notifier<SyncStatus> {
   Future<void>? _stopping;
   bool _again = false;
   bool _requestedAgain = false;
+
+  /// Counts the document changes. A round compares it to know whether what it
+  /// has just confirmed includes them all.
+  int _documentChanges = 0;
+
+  /// The scheduled upload has a reason other than the document itself.
+  bool _uploadBeyondDocument = false;
+
+  /// The scheduled upload came due during a round, which may already cover it.
+  bool _uploadDue = false;
+
+  /// Time since the last upload scheduled with the shorter wait.
+  final _sinceFirstDebounce = Stopwatch();
   int? _versionDuringSync;
   ({V2Auth auth, SurpriseMigrationConservation state})? _migrationConservation;
   bool _claimingRecovery = false;
@@ -1225,24 +1238,56 @@ class SyncController extends Notifier<SyncStatus> {
       return;
     }
     final before = previous?.value?.doc;
-    if (before == null ||
-        !identical(before, fam.doc) ||
-        previous?.value?.protectionRevision != fam.protectionRevision) {
-      _scheduleUpload();
+    final beyondDocument =
+        before == null ||
+        previous?.value?.protectionRevision != fam.protectionRevision;
+    if (beyondDocument || !identical(before, fam.doc)) {
+      _scheduleUpload(beyondDocument: beyondDocument);
     }
   }
 
-  void _scheduleUpload() {
+  void _scheduleUpload({bool beyondDocument = true}) {
+    _documentChanges++;
+    _uploadBeyondDocument |= beyondDocument;
+    final timing = _timing;
+    final first = timing.firstDebounce;
+    final alone =
+        first != null &&
+        _debounce == null &&
+        !_uploadDue &&
+        _running == null &&
+        (!_sinceFirstDebounce.isRunning ||
+            _sinceFirstDebounce.elapsed >= timing.firstDebounceEvery);
+    if (alone) {
+      _sinceFirstDebounce
+        ..reset()
+        ..start();
+    }
     _debounce?.cancel();
-    _debounce = Timer(_timing.debounce, () {
+    _debounce = Timer(alone ? first : timing.debounce, () {
       _debounce = null;
-      unawaited(syncNow());
+      if (_running != null && !_uploadBeyondDocument) {
+        _uploadDue = true;
+      } else {
+        unawaited(syncNow());
+      }
     });
+  }
+
+  /// The round confirmed the local document as it is now, so the upload that
+  /// its own merge or an edit made meanwhile had scheduled has nothing to send.
+  void _dropCoveredUpload() {
+    if (_uploadBeyondDocument) return;
+    _debounce?.cancel();
+    _debounce = null;
+    _uploadDue = false;
   }
 
   void _resetSession() {
     _debounce?.cancel();
     _debounce = null;
+    _uploadBeyondDocument = false;
+    _uploadDue = false;
     _retry?.cancel();
     _retry = null;
     _peerPoll?.cancel();
@@ -1364,10 +1409,11 @@ class SyncController extends Notifier<SyncStatus> {
         _versionDuringSync = null;
         ok = await _once(migrationVersion: migrationVersion, trigger: trigger);
         migrationVersion = null;
-        trigger = _requestedAgain
+        trigger = _requestedAgain || _uploadDue
             ? _SyncTrigger.requested
             : _SyncTrigger.automatic;
       } while ((_again ||
+              _uploadDue ||
               (_versionDuringSync != null &&
                   (_version == null || _versionDuringSync! > _version!))) &&
           ok &&
@@ -1392,6 +1438,8 @@ class SyncController extends Notifier<SyncStatus> {
     if (uploadPending) migrationVersion = null;
     _debounce?.cancel();
     _debounce = null;
+    _uploadBeyondDocument = false;
+    _uploadDue = false;
     _retry?.cancel();
     _retry = null;
     _peerPoll?.cancel();
@@ -1680,6 +1728,7 @@ class SyncController extends Notifier<SyncStatus> {
                       SurpriseMigrationStatus.waitingForCapabilities ||
                   _migrationConservation?.state.completed == true) &&
               _debounce == null &&
+              !_uploadDue &&
               !_again) {
             _scheduleMigrationPoll(migrationVersion, saved);
             return true;
@@ -1882,7 +1931,20 @@ class SyncController extends Notifier<SyncStatus> {
           await familyStore.enableRemoteSync();
           await familyStore.setRecoveryActivationPending(false);
         }
-        await _maintainRecoveryWithinLock();
+        final synced = out.syncedDoc;
+        // Before RG 4 the document is not everything a round sends.
+        final wholeList =
+            out.remoteConfirmed == true &&
+            await local.commonFormatFloor() >= kCommonEnvelopeV4Version;
+        final changes = _documentChanges;
+        final covered =
+            synced != null && (await local.common()).sameContents(synced);
+        if (wholeList && covered && changes == _documentChanges) {
+          _dropCoveredUpload();
+        }
+        await _maintainRecoveryWithinLock(
+          localEditsPending: synced != null && !covered,
+        );
         if (!ref.mounted) return true;
         if (await _retireUnsharedListWithinLock(local, out)) return true;
         final watch = out.view.paired || await familyStore.remoteSyncEnabled();
@@ -2085,9 +2147,12 @@ class SyncController extends Notifier<SyncStatus> {
     return true;
   }
 
-  Future<void> _maintainRecoveryWithinLock() async {
+  Future<void> _maintainRecoveryWithinLock({
+    bool localEditsPending = false,
+  }) async {
     try {
-      await (await recoveryMaintenanceWithinLock(ref))?.maintain();
+      await (await recoveryMaintenanceWithinLock(ref))
+          ?.maintain(localEditsPending: localEditsPending);
       await ref.read(recoveryApplicationProvider.notifier).refresh();
     } on Object catch (error) {
       if (ref.mounted) {

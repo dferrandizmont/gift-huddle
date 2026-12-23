@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/presentation/reparto_sheet.dart';
 
 import '../helpers/screens.dart';
@@ -73,5 +74,55 @@ void main() {
     await tester.tap(find.text('Deshacer'));
     await settle(tester);
     expect(find.byKey(kRepartoSheetKey), findsOneWidget);
+  }, size: const Size(390, 844));
+
+  // QA 1.0.16 (web, F2): Esc justo después de cambiar un estado se llevaba
+  // también el aviso.
+  for (final size in const [Size(390, 844), Size(1280, 800)]) {
+    for (final esc in [true, false]) {
+      final how = esc ? 'con Esc' : 'tocando fuera';
+      screenTest(
+        'el aviso «Deshacer» sigue al cerrar la hoja $how (${size.width.round()})',
+        (tester, phone) async {
+          await openSheet(tester, phone);
+          await tester.tap(inSheet(find.bySemanticsLabel(label)));
+          await tester.pump(const Duration(milliseconds: 50));
+          if (esc) {
+            await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          } else {
+            await tester.tapAt(const Offset(8, 8));
+          }
+          await settle(tester);
+          expect(find.byKey(kRepartoSheetKey), findsNothing);
+          expect(find.text('$pijama: Envuelto'), findsOneWidget);
+
+          // Y «Deshacer» sigue devolviendo el estado.
+          await tester.tap(find.text('Deshacer'));
+          await settle(tester);
+          final state = await familyState(tester, phone);
+          expect(
+            state.view.gifts.firstWhere((g) => g.title == pijama).status,
+            GiftStatus.arrived,
+          );
+          expect(tester.takeException(), isNull);
+        },
+        size: size,
+      );
+    }
+  }
+
+  screenTest('deshecho dentro de la hoja, al cerrarla no vuelve el aviso', (
+    tester,
+    phone,
+  ) async {
+    await openSheet(tester, phone);
+    await tester.tap(inSheet(find.bySemanticsLabel(label)));
+    await settle(tester);
+    await tester.tap(find.text('Deshacer'));
+    await tester.pump(const Duration(milliseconds: 20));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.byKey(kRepartoSheetKey), findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
   }, size: const Size(390, 844));
 }

@@ -27,6 +27,22 @@ void main() {
     handle.dispose();
   });
 
+  testWidgets('con letra grande el filete cruza todo el ancho', (tester) async {
+    await pumpThemed(
+      tester,
+      const Align(
+        alignment: Alignment.topLeft,
+        child: SectionHeader(title: 'Reyes', trailing: '6 ene'),
+      ),
+      textScale: 2,
+    );
+    final box = find.descendant(
+      of: find.byType(SectionHeader),
+      matching: find.byType(DecoratedBox),
+    );
+    expect(tester.getSize(box.first).width, 390);
+  });
+
   testWidgets('con filete usa el separador del tema', (tester) async {
     await pumpThemed(tester, const SectionHeader(title: 'Reyes'));
     final t = RegalosTokens.of(tester.element(find.byType(SectionHeader)));

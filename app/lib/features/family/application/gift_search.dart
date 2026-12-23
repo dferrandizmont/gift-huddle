@@ -13,6 +13,11 @@ const String _to = 'aaaaaaeeeeiiiiooooouuuuncAAAAAAEEEEIIIIOOOOOUUUUNC';
 String searchFold(String text) {
   final out = StringBuffer();
   for (final rune in text.runes) {
+    // Casi todo son letras sin tilde: no hay nada que buscarles.
+    if (rune < 0x80) {
+      out.writeCharCode(rune);
+      continue;
+    }
     if (rune >= 0x0300 && rune <= 0x036f) continue;
     final char = String.fromCharCode(rune);
     final at = _from.indexOf(char);
@@ -24,47 +29,34 @@ String searchFold(String text) {
 /// Si [gift] (de [personName]) casa con [query]: cada palabra escrita tiene que
 /// aparecer en el nombre del regalo, en su nota, en la tienda o en el nombre de
 /// la persona. Sin palabras, no casa nada.
-bool giftMatchesQuery(Gift gift, String? personName, String query) {
-  final terms = searchFold(query)
-      .split(RegExp(r'\s+'))
-      .where((t) => t.isNotEmpty)
-      .toList();
+bool giftMatchesQuery(Gift gift, String? personName, String query) =>
+    _giftMatches(gift, personName, _termsOf(query));
+
+/// Las palabras de [query], listas para comparar.
+List<String> _termsOf(String query) =>
+    searchFold(query).split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+
+/// Si todas las [terms] (y alguna hay) aparecen en alguno de los [texts].
+bool _matches(List<String> terms, List<String?> texts) {
   if (terms.isEmpty) {
     return false;
   }
-  final haystack = searchFold(
-    [
-      gift.title,
-      gift.note,
-      gift.store,
-      personName,
-    ].whereType<String>().join('\n'),
-  );
+  final haystack = searchFold(texts.whereType<String>().join('\n'));
   return terms.every(haystack.contains);
 }
+
+bool _giftMatches(Gift gift, String? personName, List<String> terms) =>
+    _matches(terms, [gift.title, gift.note, gift.store, personName]);
+
+bool _wishMatches(Wish wish, String? personName, List<String> terms) =>
+    _matches(terms, [wish.title, wish.description, wish.url, personName]);
 
 /// Si [wish] (de [personName]) casa con [query]: cada palabra escrita tiene
 /// que aparecer en el título, la descripción o el enlace del deseo, o en el
 /// nombre de la persona. Solo mira lo visible: lo que otros apuntan (tienda,
 /// notas) está en el plan, no aquí.
-bool wishMatchesQuery(Wish wish, String? personName, String query) {
-  final terms = searchFold(query)
-      .split(RegExp(r'\s+'))
-      .where((t) => t.isNotEmpty)
-      .toList();
-  if (terms.isEmpty) {
-    return false;
-  }
-  final haystack = searchFold(
-    [
-      wish.title,
-      wish.description,
-      wish.url,
-      personName,
-    ].whereType<String>().join('\n'),
-  );
-  return terms.every(haystack.contains);
-}
+bool wishMatchesQuery(Wish wish, String? personName, String query) =>
+    _wishMatches(wish, personName, _termsOf(query));
 
 /// Lo que encuentra el buscador: los regalos y los deseos que todavía no son
 /// un regalo para este lector.
@@ -102,11 +94,13 @@ final searchResultsProvider = Provider.autoDispose
           for (final plan in e.value)
             if (wishById[e.key] case final Wish wish) plan.planId: wish,
       };
+      // Una vez por búsqueda, no por regalo.
+      final terms = _termsOf(query);
       bool giftFound(Gift gift) {
         final name = names[gift.recipientId];
-        if (giftMatchesQuery(gift, name, query)) return true;
+        if (_giftMatches(gift, name, terms)) return true;
         final wish = wishOfPlan[gift.id];
-        return wish != null && wishMatchesQuery(wish, name, query);
+        return wish != null && _wishMatches(wish, name, terms);
       }
 
       return SearchResults(
@@ -122,7 +116,7 @@ final searchResultsProvider = Provider.autoDispose
           for (final wish in view.visibleWishes)
             if (names.containsKey(wish.recipientId) &&
                 (plansByWish[wish.id]?.isEmpty ?? true) &&
-                wishMatchesQuery(wish, names[wish.recipientId], query))
+                _wishMatches(wish, names[wish.recipientId], terms))
               wish,
         ],
       );

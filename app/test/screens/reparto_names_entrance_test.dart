@@ -182,15 +182,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       // A mitad de camino, el nombre de la rejilla espera oculto y el que
       // viaja ocupa su sitio: nunca hay un nombre de la rejilla a medias.
-      final hidden = tester
-          .widgetList<FadeTransition>(
-            find.ancestor(
-              of: find.text('Nora'),
-              matching: find.byType(FadeTransition),
-            ),
-          )
-          .where((f) => f.opacity.value == 0);
-      expect(hidden, isNotEmpty);
+      expect(anchorOpacitiesAbove(find.text('Nora')), contains(0));
       await settle(tester);
       expect(lowestOpacity(tester, 'Nora'), 1);
       expect(find.text('Nora'), findsOneWidget);

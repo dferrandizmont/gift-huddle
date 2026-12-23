@@ -28,7 +28,11 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/gift_status_map.dart';
 import '../../../core/widgets/regalos_snack_bar.dart'
-    show regalosSnackBar, regalosSnackBarStyle, showRegalosSnackBar;
+    show
+        regalosSnackBar,
+        regalosSnackBarStyle,
+        showRegalosSnackBar,
+        snackBarWithAction;
 import '../../../core/widgets/status_checkbox.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
@@ -116,12 +120,14 @@ Future<void> showRepartoPersonSheet(
         recipient: recipient,
         label: l10n.repartoPersonSheetLabel(recipient.name),
         onOpenList: onOpenList,
-        contentBuilder: (openList, onDrag, onDragEnd) => RepartoPersonSheet(
-          recipient: recipient,
-          onOpenList: openList,
-          onDrag: onDrag,
-          onDragEnd: onDragEnd,
-        ),
+        contentBuilder: (openList, onDrag, onDragEnd, armed) =>
+            RepartoPersonSheet(
+              recipient: recipient,
+              onOpenList: openList,
+              onDrag: onDrag,
+              onDragEnd: onDragEnd,
+              armed: armed,
+            ),
       ),
     ),
   );
@@ -216,6 +222,7 @@ class _RepartoSheet extends StatefulWidget {
     VoidCallback openList,
     ValueChanged<double> onDrag,
     ValueChanged<double> onDragEnd,
+    ValueListenable<bool> armed,
   )?
   contentBuilder;
 
@@ -236,12 +243,31 @@ class _RepartoSheetState extends State<_RepartoSheet>
   late final AnimationController _slide = AnimationController(vsync: this);
 
   final GlobalKey<_SheetContentState> _content = GlobalKey();
+  final GlobalKey<_NoticeMessengerState> _notices = GlobalKey();
 
   /// Lo que mide la hoja ahora: los avisos de dentro («Deshacer») se pintan
   /// justo encima de ella y no tapan sus botones.
   final ValueNotifier<double> _sheetHeight = ValueNotifier<double>(0);
   bool _closing = false;
   bool _started = false;
+
+  /// Lo mismo que [_closing] para quien pinta: cambiarlo rehace solo el
+  /// que se come los toques, no la hoja que se está yendo.
+  final ValueNotifier<bool> _leaving = ValueNotifier<bool>(false);
+
+  /// Un doble toque sobre el nombre no llega a las casillas de la ficha, que
+  /// cambian el reparto para toda la familia: se arman cuando pasa esto.
+  final ValueNotifier<bool> _armed = ValueNotifier<bool>(false);
+  // Un reloj y no una animación: es un margen para el dedo, no pide cuadros.
+  Timer? _arming;
+
+  /// Ya fuera de la vista, la ruta sigue un momento comiéndose los toques: el
+  /// que va a lo que se estaba viendo no cae en lo que hay debajo.
+  late final AnimationController _linger = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 100),
+    animationBehavior: AnimationBehavior.preserve,
+  );
 
   /// Sin panel: un rectángulo vacío, que cuenta como la ventana entera.
   static const ValueListenable<Rect> _noPane = AlwaysStoppedAnimation<Rect>(
@@ -261,6 +287,10 @@ class _RepartoSheetState extends State<_RepartoSheet>
       return;
     }
     _started = true;
+    _arming = Timer(
+      const Duration(milliseconds: 300),
+      () => _armed.value = true,
+    );
     if (RegalosMotion.of(context).reduce) {
       _grow.animateTo(1, duration: RegalosMotion.fade, curve: Curves.linear);
     } else {
@@ -272,6 +302,10 @@ class _RepartoSheetState extends State<_RepartoSheet>
   void dispose() {
     _grow.dispose();
     _slide.dispose();
+    _arming?.cancel();
+    _linger.dispose();
+    _leaving.dispose();
+    _armed.dispose();
     _sheetHeight.dispose();
     widget.bumps.clear();
     super.dispose();
@@ -281,7 +315,14 @@ class _RepartoSheetState extends State<_RepartoSheet>
     if (_closing) {
       return;
     }
+    // Desde aquí ningún toque hace nada, ni en la hoja que se va.
     _closing = true;
+    _leaving.value = true;
+    // El «Deshacer» que estuviera puesto sigue en la pantalla de detrás.
+    final outer = _outerMessenger;
+    if (outer != null && outer.mounted) {
+      _notices.currentState?.handOver(outer, regalosSnackBarStyle(context));
+    }
     // La elección a medias se guarda mientras la hoja se va; se espera a que
     // acabe antes de quitarla, y si falla el aviso va al mensajero de detrás.
     final applied = _content.currentState?.flush();
@@ -302,8 +343,22 @@ class _RepartoSheetState extends State<_RepartoSheet>
       );
     }
     await applied;
-    if (mounted && pop) {
+    if (!pop || !mounted) {
+      return;
+    }
+    final route = ModalRoute.of(context)!;
+    await _linger.forward();
+    if (mounted && route.isActive) {
+      _removeRoute(navigator, route);
+    }
+  }
+
+  void _removeRoute(NavigatorState navigator, ModalRoute<Object?> route) {
+    if (route.isCurrent) {
       navigator.pop();
+    } else {
+      // Se abrió algo encima mientras se iba: se quita la hoja, no eso.
+      navigator.removeRoute(route);
     }
   }
 
@@ -321,12 +376,7 @@ class _RepartoSheetState extends State<_RepartoSheet>
     if (!route.isActive) {
       return;
     }
-    if (route.isCurrent) {
-      navigator.pop();
-    } else {
-      // Se abrió algo encima mientras se iba: se quita la hoja, no eso.
-      navigator.removeRoute(route);
-    }
+    _removeRoute(navigator, route);
     open();
   }
 
@@ -396,6 +446,7 @@ class _RepartoSheetState extends State<_RepartoSheet>
                 () => unawaited(_closeAndOpen(widget.onOpenList)),
                 _drag,
                 _dragEnd,
+                _armed,
               )
             : _SheetContent(
                 key: _content,
@@ -439,123 +490,201 @@ class _RepartoSheetState extends State<_RepartoSheet>
           unawaited(_close());
           return KeyEventResult.handled;
         },
-        child: Semantics(
-          scopesRoute: true,
-          namesRoute: true,
-          explicitChildNodes: true,
-          label:
-              widget.label ??
-              l10n.repartoSheetLabel(giverName, widget.recipient.name),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // El velo se funde con `soft`.
-              AnimatedBuilder(
-                animation: Listenable.merge([_grow, _slide]),
-                builder: (context, _) {
-                  final grow = motion.reduce
-                      ? _grow.value.clamp(0.0, 1.0)
-                      : RegalosCurves.soft.transform(
-                          _grow.value.clamp(0.0, 1.0),
-                        );
-                  final slide = motion.reduce ? 0.0 : _slide.value;
-                  return GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _close,
-                    child: Semantics(
-                      button: true,
-                      label: l10n.actionClose,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _leaving,
+          builder: (context, leaving, child) =>
+              AbsorbPointer(absorbing: leaving, child: child),
+          child: Semantics(
+            scopesRoute: true,
+            namesRoute: true,
+            explicitChildNodes: true,
+            label:
+                widget.label ??
+                l10n.repartoSheetLabel(giverName, widget.recipient.name),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // El velo se funde con `soft`.
+                AnimatedBuilder(
+                  animation: Listenable.merge([_grow, _slide]),
+                  builder: (context, _) {
+                    final grow = motion.reduce
+                        ? _grow.value.clamp(0.0, 1.0)
+                        : RegalosCurves.soft.transform(
+                            _grow.value.clamp(0.0, 1.0),
+                          );
+                    final slide = motion.reduce ? 0.0 : _slide.value;
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
                       onTap: _close,
-                      child: ColoredBox(
-                        color: t.scrim.withValues(
-                          alpha: t.scrim.a * grow * (1 - slide),
+                      child: Semantics(
+                        button: true,
+                        label: l10n.actionClose,
+                        onTap: _close,
+                        child: ColoredBox(
+                          color: t.scrim.withValues(
+                            alpha: t.scrim.a * grow * (1 - slide),
+                          ),
                         ),
                       ),
-                    ),
-                  );
-                },
-              ),
-              // El mismo árbol a cualquier ancho: girar con la hoja abierta no
-              // pierde nada. Fuera de la hoja (a sus lados) el toque llega al
-              // velo y la cierra.
-              ValueListenableBuilder<Rect>(
-                valueListenable: widget.anchor ?? _noPane,
-                builder: (context, pane, child) => Padding(
-                  padding: wide
-                      ? PaneAligned.insetsFor(
-                          pane: pane,
-                          windowWidth: window.width,
-                          maxWidth: RegalosLayout.sheetWidth,
-                        )
-                      : EdgeInsets.zero,
-                  child: child,
+                    );
+                  },
                 ),
-                // Los avisos de la hoja («Deshacer» al cambiar un estado) van
-                // en su propio mensajero: el del fondo queda tapado por la hoja
-                // y el velo. Se pinta encima de la hoja, centrado en su panel.
-                child: SheetPane(
-                  // Lo que se abre desde la hoja (el selector de estado) se
-                  // centra en su mismo panel.
-                  anchor: widget.anchor,
-                  child: ScaffoldMessenger(
-                    child: Scaffold(
-                      backgroundColor: Colors.transparent,
-                      resizeToAvoidBottomInset: false,
-                      // Los avisos se apoyan sobre la hoja, no sobre el borde de
-                      // la ventana, donde tapaban «Añadir regalo» y «Ver la lista
-                      // de…». Un hueco sin toques del alto de la hoja basta: el
-                      // `Scaffold` pone los avisos encima de él.
-                      extendBody: true,
-                      bottomNavigationBar: _SheetNoticeSpace(
-                        height: _sheetHeight,
-                        maxHeight: window.height * 0.55,
-                      ),
-                      // El `Scaffold` se queda con los toques de su área: el
-                      // toque de fuera de la hoja cierra desde aquí, como el
-                      // velo (que es el que lleva la acción «Cerrar» para el
-                      // lector de pantalla: este no añade otra sin nombre).
-                      body: MediaQuery(
-                        data: outerMedia,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ExcludeSemantics(
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: _close,
+                // El mismo árbol a cualquier ancho: girar con la hoja abierta no
+                // pierde nada. Fuera de la hoja (a sus lados) el toque llega al
+                // velo y la cierra.
+                ValueListenableBuilder<Rect>(
+                  valueListenable: widget.anchor ?? _noPane,
+                  builder: (context, pane, child) => Padding(
+                    padding: wide
+                        ? PaneAligned.insetsFor(
+                            pane: pane,
+                            windowWidth: window.width,
+                            maxWidth: RegalosLayout.sheetWidth,
+                          )
+                        : EdgeInsets.zero,
+                    child: child,
+                  ),
+                  // Los avisos de la hoja («Deshacer» al cambiar un estado) van
+                  // en su propio mensajero: el del fondo queda tapado por la hoja
+                  // y el velo. Se pinta encima de la hoja, centrado en su panel.
+                  child: SheetPane(
+                    // Lo que se abre desde la hoja (el selector de estado) se
+                    // centra en su mismo panel.
+                    anchor: widget.anchor,
+                    child: _NoticeMessenger(
+                      key: _notices,
+                      child: Scaffold(
+                        backgroundColor: Colors.transparent,
+                        resizeToAvoidBottomInset: false,
+                        // Los avisos se apoyan sobre la hoja, no sobre el borde de
+                        // la ventana, donde tapaban «Añadir regalo» y «Ver la lista
+                        // de…». Un hueco sin toques del alto de la hoja basta: el
+                        // `Scaffold` pone los avisos encima de él.
+                        extendBody: true,
+                        bottomNavigationBar: _SheetNoticeSpace(
+                          height: _sheetHeight,
+                          maxHeight: window.height * 0.55,
+                        ),
+                        // El `Scaffold` se queda con los toques de su área: el
+                        // toque de fuera de la hoja cierra desde aquí, como el
+                        // velo (que es el que lleva la acción «Cerrar» para el
+                        // lector de pantalla: este no añade otra sin nombre).
+                        body: MediaQuery(
+                          data: outerMedia,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ExcludeSemantics(
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: _close,
+                                ),
                               ),
-                            ),
-                            _Reveal(
-                              grow: _grow,
-                              // Con «Reducir movimiento» se funde toda la hoja; si
-                              // no, solo el contenido (la hoja ya crece).
-                              wholeSheet: motion.reduce,
-                              builder: (content) => _GrowingSheet(
-                                from: widget.from,
-                                fromColor: widget.fromColor,
-                                color: t.sheet,
-                                edge: t.sheetEdge,
-                                shadow: t.shadow,
-                                morph: !motion.reduce,
+                              _Reveal(
                                 grow: _grow,
-                                slide: _slide,
-                                height: _sheetHeight,
-                                child: content,
+                                // Con «Reducir movimiento» se funde toda la hoja; si
+                                // no, solo el contenido (la hoja ya crece).
+                                wholeSheet: motion.reduce,
+                                builder: (content) => _GrowingSheet(
+                                  from: widget.from,
+                                  fromColor: widget.fromColor,
+                                  color: t.sheet,
+                                  edge: t.sheetEdge,
+                                  shadow: t.shadow,
+                                  morph: !motion.reduce,
+                                  grow: _grow,
+                                  slide: _slide,
+                                  height: _sheetHeight,
+                                  child: content,
+                                ),
+                                child: sheet,
                               ),
-                              child: sheet,
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
     );
+  }
+}
+
+/// El mensajero de la hoja: el de siempre, que además sabe pasar al de la
+/// pantalla de detrás el aviso con acción («Deshacer») cuando la hoja se
+/// cierra, en vez de llevárselo consigo (QA 1.0.16, web F2).
+class _NoticeMessenger extends ScaffoldMessenger {
+  const _NoticeMessenger({super.key, required super.child});
+
+  @override
+  _NoticeMessengerState createState() => _NoticeMessengerState();
+}
+
+class _NoticeMessengerState extends ScaffoldMessengerState {
+  /// El aviso con acción que está puesto y sin usar.
+  SnackBar? _pendingAction;
+
+  /// Desde que la hoja se va, quien recibe los avisos.
+  ScaffoldMessengerState? _heir;
+
+  void handOver(ScaffoldMessengerState heir, AnimationStyle style) {
+    _heir = heir;
+    final notice = _pendingAction;
+    if (notice == null) {
+      return;
+    }
+    _pendingAction = null;
+    removeCurrentSnackBar();
+    heir
+      ..hideCurrentSnackBar()
+      ..showSnackBar(notice, snackBarAnimationStyle: style);
+  }
+
+  @override
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason> showSnackBar(
+    SnackBar snackBar, {
+    AnimationStyle? snackBarAnimationStyle,
+  }) {
+    final heir = _heir;
+    if (heir != null && heir.mounted) {
+      heir.hideCurrentSnackBar();
+      return heir.showSnackBar(
+        snackBar,
+        snackBarAnimationStyle: snackBarAnimationStyle,
+      );
+    }
+    var shown = snackBar;
+    final action = snackBar.action;
+    if (action != null) {
+      // Ya usado, no hay nada que pasar.
+      shown = snackBarWithAction(
+        snackBar,
+        SnackBarAction(
+          label: action.label,
+          onPressed: () {
+            _pendingAction = null;
+            action.onPressed();
+          },
+        ),
+      );
+    }
+    _pendingAction = action == null ? null : shown;
+    final controller = super.showSnackBar(
+      shown,
+      snackBarAnimationStyle: snackBarAnimationStyle,
+    );
+    controller.closed.then((_) {
+      if (identical(_pendingAction, shown)) {
+        _pendingAction = null;
+      }
+    });
+    return controller;
   }
 }
 
@@ -607,10 +736,9 @@ class _Reveal extends StatelessWidget {
     builder: (context, child) {
       final g = grow.value.clamp(0.0, 1.0);
       final opacity = wholeSheet ? g : ((g - 0.3) / 0.7).clamp(0.0, 1.0);
-      final faded = !wholeSheet && opacity < 1
-          ? Opacity(opacity: opacity, child: child)
-          : child!;
-      final sheet = builder(faded);
+      final sheet = builder(
+        Opacity(opacity: wholeSheet ? 1 : opacity, child: child),
+      );
       // Siempre con el mismo árbol: poner o quitar el `Opacity` al empezar o
       // acabar el fundido volvía a montar el contenido de la hoja.
       return wholeSheet ? Opacity(opacity: opacity, child: sheet) : sheet;

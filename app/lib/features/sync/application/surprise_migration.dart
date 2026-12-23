@@ -2644,11 +2644,15 @@ class SurpriseMigration {
     );
   }
 
-  Future<V2SyncOutcome> synchronizeFull(
+  /// Call under the family lock. The result sends the prepared upload, if
+  /// there is one, and belongs outside it: an edit must not wait for the
+  /// network. [withinLock] takes the lock again to settle the response.
+  Future<Future<V2SyncOutcome> Function()> synchronizeFull(
     V2SyncState state,
     FamilyDoc current, {
     required DeviceRegistry remoteRegistry,
     required bool readOnly,
+    required Future<T> Function<T>(Future<T> Function()) withinLock,
     bool handoffWebCommon = false,
   }) async {
     if (!readOnly && _hasMobileCredential) {
@@ -2657,7 +2661,9 @@ class SurpriseMigration {
         // A pending phone can add only the record that requests its change.
         final digest = view.self.recordDigest;
         if (remoteRegistry.recordByDigest(digest) != null) {
-          return _fullOutcome(status: RemoteCommonStatus.unknownWriter);
+          return _settled(
+            _fullOutcome(status: RemoteCommonStatus.unknownWriter),
+          );
         }
         final original = (snapshot.registry as Map).cast<String, Object?>();
         declarations = {
@@ -2697,7 +2703,7 @@ class SurpriseMigration {
       if (readOnly) {
         throw const V2RecoveryIncompleteException('person_not_approved');
       }
-      return _fullOutcome(status: RemoteCommonStatus.unknownWriter);
+      return _settled(_fullOutcome(status: RemoteCommonStatus.unknownWriter));
     }
     final OpenedCommonEnvelopeV4 remote;
     try {
@@ -2710,13 +2716,15 @@ class SurpriseMigration {
       // Keep the common untouched while another phone reviews its new record.
       // The pause keeps its own reason, and the edits made here since the
       // last common this phone opened stay local until it ends.
-      return _fullOutcome(
-        confirmed: await _recordBlockedFull(
-          state,
-          current,
-          pendingWriter: pending.deviceId,
+      return _settled(
+        _fullOutcome(
+          confirmed: await _recordBlockedFull(
+            state,
+            current,
+            pendingWriter: pending.deviceId,
+          ),
+          status: RemoteCommonStatus.unknownWriter,
         ),
-        status: RemoteCommonStatus.unknownWriter,
       );
     } on EnvelopeMissingKeyException {
       if (readOnly) {
@@ -2736,9 +2744,11 @@ class SurpriseMigration {
           ),
         ]);
       }
-      return _fullOutcome(
-        confirmed: await _recordBlockedFull(state, current),
-        status: RemoteCommonStatus.missingKey,
+      return _settled(
+        _fullOutcome(
+          confirmed: await _recordBlockedFull(state, current),
+          status: RemoteCommonStatus.missingKey,
+        ),
       );
     }
     if (readOnly) {
@@ -2759,22 +2769,33 @@ class SurpriseMigration {
         registry: registry,
         view: verifiedView,
         run: run,
-      )._installOpenedFull(state, current, remote, readOnly: true);
+      )._installOpenedFull(
+        state,
+        current,
+        remote,
+        readOnly: true,
+        withinLock: withinLock,
+      );
     }
     return _installOpenedFull(
       state,
       current,
       remote,
       readOnly: false,
+      withinLock: withinLock,
       handoffWebCommon: handoffWebCommon,
     );
   }
 
-  Future<V2SyncOutcome> _installOpenedFull(
+  static Future<V2SyncOutcome> Function() _settled(V2SyncOutcome outcome) =>
+      () async => outcome;
+
+  Future<Future<V2SyncOutcome> Function()> _installOpenedFull(
     V2SyncState state,
     FamilyDoc current,
     OpenedCommonEnvelopeV4 remote, {
     required bool readOnly,
+    required Future<T> Function<T>(Future<T> Function()) withinLock,
     bool handoffWebCommon = false,
   }) async {
     var journal = await local.readMigrationJournal();
@@ -3093,11 +3114,14 @@ class SurpriseMigration {
     final confirmed =
         !changed || await _visibleEditsConfirmed(installed, remote.doc);
     if (readOnly || !acceptedNotice) {
-      return _fullOutcome(
-        confirmed: confirmed,
-        migration: acceptedNotice
-            ? SurpriseMigrationStatus.idle
-            : SurpriseMigrationStatus.noticeRequired,
+      return _settled(
+        _fullOutcome(
+          syncedDoc: installed,
+          confirmed: confirmed,
+          migration: acceptedNotice
+              ? SurpriseMigrationStatus.idle
+              : SurpriseMigrationStatus.noticeRequired,
+        ),
       );
     }
     if (activeCredential(snapshot.devices, _me)!.commonFormat <
@@ -3122,23 +3146,52 @@ class SurpriseMigration {
         (remote.candidate != null &&
             !remote.candidate!.sealableIn(view, syncId: auth.syncId));
     if (!changed && !needsRotation) {
-      return _fullOutcome(uploaded: confirmedCuts.isNotEmpty);
+      return _settled(
+        _fullOutcome(syncedDoc: installed, uploaded: confirmedCuts.isNotEmpty),
+      );
     }
     // Wait for a signed retirement before distributing a replacement to the
     // remaining audience, even when the service already disabled access.
     if (_fullHealth().departedDevices.isNotEmpty &&
         remote.header.mode == CommonKeyMode.epoch) {
-      return _fullOutcome(confirmed: confirmed);
+      return _settled(
+        _fullOutcome(syncedDoc: installed, confirmed: confirmed),
+      );
     }
+    Future<V2SyncOutcome> failed(Object error, StackTrace stack) async {
+      if (_capacityError(error)) {
+        return _fullOutcome(
+          syncedDoc: installed,
+          confirmed: confirmed,
+          migration:
+              !confirmed &&
+                  (error is SyncTransportException ||
+                      await _visibleTooLarge(installed))
+              ? SurpriseMigrationStatus.capacity
+              : SurpriseMigrationStatus.idle,
+        );
+      }
+      if (error is V2MigrationResponseLost ||
+          (error is SyncTransportException &&
+              (error.failure == SyncFailure.network ||
+                  error.failure == SyncFailure.server) &&
+              error.retryAfter == null)) {
+        throw const SurpriseMigrationRetry();
+      }
+      Error.throwWithStackTrace(error, stack);
+    }
+
+    final String id;
+    final V2SnapshotUpload upload;
     try {
       final key = _key(await _commonRef(installed));
       final retired = state.revokedWebCredentials.toList()..sort();
       final context = retired.isEmpty && !forceReseal
           ? ''
           : '/${legacyMigrationDigest([retired, forceReseal])}';
-      final id = 'full/${snapshot.version}/${key.sha256}$context';
+      id = 'full/${snapshot.version}/${key.sha256}$context';
       final previous = journal.attempts[id];
-      final upload = previous == null
+      upload = previous == null
           ? await fullUpload(
               installed,
               mode: remote.header.mode,
@@ -3190,40 +3243,33 @@ class SurpriseMigration {
           );
         });
       }
-      final result = await transport.putList(
-        auth,
-        version: snapshot.version,
-        body: upload,
-      );
-      if (result is V2WriteOk) {
-        await local.updateMigrationJournal(
-          (j) => j.recordAttemptResult(id, MigrationAttemptResult.uploaded),
+    } on Object catch (error, stack) {
+      return _settled(await failed(error, stack));
+    }
+    return () async {
+      final V2WriteResult result;
+      try {
+        result = await transport.putList(
+          auth,
+          version: snapshot.version,
+          body: upload,
         );
-        throw const SurpriseMigrationRetry(progress: true);
+      } on Object catch (error, stack) {
+        return withinLock(() => failed(error, stack));
       }
       if (result is V2WriteNotFound) throw const V2ListGoneException();
-      throw const SurpriseMigrationRetry();
-    } on Object catch (error) {
-      if (_capacityError(error)) {
-        return _fullOutcome(
-          confirmed: confirmed,
-          migration:
-              !confirmed &&
-                  (error is SyncTransportException ||
-                      await _visibleTooLarge(installed))
-              ? SurpriseMigrationStatus.capacity
-              : SurpriseMigrationStatus.idle,
-        );
-      }
-      if (error is V2MigrationResponseLost ||
-          (error is SyncTransportException &&
-              (error.failure == SyncFailure.network ||
-                  error.failure == SyncFailure.server) &&
-              error.retryAfter == null)) {
-        throw const SurpriseMigrationRetry();
-      }
-      rethrow;
-    }
+      if (result is! V2WriteOk) throw const SurpriseMigrationRetry();
+      await withinLock(
+        () => local.updateMigrationJournal((j) {
+          // Another operation may have confirmed and released it meanwhile.
+          if (j.attempts[id]?.result == MigrationAttemptResult.pending) {
+            j.recordAttemptResult(id, MigrationAttemptResult.uploaded);
+          }
+        }),
+      );
+      // Edits saved during the upload leave with the next snapshot.
+      throw const SurpriseMigrationRetry(progress: true);
+    };
   }
 
   Future<Set<String>> _coveredFullWrites(
@@ -3261,6 +3307,7 @@ class SurpriseMigration {
   }
 
   V2SyncOutcome _fullOutcome({
+    FamilyDoc? syncedDoc,
     bool? confirmed = true,
     bool uploaded = false,
     SurpriseMigrationStatus migration = SurpriseMigrationStatus.idle,
@@ -3279,6 +3326,7 @@ class SurpriseMigration {
       rejectedSlots: 0,
       migrationStatus: migration,
       remoteConfirmed: confirmed,
+      syncedDoc: syncedDoc,
       commonStatus: status,
       published: status == RemoteCommonStatus.opened
           ? V2Published(

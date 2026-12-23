@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../../core/motion/flat_fade.dart';
+import '../../../core/motion/slide_scale.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import 'reparto_grid.dart' show RepartoAvatar;
@@ -115,8 +116,18 @@ class RepartoAnchor extends StatefulWidget {
     super.key,
     required this.stage,
     required this.id,
+    this.background,
+    this.margin = const EdgeInsets.all(1),
     required this.child,
   });
+
+  /// El color liso que hay detrás ([RegalosTokens.bg] si no se dice): el
+  /// ancla se funde sobre él sin capa. Al volver a la rejilla se funden a la
+  /// vez los nombres y avatares de todas las personas que no vuelan.
+  final Color? background;
+
+  /// Cuánto se sale el velo del fundido ([FlatFade.margin]).
+  final EdgeInsets margin;
 
   /// El escenario de la vista.
   final RepartoStage? stage;
@@ -197,8 +208,10 @@ class _RepartoAnchorState extends State<RepartoAnchor>
     if (s == null) {
       return widget.child;
     }
-    return FadeTransition(
+    return FlatFade(
       opacity: _opacity,
+      color: widget.background ?? RegalosTokens.of(context).bg,
+      margin: widget.margin,
       child: KeyedSubtree(key: s.key(widget.id), child: widget.child),
     );
   }
@@ -214,32 +227,57 @@ class RepartoEntrance extends InheritedWidget {
     required super.child,
   });
 
-  /// Si los bloques que se pinten ahora deben entrar escalonados.
-  final bool active;
+  /// Si los bloques que se monten ahora deben entrar escalonados. Se pregunta
+  /// al montarlos y no se avisa cuando cambia: a los que ya están no les dice
+  /// nada, y avisar reconstruía la vista entera en plena entrada y al
+  /// aterrizar el último vuelo.
+  final ValueGetter<bool> active;
 
   /// Si hay entrada escalonada en este contexto.
   static bool of(BuildContext context) =>
-      context.dependOnInheritedWidgetOfExactType<RepartoEntrance>()?.active ??
+      context.getInheritedWidgetOfExactType<RepartoEntrance>()?.active() ??
       false;
 
   @override
-  bool updateShouldNotify(RepartoEntrance old) => old.active != active;
+  bool updateShouldNotify(RepartoEntrance old) => false;
 }
 
-/// El fundido de una entrada de Reparto: sin capa fuera de pantalla sobre el
-/// color liso [color] ([FlatFade]) y con lo que entra pintado una sola vez
-/// mientras dura.
-Widget _introFade(
-  double value,
-  Color? color,
-  Widget child, {
+/// La entrada de un trozo de Reparto: se funde sin capa fuera de pantalla sobre
+/// el color liso [color] ([FlatFade]), se mueve y crece en la pintura
+/// ([SlideScale]), y lo que entra se pinta una sola vez mientras dura.
+///
+/// El árbol es el mismo antes, durante y después: montar o desmontar los
+/// envoltorios al acabar volvía a crear el contenido de cada celda, una detrás
+/// de otra, en plena onda.
+Widget _intro({
+  required Animation<double> animation,
+  required double Function(double value) opacity,
+  required double Function(double value) dy,
+  required Color? color,
+  required Widget child,
+  double Function(double value)? scale,
   EdgeInsets margin = kEntranceVeilMargin,
-}) => FlatFade(
-  opacity: AlwaysStoppedAnimation<double>(value.clamp(0.0, 1.0)),
-  color: color,
-  margin: margin,
-  child: RepaintBoundary(child: child),
+}) => SlideScale(
+  animation: animation,
+  dy: dy,
+  scale: scale,
+  child: FlatFade(
+    opacity: animation.drive(_Read(opacity)),
+    color: color,
+    margin: margin,
+    child: AnimatingBoundary(animation: animation, child: child),
+  ),
 );
+
+/// Convierte el valor del controlador en la opacidad de la entrada.
+class _Read extends Animatable<double> {
+  const _Read(this._read);
+
+  final double Function(double value) _read;
+
+  @override
+  double transform(double t) => _read(t).clamp(0.0, 1.0);
+}
 
 /// Un bloque de una vista que, tras un cambio de vista, entra escalonado:
 /// 16 ms de retraso por bloque, `translateY` 8 → 0 y opacidad con el muelle
@@ -319,42 +357,35 @@ class _RepartoBlockState extends State<RepartoBlock>
     super.dispose();
   }
 
+  /// El avance del muelle para el valor [value] del controlador.
+  double _spring(double value) {
+    final elapsed = value * _controller!.duration!.inMilliseconds;
+    final t =
+        ((elapsed - _delayMs) / RegalosSprings.flightDuration.inMilliseconds)
+            .clamp(0.0, 1.0);
+    return RegalosCurves.flight.transform(t);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = _controller;
     if (c == null) {
       return widget.child;
     }
-    final color = widget.flat
-        ? widget.background ?? RegalosTokens.of(context).bg
-        : null;
-    return AnimatedBuilder(
+    // El límite de fuera evita que la entrada repinte la cabecera o el pie
+    // enteros; desaparece con ella.
+    return AnimatingBoundary(
       animation: c,
-      child: widget.child,
-      builder: (context, child) {
-        if (c.isCompleted) {
-          return child!;
-        }
-        // El límite de fuera evita que la entrada repinte la cabecera o el
-        // pie enteros; desaparece con ella.
-        if (_reduce) {
-          return RepaintBoundary(
-            child: _introFade(c.value, color, child!, margin: widget.margin),
-          );
-        }
-        final elapsed = c.value * c.duration!.inMilliseconds;
-        final t =
-            ((elapsed - _delayMs) /
-                    RegalosSprings.flightDuration.inMilliseconds)
-                .clamp(0.0, 1.0);
-        final s = RegalosCurves.flight.transform(t);
-        return RepaintBoundary(
-          child: Transform.translate(
-            offset: Offset(0, 8 * (1 - s)),
-            child: _introFade(s, color, child!, margin: widget.margin),
-          ),
-        );
-      },
+      child: _intro(
+        animation: c,
+        opacity: _reduce ? (v) => v : _spring,
+        dy: _reduce ? (_) => 0 : (v) => 8 * (1 - _spring(v)),
+        color: widget.flat
+            ? widget.background ?? RegalosTokens.of(context).bg
+            : null,
+        margin: widget.margin,
+        child: widget.child,
+      ),
     );
   }
 }
@@ -454,41 +485,29 @@ class _RepartoRowIntroState extends State<RepartoRowIntro>
     super.dispose();
   }
 
+  /// El avance del muelle para el valor [value] del controlador.
+  double _spring(double value) {
+    final spring = _refresh
+        ? RegalosSprings.softDuration
+        : RegalosSprings.flightDuration;
+    final elapsed = value * _controller!.duration!.inMilliseconds;
+    final t = ((elapsed - _delayMs) / spring.inMilliseconds).clamp(0.0, 1.0);
+    return (_refresh ? RegalosCurves.soft : RegalosCurves.flight).transform(t);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = _controller;
-    if (c == null) {
-      return widget.child;
-    }
-    final color = RegalosTokens.of(context).bg;
-    return AnimatedBuilder(
-      animation: c,
+    final still = c == null || _reduce;
+    // Al repetirse por el filtro, el nombre no desaparece: baja a 0,3 y
+    // vuelve, como las celdas.
+    final from = _refresh ? 0.3 : 0.0;
+    return _intro(
+      animation: c ?? kAlwaysCompleteAnimation,
+      opacity: still ? (v) => v : (v) => from + (1 - from) * _spring(v),
+      dy: still ? (_) => 0 : (v) => 8 * (1 - _spring(v)),
+      color: RegalosTokens.of(context).bg,
       child: widget.child,
-      builder: (context, child) {
-        if (c.isCompleted) {
-          return child!;
-        }
-        if (_reduce) {
-          return _introFade(c.value, color, child!);
-        }
-        final spring = _refresh
-            ? RegalosSprings.softDuration
-            : RegalosSprings.flightDuration;
-        final elapsed = c.value * c.duration!.inMilliseconds;
-        final t = ((elapsed - _delayMs) / spring.inMilliseconds).clamp(
-          0.0,
-          1.0,
-        );
-        final s = (_refresh ? RegalosCurves.soft : RegalosCurves.flight)
-            .transform(t);
-        // Al repetirse por el filtro, el nombre no desaparece: baja a 0,3 y
-        // vuelve, como las celdas.
-        final from = _refresh ? 0.3 : 0.0;
-        return Transform.translate(
-          offset: Offset(0, 8 * (1 - s)),
-          child: _introFade(from + (1 - from) * s, color, child!),
-        );
-      },
     );
   }
 }
@@ -608,48 +627,37 @@ class _RepartoCellIntroState extends State<RepartoCellIntro>
     super.dispose();
   }
 
+  /// Lo que lleva de entrada, en ms, para el valor [value] del controlador.
+  double _elapsed(double value) =>
+      value * _controller!.duration!.inMilliseconds - _delayMs;
+
+  /// El avance del muelle del vuelo.
+  double _spring(double value) =>
+      (_refresh ? RegalosCurves.soft : RegalosCurves.flight).transform(
+        (_elapsed(value) / _flightMs).clamp(0.0, 1.0),
+      );
+
+  double _scale(double value) => widget.landing
+      ? 0.88 +
+            0.12 *
+                RegalosCurves.bounce.transform(
+                  (_elapsed(value) / _bounceMs).clamp(0.0, 1.0),
+                )
+      : 0.96 + 0.04 * _spring(value);
+
   @override
   Widget build(BuildContext context) {
     final c = _controller;
-    if (c == null) {
-      return widget.child;
-    }
-    final color = RegalosTokens.of(context).bg;
-    return AnimatedBuilder(
-      animation: c,
+    final still = c == null || _reduce;
+    final from = _refresh ? 0.3 : 0.0;
+    return _intro(
+      animation: c ?? kAlwaysCompleteAnimation,
+      opacity: still ? (v) => v : (v) => from + (1 - from) * _spring(v),
+      dy: still ? (_) => 0 : (v) => 8 * (1 - _spring(v)),
+      scale: still ? null : _scale,
+      color: RegalosTokens.of(context).bg,
+      margin: widget.margin,
       child: widget.child,
-      builder: (context, child) {
-        if (c.isCompleted || c.isDismissed) {
-          return child!;
-        }
-        if (_reduce) {
-          return _introFade(c.value, color, child!, margin: widget.margin);
-        }
-        final elapsed = c.value * c.duration!.inMilliseconds - _delayMs;
-        final tf = (elapsed / _flightMs).clamp(0.0, 1.0);
-        final s = (_refresh ? RegalosCurves.soft : RegalosCurves.flight)
-            .transform(tf);
-        final from = _refresh ? 0.3 : 0.0;
-        final double scale;
-        if (widget.landing) {
-          final tb = (elapsed / _bounceMs).clamp(0.0, 1.0);
-          scale = 0.88 + 0.12 * RegalosCurves.bounce.transform(tb);
-        } else {
-          scale = 0.96 + 0.04 * s;
-        }
-        return Transform.translate(
-          offset: Offset(0, 8 * (1 - s)),
-          child: Transform.scale(
-            scale: scale,
-            child: _introFade(
-              from + (1 - from) * s,
-              color,
-              child!,
-              margin: widget.margin,
-            ),
-          ),
-        );
-      },
     );
   }
 }
@@ -967,14 +975,20 @@ class _FlightLayerState extends State<_FlightLayer>
           f.name,
           maxLines: 1,
           softWrap: false,
-          style: TextStyle.lerp(f.fromStyle, f.toStyle, s),
+          style: _faded(TextStyle.lerp(f.fromStyle, f.toStyle, s)!, fade),
         ),
       );
     }
     return Positioned.fromRect(
       rect: rect,
-      child: Opacity(opacity: fade, child: face),
+      // El nombre se funde con su color; el avatar, con capa.
+      child: Opacity(opacity: f.avatar ? fade : 1, child: face),
     );
+  }
+
+  static TextStyle _faded(TextStyle style, double opacity) {
+    final color = style.color!;
+    return style.copyWith(color: color.withValues(alpha: color.a * opacity));
   }
 
   Widget _flyer(
@@ -1032,17 +1046,17 @@ class _FlightLayerState extends State<_FlightLayer>
                     (toOccasion ? f.to : f.from).width - 44 - 12,
                     0,
                   ),
-                  child: Opacity(
-                    opacity: titleOpacity,
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        f.title,
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                        style: titleStyle,
-                      ),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      f.title,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      // Con su color y no con `Opacity`: en el despegue van
+                      // todos los títulos a medias, y sería una capa por cada
+                      // uno.
+                      style: _faded(titleStyle, titleOpacity),
                     ),
                   ),
                 ),

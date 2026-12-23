@@ -47,7 +47,7 @@ Que dos o más móviles de la misma familia vean los cambios casi al momento, si
 
 ## Cliente
 - **Cuándo sincroniza:**
-  - al arrancar, al volver a primer plano y tras cada cambio local (con un retardo de 2 s para agrupar);
+  - al arrancar, al volver a primer plano y tras cada cambio local: 0,6 s después si es un cambio suelto, y 2 s después del último si hay varios seguidos o si ya salió uno suelto hace menos de 10 s, para agruparlos;
   - con el WebSocket abierto mientras la app está en primer plano;
   - sin red, guarda en local y reintenta con espera creciente. Nada bloquea la interfaz.
 - **Ciclo de subida:**

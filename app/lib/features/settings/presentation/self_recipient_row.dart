@@ -237,8 +237,8 @@ Future<String?> _pickSelf(
 }
 
 /// Abre la hoja «¿De quién es este móvil?»: las personas de la familia (sin
-/// las archivadas, salvo la elegida) con su avatar, y al final «Nadie», con
-/// un visto en la elegida. Devuelve el id tocado (vacío para «Nadie») o
+/// las archivadas, salvo la elegida) con su avatar, y al final «Sin elegir», con
+/// un visto en la elegida. Devuelve el id tocado (vacío para «Sin elegir») o
 /// `null` si se cierra sin elegir.
 Future<String?> showSelfRecipientSheet(BuildContext context) =>
     showRegalosSheet<String>(

@@ -4,15 +4,20 @@ import { createServer } from 'node:http';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants } from 'node:zlib';
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let root = resolve(appDir, 'build/web');
 let port = 8790;
+// --br compresses like Cloudflare does (each file once, on its first request):
+// needed to measure a first visit.
+let brotli = false;
 for (let i = 2; i < process.argv.length; i++) {
   const flag = process.argv[i];
   if (flag === '--dir' && process.argv[i + 1]) root = resolve(appDir, process.argv[++i]);
   else if (flag === '--port' && process.argv[i + 1]) port = Number(process.argv[++i]);
-  else throw new Error('Usage: node app/tool/serve_web.mjs [--dir build/web_probe] [--port 8790]');
+  else if (flag === '--br') brotli = true;
+  else throw new Error('Usage: node app/tool/serve_web.mjs [--dir build/web_probe] [--port 8790] [--br]');
 }
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid port');
 root = await realpath(root);
@@ -73,6 +78,8 @@ async function findFile(pathname) {
   }
 }
 
+const compressed = new Map();
+
 const server = createServer(async (req, res) => {
   let pathname = '';
   let served = '';
@@ -111,7 +118,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(404).end();
       return;
     }
-    const body = await readFile(file.path);
+    let body = await readFile(file.path);
     // Like Cloudflare static assets: a strong ETag per file (hash of its
     // contents) and 304 when the browser already has it. The in-page "new
     // version" check relies on the ETag of main.dart.js.
@@ -124,6 +131,13 @@ const server = createServer(async (req, res) => {
     if (candidates.includes(etag) || candidates.includes('*')) {
       res.writeHead(304).end();
       return;
+    }
+    if (brotli && !/\.(png|woff2)$/.test(file.path) && /\bbr\b/.test(String(req.headers['accept-encoding'] ?? ''))) {
+      if (!compressed.has(etag)) {
+        compressed.set(etag, brotliCompressSync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } }));
+      }
+      body = compressed.get(etag);
+      res.setHeader('Content-Encoding', 'br');
     }
     res.setHeader('Content-Length', body.length);
     if (req.method === 'HEAD') res.writeHead(200).end();

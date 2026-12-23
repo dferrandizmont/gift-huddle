@@ -28,6 +28,7 @@ import '../../../core/widgets/spring_pulse.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../occasions/presentation/occasion_detail_screen.dart';
@@ -247,9 +248,22 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
     final full = ref.watch(familyFullViewProvider).recipientsById;
     final gifts = ref.watch(familyViewProvider).gifts;
     final wishes = ref.watch(freeWishCountsProvider);
+    final hidden = ref.watch(giftsHiddenByRemovalProvider);
+    // En el teléfono la tarjeta es baja, para que la lista se vea desde el
+    // principio.
+    final low = !WindowClass.of(context).usesRail;
     // Todas las tarjetas miden lo mismo: lo de la que más ocupa.
-    double heightFor(double width) =>
-        _cardsHeight(context, l10n, items, full, gifts, wishes, width);
+    double heightFor(double width) => _cardsHeight(
+      context,
+      l10n,
+      items,
+      full,
+      gifts,
+      wishes,
+      width,
+      low,
+      hidden: hidden,
+    );
 
     if (items.length == 1) {
       return LayoutBuilder(
@@ -278,6 +292,7 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
               pulseKey: _pulses.putIfAbsent(0, GlobalKey.new),
               cardKey: _cardKey(0),
               numberKey: _numberKey(0),
+              low: low,
             ),
           );
         },
@@ -355,6 +370,7 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
                             pulseKey: _pulses.putIfAbsent(i, GlobalKey.new),
                             cardKey: _cardKey(i),
                             numberKey: _numberKey(i),
+                            low: low,
                             parallax: reduce
                                 ? null
                                 // El dibujo se retrasa mientras la tarjeta entra
@@ -379,9 +395,9 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
                                     animation: controller,
                                     child: card,
                                     builder: (context, child) {
-                                      final d = _outside(
-                                        i,
-                                      ).abs().clamp(0.0, 1.0);
+                                      final d = _outside(i)
+                                          .abs()
+                                          .clamp(0.0, 1.0);
                                       // Atenuada sin capa: detrás solo está
                                       // el fondo de pantalla.
                                       return Transform.scale(
@@ -407,7 +423,7 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
                 ),
               ),
               if (stops > 1) ...[
-                const SizedBox(height: 12),
+                SizedBox(height: low ? 8 : 12),
                 Semantics(
                   container: true,
                   label: wide
@@ -428,7 +444,7 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
                     pageValue: () => _pageValue,
                   ),
                 ),
-                const SizedBox(height: 4),
+                SizedBox(height: low ? 0 : 4),
               ] else
                 // Las dos caben enteras: sin indicadores, como con una sola.
                 const SizedBox(height: 8),
@@ -461,13 +477,16 @@ double _cardsHeight(
   List<Gift> gifts,
   FreeWishCounts wishes,
   double width,
-) {
+  bool low, {
+  required bool hidden,
+}) {
   final scale = MediaQuery.textScalerOf(context).scale(14);
   var height = 0.0;
   for (final next in items) {
-    final texts = _CardTexts(l10n, next, people, gifts, wishes);
+    final texts = _CardTexts(l10n, next, people, gifts, wishes, hidden: hidden);
     final key =
-        '$width|$scale|${next.days}|${texts.title}|${texts.date}|${texts.meta}';
+        '$low|$width|$scale|${next.days}|${texts.title}|${texts.date}|'
+        '${texts.meta}';
     var measured = _heightCache[key];
     if (measured == null) {
       if (_heightCache.length >= _heightCacheLimit) {
@@ -479,7 +498,9 @@ double _cardsHeight(
         days: next.days,
         title: texts.title,
         date: texts.date,
-        meta: texts.meta,
+        meta: low ? texts.shortMeta : texts.meta,
+        low: low,
+        unit: texts.unit,
       );
     }
     height = math.max(height, measured);
@@ -626,6 +647,7 @@ class UpcomingOccasionRow extends ConsumerWidget {
       ref.watch(familyFullViewProvider).recipientsById,
       ref.watch(familyViewProvider).gifts,
       ref.watch(freeWishCountsProvider),
+      hidden: ref.watch(giftsHiddenByRemovalProvider),
     );
     return PointerSurface(
       child: OccasionSummaryRow(
@@ -784,20 +806,23 @@ class _CardTexts {
     NextOccasion next,
     Map<String, Recipient> people,
     List<Gift> gifts,
-    FreeWishCounts wishes,
-  ) : title = occasionTitle(
-        l10n,
-        next.occasion,
-        personName: people[next.occasion.recipientId]?.name,
-      ),
-      unit = l10n.daysUnit(next.days),
-      date = longDayMonth(next.date.month, next.date.day, l10n.localeName) {
+    FreeWishCounts wishes, {
+    required bool hidden,
+  }) : title = occasionTitle(
+         l10n,
+         next.occasion,
+         personName: people[next.occasion.recipientId]?.name,
+       ),
+       unit = l10n.daysUnit(next.days),
+       date = longDayMonth(next.date.month, next.date.day, l10n.localeName) {
     final mine = gifts.where((g) => g.occasionId == next.occasion.id).toList();
     final bought = mine.where((g) => !needsBuying(g)).length;
     // Una ocasión que solo tiene deseos dice cuántos, no «Sin regalos todavía»
     // (QA 1.0.7, m1).
     final free = wishes.ofOccasion(next.occasion.id);
-    final none = free > 0 ? l10n.wishCount(free) : l10n.occasionNoGiftsYet;
+    final none = free > 0
+        ? l10n.wishCount(free)
+        : (hidden ? l10n.giftsHiddenTitle : l10n.occasionNoGiftsYet);
     meta = mine.isEmpty ? none : l10n.occasionGiftsBought(bought, mine.length);
     shortMeta = mine.isEmpty
         ? none
@@ -831,6 +856,7 @@ class _OccasionCard extends ConsumerWidget {
     this.cardKey,
     this.numberKey,
     this.compact = false,
+    this.low = false,
   });
 
   final NextOccasion next;
@@ -838,6 +864,9 @@ class _OccasionCard extends ConsumerWidget {
 
   /// La tarjeta de la columna «Resumen».
   final bool compact;
+
+  /// La tarjeta baja del teléfono.
+  final bool low;
 
   /// Para medir la tarjeta y su número: de ahí parte el vuelo hasta el detalle.
   final GlobalKey? cardKey;
@@ -863,6 +892,7 @@ class _OccasionCard extends ConsumerWidget {
       ref.watch(familyFullViewProvider).recipientsById,
       view.gifts,
       ref.watch(freeWishCountsProvider),
+      hidden: ref.watch(giftsHiddenByRemovalProvider),
     );
     final theme = themed ? OccasionTheme.forOccasion(occasion) : null;
     final motif = GarlandMotif.forTheme(theme);
@@ -901,6 +931,8 @@ class _OccasionCard extends ConsumerWidget {
               numberStyle: OccasionCountdownCard.numberStyleOf(
                 tokens,
                 compact: compact,
+                low: low,
+                scaler: MediaQuery.textScalerOf(context),
               ),
               soft: tokens.soft,
               border: tokens.cardBorder,
@@ -932,9 +964,10 @@ class _OccasionCard extends ConsumerWidget {
             unit: texts.unit,
             title: texts.title,
             date: texts.date,
-            // La tarjeta compacta de «Resumen» lleva la fecha y los regalos en
-            // una sola línea: con el texto abreviado cabe entera.
-            meta: compact ? texts.shortMeta : texts.meta,
+            // La tarjeta compacta de «Resumen» y la baja del teléfono llevan la
+            // fecha y los regalos en una sola línea: con el texto abreviado
+            // cabe entera.
+            meta: compact || low ? texts.shortMeta : texts.meta,
             // El icono del tipo (el Tió lleva el suyo, no el abeto de la
             // guirnalda de Navidad que comparte); sin guirnalda, ninguno.
             icon: motif == null
@@ -943,6 +976,7 @@ class _OccasionCard extends ConsumerWidget {
             occasion: theme,
             height: height,
             compact: compact,
+            low: low,
             rollFromEmpty: rollFromEmpty,
             rollDelay: rollDelay,
             rollCue: rollCue,

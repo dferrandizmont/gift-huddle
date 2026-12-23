@@ -52,12 +52,14 @@ import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/status_chip.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../core/widgets/wish_row.dart';
+import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/common_v4_notices.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/pending_gifts_sheet.dart';
@@ -68,6 +70,7 @@ import '../application/delivered_arm.dart';
 import '../application/pending_gift_status.dart';
 import '../application/person_completion.dart';
 import '../../web_board/application/board_metrics.dart';
+import '../../web_board/presentation/board_cursor.dart';
 import '../../web_board/presentation/board_gift_table.dart';
 import 'gift_actions.dart';
 import 'wish_plan_note.dart';
@@ -76,8 +79,17 @@ import 'gift_link_actions.dart';
 import 'wish_claim_problem.dart' show wishNoticeInsetProvider;
 import 'wish_editor.dart';
 
+/// Desde cuántos deseos sin coger una ocasión (o «Sin ocasión») los junta
+/// aparte, tras sus regalos, bajo «Deseos sin coger».
+const int kWishBlockFrom = 6;
+
 /// La lista de regalos de una persona: secciones por ocasión, filtros, mini
 /// presupuesto de la casa y botón para añadir.
+///
+/// En la lista de otra persona, una ocasión con [kWishBlockFrom] deseos sin
+/// coger o más enseña primero los regalos y después el bloque «Deseos sin
+/// coger». El bloque no se deshace si durante la visita quedan menos: dura
+/// hasta salir de la lista o quedar vacío.
 class PersonListScreen extends ConsumerStatefulWidget {
   /// Crea la pantalla. [initialFilter] llega desde la rejilla de la familia.
   const PersonListScreen({
@@ -144,6 +156,10 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
   // luz al completar a la persona.
   final HighlightSignal _highlight = HighlightSignal();
   final LightWaveSignal _wave = LightWaveSignal();
+
+  /// Solo en la tabla del tablero: la marca del teclado lleva la lista hasta su
+  /// fila.
+  BoardCursorReveal? _cursorReveal;
   final GlobalKey<SheenState> _budgetSheen = GlobalKey<SheenState>();
 
   // Se aumenta en cada celebración; el último cambio de «completa» llegó por
@@ -153,6 +169,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
 
   // Para saber si lo que cambia en la lista llegó de otro móvil.
   int _seenRemote = 0;
+
+  // Las ocasiones que en esta visita ya juntan sus deseos sin coger aparte.
+  final Set<String> _wishBlocks = <String>{};
 
   @override
   void initState() {
@@ -245,8 +264,18 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     _fold.dispose();
     _fabHidden.dispose();
     _highlight.dispose();
+    _cursorReveal?.dispose();
     _wave.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(PersonListScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Otra persona es otra visita.
+    if (oldWidget.recipientId != widget.recipientId) {
+      _wishBlocks.clear();
+    }
   }
 
   /// Abre el editor y, al volver, ilumina la fila guardada.
@@ -492,6 +521,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     };
     final wishEntries = ref.watch(wishEntriesProvider(person.id));
     final freeWishes = ref.watch(freeWishCountsProvider).ofPerson(person.id);
+    // Quitado este móvil de la familia, la lista no está vacía: está oculta.
+    final hidden = ref.watch(giftsHiddenByRemovalProvider);
     // Una persona cuyos regalos este móvil no enseña (solo su bloque) no
     // enseña ninguno: queda su lista de deseos.
     final gifts = locked
@@ -640,22 +671,75 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       for (final o in occasions)
         if (byOccasion.containsKey(o.id)) o,
     ], now);
-    for (final o in ordered) {
-      sections
-        ..add(
-          section(
-            'section-${o.id}',
-            labels.of(o),
-            shortDayMonth(o.month, o.day, l10n.localeName),
-          ),
-        )
-        ..addAll(byOccasion[o.id]!.map(row));
+    // Se cuentan sin los filtros, para que filtrar no rehaga la lista. En la
+    // lista propia no hay «sin coger»: la persona no lo sabe.
+    final freeCounts = <String, int>{};
+    for (final entry in wishEntries) {
+      final id = entry.wish.occasionId;
+      final occasion = occasionsById.containsKey(id)
+          ? id!
+          : GiftFilter.kNoOccasion;
+      if (!ownPerson && _isFree(entry)) {
+        freeCounts[occasion] = (freeCounts[occasion] ?? 0) + 1;
+      }
     }
-    final loose = byOccasion[GiftFilter.kNoOccasion];
-    if (loose != null) {
-      sections
-        ..add(section('section-none', l10n.giftNoOccasion))
-        ..addAll(loose.map(row));
+    _wishBlocks.removeWhere((id) => !freeCounts.containsKey(id));
+    _wishBlocks.addAll([
+      for (final MapEntry(:key, :value) in freeCounts.entries)
+        if (value >= kWishBlockFrom) key,
+    ]);
+    // Las filas de una sección, con sus deseos sin coger aparte si toca.
+    void addRows(String id) {
+      final inOccasion = byOccasion[id]!;
+      if (!_wishBlocks.contains(id)) {
+        sections.addAll(inOccasion.map(row));
+        return;
+      }
+      final free = [
+        for (final e in inOccasion)
+          if (e.wish != null && _isFree(e.wish!)) e,
+      ];
+      sections.addAll([
+        for (final e in inOccasion)
+          if (e.wish == null || !_isFree(e.wish!)) row(e),
+      ]);
+      if (free.isNotEmpty) {
+        sections
+          ..add(
+            item(
+              'section-wishes-$id',
+              (index) => _entrance(
+                index,
+                _sectionInset(
+                  table,
+                  SectionHeader.sub(
+                    title: l10n.wishFreeHeading,
+                    count: free.length,
+                    padding: table
+                        ? const EdgeInsets.fromLTRB(0, 14, 0, 6)
+                        : const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                  ),
+                ),
+              ),
+            ),
+          )
+          ..addAll(free.map(row));
+      }
+    }
+
+    for (final o in ordered) {
+      sections.add(
+        section(
+          'section-${o.id}',
+          labels.of(o),
+          shortDayMonth(o.month, o.day, l10n.localeName),
+        ),
+      );
+      addRows(o.id);
+    }
+    if (byOccasion.containsKey(GiftFilter.kNoOccasion)) {
+      sections.add(section('section-none', l10n.giftNoOccasion));
+      addRows(GiftFilter.kNoOccasion);
     }
 
     if (table) {
@@ -849,7 +933,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                       : _Subtitle(
                           age: age,
                           count: gifts.length,
-                          text: l10n.giftCount(gifts.length),
+                          text: hidden
+                              ? l10n.giftsHiddenTitle
+                              : l10n.giftCount(gifts.length),
                           // Los deseos sin coger, aparte de los regalos.
                           wishText: freeWishes == 0
                               ? null
@@ -1165,7 +1251,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                         ? (desktop
                               ? column(
                                   _EmptyPerson(
-                                    name: person.name,
+                                    title: hidden
+                                        ? l10n.giftsHiddenTitle
+                                        : l10n.giftsEmptyTitle(person.name),
+                                    message: hidden
+                                        ? l10n.giftsHiddenBody
+                                        : l10n.giftsEmptyMessage,
                                     occasions: [
                                       for (final next
                                           in ref
@@ -1193,10 +1284,16 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                                   ),
                                 )
                               : EmptyState(
-                                  icon: AppIcons.people,
+                                  icon: hidden
+                                      ? SettingsIcons.cloudOff
+                                      : AppIcons.people,
                                   color: t.bg,
-                                  title: l10n.giftsEmptyTitle(person.name),
-                                  message: l10n.giftsEmptyMessage,
+                                  title: hidden
+                                      ? l10n.giftsHiddenTitle
+                                      : l10n.giftsEmptyTitle(person.name),
+                                  message: hidden
+                                      ? l10n.giftsHiddenBody
+                                      : l10n.giftsEmptyMessage,
                                 ))
                         : entries.isEmpty
                         ? Center(
@@ -1255,8 +1352,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     );
   }
 
-  /// La lista principal. Es perezosa (solo construye las filas que se ven),
-  /// salvo la tabla del tablero de la web, que sigue siendo una columna.
+  /// La lista principal. Es perezosa: solo construye las filas que se ven.
   Widget _list({
     required bool table,
     required double columnWidth,
@@ -1270,22 +1366,6 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final deleted = ref.watch(recentlyDeletedProvider);
     void gone(String id) =>
         ref.read(recentlyDeletedProvider.notifier).clear(id);
-    if (table) {
-      return ContentListView(
-        controller: _scroll,
-        maxWidth: columnWidth,
-        padding: padding,
-        children: [
-          AnimatedRows(
-            rows: rows,
-            deleted: deleted,
-            quiet: quiet,
-            onDeletedGone: gone,
-          ),
-          ?footer,
-        ],
-      );
-    }
     return ContentSliverView(
       controller: _scroll,
       maxWidth: columnWidth,
@@ -1298,6 +1378,11 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           quiet: quiet,
           onDeletedGone: gone,
           highlight: _highlight,
+          reveal: table
+              ? _cursorReveal ??= BoardCursorReveal(
+                  ref.read(boardGiftCursorProvider),
+                )
+              : null,
         ),
         if (footer != null) SliverToBoxAdapter(child: footer),
       ],
@@ -1463,6 +1548,11 @@ class _ListEntry {
   String? get occasionId => gift?.occasionId ?? wish?.wish.occasionId;
 }
 
+/// Si este móvil sabe que nadie ha cogido el deseo: no es propio y su bloque,
+/// abierto, lo da por libre.
+bool _isFree(WishEntry entry) =>
+    !entry.actions.isOwner && entry.actions.state == WishPlanState.available;
+
 /// Un deseo con la forma de un regalo sin estado propio, solo para pasar los
 /// filtros de la lista (ocasión, y los demás como una idea sin asignar).
 Gift _wishAsGift(Wish wish) => Gift(
@@ -1479,10 +1569,8 @@ Gift _wishAsGift(Wish wish) => Gift(
 
 /// Un bloque que entra ([StaggerItem]) con su pintado guardado por dentro: la
 /// entrada solo mueve y funde la capa, no lo repinta en cada fotograma.
-Widget _entrance(int index, Widget child) => StaggerItem(
-  index: index,
-  child: child,
-);
+Widget _entrance(int index, Widget child) =>
+    StaggerItem(index: index, child: child);
 
 /// En la tabla del tablero, las cabeceras de sección van inset 16 por cada
 /// lado: su filete y su texto quedan a la altura de los de las filas y del
@@ -1551,13 +1639,15 @@ class _AddGiftInline extends StatelessWidget {
 /// que abren el editor con la ocasión puesta.
 class _EmptyPerson extends StatelessWidget {
   const _EmptyPerson({
-    required this.name,
+    required this.title,
+    required this.message,
     required this.occasions,
     required this.onAdd,
     required this.onAddFor,
   });
 
-  final String name;
+  final String title;
+  final String message;
   final List<({String id, String label, String date})> occasions;
   final VoidCallback onAdd;
   final ValueChanged<String> onAddFor;
@@ -1578,7 +1668,7 @@ class _EmptyPerson extends StatelessWidget {
               Semantics(
                 header: true,
                 child: Text(
-                  l10n.giftsEmptyTitle(name),
+                  title,
                   style: t.styles.rowTitle.copyWith(
                     fontSize: 18,
                     height: 24 / 18,
@@ -1588,7 +1678,7 @@ class _EmptyPerson extends StatelessWidget {
               ),
               const SizedBox(height: 4),
               Text(
-                l10n.giftsEmptyMessage,
+                message,
                 style: t.styles.body.copyWith(color: t.textSecondary),
               ),
               const SizedBox(height: 16),

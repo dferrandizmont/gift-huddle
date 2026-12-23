@@ -31,6 +31,7 @@ import '../application/board_metrics.dart';
 import '../application/gift_editor_panel.dart';
 import 'board_cursor.dart';
 import 'board_lane_drag.dart';
+import 'board_circle_clicks.dart';
 import 'board_lane_move.dart';
 
 /// Lo que cuenta la segunda línea de cada fila del tablero.
@@ -288,6 +289,17 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
                   if (gift.recipientId == personId) gift,
               ],
           };
+    // Los carriles se crean aquí, y no al repartir el ancho: mientras el editor
+    // empuja el tablero (o cambia la ventana) solo se vuelven a medir.
+    final columns = <BoardLane, Widget>{
+      for (final l in BoardLane.values)
+        l: BoardLaneColumn(
+          lane: l,
+          gifts: groups[l] ?? const <Gift>[],
+          subtitle: subtitle,
+          onAdd: () => widget.onAdd(l),
+        ),
+    };
     return LayoutBuilder(
       builder: (context, box) {
         // Con la ventana más baja que los carriles, todo el tablero se
@@ -318,15 +330,8 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
             final phase = rawPhase.clamp(0.0, 1.0);
             final layout = BoardLanesLayout.of(avail, foldPhase: phase);
             final height = math.max(BoardLanesView.minHeight, box.maxHeight);
-            Widget lane(BoardLane l, double width) => SizedBox(
-              width: width,
-              child: BoardLaneColumn(
-                lane: l,
-                gifts: groups[l] ?? const <Gift>[],
-                subtitle: subtitle,
-                onAdd: () => widget.onAdd(l),
-              ),
-            );
+            Widget lane(BoardLane l, double width) =>
+                SizedBox(width: width, child: columns[l]);
             final ready = groups[BoardLane.ready] ?? const <Gift>[];
             final lanes = SizedBox(
               width: layout.total,
@@ -364,12 +369,7 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
                                 layout.readyWidth,
                                 BoardLanesView.minLaneWidth,
                               ),
-                              child: BoardLaneColumn(
-                                lane: BoardLane.ready,
-                                gifts: ready,
-                                subtitle: subtitle,
-                                onAdd: () => widget.onAdd(BoardLane.ready),
-                              ),
+                              child: columns[BoardLane.ready],
                             ),
                           ),
                   ),
@@ -404,14 +404,7 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
                     bottom: 0,
                     right: 0,
                     width: 300,
-                    child: _ReadyPopover(
-                      child: BoardLaneColumn(
-                        lane: BoardLane.ready,
-                        gifts: ready,
-                        subtitle: subtitle,
-                        onAdd: () => widget.onAdd(BoardLane.ready),
-                      ),
-                    ),
+                    child: _ReadyPopover(child: columns[BoardLane.ready]!),
                   ),
                 ],
               ],
@@ -791,7 +784,10 @@ class BoardLaneColumn extends ConsumerWidget {
 /// pone solo a cada lista vertical en escritorio y en la web, con el estilo de
 /// la app (`AppScrollbar`): aquí no se añade otra, que saldrían dos. Se
 /// dibuja encima del borde derecho, por eso el relleno de ese lado.
-class _LaneList extends StatefulWidget {
+///
+/// Solo se construyen las filas que se ven y las de justo alrededor: un carril
+/// con cientos de regalos cuesta lo mismo que uno que cabe en la ventana.
+class _LaneList extends ConsumerStatefulWidget {
   const _LaneList({
     required this.gifts,
     required this.subtitle,
@@ -803,36 +799,151 @@ class _LaneList extends StatefulWidget {
   final void Function(Gift gift, BoardLane to) onMove;
 
   @override
-  State<_LaneList> createState() => _LaneListState();
+  ConsumerState<_LaneList> createState() => _LaneListState();
 }
 
-class _LaneListState extends State<_LaneList> {
+class _LaneListState extends ConsumerState<_LaneList> {
   final ScrollController _controller = ScrollController();
+  late final BoardCursorReveal _reveal = BoardCursorReveal(
+    ref.read(boardGiftCursorProvider),
+  );
+
+  /// Las filas ya creadas: con el mismo regalo se reutiliza la misma, y un
+  /// cambio ajeno no reconstruye las que no toca.
+  final Map<String, BoardGiftRow> _rows = <String, BoardGiftRow>{};
+
+  /// Los regalos que llegan volando a un sitio del carril que no se ve (y que,
+  /// por eso, no tiene fila), con el sitio.
+  final Map<String, Rect> _landings = <String, Rect>{};
 
   @override
   void dispose() {
+    _reveal.dispose();
     _controller.dispose();
     super.dispose();
   }
 
   @override
+  void didUpdateWidget(_LaneList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.gifts == widget.gifts) {
+      return;
+    }
+    final now = {for (final gift in widget.gifts) gift.id};
+    _rows.removeWhere((id, _) => !now.contains(id));
+    _landings.removeWhere((id, _) => !now.contains(id));
+    final before = {for (final gift in oldWidget.gifts) gift.id};
+    final flights = ref.read(flightRegistryProvider);
+    final arriving = [
+      for (final id in now)
+        if (!before.contains(id) && flights.has(BoardGiftRow.flightKeyOf(id)))
+          id,
+    ];
+    if (arriving.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _land(arriving));
+    }
+  }
+
+  /// Da un sitio donde llegar a los regalos de [arriving] sin fila construida:
+  /// vuelan hasta donde quedan en la lista, aunque ahí no se vean.
+  void _land(List<String> arriving) {
+    if (!mounted ||
+        !_controller.hasClients ||
+        !_controller.position.hasContentDimensions ||
+        RegalosMotion.of(context).reduce) {
+      return;
+    }
+    final position = _controller.position;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) {
+      return;
+    }
+    // Todas las filas miden lo mismo.
+    final extent =
+        (position.maxScrollExtent + position.viewportDimension) /
+        math.max(1, widget.gifts.length);
+    final landings = <String, Rect>{};
+    for (final id in arriving) {
+      final index = widget.gifts.indexWhere((gift) => gift.id == id);
+      final top = index * extent - position.pixels;
+      if (index >= 0 &&
+          (top + extent < -_cacheExtent ||
+              top > position.viewportDimension + _cacheExtent)) {
+        landings[id] = Rect.fromLTWH(
+          0,
+          top,
+          math.max(0, box.size.width - AppScrollbar.gutter),
+          extent,
+        );
+      }
+    }
+    if (landings.isNotEmpty) {
+      setState(() => _landings.addAll(landings));
+    }
+  }
+
+  /// Lo que se construye por encima y por debajo de lo que se ve.
+  static const double _cacheExtent = 250;
+
+  BoardGiftRow _rowOf(Gift gift) {
+    final row = _rows[gift.id];
+    return row != null && row.gift == gift && row.subtitle == widget.subtitle
+        ? row
+        : _rows[gift.id] = BoardGiftRow(
+            gift: gift,
+            subtitle: widget.subtitle,
+            onMove: (gift, to) => widget.onMove(gift, to),
+          );
+  }
+
+  /// La fila de [id], que quizá no se ha construido nunca en este carril.
+  Widget _flying(String id) {
+    for (final gift in widget.gifts) {
+      if (gift.id == id) {
+        return _rowOf(gift);
+      }
+    }
+    return const SizedBox.shrink();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return SingleChildScrollView(
+    final list = CustomScrollView(
       controller: _controller,
-      padding: const EdgeInsets.only(bottom: 4, right: AppScrollbar.gutter),
-      child: AnimatedRows(
-        rows: [
-          for (final gift in widget.gifts)
-            AnimatedRowItem(
-              id: gift.id,
-              child: BoardGiftRow(
-                gift: gift,
-                subtitle: widget.subtitle,
-                onMove: widget.onMove,
-              ),
+      scrollCacheExtent: const ScrollCacheExtent.pixels(_cacheExtent),
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.only(bottom: 4, right: AppScrollbar.gutter),
+          sliver: SliverAnimatedRows(
+            reveal: _reveal,
+            rows: [
+              for (final gift in widget.gifts)
+                AnimatedRowItem.builder(
+                  id: gift.id,
+                  builder: (_) => _rowOf(gift),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+    return Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: [
+        list,
+        for (final MapEntry(key: id, value: rect) in _landings.entries)
+          Positioned.fromRect(
+            key: ValueKey<String>(id),
+            rect: rect,
+            child: FlightTarget(
+              flightKey: BoardGiftRow.flightKeyOf(id),
+              ghost: (_, _) => _flying(id),
+              onLanded: () => setState(() => _landings.remove(id)),
+              child: const SizedBox.expand(),
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 }
@@ -913,20 +1024,20 @@ class _SecondLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final giver = giverName;
+    if (giver == null) {
+      return Text(
+        parts.join(' · '),
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      );
+    }
     final scaler = MediaQuery.textScalerOf(context);
     final direction = Directionality.of(context);
     return LayoutBuilder(
       builder: (context, box) {
-        final giver = giverName;
-        if (giver == null) {
-          return Text(
-            parts.join(' · '),
-            maxLines: 1,
-            softWrap: false,
-            overflow: TextOverflow.ellipsis,
-            style: style,
-          );
-        }
         final full = [...parts, giver].join(' · ');
         final painter = TextPainter(
           text: TextSpan(text: full, style: style),
@@ -951,7 +1062,9 @@ class _SecondLine extends StatelessWidget {
 /// Con el teclado, la fila donde está el foco (el texto, la casilla de estado
 /// o cualquier otro control de dentro) es la marcada: Ctrl o Cmd con ← y → mueven
 /// esa y no otra. Con el ratón no marca nada (el clic ya lo hace).
-class _MarkOnFocus extends ConsumerWidget {
+///
+/// La fila con el foco no se desmonta aunque la lista se desplace.
+class _MarkOnFocus extends ConsumerStatefulWidget {
   const _MarkOnFocus({
     required this.giftId,
     required this.enabled,
@@ -963,25 +1076,47 @@ class _MarkOnFocus extends ConsumerWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    if (!enabled) {
-      return child;
+  ConsumerState<_MarkOnFocus> createState() => _MarkOnFocusState();
+}
+
+class _MarkOnFocusState extends ConsumerState<_MarkOnFocus>
+    with AutomaticKeepAliveClientMixin {
+  // El cursor se lee al montarse: el aviso de foco puede llegar con la fila ya
+  // desmontada y su `ref` ya no vale.
+  late final BoardGiftCursor _cursor;
+  bool _focused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _cursor = ref.read(boardGiftCursorProvider);
+  }
+
+  @override
+  bool get wantKeepAlive => _focused;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    if (!widget.enabled) {
+      return widget.child;
     }
-    // El cursor se lee aquí: el aviso de foco puede llegar con la fila ya
-    // desmontada y su `ref` ya no vale.
-    final cursor = ref.read(boardGiftCursorProvider);
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,
       includeSemantics: false,
       onFocusChange: (focused) {
+        _focused = focused;
+        if (mounted) {
+          updateKeepAlive();
+        }
         if (focused &&
             FocusManager.instance.highlightMode ==
                 FocusHighlightMode.traditional) {
-          cursor.set(giftId);
+          _cursor.set(widget.giftId);
         }
       },
-      child: child,
+      child: widget.child,
     );
   }
 }
@@ -1033,57 +1168,55 @@ class BoardGiftRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final view = ref.watch(familyViewProvider);
-    final full = ref.watch(familyFullViewProvider);
-    final person = full.recipientsById[gift.recipientId];
-    final giver = view.resolveGiver(gift.giverId);
-    final occasion = view.occasionsById[gift.occasionId];
-    final labels = OccasionLabels(l10n, full.recipientsById);
+    // Solo lo que se lee: un cambio en otra parte de la familia no
+    // reconstruye la fila.
+    final personName = subtitle == BoardRowSubtitle.occasionOnly
+        ? null
+        : ref.watch(
+            familyFullViewProvider.select(
+              (full) => full.recipientsById[gift.recipientId]?.name,
+            ),
+          );
+    final occasion = subtitle == BoardRowSubtitle.perOccasion
+        ? null
+        : ref.watch(
+            familyViewProvider.select(
+              (view) => view.occasionsById[gift.occasionId],
+            ),
+          );
+    final occasionPerson = occasion == null
+        ? null
+        : ref.watch(
+            familyFullViewProvider.select(
+              (full) => full.recipientsById[occasion.recipientId]?.name,
+            ),
+          );
     // Un regalo en secreto cambiado en la web que el móvil de su persona aún no
     // ha recogido (1.0.6): la marca va primero, para que no la corte el «…».
-    final pending = ref
-        .watch(visiblePendingSecretGiftIdsProvider)
-        .contains(gift.id);
+    final pending = ref.watch(
+      visiblePendingSecretGiftIdsProvider.select(
+        (ids) => ids.contains(gift.id),
+      ),
+    );
     final parts = <String>[
       if (pending) l10n.webSecretsPending,
-      if (subtitle != BoardRowSubtitle.occasionOnly && person != null)
-        person.name,
-      if (subtitle != BoardRowSubtitle.perOccasion && occasion != null)
-        labels.of(occasion),
+      ?personName,
+      if (occasion != null)
+        occasionTitle(l10n, occasion, personName: occasionPerson),
     ];
     final giverName = subtitle != BoardRowSubtitle.perOccasion
         ? null
-        : giverNameFor(l10n, giver);
+        : giverNameFor(
+            l10n,
+            ref.watch(
+              familyViewProvider.select(
+                (view) => view.resolveGiver(gift.giverId),
+              ),
+            ),
+          );
     final cents = gift.actualCents ?? gift.plannedCents;
+    final pendingHint = pending ? l10n.webSecretsPendingLong : null;
     final panel = ref.read(giftEditorPanelProvider);
-    return LayoutBuilder(
-      builder: (context, box) => _build(
-        context,
-        ref,
-        panel: panel,
-        width: box.maxWidth,
-        t: t,
-        l10n: l10n,
-        parts: parts,
-        giverName: giverName,
-        cents: cents,
-        pendingHint: pending ? l10n.webSecretsPendingLong : null,
-      ),
-    );
-  }
-
-  Widget _build(
-    BuildContext context,
-    WidgetRef ref, {
-    required GiftEditorPanelController panel,
-    required double width,
-    required String? giverName,
-    required RegalosTokens t,
-    required AppLocalizations l10n,
-    required List<String> parts,
-    required int? cents,
-    required String? pendingHint,
-  }) {
     // El puntero compartido se toma ya: el arrastre puede seguir cuando la fila
     // se ha ido (el regalo se borra en otro móvil) y su `ref` ya no vale.
     final pointer = ref.read(boardDragPointerProvider);
@@ -1149,31 +1282,43 @@ class BoardGiftRow extends ConsumerWidget {
                             // derecha, el texto abre el editor.
                             SizedBox.square(
                               dimension: StatusCheckbox.target,
-                              child: StatusCheckbox(
-                                status: shown.visualStatus,
-                                itemName: gift.title,
-                                glyphSize: glyph,
-                                onTap: floating
-                                    ? () {}
-                                    : () {
-                                        final rect = globalRectOf(rowContext);
-                                        if (rect != null) {
-                                          ref
-                                              .read(flightRegistryProvider)
-                                              .depart(
-                                                flightKeyOf(gift.id),
-                                                rect,
-                                              );
-                                        }
-                                        advanceGiftStatus(context, ref, gift);
-                                      },
-                                onLongPress: floating
-                                    ? null
-                                    : () => showGiftStatusPicker(
-                                        context,
-                                        ref,
-                                        gift,
-                                      ),
+                              child: Listener(
+                                onPointerDown: (event) => ref
+                                    .read(boardCircleClicksProvider)
+                                    .down(event.position),
+                                child: StatusCheckbox(
+                                  status: shown.visualStatus,
+                                  itemName: gift.title,
+                                  glyphSize: glyph,
+                                  onTap: floating
+                                      ? () {}
+                                      : () {
+                                          // El segundo de un doble clic no
+                                          // cambia la tarjeta que ha subido.
+                                          if (!ref
+                                              .read(boardCircleClicksProvider)
+                                              .accepts(gift.id)) {
+                                            return;
+                                          }
+                                          final rect = globalRectOf(rowContext);
+                                          if (rect != null) {
+                                            ref
+                                                .read(flightRegistryProvider)
+                                                .depart(
+                                                  flightKeyOf(gift.id),
+                                                  rect,
+                                                );
+                                          }
+                                          advanceGiftStatus(context, ref, gift);
+                                        },
+                                  onLongPress: floating
+                                      ? null
+                                      : () => showGiftStatusPicker(
+                                          context,
+                                          ref,
+                                          gift,
+                                        ),
+                                ),
                               ),
                             ),
                             Expanded(
@@ -1262,7 +1407,6 @@ class BoardGiftRow extends ConsumerWidget {
               child: movable
                   ? BoardCardDraggable(
                       gift: gift,
-                      width: width,
                       card: (floating) => card(floating: floating),
                       onPointer: (p) => pointer.value = p,
                     )

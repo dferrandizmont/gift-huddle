@@ -44,6 +44,7 @@ import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
@@ -537,7 +538,12 @@ class _BodyState extends ConsumerState<_Body> {
             block(
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                child: Text(l10n.occasionNoGifts, style: t.styles.meta),
+                child: Text(
+                  ref.watch(giftsHiddenByRemovalProvider)
+                      ? '${l10n.giftsHiddenTitle}. ${l10n.giftsHiddenBody}'
+                      : l10n.occasionNoGifts,
+                  style: t.styles.meta,
+                ),
               ),
             ),
         ]);
@@ -766,10 +772,8 @@ class _BodyState extends ConsumerState<_Body> {
 
 /// Un bloque que entra ([StaggerItem]) con su pintado guardado por dentro: la
 /// entrada solo mueve y funde la capa, no lo repinta en cada fotograma.
-Widget _entrance(int index, Widget child) => StaggerItem(
-  index: index,
-  child: child,
-);
+Widget _entrance(int index, Widget child) =>
+    StaggerItem(index: index, child: child);
 
 /// Color de cada tramo del reparto: del pastel del acento a su tinta.
 Color _segmentColor(RegalosTokens t, int index, int count) {
@@ -817,13 +821,13 @@ class _Ornament extends StatelessWidget {
 /// Una ocasión sin regalos: arriba, a la izquierda y a 32 px de la cabecera
 /// (no flotando en el centro), con la frase y, en dos paneles, el botón (en el
 /// móvil ya está el «+» flotante).
-class _NoGiftsBlock extends StatelessWidget {
+class _NoGiftsBlock extends ConsumerWidget {
   const _NoGiftsBlock({required this.onAdd});
 
   final VoidCallback? onAdd;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     return Padding(
@@ -835,7 +839,12 @@ class _NoGiftsBlock extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(l10n.occasionNoGifts, style: t.styles.body),
+              Text(
+                ref.watch(giftsHiddenByRemovalProvider)
+                    ? '${l10n.giftsHiddenTitle}. ${l10n.giftsHiddenBody}'
+                    : l10n.occasionNoGifts,
+                style: t.styles.body,
+              ),
               if (onAdd != null) ...[
                 const SizedBox(height: 12),
                 DesktopAddGiftButton(onPressed: onAdd!),
@@ -1031,6 +1040,7 @@ class _PersonBlock extends ConsumerWidget {
             .length,
     ];
     final total = counts.fold<int>(0, (a, b) => a + b);
+    final hidden = ref.watch(giftsHiddenByRemovalProvider);
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1): los cogidos
     // ya salen como regalos.
     final freeWishes = wishes
@@ -1060,19 +1070,24 @@ class _PersonBlock extends ConsumerWidget {
                   ),
                 ),
               ),
-              Text(
-                locked
-                    ? l10n.wishCount(wishes.length)
-                    : giftsAndWishesText(l10n, gifts.length, freeWishes),
-                style: t.styles.meta,
-              ),
+              // Oculto, lo dice la línea de debajo: no se repite aquí.
+              if (locked || !hidden || freeWishes > 0)
+                Text(
+                  locked
+                      ? l10n.wishCount(wishes.length)
+                      : giftsAndWishesText(l10n, gifts.length, freeWishes),
+                  style: t.styles.meta,
+                ),
             ],
           ),
           const SizedBox(height: 4),
           if (gifts.isEmpty && wishes.isEmpty)
             Padding(
               padding: const EdgeInsets.only(left: 44, top: 2, bottom: 6),
-              child: Text(l10n.occasionNoGiftsYet, style: t.styles.meta),
+              child: Text(
+                hidden ? l10n.giftsHiddenTitle : l10n.occasionNoGiftsYet,
+                style: t.styles.meta,
+              ),
             ),
           // Un regalo que llega a la persona se despliega; uno que se borra se
           // pliega. La casilla va de un estado al siguiente con su barrido.

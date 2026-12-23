@@ -1,4 +1,5 @@
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -37,7 +38,12 @@ class RepartoPersonSheet extends ConsumerWidget {
     required this.onOpenList,
     required this.onDrag,
     required this.onDragEnd,
+    required this.armed,
   });
+
+  /// Las casillas no reciben toques hasta que vale `true`: el segundo de un
+  /// doble toque sobre el nombre caía en «Sale en el reparto» (QA 1.0.16, m3).
+  final ValueListenable<bool> armed;
 
   /// La persona al abrir la hoja (se relee de la lista, que puede cambiar).
   final Recipient recipient;
@@ -144,104 +150,111 @@ class RepartoPersonSheet extends ConsumerWidget {
               ),
             ),
             Flexible(
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    StaggerItem(
-                      index: 0,
-                      dy: 8,
-                      child: _OptionRow(
-                        key: kRepartoInRepartoKey,
-                        first: true,
-                        state: person.inReparto ? _BoxState.on : _BoxState.off,
-                        semantics: l10n.repartoPersonInReparto,
-                        onTap: () => controller.setRecipientInReparto(
-                          person.id,
-                          !person.inReparto,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              l10n.repartoPersonInReparto,
-                              style: t.styles.body.copyWith(
-                                fontWeight: FontWeight.w600,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: armed,
+                builder: (context, ready, child) =>
+                    AbsorbPointer(absorbing: !ready, child: child),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      StaggerItem(
+                        index: 0,
+                        dy: 8,
+                        child: _OptionRow(
+                          key: kRepartoInRepartoKey,
+                          first: true,
+                          state: person.inReparto
+                              ? _BoxState.on
+                              : _BoxState.off,
+                          semantics: l10n.repartoPersonInReparto,
+                          onTap: () => controller.setRecipientInReparto(
+                            person.id,
+                            !person.inReparto,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                l10n.repartoPersonInReparto,
+                                style: t.styles.body.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              l10n.repartoPersonInRepartoHint,
-                              style: t.styles.caption.copyWith(fontSize: 13),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    StaggerItem(
-                      index: 1,
-                      dy: 8,
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 14, bottom: 4),
-                        child: Text(
-                          l10n.repartoPersonOccasions,
-                          style: t.styles.caption.copyWith(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
+                              const SizedBox(height: 2),
+                              Text(
+                                l10n.repartoPersonInRepartoHint,
+                                style: t.styles.caption.copyWith(fontSize: 13),
+                              ),
+                            ],
                           ),
                         ),
                       ),
-                    ),
-                    AnimatedOpacity(
-                      opacity: person.inReparto ? 1 : 0.5,
-                      duration: RegalosMotion.of(context)
-                          .duration(RegalosSprings.softDuration),
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < groups.length; i++)
-                            StaggerItem(
-                              index: 2 + i,
-                              dy: 8,
-                              child: _OptionRow(
-                                key: repartoOccasionBoxKey(groups[i].key),
-                                first: i == 0,
-                                state: _groupState(person, groups[i]),
-                                semantics: groups[i].label,
-                                onTap: () => toggleGroup(groups[i]),
-                                child: Row(
-                                  children: [
-                                    ExcludeSemantics(
-                                      child: DecoratedBox(
-                                        decoration: BoxDecoration(
-                                          color: groups[i].theme.mark(
-                                            dark: t.isDark,
+                      StaggerItem(
+                        index: 1,
+                        dy: 8,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 14, bottom: 4),
+                          child: Text(
+                            l10n.repartoPersonOccasions,
+                            style: t.styles.caption.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                      AnimatedOpacity(
+                        opacity: person.inReparto ? 1 : 0.5,
+                        duration: RegalosMotion.of(context)
+                            .duration(RegalosSprings.softDuration),
+                        child: Column(
+                          children: [
+                            for (var i = 0; i < groups.length; i++)
+                              StaggerItem(
+                                index: 2 + i,
+                                dy: 8,
+                                child: _OptionRow(
+                                  key: repartoOccasionBoxKey(groups[i].key),
+                                  first: i == 0,
+                                  state: _groupState(person, groups[i]),
+                                  semantics: groups[i].label,
+                                  onTap: () => toggleGroup(groups[i]),
+                                  child: Row(
+                                    children: [
+                                      ExcludeSemantics(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: groups[i].theme.mark(
+                                              dark: t.isDark,
+                                            ),
+                                            shape: BoxShape.circle,
                                           ),
-                                          shape: BoxShape.circle,
-                                        ),
-                                        child: const SizedBox.square(
-                                          dimension: 8,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Flexible(
-                                      child: Text(
-                                        groups[i].label,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: t.styles.body.copyWith(
-                                          fontWeight: FontWeight.w600,
+                                          child: const SizedBox.square(
+                                            dimension: 8,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                      const SizedBox(width: 8),
+                                      Flexible(
+                                        child: Text(
+                                          groups[i].label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: t.styles.body.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -304,6 +317,8 @@ class _OptionRow extends StatelessWidget {
     return Semantics(
       container: true,
       label: semantics,
+      // Sin decirlo, iOS da por desactivada toda casilla (QA 1.0.16, N2).
+      enabled: true,
       checked: state == _BoxState.on,
       mixed: state == _BoxState.mixed,
       excludeSemantics: true,

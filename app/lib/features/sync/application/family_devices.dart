@@ -11,6 +11,8 @@ import '../../../core/sync/envelope.dart'
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/device_names.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/hlc.dart';
+import '../../../core/sync/model.dart' show Collections;
 import '../../../core/sync/family_envelope.dart'
     show EnvelopeMissingKeyException, kFamilyEnvelopeVersion;
 import '../data/sync_transport.dart';
@@ -44,6 +46,7 @@ class FamilyDeviceRow {
     this.isWeb = false,
     this.isInactiveWeb = false,
     this.needsWebVouch = false,
+    this.namedAt,
   });
 
   /// Id del móvil.
@@ -68,6 +71,11 @@ class FamilyDeviceRow {
 
   /// Nombre local o recibido en el documento común cifrado; null hasta llegar.
   final String? deviceName;
+
+  /// Cuándo se escribió ese nombre en el documento común (normalmente, al
+  /// conectarse), o null si aún no ha llegado. Solo ordena los números de los
+  /// móviles que se llaman igual.
+  final Hlc? namedAt;
 }
 
 /// Los dispositivos activos de [view] y las webs sin cadena activa.
@@ -107,6 +115,10 @@ Future<List<FamilyDeviceRow>> familyDeviceRows(
             : common == null
             ? null
             : deviceNameIn(common, device.deviceId),
+        namedAt: common
+            ?.record(Collections.meta, 'device:${device.deviceId}')
+            ?.field('name')
+            ?.stamp,
       ),
   ];
   rows.sort((a, b) {

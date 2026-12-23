@@ -141,7 +141,8 @@ class GiftSearchField extends StatelessWidget {
 
 /// Los regalos y los deseos que casan con [query], como filas (el regalo o el
 /// deseo y su persona), o «Ningún regalo coincide» si no hay ninguno. Con
-/// [limit], solo los primeros. Un deseo sale una vez: como su plan si alguien
+/// [limit], solo los primeros. Es una lista que se desplaza y solo monta las
+/// filas que se ven: con una letra escrita casa casi todo. Un deseo sale una vez: como su plan si alguien
 /// lo ha cogido y este dispositivo puede verlo (ADR 0010).
 class GiftSearchResults extends ConsumerWidget {
   /// Crea la lista.
@@ -150,7 +151,6 @@ class GiftSearchResults extends ConsumerWidget {
     required this.query,
     required this.onOpen,
     this.limit,
-    this.scrollable = true,
     this.padding = const EdgeInsets.fromLTRB(12, 0, 12, 8),
   });
 
@@ -162,10 +162,6 @@ class GiftSearchResults extends ConsumerWidget {
 
   /// Cuántos salen como mucho; sin él, todos.
   final int? limit;
-
-  /// Si es una lista que se desplaza por sí misma. Sin ello son las filas en
-  /// una columna, para ponerlas dentro de otra lista (sin listas anidadas).
-  final bool scrollable;
 
   /// El relleno de la lista.
   final EdgeInsets padding;
@@ -250,84 +246,73 @@ class GiftSearchResults extends ConsumerWidget {
         ),
       );
     }
-    final rows = [
-      for (final g in found)
-        Semantics(
-          button: true,
-          label:
-              '${g.title}, ${people[g.personId]?.name ?? ''}'
-              '${g.isWish ? ', ${l10n.wishTag}' : ''}'
-              '${g.note == null ? '' : ', ${g.note}'}',
-          excludeSemantics: true,
-          onTap: g.onOpen,
-          child: PointerSurface(
-            child: Material(
-              color: Colors.transparent,
-              shape: const RoundedRectangleBorder(
-                borderRadius: RegalosShape.card,
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: g.onOpen,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
+    Widget row(_Hit g) => Semantics(
+      button: true,
+      label:
+          '${g.title}, ${people[g.personId]?.name ?? ''}'
+          '${g.isWish ? ', ${l10n.wishTag}' : ''}'
+          '${g.note == null ? '' : ', ${g.note}'}',
+      excludeSemantics: true,
+      onTap: g.onOpen,
+      child: PointerSurface(
+        child: Material(
+          color: Colors.transparent,
+          shape: const RoundedRectangleBorder(borderRadius: RegalosShape.card),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: g.onOpen,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Row(
                       children: [
-                        Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                g.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: t.styles.label,
-                              ),
-                            ),
-                            if (g.isWish) ...[
-                              const SizedBox(width: 8),
-                              TagLabel(l10n.wishTag),
-                            ],
-                          ],
-                        ),
-                        Text(
-                          people[g.personId]?.name ?? '',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: t.styles.caption,
-                        ),
-                        if (g.note != null)
-                          Text(
-                            g.note!,
-                            key: ValueKey<String>('gift-search-note-${g.id}'),
-                            style: g.warning
-                                ? t.styles.metaWarning
-                                : t.styles.meta,
+                        Flexible(
+                          child: Text(
+                            g.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: t.styles.label,
                           ),
+                        ),
+                        if (g.isWish) ...[
+                          const SizedBox(width: 8),
+                          TagLabel(l10n.wishTag),
+                        ],
                       ],
                     ),
-                  ),
+                    Text(
+                      people[g.personId]?.name ?? '',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.styles.caption,
+                    ),
+                    if (g.note != null)
+                      Text(
+                        g.note!,
+                        key: ValueKey<String>('gift-search-note-${g.id}'),
+                        style: g.warning ? t.styles.metaWarning : t.styles.meta,
+                      ),
+                  ],
                 ),
               ),
             ),
           ),
         ),
-    ];
-    return scrollable
-        ? ListView(padding: padding, children: rows)
-        : Padding(
-            padding: padding,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: rows,
-            ),
-          );
+      ),
+    );
+    return ListView.builder(
+      padding: padding,
+      itemCount: found.length,
+      itemBuilder: (context, i) => row(found[i]),
+    );
   }
 }
 

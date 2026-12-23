@@ -114,7 +114,7 @@ void main() {
         ('Personas', '2'),
         ('Quién regala', '6'),
         ('Archivo', '1'),
-        ('Este móvil es de', 'Nadie'),
+        ('Este móvil es de', 'Sin elegir'),
         ('Idioma', 'Sistema'),
       ]) {
         final title = tester.getRect(
@@ -347,8 +347,10 @@ void main() {
       expect(tester.state(list.first), same(state));
       expect(_scroll(tester, ManageScreen).pixels, 180);
       // Con dos paneles, la columna va a la izquierda del panel de detalle
-      // (de 489 a 1280, escritorio), a 72 px del filete: empieza en 561.
-      expect(settingsColumn(tester).left, closeTo(561, 0.01));
+      // (de 489 a 1280). Es una tablet, no un escritorio: 560, a 95 px del
+      // filete, así que empieza en 584 y «Eliminar» no queda lejos del nombre.
+      expect(settingsColumn(tester).left, closeTo(584, 0.01));
+      expect(settingsColumn(tester).width, RegalosLayout.formColumn);
       expectFillsColumn(tester, find.byType(ManageRow));
 
       await rotate(tester);
