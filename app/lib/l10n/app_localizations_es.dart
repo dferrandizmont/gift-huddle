@@ -668,11 +668,31 @@ class AppLocalizationsEs extends AppLocalizations {
       'Apunta una idea, aunque todavía no sepas qué comprar.';
 
   @override
+  String get giftsEmptyOnlyGivesMessage =>
+      'Esta persona solo regala, así que su lista está vacía.';
+
+  @override
   String get giftsHiddenTitle => 'Regalos ocultos';
 
   @override
   String get giftsHiddenBody =>
       'Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.';
+
+  @override
+  String get giftsUpdatingList => 'Actualizando la lista…';
+
+  @override
+  String get giftsUpdatingShort => 'Actualizando…';
+
+  @override
+  String get giftsUnavailableShort => 'Lista no disponible';
+
+  @override
+  String get giftsUnavailableTitle => 'Ahora no se puede leer la lista';
+
+  @override
+  String get giftsUnavailableBody =>
+      'Los regalos no se han borrado. Toca «Reintentar»; si sigue igual, cierra la app y vuelve a abrirla.';
 
   @override
   String get giftTagSurprise => 'Sorpresa';
@@ -3996,6 +4016,14 @@ class AppLocalizationsEs extends AppLocalizations {
       'Se está guardando la copia cifrada. Hace falta conexión; se completa sola cuando la haya.';
 
   @override
+  String get recoveryPostponedTitle =>
+      'El código todavía no cubre el último cambio';
+
+  @override
+  String get recoveryPostponedBody =>
+      'Al añadir o quitar móviles hace falta otra copia y hoy ya no se pueden guardar más. Hasta entonces, las palabras solas podrían no recuperar la lista: conserva este móvil y abre la app mañana con conexión.';
+
+  @override
   String get recoveryAttentionTitle => 'Hay que revisar el código';
 
   @override
@@ -4165,6 +4193,13 @@ class AppLocalizationsEs extends AppLocalizations {
   String get recoveryCloseLater => 'Cerrar y seguir luego';
 
   @override
+  String get recoveryProblemTooManyTitle => 'Demasiados intentos por ahora';
+
+  @override
+  String get recoveryProblemTooManyBody =>
+      'El servidor ha puesto un límite para proteger tu lista. Se conserva lo que has hecho. Inténtalo más tarde; si hoy has cambiado el código varias veces, espera a mañana.';
+
+  @override
   String get recoveryProblemOfflineTitle => 'Sin conexión';
 
   @override
@@ -4200,6 +4235,13 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get recoveryProblemIncompleteBody =>
       'Falta una parte de la lista. Lo descargado se conserva. Inténtalo de nuevo cuando tengas conexión. Si tienes otro móvil conectado a esta familia, también puedes abrir allí la app un momento.';
+
+  @override
+  String get recoveryProblemNoticeTitle => 'Falta aceptar el aviso';
+
+  @override
+  String get recoveryProblemNoticeBody =>
+      'Para preparar el código hay que aceptar antes «Cómo se guardan las sorpresas». No ha cambiado nada: pulsa «Continuar» para verlo otra vez.';
 
   @override
   String get recoveryProblemBusyTitle => 'Hay otra operación en marcha';

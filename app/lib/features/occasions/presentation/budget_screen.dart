@@ -25,8 +25,10 @@ import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/gifts_notice.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../family/presentation/gifts_pending.dart';
 import 'budget_parts.dart';
 import 'budget_sheet.dart';
 
@@ -161,6 +163,11 @@ class BudgetScreen extends ConsumerWidget {
         total.spentCents == 0 &&
         !occasionRows.any((row) => row.occasion.archived);
     final hidden = ref.watch(giftsHiddenByRemovalProvider);
+    // Todo lo de esta pantalla son totales: mientras falte algo por leer,
+    // ninguno se da por bueno.
+    final pending = ref.watch(
+      giftsNoticeProvider.select((notice) => notice.pending),
+    );
     // Los bloques entran de arriba abajo una sola vez por visita (§1.6).
     var order = 0;
     Widget block(Widget child) => StaggerItem(index: order++, child: child);
@@ -258,7 +265,12 @@ class BudgetScreen extends ConsumerWidget {
                 onBack: () =>
                     context.canPop() ? context.pop() : context.go('/occasions'),
               ),
-              if (empty && panes)
+              if (pending)
+                const Padding(
+                  padding: EdgeInsets.only(top: 32),
+                  child: GiftsPending(),
+                )
+              else if (empty && panes)
                 // En dos paneles, arriba y a la izquierda, no flotando en el
                 // centro del panel.
                 Padding(

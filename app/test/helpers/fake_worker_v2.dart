@@ -149,6 +149,10 @@ class FakeWorkerV2 {
   /// El registro guardado de una lista.
   Object? registryOf(String syncId) => _lists[syncId]?.registry;
 
+  /// The server no longer names the revoked credentials.
+  void forgetRevokedForTesting(String syncId) =>
+      _lists[syncId]!.credentials.removeWhere((c) => c.revoked);
+
   /// Las credenciales de una lista: `deviceId` → revocada.
   Map<String, bool> devicesOf(String syncId) => {
     for (final c in _lists[syncId]?.credentials ?? const <_Credential>[])
@@ -228,6 +232,10 @@ class FakeWorkerV2 {
     list.slots['$personId/$deviceId'] = _Slot(list.version, data);
   }
 
+  /// Whether the service still keeps that slot.
+  bool hasSlotForTesting(String syncId, String personId, String deviceId) =>
+      _lists[syncId]!.slots.containsKey('$personId/$deviceId');
+
   /// Un slot con la cabecera y el tamaño de verdad y el resto a ceros.
   static String fabricatedSlot(
     String personId,
@@ -259,6 +267,15 @@ class FakeWorkerV2 {
 
   /// WebSocket abiertos de una lista.
   int watchers(String syncId) => _lists[syncId]?.sockets.length ?? 0;
+
+  /// Cuts the sockets of the list, as a network that drops does.
+  void dropSockets(String syncId) {
+    final sockets = _lists[syncId]?.sockets;
+    for (final socket in [...?sockets?.keys]) {
+      unawaited(socket.close());
+    }
+    sockets?.clear();
+  }
 
   static String _verifier(List<int> credential) =>
       encodeBase64Url(const DartSha256().hashSync(credential).bytes);
@@ -516,7 +533,14 @@ class FakeWorkerV2 {
       return _r(201, {'version': 1}, {'ETag': _etag(1)});
     }
     final auth = list.active(verifier);
-    if (auth == null) return _err(401, 'unauthorized');
+    if (auth == null) {
+      // As `migrationAuthError`: only these routes say that it was revoked.
+      return p.length > 4 &&
+              p[4].startsWith('migration') &&
+              list.denied.contains(verifier)
+          ? _err(403, 'revoked')
+          : _err(401, 'unauthorized');
+    }
     if (auth.role == 'web' &&
         !(method == 'GET' &&
                 (resource == 'list' ||
@@ -1369,7 +1393,9 @@ class _List {
     const expires = 4102444800000; // 2100
     if (resource == 'invites') {
       final offer = b['offer'];
-      if (offer is! Map || (offer['v'] != 2 && offer['v'] != 3) || offer['host'] is! Map) {
+      if (offer is! Map ||
+          (offer['v'] != 2 && offer['v'] != 3) ||
+          offer['host'] is! Map) {
         return FakeWorkerV2._err(400, 'bad_offer');
       }
       if ((offer['host'] as Map)['d'] != auth.deviceId) {
@@ -1456,8 +1482,8 @@ class _List {
     if (package is! Map) return FakeWorkerV2._err(400, 'bad_package');
     final guestRecord = (i.answer as Map)['guest'] as Map;
     final role = b['role'] ?? 'device';
-    final negotiated = i.offer['commonSig'] != null &&
-        (i.answer as Map)['commonSig'] != null;
+    final negotiated =
+        i.offer['commonSig'] != null && (i.answer as Map)['commonSig'] != null;
     if (_inviteFormatChanged(i.offer) ||
         (minCommonFormat == 4 && (!negotiated || package['v'] != 6))) {
       return FakeWorkerV2._err(409, 'common_format_too_old');

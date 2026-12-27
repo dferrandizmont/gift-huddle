@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
@@ -196,7 +197,8 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                   ),
                 ),
                 const SizedBox(height: 16),
-                Text(
+                // Con la letra muy grande se encoge antes que partir una palabra.
+                FitText(
                   l10n.lockEnterPin,
                   style: t.styles.screenTitle.copyWith(
                     fontSize: 26,

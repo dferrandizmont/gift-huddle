@@ -10,6 +10,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/gifts/presentation/person_list_screen.dart';
 import 'package:regalos/core/widgets/dot_line.dart';
 import 'package:regalos/core/widgets/fold_box.dart';
+import 'package:regalos/features/family/application/family_providers.dart';
 
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
@@ -52,8 +53,124 @@ FoldBox _foldBox(WidgetTester tester) => tester.widget<FoldBox>(
 double _foldHeight(WidgetTester tester) =>
     tester.getSize(find.byKey(_foldBox(tester).key!)).height;
 
+/// La ventana pasa a [size] (girar el móvil).
+Future<void> _rotate(WidgetTester tester, Size size) async {
+  tester.view.physicalSize = size * tester.view.devicePixelRatio;
+  await settle(tester);
+}
+
+Future<void> _fold(WidgetTester tester) async {
+  await tester.drag(find.byType(CustomScrollView).last, const Offset(0, -300));
+  await tester.pumpAndSettle();
+  expect(_foldBox(tester).folded.value, 1);
+}
+
+/// La cabecera entera y el «+» a la vista: no queda gesto que los devuelva.
+void _expectUnfolded(WidgetTester tester) {
+  expect(_foldBox(tester).folded.value, 0);
+  expect(find.text('Filtros').hitTestable(), findsOneWidget);
+  expect(
+    tester
+        .widget<ContentFloatingButton>(find.byType(ContentFloatingButton))
+        .hidden,
+    isFalse,
+  );
+}
+
+Future<void> _delete(WidgetTester tester, FakePhone phone, int count) async {
+  await tester.runAsync(() async {
+    for (var i = 0; i < count; i++) {
+      await familyOf(phone).deleteGift('extra$i');
+    }
+  });
+  await settle(tester);
+}
+
 void main() {
   setUpAll(loadInter);
+
+  screenTest(
+    'girar: plegada en una ventana baja, al volver a una alta sin '
+    'desplazamiento la cabecera vuelve',
+    (tester, phone) async {
+      await _openNoraWith(tester, phone, extra: 4);
+      await _rotate(tester, const Size(390, 640));
+      await _fold(tester);
+      await _rotate(tester, const Size(390, 1300));
+      _expectUnfolded(tester);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final still in [false, true]) {
+    screenTest(
+      'girar: plegada en vertical, apaisado va todo en la lista y al volver '
+      'la cabecera está entera${still ? ' (sin animaciones)' : ''}',
+      (tester, phone) async {
+        if (still) {
+          tester.platformDispatcher.accessibilityFeaturesTestValue =
+              const FakeAccessibilityFeatures(disableAnimations: true);
+          addTearDown(
+            tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+          );
+        }
+        await _openNoraWith(tester, phone, extra: 4);
+        await _rotate(tester, const Size(390, 640));
+        await _fold(tester);
+        await _rotate(tester, const Size(844, 390));
+        expect(
+          find.byWidgetPredicate((w) => w is FoldBox && w.key != null),
+          findsNothing,
+        );
+        await _rotate(tester, const Size(390, 844));
+        expect(_foldBox(tester).folded.value, 0);
+        expect(find.text('Filtros').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  screenTest('de letra enorme a normal, la cabecera plegada vuelve', (
+    tester,
+    phone,
+  ) async {
+    await _openNoraWith(tester, phone, extra: 2);
+    await _fold(tester);
+    tester.platformDispatcher.textScaleFactorTestValue = 1;
+    await settle(tester);
+    _expectUnfolded(tester);
+    expect(tester.takeException(), isNull);
+  }, textScale: 2);
+
+  screenTest('al borrar y quedarse corta la lista, la cabecera vuelve', (
+    tester,
+    phone,
+  ) async {
+    await _openNoraWith(tester, phone);
+    await _fold(tester);
+    await _delete(tester, phone, 12);
+    _expectUnfolded(tester);
+    expect(tester.takeException(), isNull);
+  });
+
+  screenTest('al quedarse sin regalos, la cabecera vuelve', (
+    tester,
+    phone,
+  ) async {
+    await _openNoraWith(tester, phone);
+    await _fold(tester);
+    await tester.runAsync(() async {
+      for (final gift in [...phone.container.read(familyViewProvider).gifts]) {
+        if (gift.recipientId == 'nora') {
+          await familyOf(phone).deleteGift(gift.id);
+        }
+      }
+    });
+    await settle(tester);
+    expect(find.byType(CustomScrollView).evaluate().length, lessThan(2));
+    expect(_foldBox(tester).folded.value, 0);
+    expect(tester.takeException(), isNull);
+  });
 
   screenTest('al bajar por la lista la cabecera se pliega y al subir vuelve', (
     tester,
@@ -242,31 +359,33 @@ void main() {
       expect(fab(tester).hidden, isFalse);
     });
 
-    screenTest('también en una tablet de un solo panel (800 de ancho)', (
-      tester,
-      phone,
-    ) async {
-      await _openNoraWith(tester, phone, extra: 20);
-      await tester.drag(
-        find.byType(CustomScrollView).last,
-        const Offset(0, -150),
-      );
-      await tester.pumpAndSettle();
-      expect(fab(tester).hidden, isTrue);
-    }, size: const Size(800, 640));
+    screenTest(
+      'también en una tablet de un solo panel (800 de ancho)',
+      (tester, phone) async {
+        await _openNoraWith(tester, phone, extra: 20);
+        await tester.drag(
+          find.byType(CustomScrollView).last,
+          const Offset(0, -150),
+        );
+        await tester.pumpAndSettle();
+        expect(fab(tester).hidden, isTrue);
+      },
+      size: const Size(800, 640),
+    );
   });
 
-  screenTest('en tablet con dos paneles la cabecera no se pliega', (
-    tester,
-    phone,
-  ) async {
-    await _openNoraWith(tester, phone);
-    await tester.drag(
-      find.byType(CustomScrollView).last,
-      const Offset(0, -300),
-    );
-    await tester.pumpAndSettle();
-    expect(_foldBox(tester).folded.value, 0);
-    expect(tester.takeException(), isNull);
-  }, size: const Size(1280, 800));
+  screenTest(
+    'en tablet con dos paneles la cabecera no se pliega',
+    (tester, phone) async {
+      await _openNoraWith(tester, phone);
+      await tester.drag(
+        find.byType(CustomScrollView).last,
+        const Offset(0, -300),
+      );
+      await tester.pumpAndSettle();
+      expect(_foldBox(tester).folded.value, 0);
+      expect(tester.takeException(), isNull);
+    },
+    size: const Size(1280, 800),
+  );
 }

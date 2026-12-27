@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../lock/data/pin_vault.dart';
 import '../../lock/presentation/pin_pad.dart';
@@ -104,7 +105,7 @@ class _PinVerifyScreenState extends State<PinVerifyScreen> {
               children: [
                 Semantics(
                   header: true,
-                  child: Text(
+                  child: FitText(
                     widget.title,
                     style: t.styles.screenTitle,
                     textAlign: TextAlign.center,

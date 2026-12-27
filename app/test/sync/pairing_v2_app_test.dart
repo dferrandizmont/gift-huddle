@@ -2954,9 +2954,11 @@ void main() {
 
       expect((await store.readSyncV2())!.syncId, isNot(old));
       final identity = (await store.load())!.identity;
-      expect(identity.selfRecipientId, isNull);
+      // The list is gone and nobody removed this phone: it stays the same.
+      expect(identity.selfRecipientId, 'aritz');
+      expect(identity.inheritedSharedList, isFalse);
       expect(identity.formerSelf, contains('aritz'));
-      expect(await sync.needsSurpriseMigrationNotice(), isTrue);
+      expect(await sync.needsSurpriseMigrationNotice(), isFalse);
       final source = await aritz.container
           .read(generationStoreProvider)
           .open(old);

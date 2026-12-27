@@ -78,13 +78,22 @@ class _BoardCursorTargetState extends ConsumerState<BoardCursorTarget> {
         if (!mounted) {
           return;
         }
-        final reduce = RegalosMotion.of(context).reduce;
-        Scrollable.ensureVisible(
-          context,
-          alignment: 0.5,
-          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-          duration: reduce ? Duration.zero : const Duration(milliseconds: 150),
-        );
+        final duration = RegalosMotion.of(context).reduce
+            ? Duration.zero
+            : const Duration(milliseconds: 150);
+        // Cada política solo desplaza en su sentido: la primera sube hasta
+        // una fila que queda por encima y la segunda baja hasta una que queda
+        // por debajo. La que no toca no hace nada.
+        for (final policy in const [
+          ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+          ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        ]) {
+          Scrollable.ensureVisible(
+            context,
+            alignmentPolicy: policy,
+            duration: duration,
+          );
+        }
       });
     }
   }

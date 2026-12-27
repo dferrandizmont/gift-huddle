@@ -1180,6 +1180,12 @@ abstract class AppLocalizations {
   /// **'Apunta una idea, aunque todavía no sepas qué comprar.'**
   String get giftsEmptyMessage;
 
+  /// Explicación del estado vacío de la lista de quien solo regala (no recibe regalos).
+  ///
+  /// In es, this message translates to:
+  /// **'Esta persona solo regala, así que su lista está vacía.'**
+  String get giftsEmptyOnlyGivesMessage;
+
   /// No description provided for @giftsHiddenTitle.
   ///
   /// In es, this message translates to:
@@ -1191,6 +1197,36 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.'**
   String get giftsHiddenBody;
+
+  /// Lo que va donde irían los regalos mientras se comprueba un cambio en los móviles de la familia. Sale pasados 300 ms; el lector de pantalla lo anuncia una vez.
+  ///
+  /// In es, this message translates to:
+  /// **'Actualizando la lista…'**
+  String get giftsUpdatingList;
+
+  /// Lo mismo, donde iría la cifra de regalos de una fila.
+  ///
+  /// In es, this message translates to:
+  /// **'Actualizando…'**
+  String get giftsUpdatingShort;
+
+  /// Donde iría la cifra de regalos de una fila cuando no se pueden leer.
+  ///
+  /// In es, this message translates to:
+  /// **'Lista no disponible'**
+  String get giftsUnavailableShort;
+
+  /// Título cuando no se pueden leer los regalos en este móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Ahora no se puede leer la lista'**
+  String get giftsUnavailableTitle;
+
+  /// Explicación bajo giftsUnavailableTitle. «Reintentar» es el botón healthRetry.
+  ///
+  /// In es, this message translates to:
+  /// **'Los regalos no se han borrado. Toca «Reintentar»; si sigue igual, cierra la app y vuelve a abrirla.'**
+  String get giftsUnavailableBody;
 
   /// Etiqueta de un regalo sorpresa.
   ///
@@ -6471,6 +6507,18 @@ abstract class AppLocalizations {
   /// **'Se está guardando la copia cifrada. Hace falta conexión; se completa sola cuando la haya.'**
   String get recoveryPendingBody;
 
+  /// Título cuando el servidor no admite más copias hoy y la guardada no tiene las claves actuales de la familia.
+  ///
+  /// In es, this message translates to:
+  /// **'El código todavía no cubre el último cambio'**
+  String get recoveryPostponedTitle;
+
+  /// Qué hacer mientras la copia no cubre el último cambio de móviles.
+  ///
+  /// In es, this message translates to:
+  /// **'Al añadir o quitar móviles hace falta otra copia y hoy ya no se pueden guardar más. Hasta entonces, las palabras solas podrían no recuperar la lista: conserva este móvil y abre la app mañana con conexión.'**
+  String get recoveryPostponedBody;
+
   /// Título del estado que necesita atención en Código de recuperación.
   ///
   /// In es, this message translates to:
@@ -6765,6 +6813,18 @@ abstract class AppLocalizations {
   /// **'Cerrar y seguir luego'**
   String get recoveryCloseLater;
 
+  /// Título cuando el servidor no admite más copias o intentos por ahora.
+  ///
+  /// In es, this message translates to:
+  /// **'Demasiados intentos por ahora'**
+  String get recoveryProblemTooManyTitle;
+
+  /// Qué hacer cuando se han agotado las copias o los intentos de hoy.
+  ///
+  /// In es, this message translates to:
+  /// **'El servidor ha puesto un límite para proteger tu lista. Se conserva lo que has hecho. Inténtalo más tarde; si hoy has cambiado el código varias veces, espera a mañana.'**
+  String get recoveryProblemTooManyBody;
+
   /// Título del problema de red al recuperar o mantener el código.
   ///
   /// In es, this message translates to:
@@ -6824,6 +6884,18 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Falta una parte de la lista. Lo descargado se conserva. Inténtalo de nuevo cuando tengas conexión. Si tienes otro móvil conectado a esta familia, también puedes abrir allí la app un momento.'**
   String get recoveryProblemIncompleteBody;
+
+  /// Título cuando no se ha aceptado el aviso de cómo se guardan las sorpresas al crear el código.
+  ///
+  /// In es, this message translates to:
+  /// **'Falta aceptar el aviso'**
+  String get recoveryProblemNoticeTitle;
+
+  /// Explicación cuando falta aceptar el aviso de las sorpresas.
+  ///
+  /// In es, this message translates to:
+  /// **'Para preparar el código hay que aceptar antes «Cómo se guardan las sorpresas». No ha cambiado nada: pulsa «Continuar» para verlo otra vez.'**
+  String get recoveryProblemNoticeBody;
 
   /// Título del problema de operación pendiente.
   ///

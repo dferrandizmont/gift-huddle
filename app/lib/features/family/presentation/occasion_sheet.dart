@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 
@@ -13,6 +15,7 @@ import '../../../core/theme/occasion_theme.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/choice_grid.dart';
+import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/occasion_icons.dart';
 import '../../../core/widgets/release_text_focus.dart';
 import '../../../core/widgets/sheet_frame.dart';
@@ -216,10 +219,24 @@ class _OccasionSheetState extends State<_OccasionSheet> {
     });
   }
 
+  /// Lleva la hoja hasta el aviso de lo que no se puede guardar.
+  final _errorReveal = ErrorReveal();
+  final _nameKey = GlobalKey();
+  final _dateKey = GlobalKey();
+  final _budgetKey = GlobalKey();
+
   void _save() {
     var name = _name.text.trim();
     if (name.isEmpty || _month == null || _day == null || !_budgetValue.valid) {
       setState(() => _showError = true);
+      // El primero que falla, de arriba abajo.
+      unawaited(
+        _errorReveal.show(
+          name.isEmpty
+              ? _nameKey
+              : (_month == null || _day == null ? _dateKey : _budgetKey),
+        ),
+      );
       return;
     }
     final base = widget.initial;
@@ -265,6 +282,7 @@ class _OccasionSheetState extends State<_OccasionSheet> {
     final hasDate = _month != null && _day != null;
     final custom = _kind == OccasionKind.custom;
     return SheetFrame(
+      reveal: _errorReveal,
       title: widget.initial == null ? l10n.occasionNew : l10n.occasionEdit,
       onSave: _save,
       children: [
@@ -293,6 +311,7 @@ class _OccasionSheetState extends State<_OccasionSheet> {
           const SizedBox(height: 16),
         ],
         TextField(
+          key: _nameKey,
           controller: _name,
           autofocus: widget.initial == null && _kind == null,
           textCapitalization: TextCapitalization.sentences,
@@ -354,31 +373,37 @@ class _OccasionSheetState extends State<_OccasionSheet> {
         const SizedBox(height: 16),
         Text(l10n.occasionDate, style: t.styles.label),
         const SizedBox(height: 4),
-        OutlinedButton(
-          focusNode: _dateFocus,
-          onPressed: _isBirthday || _autoDate ? null : _pickDate,
-          style: OutlinedButton.styleFrom(
-            minimumSize: const Size(44, 48),
-            foregroundColor: t.text,
-            side: BorderSide(color: t.controlBorder),
-            alignment: Alignment.centerLeft,
-            shape: const RoundedRectangleBorder(
-              borderRadius: RegalosShape.field,
+        Column(
+          key: _dateKey,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            OutlinedButton(
+              focusNode: _dateFocus,
+              onPressed: _isBirthday || _autoDate ? null : _pickDate,
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(44, 48),
+                foregroundColor: t.text,
+                side: BorderSide(color: t.controlBorder),
+                alignment: Alignment.centerLeft,
+                shape: const RoundedRectangleBorder(
+                  borderRadius: RegalosShape.field,
+                ),
+              ),
+              child: Text(
+                hasDate
+                    ? longDayMonth(_month!, _day!, l10n.localeName)
+                    : l10n.occasionDatePick,
+                style: t.styles.body,
+              ),
             ),
-          ),
-          child: Text(
-            hasDate
-                ? longDayMonth(_month!, _day!, l10n.localeName)
-                : l10n.occasionDatePick,
-            style: t.styles.body,
-          ),
-        ),
-        UnfoldSection(
-          show: _showError && !hasDate,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(l10n.occasionDateRequired, style: t.styles.meta),
-          ),
+            UnfoldSection(
+              show: _showError && !hasDate,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(l10n.occasionDateRequired, style: t.styles.meta),
+              ),
+            ),
+          ],
         ),
         // La nota de una línea que toque (cumpleaños, Año Nuevo Chino o
         // ninguna) ocupa siempre el mismo hueco y se cruza con un fundido;
@@ -418,26 +443,29 @@ class _OccasionSheetState extends State<_OccasionSheet> {
           ),
         ),
         const SizedBox(height: 16),
-        TextField(
-          key: const ValueKey<String>('occasion-budget-field'),
-          controller: _budget,
-          focusNode: _budgetFocus,
-          keyboardType: moneyKeyboard,
-          inputFormatters: moneyInputFormatters,
-          onChanged: (_) {
-            if (_showError) {
-              setState(() {});
-            }
-          },
-          decoration: InputDecoration(
-            labelText: l10n.occasionBudgetField,
-            helperText: l10n.occasionBudgetHint,
-            helperMaxLines: 3,
-            suffixText: '€',
-            errorText: _showError && !_budgetValue.valid
-                ? l10n.giftPriceInvalid
-                : null,
-            errorMaxLines: 3,
+        KeyedSubtree(
+          key: _budgetKey,
+          child: TextField(
+            key: const ValueKey<String>('occasion-budget-field'),
+            controller: _budget,
+            focusNode: _budgetFocus,
+            keyboardType: moneyKeyboard,
+            inputFormatters: moneyInputFormatters,
+            onChanged: (_) {
+              if (_showError) {
+                setState(() {});
+              }
+            },
+            decoration: InputDecoration(
+              labelText: l10n.occasionBudgetField,
+              helperText: l10n.occasionBudgetHint,
+              helperMaxLines: 3,
+              suffixText: '€',
+              errorText: _showError && !_budgetValue.valid
+                  ? l10n.giftPriceInvalid
+                  : null,
+              errorMaxLines: 3,
+            ),
           ),
         ),
       ],

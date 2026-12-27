@@ -109,6 +109,13 @@ class InvitePollPacer {
   Duration next({Duration? base, Duration? spread}) =>
       _schedule(_jitter(base ?? this.base, spread ?? this.spread));
 
+  /// La espera de quien aguarda a otra persona: tras cinco peticiones
+  /// seguidas, sondea cada 2,75-3,25 s. A 1-2 s, el presupuesto se agota en
+  /// medio minuto y después no preguntaría durante casi otro medio, aunque ya
+  /// le hubieran aprobado.
+  Duration steady() =>
+      inWindow < 5 ? next() : next(base: base * 2.75, spread: spread ~/ 2);
+
   /// La espera para sondear ya (tras una acción de la persona): sin azar,
   /// pero dentro del presupuesto y sin saltarse una espera por 429.
   Duration soon() => _schedule(Duration.zero);

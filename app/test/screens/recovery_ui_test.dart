@@ -48,6 +48,7 @@ void recoveryTest(
   double textScale = 1,
   Brightness brightness = Brightness.light,
   ScannerBuilder? scanner,
+  List<Override> overrides = const [],
 }) {
   screenTest(
     description,
@@ -83,7 +84,7 @@ void recoveryTest(
     textScale: textScale,
     brightness: brightness,
     scanner: scanner,
-    overrides: _overrides(),
+    overrides: [..._overrides(), ...overrides],
   );
 }
 
@@ -175,7 +176,12 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.textContaining('Solo se puede recuperar lo que se haya sincronizado'), findsOneWidget);
+      expect(
+        find.textContaining(
+          'Solo se puede recuperar lo que se haya sincronizado',
+        ),
+        findsOneWidget,
+      );
       for (final banned in ['credencial', 'cápsula', 'Worker']) {
         expect(find.textContaining(banned), findsNothing);
       }
@@ -262,7 +268,9 @@ void main() {
         await tapText(tester, 'Borrar el código');
         expect(find.text('¿Borrar el código de recuperación?'), findsOneWidget);
         expect(
-          find.textContaining('también se borra la copia cifrada para sincronizar'),
+          find.textContaining(
+            'también se borra la copia cifrada para sincronizar',
+          ),
           findsOneWidget,
         );
         await tapText(tester, 'Borrar código');
@@ -689,7 +697,10 @@ void main() {
       expect(find.text('1 de 24 palabras'), findsOneWidget);
       // Una palabra que no existe, avisada con su número.
       await typeWord(tester, 4, 'zzzz');
-      expect(find.text('Revisa cómo has escrito la palabra 5.'), findsOneWidget);
+      expect(
+        find.text('Revisa cómo has escrito la palabra 5.'),
+        findsOneWidget,
+      );
       await typeWord(tester, 4, 'able');
       expect(find.text('Revisa cómo has escrito la palabra 5.'), findsNothing);
       expect(find.text('2 de 24 palabras'), findsOneWidget);
@@ -704,7 +715,12 @@ void main() {
       await tapText(tester, 'Pegar las 24 palabras');
       expect(find.text('No hay nada copiado.'), findsOneWidget);
       await pasteAll(tester, 'solo tres palabras');
-      expect(find.text('Lo copiado no tiene 24 palabras. Copia el código entero y pégalo de nuevo.'), findsOneWidget);
+      expect(
+        find.text(
+          'Lo copiado no tiene 24 palabras. Copia el código entero y pégalo de nuevo.',
+        ),
+        findsOneWidget,
+      );
       await pasteAll(tester, display.words.join(' '));
       expect(find.text('24 de 24 palabras'), findsOneWidget);
       expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
@@ -787,7 +803,9 @@ void main() {
         'hecho',
       );
       expect(
-        tester.getSemantics(semanticsOf('Guardando la lista en este móvil')).value,
+        tester
+            .getSemantics(semanticsOf('Guardando la lista en este móvil'))
+            .value,
         isNot('hecho'),
       );
       fake.holdRestore!.complete();
@@ -846,7 +864,10 @@ void main() {
       await tester.ensureVisible(submit);
       await tester.tap(submit);
       await spin(tester, 10);
-      expect(find.textContaining('Falta indicar de quién es este móvil'), findsOneWidget);
+      expect(
+        find.textContaining('Falta indicar de quién es este móvil'),
+        findsOneWidget,
+      );
     });
 
     group('errores tipados', () {
@@ -1046,6 +1067,10 @@ void main() {
 
       test('cada código técnico cae en un grupo con texto', () {
         expect(recoveryProblemOf('network'), RecoveryProblem.offline);
+        // El servidor ha contestado: no es falta de conexión.
+        expect(recoveryProblemOf('rateLimited'), RecoveryProblem.tooMany);
+        expect(recoveryProblemOf('rate_limited'), RecoveryProblem.tooMany);
+        expect(recoveryProblemAllowsRetry(RecoveryProblem.tooMany), isTrue);
         expect(recoveryProblemOf('not_found'), RecoveryProblem.wrongCode);
         expect(recoveryProblemOf('recovery_retired'), RecoveryProblem.retired);
         expect(recoveryProblemOf('revoked'), RecoveryProblem.removed);
@@ -1159,10 +1184,7 @@ void main() {
       (tester, phone) async {
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
-        expect(
-          find.text('Esta lista se ha traspasado'),
-          findsOneWidget,
-        );
+        expect(find.text('Esta lista se ha traspasado'), findsOneWidget);
         expect(find.textContaining('ya no puedes editarla'), findsOneWidget);
         expect(find.text('Solo lectura'), findsOneWidget);
         // Lo que había sigue a la vista.
@@ -1205,13 +1227,8 @@ void main() {
       (tester, phone) async {
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
-        expect(
-          find.text('Esta lista se ha traspasado'),
-          findsOneWidget,
-        );
-        final title = tester.getRect(
-          find.text('Esta lista se ha traspasado'),
-        );
+        expect(find.text('Esta lista se ha traspasado'), findsOneWidget);
+        final title = tester.getRect(find.text('Esta lista se ha traspasado'));
         expect(title.width, lessThanOrEqualTo(520));
         expect(tester.takeException(), isNull);
       },
@@ -1227,10 +1244,7 @@ void main() {
         expect(find.text('Esta lista se ha traspasado'), findsNothing);
         fake.push(const RecoveryStatus(RecoveryReadiness.transferred));
         await settle(tester);
-        expect(
-          find.text('Esta lista se ha traspasado'),
-          findsOneWidget,
-        );
+        expect(find.text('Esta lista se ha traspasado'), findsOneWidget);
       },
     );
   });

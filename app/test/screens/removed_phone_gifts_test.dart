@@ -2,9 +2,14 @@
 // móvil» y sus listas «Sin regalos». Las listas vacías dicen ahora que los
 // regalos están ocultos y por qué.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/material.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/protected_doc.dart' show SecretBlock;
 import 'package:regalos/core/widgets/hidden_gifts_note.dart';
+import 'package:regalos/core/widgets/stroke_icon.dart';
+import 'package:regalos/features/family/application/protection_providers.dart';
+import 'package:regalos/features/family/presentation/reparto_grid.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart'
     show syncProjectionRevokedProvider;
@@ -48,7 +53,73 @@ Future<void> _go(WidgetTester tester, FakePhone phone, String path) async {
   await settle(tester);
 }
 
+/// Cualquier botón de añadir un regalo (o un deseo) que esté a la vista.
+void _expectNoAdd(String where) {
+  expect(find.byType(FloatingActionButton), findsNothing, reason: where);
+  for (final text in ['Añadir regalo', 'Añadir', 'Añadir deseo']) {
+    expect(find.text(text), findsNothing, reason: '$where: $text');
+    expect(find.byTooltip(text), findsNothing, reason: '$where: $text');
+  }
+}
+
+/// Quitado el móvil, lo nuevo saldría ya oculto: no se ofrece apuntarlo.
+Future<void> _walkWithoutAdding(WidgetTester tester, FakePhone phone) async {
+  await _seedPeople(tester, phone);
+  await pumpRegalos(tester, phone);
+  for (final path in [
+    '/people',
+    '/people/aritz',
+    '/occasions',
+    '/occasions/seed-kings',
+    '/family',
+  ]) {
+    await _go(tester, phone, path);
+    _expectNoAdd(path);
+  }
+  // Reparto, en la rejilla: la celda vacía no lleva «+», no promete añadir y
+  // no abre su hoja.
+  final grid = find.byType(RepartoGrid);
+  expect(
+    find.descendant(
+      of: grid,
+      matching: find.byWidgetPredicate(
+        (w) => w is StrokeIcon && w.builder == AppIcons.plus,
+      ),
+    ),
+    findsNothing,
+  );
+  expect(find.bySemanticsLabel(RegExp('añadir regalo')), findsNothing);
+  await tester.tap(
+    find.bySemanticsLabel('Nosotros, Aritz: Regalos ocultos'),
+    warnIfMissed: false,
+  );
+  await settle(tester);
+  _expectNoAdd('celda de Reparto');
+  expect(find.textContaining('Añadir regalo'), findsNothing);
+  // Y por ocasión.
+  await tester.tap(find.bySemanticsLabel('Por ocasión'));
+  await settle(tester);
+  _expectNoAdd('Reparto por ocasión');
+  expect(find.textContaining('Nada todavía en'), findsNothing);
+  expect(find.textContaining(_why), findsWidgets);
+  expect(tester.takeException(), isNull);
+}
+
 void main() {
+  for (final (name, size) in [
+    ('móvil', const Size(400, 900)),
+    ('tablet de dos paneles', const Size(1280, 800)),
+  ]) {
+    screenTest(
+      'quitado el móvil, en $name no se ofrece añadir regalos',
+      _walkWithoutAdding,
+      size: size,
+      overrides: [
+        syncProjectionRevokedProvider.overrideWith((ref) async => true),
+      ],
+    );
+  }
+
   screenTest(
     'quitado el móvil, las listas vacías dicen que los regalos están ocultos',
     (tester, phone) async {
@@ -86,6 +157,38 @@ void main() {
       syncProjectionRevokedProvider.overrideWith((ref) async => true),
     ],
   );
+
+  // QA 1.0.17, m2: con un bloque secreto a la vista, el detalle de la ocasión
+  // seguía contando ceros y diciendo que no había nada que comprar.
+  for (final (name, size) in [
+    ('móvil', const Size(400, 900)),
+    ('tablet de dos paneles', const Size(1280, 800)),
+  ]) {
+    screenTest(
+      'quitado el móvil, en $name el detalle de una ocasión solo dice que los '
+      'regalos están ocultos',
+      (tester, phone) async {
+        await _seedPeople(tester, phone);
+        await pumpRegalos(tester, phone);
+        await _go(tester, phone, '/occasions/seed-kings');
+        expect(find.textContaining(_why), findsWidgets);
+        for (final text in [
+          'Pendiente de comprar',
+          'por envolver',
+          'por llegar',
+          'No hay compras pendientes',
+        ]) {
+          expect(find.textContaining(text), findsNothing, reason: text);
+        }
+        expect(tester.takeException(), isNull);
+      },
+      size: size,
+      overrides: [
+        syncProjectionRevokedProvider.overrideWith((ref) async => true),
+        secretBlocksProvider.overrideWithValue(const [SecretBlock('aritz')]),
+      ],
+    );
+  }
 
   screenTest('con el móvil en la familia, las listas dicen lo de siempre', (
     tester,

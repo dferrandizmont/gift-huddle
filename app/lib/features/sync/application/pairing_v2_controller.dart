@@ -113,9 +113,14 @@ Future<AppSyncV2Local> ensureV2Family(Ref ref) async {
 /// The caller owns v2FamilyLockProvider; this function never reacquires it.
 Future<AppSyncV2Local> ensureV2FamilyWithinLock(Ref ref) async {
   await finishPendingV2(ref);
-  final existing = await AppSyncV2Local.load(ref);
+  var existing = await AppSyncV2Local.load(ref);
   if (existing != null) return existing;
   final store = ref.read(familyStoreProvider);
+  // What reads as missing could be there: a new identity would take the place
+  // of the one that the rest of the family knows.
+  await store.confirmMissingV2();
+  existing = await AppSyncV2Local.load(ref);
+  if (existing != null) return existing;
   final family = ref.read(familyControllerProvider.notifier);
   final keysStore = ref.read(deviceKeysStoreProvider);
   final fam = await familySnapshot(ref);
@@ -708,6 +713,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       _pacer = InvitePollPacer(
         base: ref.read(syncTimingProvider).inviteHostPoll,
         budget: kInviteHostPollBudget,
+        window: ref.read(syncTimingProvider).inviteHostPoll * 60,
         random: _pollRandom,
         elapsed: _pollElapsed,
       );
@@ -1308,6 +1314,7 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       // y cada sondeo cuentan en el límite público del Worker.
       final pacer = InvitePollPacer(
         base: ref.read(syncTimingProvider).invitePoll,
+        window: ref.read(syncTimingProvider).invitePoll * 60,
       );
       final offered = await PairingV2Guest.fetchOffer(
         transport: transport,
@@ -1520,7 +1527,7 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
         ? ref.read(syncTimingProvider).invitePoll
         : limited
         ? pacer.limited(retryAfter)
-        : pacer.next();
+        : pacer.steady();
     _timer = Timer(wait, () {
       if (run != _run || !ref.mounted) return;
       unawaited(_tick(run).catchError((Object _) {}));

@@ -3106,6 +3106,12 @@ class SurpriseMigration {
     );
 
     final acceptedNotice = accepted(local, journal);
+    // A phone that joined in RG 4 has not published its name yet. It leaves
+    // with this round, and later ones find it already in the list.
+    if (local case final DeviceNameSyncLocal device
+        when !readOnly && acceptedNotice) {
+      await device.publishDeviceName();
+    }
     final installed = await local.common();
     final changed = !await _work((
       remote.doc,

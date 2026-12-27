@@ -25,6 +25,48 @@ class BoardEditorMarker extends InheritedWidget {
   bool updateShouldNotify(BoardEditorMarker old) => false;
 }
 
+/// Recoge el editor que el panel deja a medias al estrecharse la ventana y lo
+/// abre en una hoja (`carryGiftEditor`). Va por encima del tablero y de las
+/// pantallas estrechas: se desmonta con la app, y entonces no recoge nada.
+class BoardEditorCarrier extends ConsumerStatefulWidget {
+  /// Crea el portador.
+  const BoardEditorCarrier({super.key, required this.child});
+
+  /// La app.
+  final Widget child;
+
+  @override
+  ConsumerState<BoardEditorCarrier> createState() => _BoardEditorCarrierState();
+}
+
+class _BoardEditorCarrierState extends ConsumerState<BoardEditorCarrier> {
+  late final GiftEditorPanelController _panel = ref.read(
+    giftEditorPanelProvider,
+  );
+
+  /// Se toma ya: al recoger, el árbol puede estar desmontándose.
+  late final ProviderContainer _container;
+
+  @override
+  void initState() {
+    super.initState();
+    _container = ProviderScope.containerOf(context, listen: false);
+    _panel.onCarry = _carry;
+  }
+
+  @override
+  void dispose() {
+    if (_panel.onCarry == _carry) _panel.onCarry = null;
+    super.dispose();
+  }
+
+  void _carry(GiftEditorRequest request) =>
+      carryGiftEditor(context, _container, _panel, request);
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 /// El marco del contenido del tablero y el panel del editor de regalo, a su
 /// derecha (la guía de diseño de escritorio, «Editor»).
 ///
@@ -173,6 +215,8 @@ class _BoardEditorHostState extends ConsumerState<BoardEditorHost> {
                 chooseRecipient: shown.chooseRecipient,
                 onOwnPerson: shown.onOwnPerson,
                 asPanel: true,
+                panelRequest: shown,
+                draft: shown.draft,
                 onClose: _panel.close,
               ),
             ),

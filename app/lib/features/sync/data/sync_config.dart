@@ -37,6 +37,7 @@ class SyncTiming {
       Duration(seconds: 15),
       Duration(seconds: 30),
     ],
+    this.watchStableAfter = const Duration(seconds: 30),
     this.migrationPoll = const Duration(seconds: 20),
     this.capabilityWaitPoll = const Duration(minutes: 5),
     this.invitePoll = const Duration(seconds: 1),
@@ -46,6 +47,7 @@ class SyncTiming {
     this.peerPoll = const Duration(seconds: 12),
     this.peerPollFor = const Duration(minutes: 10),
     this.peerWait = const Duration(days: 3),
+    this.delayMigration = Future<void>.delayed,
   });
 
   /// Espera tras un cambio local para agrupar varios en una sola subida.
@@ -66,8 +68,14 @@ class SyncTiming {
 
   /// Esperas entre intentos de reabrir el WebSocket si se corta. Más cortas
   /// que [backoff]: es la vía por la que llegan los cambios del otro móvil y
-  /// reconectar no cuesta nada. Se reinician en cuanto una conexión se abre.
+  /// reconectar no cuesta nada. Se reinician con el primer aviso que llega o
+  /// si la conexión ha durado [watchStableAfter].
   final List<Duration> watchBackoff;
+
+  /// How long a WebSocket must stay open to be a good connection. One that
+  /// opens and drops at once keeps the growing waits of [watchBackoff]: each
+  /// new connection asks for a whole round.
+  final Duration watchStableAfter;
 
   /// Follow a pending migration if a version event is missed.
   final Duration migrationPoll;
@@ -103,6 +111,9 @@ class SyncTiming {
   /// Cuánto sigue mirando desde que se enseñó el QR. Pasado ese plazo sin
   /// que nadie entre, vuelve a no hablar con el servidor.
   final Duration peerWait;
+
+  /// Waits between two steps of the preparation of RG 4.
+  final Future<void> Function(Duration) delayMigration;
 
   /// La espera antes de reabrir el WebSocket tras [failures] cortes seguidos
   /// (empezando en 1).

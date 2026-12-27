@@ -92,16 +92,45 @@ class LockController extends AsyncNotifier<AppLockState> {
   @override
   Future<AppLockState> build() async {
     final config = await _readConfig();
-    final pinSet = await _vault.isSet();
     final enabled = config.enabled ?? true;
+    final pinSet = await _readPinSet(enabled: enabled);
     return AppLockState(
       pinSet: pinSet,
       enabled: enabled,
       biometrics: config.biometrics && pinSet,
       locked: enabled && pinSet,
-      waitUntil: await _vault.waitUntil(),
+      waitUntil: pinSet ? await _vault.waitUntil() : null,
       pinLength: pinSet ? await _vault.pinLength() : null,
     );
+  }
+
+  /// Without an inventory, only a phone with no list at all has no PIN.
+  Future<bool> _readPinSet({required bool enabled}) async {
+    try {
+      return await _vault.isSet(expected: enabled);
+    } on LockSecretUnavailable catch (e) {
+      if (e.listed || await _hasFamilyDocument()) rethrow;
+      return false;
+    }
+  }
+
+  Future<bool> _hasFamilyDocument() async {
+    final files = ref.read(fileStoreProvider);
+    return files is! ListableFileStore ||
+        (await files.listNames()).any(
+          (name) => name == 'family.doc' || name.endsWith('.family.doc'),
+        );
+  }
+
+  /// Checks [pin]. If the key store does not answer, the lock error covers the
+  /// app: trying again reads everything and asks for the PIN.
+  Future<PinCheck?> _verify(String pin) async {
+    try {
+      return await _vault.verify(pin);
+    } on LockSecretUnavailable catch (error, stack) {
+      state = AsyncError(error, stack);
+      return null;
+    }
   }
 
   Future<AppLockState> _current() => future;
@@ -148,7 +177,8 @@ class LockController extends AsyncNotifier<AppLockState> {
 
   /// Cambia el PIN si [oldPin] es correcto.
   Future<PinCheck> changePin(String oldPin, String newPin) async {
-    final check = await _vault.verify(oldPin);
+    final check = await _verify(oldPin);
+    if (check == null) return const PinWrong(failures: 0);
     if (check is PinOk) {
       await setPin(newPin);
     } else {
@@ -166,7 +196,8 @@ class LockController extends AsyncNotifier<AppLockState> {
 
   /// Desactiva el bloqueo si [pin] es correcto: borra el PIN.
   Future<PinCheck> disable(String pin) async {
-    final check = await _vault.verify(pin);
+    final check = await _verify(pin);
+    if (check == null) return const PinWrong(failures: 0);
     if (check is PinOk) {
       final current = await _current();
       await _vault.clear();
@@ -208,7 +239,8 @@ class LockController extends AsyncNotifier<AppLockState> {
 
   /// Comprueba el PIN y, si es correcto, desbloquea.
   Future<PinCheck> unlock(String pin) async {
-    final check = await _vault.verify(pin);
+    final check = await _verify(pin);
+    if (check == null) return const PinWrong(failures: 0);
     final current = await _current();
     switch (check) {
       case PinOk():

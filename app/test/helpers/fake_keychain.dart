@@ -24,13 +24,18 @@ class FakeKeychain extends MemorySecretStore {
   final reads = <String, int>{};
   Future<void> Function(MethodCall)? beforeCall;
 
+  /// Keys that the platform answers as missing although it holds them.
+  final unread = <String>{};
+
   Future<Object?> _handleCall(MethodCall call) async {
     await beforeCall?.call(call);
     switch (call.method) {
       case 'read':
         final key = call.arguments['key'] as String;
         reads.update(key, (count) => count + 1, ifAbsent: () => 1);
-        return super.read(key);
+        return unread.contains(key) ? null : await super.read(key);
+      case 'readAll':
+        return Map.of(values);
       case 'write':
         await super.write(
           call.arguments['key'] as String,

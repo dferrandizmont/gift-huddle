@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/platform/monotonic.dart';
 import '../../../core/platform/task_runner.dart';
 import '../../../core/sync/envelope.dart';
+import '../../family/data/family_store.dart' show FamilyStoreUnavailable;
 import '../../family/data/storage.dart';
 import '../../family/data/storage_providers.dart';
 
@@ -39,6 +40,14 @@ final _pinPattern = RegExp('^[0-9]{$kPinMinDigits,$kPinMaxDigits}\$');
 
 /// Si [pin] vale como PIN: de 4 a 6 dígitos.
 bool isValidPin(String pin) => _pinPattern.hasMatch(pin);
+
+/// A secret of the lock reads as missing and that cannot be taken as true.
+class LockSecretUnavailable extends FamilyStoreUnavailable {
+  const LockSecretUnavailable({required this.listed});
+
+  /// Whether the key store does hold it. False if it could not be listed.
+  final bool listed;
+}
 
 /// Resultado de comprobar un PIN.
 sealed class PinCheck {
@@ -113,8 +122,27 @@ class PinVault {
   /// Si se hashea fuera del hilo de la interfaz.
   final bool useIsolate;
 
-  /// Si hay un PIN guardado.
-  Future<bool> isSet() async => await _secrets.read(_pinKey) != null;
+  /// Si hay un PIN guardado. Lanza [LockSecretUnavailable] si no se lee y no
+  /// consta que falte. Con [expected] a `false` (el bloqueo está desactivado,
+  /// y entonces no se guarda ninguno) no lo comprueba.
+  Future<bool> isSet({bool expected = true}) async =>
+      await _secrets.read(_pinKey) != null ||
+      (expected && await _confirmMissing(_pinKey) != null);
+
+  /// [key] again after it read as missing, or null if it really is.
+  Future<String?> _confirmMissing(String key) async {
+    final secrets = _secrets;
+    if (secrets is! ListableSecretStore) return null;
+    final List<String> keys;
+    try {
+      keys = await secrets.listKeys();
+    } on Object {
+      throw const LockSecretUnavailable(listed: false);
+    }
+    if (!keys.contains(key)) return null;
+    return await secrets.read(key) ??
+        (throw const LockSecretUnavailable(listed: true));
+  }
 
   /// Longitud del PIN guardado, o `null` si no hay PIN o es un registro
   /// antiguo que no la guardó (entonces la pantalla de bloqueo sigue
@@ -155,7 +183,7 @@ class PinVault {
         'hash': encodeBase64Url(hash),
       }),
     );
-    await _secrets.delete(_throttleKey);
+    await _writeThrottle(0, null);
   }
 
   /// Borra el PIN y los fallos.
@@ -170,9 +198,10 @@ class PinVault {
     return _pendingWait(until, last);
   }
 
-  /// Comprueba un PIN. Con espera pendiente no lo comprueba.
+  /// Comprueba un PIN. Con espera pendiente no lo comprueba. Lanza
+  /// [LockSecretUnavailable] si ahora no se puede saber.
   Future<PinCheck> verify(String pin) async {
-    final raw = await _secrets.read(_pinKey);
+    final raw = await _secrets.read(_pinKey) ?? await _confirmMissing(_pinKey);
     if (raw == null) {
       return const PinWrong(failures: 0);
     }
@@ -195,7 +224,15 @@ class PinVault {
     }
     if (matches) {
       _waitStartedAt = null;
-      await _secrets.delete(_throttleKey);
+      if (failures != 0 || until != null) {
+        // The PIN is right: failing to write it down does not shut the owner
+        // out. The old attempts stay noted, and the next time it is tried again.
+        try {
+          await _writeThrottle(0, null);
+        } on Object {
+          return const PinOk();
+        }
+      }
       return const PinOk();
     }
     failures += 1;
@@ -203,16 +240,20 @@ class PinVault {
     until = wait == Duration.zero ? null : clock.now().add(wait);
     _waitStartedAt = wait == Duration.zero ? null : _monotonic();
     _waitLength = wait;
-    await _secrets.write(
-      _throttleKey,
-      jsonEncode(<String, Object?>{
-        'failures': failures,
-        'until': until?.millisecondsSinceEpoch,
-        'last': clock.now().millisecondsSinceEpoch,
-      }),
-    );
+    await _writeThrottle(failures, until);
     return PinWrong(failures: failures, waitUntil: until);
   }
+
+  /// With a PIN there is always a record, also of zero failures: a missing one
+  /// is then suspicious, and normal use never needs the inventory.
+  Future<void> _writeThrottle(int failures, DateTime? until) => _secrets.write(
+    _throttleKey,
+    jsonEncode(<String, Object?>{
+      'failures': failures,
+      'until': until?.millisecondsSinceEpoch,
+      if (failures != 0) 'last': clock.now().millisecondsSinceEpoch,
+    }),
+  );
 
   /// Hasta cuándo sigue la espera, o `null` si ya pasó.
   ///
@@ -242,8 +283,24 @@ class PinVault {
   }
 
   Future<(int, DateTime?, DateTime?)> _readThrottle() async {
-    final raw = await _secrets.read(_throttleKey);
+    var raw = await _secrets.read(_throttleKey);
     if (raw == null) {
+      try {
+        raw = await _confirmMissing(_throttleKey);
+      } on LockSecretUnavailable catch (e) {
+        // Without an inventory, refusing would shut the owner out for good.
+        if (e.listed) rethrow;
+        return (0, null, null);
+      }
+    }
+    if (raw == null) {
+      // A PIN from a version that kept no record without failures. If it cannot
+      // be written now, the next start tries again: the owner still gets in.
+      try {
+        await _writeThrottle(0, null);
+      } on Object {
+        return (0, null, null);
+      }
       return (0, null, null);
     }
     try {

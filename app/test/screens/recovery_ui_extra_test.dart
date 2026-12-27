@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/widgets/settings_row.dart';
+import 'package:regalos/features/family/application/protection_providers.dart';
 import 'package:regalos/features/lock/presentation/pin_pad.dart';
 import 'package:regalos/features/recovery/presentation/recovery_restore_screen.dart';
 import 'package:regalos/features/recovery/presentation/transferred_gate.dart';
@@ -66,6 +67,106 @@ Finder get _words => find.descendant(
 );
 
 void main() {
+  group('la copia que la app pone al día sola', () {
+    recoveryTest(
+      'no se ofrece cancelar lo que no se cancela',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openSettings(tester);
+        final row = find.widgetWithText(SettingsRow, 'Código de recuperación');
+        await tester.ensureVisible(row);
+        await tester.pump();
+        await tester.tap(row);
+        await spin(tester);
+        expect(find.text('Preparando la copia…'), findsOneWidget);
+        expect(find.text('Cancelar la preparación'), findsNothing);
+      },
+      initial: const RecoveryStatus(
+        RecoveryReadiness.updatePending,
+        canCancel: false,
+      ),
+    );
+
+    recoveryTest(
+      'si hoy no caben más copias se dice, y qué hacer',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openRecoveryRow(tester);
+        expect(
+          find.text('El código todavía no cubre el último cambio'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('conserva este móvil y abre la app mañana'),
+          findsOneWidget,
+        );
+        expect(find.text('Preparando la copia…'), findsNothing);
+        expect(find.text('Código preparado'), findsNothing);
+        expect(find.text('Cancelar la preparación'), findsNothing);
+        // Alguien puede conocer las palabras: anularlo no espera a mañana.
+        final remove = find.widgetWithText(SettingsRow, 'Borrar el código');
+        await tester.scrollUntilVisible(
+          remove,
+          120,
+          scrollable: find
+              .ancestor(
+                of: find.text('El código todavía no cubre el último cambio'),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        expect(tester.widget<SettingsRow>(remove).onTap, isNotNull);
+        expect(tester.takeException(), isNull);
+      },
+      initial: const RecoveryStatus(
+        RecoveryReadiness.updatePending,
+        canCancel: false,
+        postponed: true,
+      ),
+      size: const Size(320, 700),
+      textScale: 2,
+    );
+  });
+
+  recoveryTest(
+    'cambiar el código demasiadas veces en un día no es falta de conexión',
+    (tester, phone) async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await openRecoveryRow(tester);
+      expect(find.text('Demasiados intentos por ahora'), findsOneWidget);
+      expect(find.text('Preparando la copia…'), findsNothing);
+      expect(find.text('Sin conexión'), findsNothing);
+      expect(find.text('Cancelar la preparación'), findsOneWidget);
+    },
+    initial: const RecoveryStatus(
+      RecoveryReadiness.updatePending,
+      cause: 'rate_limited',
+    ),
+  );
+
+  recoveryTest(
+    'lista traspasada: a quien no ve sus regalos no se le dice que no tiene',
+    (tester, phone) async {
+      await seedSample(tester, phone, extraPeople: 2);
+      await pumpRegalos(tester, phone);
+      Finder inside(String text) => find.descendant(
+        of: find.byType(TransferredScreen),
+        matching: find.text(text, skipOffstage: false),
+        skipOffstage: false,
+      );
+      expect(inside('Regalos ocultos'), findsOneWidget);
+      // La otra persona sin regalos, que no se oculta, lo sigue diciendo.
+      expect(inside('Sin regalos'), findsOneWidget);
+    },
+    initial: const RecoveryStatus(RecoveryReadiness.transferred),
+    overrides: [
+      ownHiddenPeopleProvider.overrideWithValue({'extra0'}),
+    ],
+  );
+
   group('lista traspasada: salidas', () {
     recoveryTest(
       '«Recuperar con mi código» abre las palabras por encima de la puerta',
@@ -140,7 +241,10 @@ void main() {
         await tester.tap(cancel);
         await settle(tester);
         expect(find.textContaining('datos temporales'), findsOneWidget);
-        expect(find.textContaining('ya solo puedes consultar la lista'), findsNothing);
+        expect(
+          find.textContaining('ya solo puedes consultar la lista'),
+          findsNothing,
+        );
         await tester.tap(find.text('Cancelar recuperación'));
         await settle(tester);
         expect(fake.calls, contains('abandon'));

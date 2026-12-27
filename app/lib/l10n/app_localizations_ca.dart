@@ -667,11 +667,31 @@ class AppLocalizationsCa extends AppLocalizations {
       'Apunta una idea, encara que no sàpigues què comprar.';
 
   @override
+  String get giftsEmptyOnlyGivesMessage =>
+      'Aquesta persona només regala, per això la seva llista és buida.';
+
+  @override
   String get giftsHiddenTitle => 'Regals ocults';
 
   @override
   String get giftsHiddenBody =>
       'Aquest mòbil ja no és a la família. Per veure\'ls, connecta\'l de nou en persona amb un altre mòbil de la família.';
+
+  @override
+  String get giftsUpdatingList => 'Actualitzant la llista…';
+
+  @override
+  String get giftsUpdatingShort => 'Actualitzant…';
+
+  @override
+  String get giftsUnavailableShort => 'Llista no disponible';
+
+  @override
+  String get giftsUnavailableTitle => 'Ara no es pot llegir la llista';
+
+  @override
+  String get giftsUnavailableBody =>
+      'Els regals no s\'han esborrat. Toca «Reintentar»; si continua igual, tanca l\'app i torna-la a obrir.';
 
   @override
   String get giftTagSurprise => 'Sorpresa';
@@ -3998,6 +4018,14 @@ class AppLocalizationsCa extends AppLocalizations {
       'S\'està desant la còpia xifrada. Cal connexió; es completa sola quan n\'hi hagi.';
 
   @override
+  String get recoveryPostponedTitle =>
+      'El codi encara no cobreix l\'últim canvi';
+
+  @override
+  String get recoveryPostponedBody =>
+      'En afegir o treure mòbils cal una altra còpia i avui ja no se\'n poden desar més. Fins aleshores, les paraules soles podrien no recuperar la llista: conserva aquest mòbil i obre l\'app demà amb connexió.';
+
+  @override
   String get recoveryAttentionTitle => 'Cal revisar el codi';
 
   @override
@@ -4167,6 +4195,13 @@ class AppLocalizationsCa extends AppLocalizations {
   String get recoveryCloseLater => 'Tancar i continuar més tard';
 
   @override
+  String get recoveryProblemTooManyTitle => 'Massa intents per ara';
+
+  @override
+  String get recoveryProblemTooManyBody =>
+      'El servidor posa un límit per protegir la teva llista. Es conserva el que has fet. Torna-ho a provar més tard; si avui has canviat el codi diverses vegades, espera a demà.';
+
+  @override
   String get recoveryProblemOfflineTitle => 'Sense connexió';
 
   @override
@@ -4202,6 +4237,13 @@ class AppLocalizationsCa extends AppLocalizations {
   @override
   String get recoveryProblemIncompleteBody =>
       'Falta una part de la llista. El que s\'ha descarregat es conserva. Torna-ho a provar amb connexió o, si tens un altre mòbil connectat a aquesta família, obre-hi l\'app un moment.';
+
+  @override
+  String get recoveryProblemNoticeTitle => 'Falta acceptar l\'avís';
+
+  @override
+  String get recoveryProblemNoticeBody =>
+      'Per preparar el codi cal acceptar abans «Com es desen les sorpreses». No ha canviat res: prem «Continuar» per tornar-lo a veure.';
 
   @override
   String get recoveryProblemBusyTitle => 'Hi ha una altra operació en curs';

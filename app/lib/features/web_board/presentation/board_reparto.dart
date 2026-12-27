@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/motion/fading_branch_container.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -81,7 +82,9 @@ class BoardRepartoScreen extends ConsumerWidget {
           final aside = content >= asideFrom;
           return TweenAnimationBuilder<double>(
             tween: Tween<double>(end: aside ? 1 : 0),
-            duration: reduce
+            duration: FadingBranchContainer.justReturned(context)
+                ? Duration.zero
+                : reduce
                 ? RegalosMotion.fade
                 : const Duration(milliseconds: 280),
             curve: reduce ? Curves.linear : Curves.easeOutCubic,

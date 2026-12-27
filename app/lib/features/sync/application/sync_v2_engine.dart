@@ -536,6 +536,12 @@ abstract interface class ProtectionSyncLocal {
   Future<void> reconcileProtectionBeforePublish();
 }
 
+/// Publishes this phone's own name in the family list. Before RG 4 it is part
+/// of [ProtectionSyncLocal]; the RG 4 round only needs this step.
+abstract interface class DeviceNameSyncLocal {
+  Future<void> publishDeviceName();
+}
+
 /// Durable writer floors and the irreversible service-credential gate.
 abstract interface class RecoverySyncLocal {
   Future<void> assertSyncWritable();
@@ -593,6 +599,19 @@ class V2RecoveryIncompleteException implements Exception {
 /// A durable registry that can be compared without verifying its signatures.
 abstract interface class RegistryRevisionLocal {
   Future<Future<bool> Function()> captureRegistryRevision();
+}
+
+/// What a write of the round can do to the projection already on screen.
+enum ProjectionChange {
+  /// The same contents and permissions, sealed again.
+  resealed,
+
+  /// New contents. What this phone may see stays valid, so the last verified
+  /// projection stays on screen, whole, until the new one replaces it.
+  contents,
+
+  /// Who may see what can change: the projection is withdrawn at once.
+  access,
 }
 
 /// Withdraws the app projection before the durable revocation is saved.
@@ -1254,7 +1273,7 @@ class SyncV2Engine {
   final bool handoffWebCommon;
 
   /// Signals changed projection inputs before the snapshot is applied.
-  final void Function()? onProjectionChange;
+  final void Function(ProjectionChange change)? onProjectionChange;
 
   /// Signals a legacy list upload before sending the prepared write.
   final void Function()? onLegacyUpload;
@@ -1581,7 +1600,9 @@ class SyncV2Engine {
       throw invalid;
     }
 
-    if (!previous.sameAs(registry)) onProjectionChange?.call();
+    if (!previous.sameAs(registry)) {
+      onProjectionChange?.call(ProjectionChange.access);
+    }
     if (full) {
       final migrationLocal = local;
       if (migrationLocal is! SurpriseMigrationLocal) {
@@ -1910,7 +1931,14 @@ class SyncV2Engine {
             livePeople: livePeople,
           );
           if (view.revokedByOthers) _noteRevoked();
-          if (!before.sameAs(registry)) onProjectionChange?.call();
+          if (!before.sameAs(registry)) {
+            onProjectionChange?.call(ProjectionChange.access);
+            await _preserveUncopiedSlots(
+              await local.slots(),
+              beforeView,
+              state,
+            );
+          }
           await local.saveRegistry(registry);
           if (view.revokedByOthers) throw const V2RevokedException();
           state = state.copyWith(
@@ -2005,6 +2033,54 @@ class SyncV2Engine {
     return inspected;
   }
 
+  /// The registry is about to change. Copies what the slots on disk still open
+  /// with [view], while their writers count: the ones that [_saveFetchedSlots]
+  /// left have no other copy here, because making it then would change the
+  /// inventory of the cut being prepared. After the cut slots hold nothing.
+  Future<void> _preserveUncopiedSlots(
+    SlotSet slots,
+    RegistryView view,
+    V2SyncState state,
+  ) async {
+    if (view.rules == IdentityRules.common4) return;
+    await _preserveChangedSlots(
+      slots: slots,
+      view: view,
+      keyring: await local.readKeyring(),
+      previous: state.preservedDiskSlots ?? const {},
+    );
+  }
+
+  /// Saves the slots of a round that stops while it prepares the RG 4 cut.
+  /// The state does not record them, so the next round still offers them to
+  /// the preparation and applies the usual steps.
+  Future<void> _saveFetchedSlots(
+    List<SealedSlot> fetched,
+    SlotSet saved,
+    RegistryView view,
+    V2SyncState state,
+  ) async {
+    final (merged, _) = await saved.merge([
+      for (final slot in fetched)
+        if (view.device(slot.header.writer)?.kind != DeviceKind.web &&
+            slot.header.revision >=
+                (state.minSlotRevisions['${slot.header.personId}/'
+                        '${slot.header.writer}'] ??
+                    0))
+          slot,
+    ], view: view);
+    if (saved.sameAs(merged)) return;
+    // A displaced slot can hold the only copy of a gift.
+    await _preserveChangedSlots(
+      slots: saved,
+      view: view,
+      keyring: await local.readKeyring(),
+      previous: state.preservedDiskSlots ?? const {},
+      onlyDisplacedBy: merged,
+    );
+    await local.saveSlots(merged);
+  }
+
   Future<void> _finishLocalRevocations() async {
     final state = await local.readState();
     // Conserva también los slots de 1.0.9 antes de aplicar la declaración
@@ -2018,7 +2094,9 @@ class SyncV2Engine {
       );
       final current = await local.registry();
       final merged = await current.merge(operation, anchor: _anchor);
-      if (!current.sameAs(merged)) onProjectionChange?.call();
+      if (!current.sameAs(merged)) {
+        onProjectionChange?.call(ProjectionChange.access);
+      }
       await local.saveRegistry(merged);
     }
   }
@@ -2449,13 +2527,17 @@ class SyncV2Engine {
         }
       }
     }
-    if (!previousRegistry.sameAs(registry) ||
-        fetched.any((slot) {
-          final header = slot.header;
-          final saved = savedSlots.slotOf(header.personId, header.writer);
-          return saved == null || !constantTimeEquals(saved.bytes, slot.bytes);
-        })) {
-      onProjectionChange?.call();
+    if (!previousRegistry.sameAs(registry)) {
+      onProjectionChange?.call(ProjectionChange.access);
+      await _preserveUncopiedSlots(savedSlots, previousView, state);
+    } else if (fetched.any((slot) {
+      final header = slot.header;
+      final saved = savedSlots.slotOf(header.personId, header.writer);
+      return saved == null || !constantTimeEquals(saved.bytes, slot.bytes);
+    })) {
+      // The new common and the new slots belong together: nothing of either
+      // is painted until both are saved.
+      onProjectionChange?.call(ProjectionChange.contents);
     }
 
     // El común por época se abre después del registro y los paquetes.
@@ -2574,7 +2656,9 @@ class SyncV2Engine {
       }
       if (!identical(filtered, previousRegistry)) {
         registry = await filtered.merge(remoteRegistry, anchor: _anchor);
-        if (!previousRegistry.sameAs(registry)) onProjectionChange?.call();
+        if (!previousRegistry.sameAs(registry)) {
+          onProjectionChange?.call(ProjectionChange.access);
+        }
         view = await registry.viewFor(
           rules: rules,
           me: me,
@@ -2900,12 +2984,22 @@ class SyncV2Engine {
         !state.commonMigrationPut) {
       if (snap.minCommonFormat == kSimpleEnvelopeVersion ||
           snap.minCommonFormat == kCommonFormatLatest) {
-        migrationStatus = await migration.prepare(
-          common,
-          legacySlots: (fetched, localSlots),
-          conservation: _migrationConservation,
-          deferConservation: !conserveWhileWaiting,
-        );
+        try {
+          migrationStatus = await migration.prepare(
+            common,
+            legacySlots: (fetched, localSlots),
+            conservation: _migrationConservation,
+            deferConservation: !conserveWhileWaiting,
+          );
+        } on SurpriseMigrationRetry {
+          // The common of this snapshot is already merged. Its slots stay
+          // with it, instead of being downloaded again in every step.
+          await _saveFetchedSlots(fetched, localSlots, view, state);
+          rethrow;
+        } on SyncTransportException {
+          await _saveFetchedSlots(fetched, localSlots, view, state);
+          rethrow;
+        }
       }
     }
 

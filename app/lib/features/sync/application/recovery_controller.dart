@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:clock/clock.dart';
 
+import '../../../core/sync/access_policy.dart' show livePeopleOf;
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -733,6 +734,9 @@ class RecoveryController {
     var slots = i.slots;
     final floor = p.commonFormatFloor;
     final full = floor == kCommonEnvelopeV4Version;
+    // What this phone still opened in its slots, before the merged registry
+    // removes a writer or the slots are replaced.
+    final opened = <String, FamilyDoc>{};
     var hlc = p.resume.hlc;
     final floors = {
       for (final e in p.resume.slotRevisions.entries)
@@ -763,6 +767,24 @@ class RecoveryController {
         );
       }
       final localSlots = await local.family.readSlots();
+      if (!full && old != null && oldRegistry != null) {
+        final view = await oldRegistry.viewFor(
+          rules: IdentityRules.legacy,
+          me: p.identity.deviceId,
+          mySigningKey: p.deviceKeys.publicKeys.signing,
+          livePeople: livePeopleOf(old.doc),
+        );
+        final keyring = await local.deviceKeys.readKeyring(p.identity.listId);
+        for (final person in localSlots.people) {
+          final scope = await openScope(
+            personId: person,
+            slots: localSlots,
+            keyring: keyring,
+            view: view,
+          );
+          if (scope != null) opened[person] = scope.doc;
+        }
+      }
       if (!full) {
         final view = await registry.viewFor(
           rules: IdentityRules.legacy,
@@ -831,6 +853,10 @@ class RecoveryController {
     await target.family.saveRegistry(registry);
     await target.family.saveSlots(slots.withoutPeople(retired));
     final scopes = full ? <String, FamilyDoc>{} : {...i.scopes};
+    for (final e in opened.entries) {
+      if (e.key == p.personId) continue;
+      scopes[e.key] = scopes[e.key]?.merge(e.value) ?? e.value;
+    }
     if (!full && local != null) {
       final legacyScopes = await local.family.readLegacyMigrationScopes();
       for (final e in legacyScopes.entries) {

@@ -27,6 +27,8 @@ import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/spring_pulse.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/gifts_notice.dart';
+import '../../family/presentation/gifts_pending.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/domain/next_occasion.dart';
@@ -249,6 +251,7 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
     final gifts = ref.watch(familyViewProvider).gifts;
     final wishes = ref.watch(freeWishCountsProvider);
     final hidden = ref.watch(giftsHiddenByRemovalProvider);
+    final reading = ref.watch(giftsNoticeProvider);
     // En el teléfono la tarjeta es baja, para que la lista se vea desde el
     // principio.
     final low = !WindowClass.of(context).usesRail;
@@ -263,6 +266,7 @@ class _CountdownCarouselState extends ConsumerState<CountdownCarousel> {
       width,
       low,
       hidden: hidden,
+      reading: reading,
     );
 
     if (items.length == 1) {
@@ -479,11 +483,20 @@ double _cardsHeight(
   double width,
   bool low, {
   required bool hidden,
+  required GiftsNotice reading,
 }) {
   final scale = MediaQuery.textScalerOf(context).scale(14);
   var height = 0.0;
   for (final next in items) {
-    final texts = _CardTexts(l10n, next, people, gifts, wishes, hidden: hidden);
+    final texts = _CardTexts(
+      l10n,
+      next,
+      people,
+      gifts,
+      wishes,
+      hidden: hidden,
+      reading: reading,
+    );
     final key =
         '$low|$width|$scale|${next.days}|${texts.title}|${texts.date}|'
         '${texts.meta}';
@@ -555,6 +568,10 @@ class _SummaryColumnState extends ConsumerState<SummaryColumn> {
     final t = RegalosTokens.of(context);
     final items = widget.items;
     final budget = ref.watch(budgetProvider).total;
+    // El total de la casa no se dice mientras falte algo por leer.
+    final pendingGifts = ref.watch(
+      giftsNoticeProvider.select((notice) => notice.pending),
+    );
     String money(int cents) => formatCents(cents, l10n.localeName);
     return SafeArea(
       bottom: false,
@@ -600,22 +617,25 @@ class _SummaryColumnState extends ConsumerState<SummaryColumn> {
               ),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(0, 14, 0, 16),
-                child: BudgetMeter(
-                  label: l10n.budgetHouseTotal,
-                  valueText: (
-                    spent: money(budget.spentCents),
-                    planned: money(budget.plannedCents),
-                    ofWord: l10n.budgetOf,
-                  ),
-                  spentOnlyLabel: budget.plannedCents > 0
-                      ? null
-                      : l10n.budgetSpent,
-                  fraction: budget.plannedCents > 0
-                      ? budget.spentCents / budget.plannedCents
-                      : 0,
-                  semanticLabel: l10n.budgetBarLabel(
-                    money(budget.spentCents),
-                    money(budget.plannedCents),
+                child: GiftFigure(
+                  hidden: pendingGifts,
+                  child: BudgetMeter(
+                    label: l10n.budgetHouseTotal,
+                    valueText: (
+                      spent: money(budget.spentCents),
+                      planned: money(budget.plannedCents),
+                      ofWord: l10n.budgetOf,
+                    ),
+                    spentOnlyLabel: budget.plannedCents > 0
+                        ? null
+                        : l10n.budgetSpent,
+                    fraction: budget.plannedCents > 0
+                        ? budget.spentCents / budget.plannedCents
+                        : 0,
+                    semanticLabel: l10n.budgetBarLabel(
+                      money(budget.spentCents),
+                      money(budget.plannedCents),
+                    ),
                   ),
                 ),
               ),
@@ -648,6 +668,7 @@ class UpcomingOccasionRow extends ConsumerWidget {
       ref.watch(familyViewProvider).gifts,
       ref.watch(freeWishCountsProvider),
       hidden: ref.watch(giftsHiddenByRemovalProvider),
+      reading: ref.watch(giftsNoticeProvider),
     );
     return PointerSurface(
       child: OccasionSummaryRow(
@@ -808,6 +829,7 @@ class _CardTexts {
     List<Gift> gifts,
     FreeWishCounts wishes, {
     required bool hidden,
+    required GiftsNotice reading,
   }) : title = occasionTitle(
          l10n,
          next.occasion,
@@ -820,13 +842,25 @@ class _CardTexts {
     // Una ocasión que solo tiene deseos dice cuántos, no «Sin regalos todavía»
     // (QA 1.0.7, m1).
     final free = wishes.ofOccasion(next.occasion.id);
+    // Mientras falte algo por leer, ni «Sin regalos» ni «2 de 2 comprados»:
+    // en su sitio, qué pasa (un espacio mientras se espera, para que la
+    // tarjeta no cambie de alto).
+    final unknown = reading.pending && (mine.isEmpty || bought == mine.length);
+    final slot = giftsSlotText(l10n, reading);
     final none = free > 0
         ? l10n.wishCount(free)
         : (hidden ? l10n.giftsHiddenTitle : l10n.occasionNoGiftsYet);
-    meta = mine.isEmpty ? none : l10n.occasionGiftsBought(bought, mine.length);
-    shortMeta = mine.isEmpty
-        ? none
-        : l10n.occasionGiftsBoughtShort(bought, mine.length);
+    final unread = free > 0
+        ? l10n.wishCount(free)
+        : (slot.isEmpty ? '\u00A0' : slot);
+    meta = unknown
+        ? unread
+        : (mine.isEmpty ? none : l10n.occasionGiftsBought(bought, mine.length));
+    shortMeta = unknown
+        ? unread
+        : (mine.isEmpty
+              ? none
+              : l10n.occasionGiftsBoughtShort(bought, mine.length));
     shortDate = shortDayMonth(next.date.month, next.date.day, l10n.localeName);
   }
 
@@ -893,6 +927,7 @@ class _OccasionCard extends ConsumerWidget {
       view.gifts,
       ref.watch(freeWishCountsProvider),
       hidden: ref.watch(giftsHiddenByRemovalProvider),
+      reading: ref.watch(giftsNoticeProvider),
     );
     final theme = themed ? OccasionTheme.forOccasion(occasion) : null;
     final motif = GarlandMotif.forTheme(theme);

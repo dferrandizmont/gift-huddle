@@ -131,7 +131,12 @@ void main() {
         await withClock(Clock.fixed(muchLater), () async {
           expect(await lock().unlock('4821'), isA<PinOk>());
         });
-        expect(phone.secrets.values.containsKey('lock.throttle'), isFalse);
+        phone.restart();
+        expect((await state()).waitUntil, isNull);
+        await withClock(Clock.fixed(muchLater), () async {
+          final wrong = await lock().unlock('0000') as PinWrong;
+          expect(wrong.failures, 1);
+        });
       },
     );
   });

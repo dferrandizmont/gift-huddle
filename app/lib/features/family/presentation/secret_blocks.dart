@@ -10,8 +10,9 @@ import '../../../core/widgets/secret_block.dart';
 import '../../../l10n/app_localizations.dart';
 import '../application/family_providers.dart';
 
-/// Las personas cuyos regalos este móvil no puede ver (un bloque secreto
-/// cada una). Sale de [secretBlocksProvider]: solo ids, ninguna cifra.
+/// Las personas cuyos regalos se sabe que este móvil no puede ver (un bloque
+/// secreto cada una). Sale de [secretBlocksProvider]: solo ids, ninguna cifra.
+/// No estar aquí no quiere decir que se vean: puede no saberse aún.
 final lockedPeopleProvider = Provider<Set<String>>(
   (ref) => {for (final b in ref.watch(secretBlocksProvider)) b.personId},
 );

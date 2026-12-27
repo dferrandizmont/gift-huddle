@@ -17,6 +17,9 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/tag_label.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/gifts_notice.dart';
+import '../../family/presentation/gifts_pending.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../sync/application/recovery_providers.dart';
 import '../../settings/presentation/erase_all_dialog.dart';
 import 'recovery_parts.dart';
@@ -179,6 +182,11 @@ class TransferredScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final view = ref.watch(familyViewProvider);
+    // Lo que no se enseña no es que no exista: a quien le toca no se le dice
+    // que no tiene regalos.
+    final hiddenPeople = ref.watch(ownHiddenPeopleProvider);
+    final allHidden = ref.watch(giftsHiddenByRemovalProvider);
+    final reading = ref.watch(giftsNoticeProvider);
     return Scaffold(
       body: SafeArea(
         child: StaggerScope(
@@ -245,6 +253,10 @@ class TransferredScreen extends ConsumerWidget {
                           titles: [
                             for (final g in view.giftsFor(person.id)) g.title,
                           ],
+                          hidden: allHidden || hiddenPeople.contains(person.id),
+                          unreadText: reading.pending
+                              ? giftsSlotText(l10n, reading)
+                              : null,
                         ),
                     ],
                   ),
@@ -263,11 +275,19 @@ class _PersonRow extends StatelessWidget {
     required this.name,
     required this.colorIndex,
     required this.titles,
+    required this.hidden,
+    required this.unreadText,
   });
 
   final String name;
   final int colorIndex;
   final List<String> titles;
+
+  /// Si este móvil no enseña los regalos de esta persona.
+  final bool hidden;
+
+  /// Con algo por leer, lo que va en vez de «Sin regalos».
+  final String? unreadText;
 
   @override
   Widget build(BuildContext context) {
@@ -291,7 +311,14 @@ class _PersonRow extends StatelessWidget {
               children: [
                 Text(name, style: t.styles.rowTitle),
                 const SizedBox(height: 2),
-                Text(l10n.giftCount(titles.length), style: t.styles.meta),
+                Text(
+                  titles.isEmpty && unreadText != null
+                      ? (unreadText!.isEmpty ? '\u00A0' : unreadText!)
+                      : hidden && titles.isEmpty
+                      ? l10n.giftsHiddenTitle
+                      : l10n.giftCount(titles.length),
+                  style: t.styles.meta,
+                ),
                 for (final title in titles)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),

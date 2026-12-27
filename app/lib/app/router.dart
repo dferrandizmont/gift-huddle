@@ -591,43 +591,45 @@ class AppShell extends ConsumerWidget {
     // En la web, en una ventana más ancha que la columna de escritorio, todo
     // (raíl incluido) se centra en esa columna; en el móvil, no hace nada.
     return _SteadyWhenCovered(
-      child: SmoothWheel(
-        child: WebDesktopFrame(
-          child: Scaffold(
-            body: board
-                ? _BoardFrame(
-                    shell: shell,
-                    onSelected: onSelected,
-                    onBudget: openBudget,
-                    child: area,
-                  )
-                : Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // Siempre dos hijos, para que el contenido no cambie de
-                      // sitio.
-                      if (rail)
-                        RegalosNavRail(
-                          semanticLabel: l10n.navMainLabel,
-                          selectedIndex: selectedIndex,
-                          destinations: destinations,
-                          onSelected: onSelected,
-                          // El estado de guardado de la web, abajo del raíl.
-                          footer: const WebRailStatus(),
-                        )
-                      else
-                        const SizedBox.shrink(),
-                      content,
-                    ],
-                  ),
-            bottomNavigationBar: rail || board
-                ? null
-                : RegalosNavBar(
-                    semanticLabel: l10n.navMainLabel,
-                    selectedIndex: selectedIndex,
-                    destinations: destinations,
-                    onSelected: onSelected,
-                  ),
+      child: BoardEditorCarrier(
+        child: SmoothWheel(
+          child: WebDesktopFrame(
+            child: Scaffold(
+              body: board
+                  ? _BoardFrame(
+                      shell: shell,
+                      onSelected: onSelected,
+                      onBudget: openBudget,
+                      child: area,
+                    )
+                  : Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // Siempre dos hijos, para que el contenido no cambie de
+                        // sitio.
+                        if (rail)
+                          RegalosNavRail(
+                            semanticLabel: l10n.navMainLabel,
+                            selectedIndex: selectedIndex,
+                            destinations: destinations,
+                            onSelected: onSelected,
+                            // El estado de guardado de la web, abajo del raíl.
+                            footer: const WebRailStatus(),
+                          )
+                        else
+                          const SizedBox.shrink(),
+                        content,
+                      ],
+                    ),
+              bottomNavigationBar: rail || board
+                  ? null
+                  : RegalosNavBar(
+                      semanticLabel: l10n.navMainLabel,
+                      selectedIndex: selectedIndex,
+                      destinations: destinations,
+                      onSelected: onSelected,
+                    ),
+            ),
           ),
         ),
       ),
@@ -714,10 +716,12 @@ class _BoardFrame extends ConsumerWidget {
   }
 
   /// ↑ y ↓: los regalos de la pantalla (los carriles o la tabla de una
-  /// persona). Con el editor abierto, el editor sigue a la marca.
+  /// persona). Con el editor abierto, el editor sigue a la marca; con cambios
+  /// sin guardar, solo se mueve la marca.
   void _stepGift(BuildContext context, WidgetRef ref, int delta) {
     final id = ref.read(boardGiftCursorProvider).step(delta);
-    if (ref.read(giftEditorPanelProvider).isOpen) {
+    final panel = ref.read(giftEditorPanelProvider);
+    if (panel.isOpen && !panel.isDirty) {
       _openGift(context, ref, id);
     }
   }

@@ -665,11 +665,31 @@ class AppLocalizationsEn extends AppLocalizations {
       'Note down an idea, even if you don\'t know what to buy yet.';
 
   @override
+  String get giftsEmptyOnlyGivesMessage =>
+      'This person only gives, so their list is empty.';
+
+  @override
   String get giftsHiddenTitle => 'Gifts hidden';
 
   @override
   String get giftsHiddenBody =>
       'This phone is no longer in the family. To see them, reconnect it to another phone in the family in person.';
+
+  @override
+  String get giftsUpdatingList => 'Updating the list…';
+
+  @override
+  String get giftsUpdatingShort => 'Updating…';
+
+  @override
+  String get giftsUnavailableShort => 'List not available';
+
+  @override
+  String get giftsUnavailableTitle => 'The list cannot be read right now';
+
+  @override
+  String get giftsUnavailableBody =>
+      'Your gifts have not been deleted. Tap \"Try again\"; if nothing changes, close the app and open it again.';
 
   @override
   String get giftTagSurprise => 'Surprise';
@@ -3972,6 +3992,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'The encrypted copy is being saved. It needs a connection and finishes by itself when there is one.';
 
   @override
+  String get recoveryPostponedTitle =>
+      'The code does not cover the last change yet';
+
+  @override
+  String get recoveryPostponedBody =>
+      'Adding or removing phones needs another copy, and no more can be saved today. Until then, the words alone may not recover the list: keep this phone and open the app tomorrow with a connection.';
+
+  @override
   String get recoveryAttentionTitle => 'Check the recovery code';
 
   @override
@@ -4139,6 +4167,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get recoveryCloseLater => 'Close and carry on later';
 
   @override
+  String get recoveryProblemTooManyTitle => 'Too many attempts for now';
+
+  @override
+  String get recoveryProblemTooManyBody =>
+      'The server sets a limit to protect your list. Your progress is saved. Try again later; if you have changed the code several times today, wait until tomorrow.';
+
+  @override
   String get recoveryProblemOfflineTitle => 'No connection';
 
   @override
@@ -4173,6 +4208,13 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get recoveryProblemIncompleteBody =>
       'Part of the list is missing. The downloaded data is kept. Try again with an internet connection or, if you have another phone connected to this family, briefly open the app on it.';
+
+  @override
+  String get recoveryProblemNoticeTitle => 'The notice needs your OK';
+
+  @override
+  String get recoveryProblemNoticeBody =>
+      'Before preparing the code you need to accept “How surprises are stored”. Nothing has changed: tap “Continue” to see it again.';
 
   @override
   String get recoveryProblemBusyTitle => 'Something else is in progress';

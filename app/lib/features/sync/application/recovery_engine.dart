@@ -1,5 +1,7 @@
 import 'dart:math' show max;
 
+import 'package:clock/clock.dart';
+
 import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
@@ -12,6 +14,7 @@ import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/recovery.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/generation_store.dart';
+import '../../family/data/gift_delete_store.dart';
 import '../../family/data/surprise_migration_journal.dart';
 import '../data/sync_transport.dart' show SyncFailure, SyncTransportException;
 import '../data/sync_transport_v2.dart';
@@ -22,6 +25,15 @@ import 'recovery_local_merge.dart';
 import 'stored_sync_v2_local.dart';
 import 'surprise_migration.dart';
 import 'sync_v2_engine.dart';
+
+Iterable<String> _surpriseKeyIds(SurpriseKeyring ring) =>
+    ring.keys.map((key) => '${key.personId}/${key.epoch}/${key.kid}');
+
+/// Which keys a capsule has, without their secrets.
+List<String> recoveryKeyIds(RecoveryCapsulePayload payload) => [
+  for (final candidate in payload.commonKeys.keyring.candidates) candidate.kid,
+  ..._surpriseKeyIds(payload.surpriseKeys),
+];
 
 /// Captures the normative inventory from a pinned generation under the family
 /// lock. The capsule never substitutes references for local-only resources.
@@ -40,6 +52,62 @@ class RecoveryExporter {
       if (identity?.syncId != sid) return true;
     }
     return false;
+  }
+
+  /// Deletions that can still be undone or are just being applied. The list
+  /// does not have them yet, so a capture has to wait for them. One that is
+  /// still there a minute later is stuck: the capture reports it.
+  Future<bool> hasPendingDeletes(String sid) async {
+    final context = await generations.open(sid);
+    final family = await context.family.load();
+    if (family == null) return false;
+    try {
+      final now = clock.now();
+      return (await context.giftDeletes.read(family.identity)).values.any(
+        (intent) =>
+            now.isBefore(intent.expiresAt.add(const Duration(minutes: 1))),
+      );
+    } on GiftDeleteJournalUnavailable {
+      return false; // The capture reports it.
+    }
+  }
+
+  /// Whether a copy with the keys in [stored] ([recoveryKeyIds]) opens what
+  /// this phone publishes now. A copy of an earlier version does not say which
+  /// keys it has, so it counts as one that does not. Null when the keys of this
+  /// phone cannot be read: then nothing is known.
+  Future<bool?> coversKeys(String sid, Object? stored) async {
+    try {
+      final context = await generations.open(sid);
+      final store = context.family;
+      final floor = await store.readCommonFormatFloor();
+      final raw = await store.readCommonKeys();
+      if (raw == null &&
+          (floor == 2 ||
+              await store.commonKeysMarked() ||
+              await store.readCommonKeyMode() == CommonKeyMode.epoch)) {
+        return null;
+      }
+      final common = raw == null
+          ? CommonKeyState()
+          : CommonKeyState.fromJson(raw);
+      final identity = await store.readSyncV2();
+      if (identity == null) return null;
+      final needed = {
+        ?common.lastKid,
+        // A key of this phone may be in use before anybody else has it.
+        for (final entry in common.keyring.entries)
+          if (entry.own && entry.usable) entry.candidate.kid,
+        // Since RG 4 the surprises travel in the common list.
+        if (floor < kCommonEnvelopeV4Version)
+          ..._surpriseKeyIds(
+            await context.deviceKeys.readKeyring(identity.listId),
+          ),
+      };
+      return stored is List && needed.difference(stored.toSet()).isEmpty;
+    } on Object {
+      return null;
+    }
   }
 
   Future<RecoveryCapsulePayload> capture(String sid) async {

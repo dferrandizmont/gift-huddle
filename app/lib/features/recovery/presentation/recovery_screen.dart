@@ -335,26 +335,56 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
         card = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            RecoveryCard(
-              leading: const SizedBox(
-                width: 48,
-                height: 48,
-                child: Center(child: RecoverySpinner(size: 24)),
+            if (status.postponed)
+              RecoveryCard(
+                leading: RecoveryBadge(icon: SettingsIcons.refresh),
+                title: l10n.recoveryPostponedTitle,
+                body: l10n.recoveryPostponedBody,
+              )
+            else if (recoveryProblemOf(status.cause) == RecoveryProblem.tooMany)
+              RecoveryCard(
+                leading: RecoveryBadge(icon: SettingsIcons.refresh),
+                title: l10n.recoveryProblemTooManyTitle,
+                body: l10n.recoveryProblemTooManyBody,
+              )
+            else
+              RecoveryCard(
+                leading: const SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Center(child: RecoverySpinner(size: 24)),
+                ),
+                title: l10n.recoveryPendingTitle,
+                body: l10n.recoveryPendingBody,
               ),
-              title: l10n.recoveryPendingTitle,
-              body: l10n.recoveryPendingBody,
-            ),
-            const SizedBox(height: 8),
-            TextButton(
-              onPressed: _busy ? null : () => _cancelPending(status),
-              child: Text(
-                status.hasPendingRestore
-                    ? l10n.recoverAbandon
-                    : l10n.recoveryMaintCancel,
+            // La copia que la app pone al día sola no se cancela.
+            if (status.hasPendingRestore || status.canCancel) ...[
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: _busy ? null : () => _cancelPending(status),
+                child: Text(
+                  status.hasPendingRestore
+                      ? l10n.recoverAbandon
+                      : l10n.recoveryMaintCancel,
+                ),
               ),
-            ),
+            ],
           ],
         );
+        // Una copia que se pone al día sola no impide anular el código: puede
+        // tardar hasta mañana, y alguien puede conocer las palabras.
+        if (!status.hasPendingRestore && !status.canCancel) {
+          actions.add(
+            SettingsRow(
+              icon: SettingsIcons.trash,
+              title: l10n.recoveryRemove,
+              hint: l10n.recoveryRemoveHint,
+              danger: true,
+              chevron: false,
+              onTap: _busy ? null : _remove,
+            ),
+          );
+        }
       case RecoveryReadiness.needsAttention:
         final problem = recoveryProblemOf(status.cause);
         card = Column(
@@ -380,14 +410,15 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
                 child: Text(l10n.recoveryRetry),
               ),
               // Lo que está a medias también se puede cancelar.
-              TextButton(
-                onPressed: _busy ? null : () => _cancelPending(status),
-                child: Text(
-                  status.hasPendingRestore
-                      ? l10n.recoverAbandon
-                      : l10n.recoveryMaintCancel,
+              if (status.hasPendingRestore || status.canCancel)
+                TextButton(
+                  onPressed: _busy ? null : () => _cancelPending(status),
+                  child: Text(
+                    status.hasPendingRestore
+                        ? l10n.recoverAbandon
+                        : l10n.recoveryMaintCancel,
+                  ),
                 ),
-              ),
             ],
           ],
         );

@@ -112,20 +112,40 @@ final boardPersonFilterProvider = NotifierProvider<BoardPersonFilter, String?>(
 /// pantalla). Cada pantalla le cuenta en qué orden salen sus regalos; solo
 /// notifica cuando cambia la marca, no al contar el orden.
 class BoardGiftCursor extends ChangeNotifier {
-  List<String> _order = const <String>[];
+  // El orden de cada pantalla montada: las secciones escondidas no se vuelven
+  // a construir al volver, así que se guardan todos y vale el de la que se ve.
+  final Map<Object, ({List<String> ids, bool Function() visible})> _orders = {};
   String? _current;
+
+  List<String> get _order {
+    for (final order in _orders.values) {
+      if (order.visible()) {
+        return order.ids;
+      }
+    }
+    return const <String>[];
+  }
 
   /// El regalo marcado, o `null`.
   String? get current => _current;
 
-  /// Anota los regalos que se ven, por orden. Se llama al construir: no
-  /// notifica. Si el marcado ya no está, la marca se quita.
-  void register(List<String> ids) {
-    _order = ids;
-    if (_current != null && !ids.contains(_current)) {
+  /// Anota los regalos de la pantalla [owner], por orden; [visible] dice si se
+  /// está viendo (solo se pregunta al usar las flechas y al anotar). Se llama
+  /// al construir: no notifica. Si el marcado no está en la que se ve, la
+  /// marca se quita.
+  void register(
+    Object owner,
+    List<String> ids, {
+    required bool Function() visible,
+  }) {
+    _orders[owner] = (ids: ids, visible: visible);
+    if (_current != null && !ids.contains(_current) && visible()) {
       _current = null;
     }
   }
+
+  /// La pantalla [owner] se desmonta.
+  void unregister(Object owner) => _orders.remove(owner);
 
   /// Quita la marca.
   void clear() {
@@ -148,17 +168,18 @@ class BoardGiftCursor extends ChangeNotifier {
   /// Mueve la marca [delta] regalos (con la primera vez en el primero o el
   /// último) y devuelve el nuevo, o `null` si no hay regalos.
   String? step(int delta) {
-    if (_order.isEmpty) {
+    final order = _order;
+    if (order.isEmpty) {
       return null;
     }
-    final at = _current == null ? -1 : _order.indexOf(_current!);
+    final at = _current == null ? -1 : order.indexOf(_current!);
     final int next;
     if (at < 0) {
-      next = delta > 0 ? 0 : _order.length - 1;
+      next = delta > 0 ? 0 : order.length - 1;
     } else {
-      next = (at + delta).clamp(0, _order.length - 1);
+      next = (at + delta).clamp(0, order.length - 1);
     }
-    _current = _order[next];
+    _current = order[next];
     notifyListeners();
     return _current;
   }

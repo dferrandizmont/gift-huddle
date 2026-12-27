@@ -34,6 +34,7 @@ import 'legacy_queue_migration.dart';
 import 'pending_queue.dart';
 import 'vault_service.dart';
 import 'web_common.dart';
+import 'web_gift_move.dart';
 import 'web_secrets.dart';
 
 /// The web's inbox history in the vault (1.0.6, ADR 0009): per person, the
@@ -460,6 +461,12 @@ class WebSyncEngine {
   Timer? _undoDeadline;
   int _failures = 0;
   int _socketFailures = 0;
+
+  /// When the current socket opened, and how long it must last to be a good
+  /// one. One that drops sooner keeps the growing waits: every new connection
+  /// asks for a read.
+  DateTime? _socketOpenAt;
+  static const _socketStableAfter = Duration(seconds: 30);
   int _undoRevision = 0;
   bool _uploading = false, _syncOffline = false, _socketDown = false;
 
@@ -518,6 +525,8 @@ class WebSyncEngine {
     final watchGeneration = ++_watchGeneration;
     _retry?.cancel();
     _retry = null;
+    // Somebody is looking: the longest wait is not for them.
+    _socketFailures = 0;
     final socket = _socket;
     _socket = null;
     await socket?.cancel();
@@ -531,6 +540,12 @@ class WebSyncEngine {
     if (!_started || _stopped || !isVisible() || _handlingOnline) return;
     _handlingOnline = true;
     _clearNetworkBackoff();
+    _socketFailures = 0;
+    if (_retry != null) {
+      _retry!.cancel();
+      _retry = null;
+      _watch(syncOnOpen: false);
+    }
     unawaited(
       requestSync()
           .catchError((Object _) {})
@@ -702,6 +717,7 @@ class WebSyncEngine {
     if (_stopped || !isVisible() || _socket != null) return;
     final g = _generation;
     final watchGeneration = ++_watchGeneration;
+    _socketOpenAt = null;
     bool current() =>
         !_stopped &&
         isVisible() &&
@@ -717,8 +733,9 @@ class WebSyncEngine {
               return;
             }
             var clearedNetworkBackoff = false;
+            if (event is SyncVersionEvent) _socketFailures = 0;
             if (event is SyncOpenEvent) {
-              _socketFailures = 0;
+              _socketOpenAt = now();
               clearedNetworkBackoff = _clearNetworkBackoff();
               _flag(socketDown: false);
             }
@@ -742,6 +759,11 @@ class WebSyncEngine {
             if (!current()) return;
             _socket = null;
             _flag(socketDown: true);
+            final openAt = _socketOpenAt;
+            if (openAt != null &&
+                now().difference(openAt) >= _socketStableAfter) {
+              _socketFailures = 0;
+            }
             final delay = [1, 2, 5, 15, 30][(_socketFailures++).clamp(0, 4)];
             _retry = Timer(Duration(seconds: delay), _watch);
           },
@@ -863,6 +885,7 @@ class WebSyncEngine {
       _check(g);
       final rg4Gifts = <String, SyncRecord>{};
       final rg4Surprises = <String, SyncRecord>{};
+      final moved = <String, SyncRecord>{};
       final rawGifts = delta.collections[Collections.gifts];
       if (rawGifts != null) {
         for (final r in rawGifts.values) {
@@ -883,7 +906,20 @@ class WebSyncEngine {
             throw const WebOperationException('restrictedDocument');
           }
           final existingCollection = pv.giftCollection(r.id);
-          if (existingCollection == Collections.surprises) {
+          final target = r['recipientId'];
+          if (existingCollection != null &&
+              !r.isDeleted &&
+              target is String &&
+              target != knownRec!['recipientId'] &&
+              (existingCollection == Collections.surprises ||
+                  publishedPolicy(confirmed, target)?.hideOwnGifts != false)) {
+            // Only a person who shows their gifts can take one in its record.
+            // Any other move ends the record and creates another (ADR 0011).
+            if (beforeRec?['recipientId'] != knownRec['recipientId']) {
+              throw const WebOperationException('giftMoveUnavailable');
+            }
+            moved[r.id] = r;
+          } else if (existingCollection == Collections.surprises) {
             if (!r.isDeleted &&
                 afterRec?['recipientId'] != knownRec?['recipientId']) {
               throw const WebOperationException('restrictedDocument');
@@ -904,25 +940,35 @@ class WebSyncEngine {
           }
         }
       }
-      final rg4Delta = FamilyDoc(
-        listId: delta.listId,
-        collections: {
-          for (final c in delta.collections.entries)
-            if (c.key != Collections.gifts && c.value.isNotEmpty) c.key: c.value,
-          if (rg4Gifts.isNotEmpty) Collections.gifts: rg4Gifts,
-          if (rg4Surprises.isNotEmpty) Collections.surprises: rg4Surprises,
-        },
-      );
-      await queue.add(
-        rg4Delta,
-        undoGiftId: undoGiftId,
-        publishAfter: publishAfter,
+      rg4Gifts.addAll(moved);
+      var action = PendingEntry(
+        '',
+        FamilyDoc(
+          listId: delta.listId,
+          collections: {
+            for (final c in delta.collections.entries)
+              if (c.key != Collections.gifts && c.value.isNotEmpty)
+                c.key: c.value,
+            if (rg4Gifts.isNotEmpty) Collections.gifts: rg4Gifts,
+            if (rg4Surprises.isNotEmpty) Collections.surprises: rg4Surprises,
+          },
+        ),
         giftPeople: giftPeople,
         newGifts: {
           for (final id
               in delta.collections[Collections.gifts]?.keys ?? <String>[])
             if (pv.giftRecord(id) == null) id,
         },
+        commonV4: true,
+      );
+      if (moved.isNotEmpty) action = _movedAction(action);
+      await queue.add(
+        action.delta,
+        undoGiftId: undoGiftId,
+        publishAfter: publishAfter,
+        giftPeople: action.giftPeople,
+        newGifts: action.newGifts,
+        moves: action.moves,
         commonV4: true,
       );
       _check(g);
@@ -936,6 +982,21 @@ class WebSyncEngine {
       // A mixed cascade cannot go to an inbox. Reject it before recording
       // any part of the action as saved.
       throw const WebOperationException('deleteProtectedReferences');
+    }
+    // An inbox belongs to one person, so before RG 4 no phone can collect both
+    // halves of a move together. Say so now: queued, it would never leave.
+    if (delta.collections[Collections.gifts]?.values.any(
+              (r) => !r.isDeleted && giftPeople[r.id]!.length > 1,
+            ) ==
+            true) {
+      final blocked = await queue.blockedPeople();
+      _check(g);
+      if (!webEntryAllowed(before, entry, blocked)) {
+        throw ProtectedPersonException(
+          giftPeople.values.expand((p) => p).firstWhere(blocked.contains),
+          reason: ProtectedPersonReason.webUseMobile,
+        );
+      }
     }
     // 1.0.6 (ADR 0009): with surprises open, an action on the gifts of one
     // protected person the web can write for goes to that person's inbox.
@@ -957,6 +1018,22 @@ class WebSyncEngine {
     );
     _check(g);
     await _candidate(g);
+  }
+
+  /// [action] with its gift moves as they will be published. It throws, before
+  /// anything is saved, when one of them could not be: the editor stays open.
+  PendingEntry _movedAction(PendingEntry action) {
+    final base = _publicationCandidate!;
+    final view = PersonView.fromDoc(base, _rg4Identity!);
+    final plan = planGiftMoves(action, base, view, node: auth.deviceId);
+    final planned = plan?.entry;
+    if (planned == null ||
+        plan!.lost ||
+        planned.moves.isEmpty ||
+        !_allowsRg4Entry(planned, base, base.merge(planned.delta), view)) {
+      throw const WebOperationException('giftMoveUnavailable');
+    }
+    return planned;
   }
 
   Future<bool> undoGiftDelete(String id) async {
@@ -2481,14 +2558,17 @@ class WebSyncEngine {
     final queueSources = <String, PendingEntry>{};
     final inventoryEntries = <LegacyInventoryEntry>[];
     for (final entry in entries) {
-      if (entry.commonV4) continue;
+      // What was set aside is no source: nothing sends it, it stays in this
+      // queue after the cut, and whatever an inbox already carried is a source
+      // of its own. Listed here, the phones would wait for it for ever.
+      if (entry.commonV4 || entry.setAside) continue;
       final person = entry.inboxPerson;
       final hasPerson = person != null && kSyncIdPattern.hasMatch(person);
       final inventoryEntry = webQueueInventoryEntry(entry);
       inventoryEntries.add(inventoryEntry);
       // Keep ambiguous or undoable sources in the signed inventory and wait
       // until their provenance and intent can be verified before sending data.
-      if (hasPerson && !entry.setAside && entry.publishAfter == null) {
+      if (hasPerson && entry.publishAfter == null) {
         queueSources[inventoryEntry.id] = entry;
       }
     }
@@ -3927,9 +4007,15 @@ class WebSyncEngine {
     setAsideCount = 0;
     rejectedSecretRecipientDeletes = 0;
     final rejectedDeviceNames = <String>[];
+    // Gift moves are fitted to the common they are about to join (see
+    // `web_gift_move.dart`); what changes in the queue is written at the end.
+    final movedIds = <String, String?>{};
+    final rewritten = <String, PendingEntry?>{};
+    var discarded = 0;
 
-    for (final entry in entries) {
+    for (final queued in entries) {
       _check(g);
+      var entry = queued;
       if (entry.isLegacyPrivate &&
           confirmedView.ownPeople.contains(entry.inboxPerson)) {
         continue;
@@ -3947,11 +4033,29 @@ class WebSyncEngine {
         );
         continue;
       }
+      if (movedIds.isNotEmpty && entry.commonV4 && !entry.setAside) {
+        final followed = followMovedGifts(
+          entry,
+          movedIds,
+          PersonView.fromDoc(publication, identity),
+        );
+        if (followed == null) {
+          rewritten[entry.id] = null;
+          if (_changesLiveGift(entry)) discarded++;
+          continue;
+        }
+        if (!identical(followed, entry)) rewritten[entry.id] = followed;
+        entry = followed;
+      }
       final due = entry.publishAfter;
       final waiting = due != null;
       if (waiting) {
         if (deadline == null || due.isBefore(deadline)) deadline = due;
-        if (entry.undoGiftId != null) undoHiddenGiftIds.add(entry.undoGiftId!);
+        if (entry.undoGiftId != null) {
+          undoHiddenGiftIds
+            ..add(entry.undoGiftId!)
+            ..addAll(entry.giftPeople.keys);
+        }
       }
       final deletedPeople = _deletedPeople(entry);
       if (deletedPeople.isNotEmpty) {
@@ -3982,22 +4086,60 @@ class WebSyncEngine {
         }
         if (registry == null) continue;
       }
-      if (entry.setAside) {
+      // Up to 1.0.17 a move ended up here for ever. It can go out now.
+      final wasAside = entry.setAside;
+      if (wasAside && !isSetAsideGiftMove(entry)) {
         setAsideCount++;
         continue;
       }
-      if (!entry.commonV4) {
+      if (!entry.commonV4 && !wasAside) {
         if (entry.isLegacyPrivate) held++;
         continue;
       }
       if (!waiting) {
         final current = PersonView.fromDoc(publication, identity);
-        if (!current.canWrite || commonHeld) continue;
-        final merged = publication.merge(rg4DeltaOn(entry, publication));
-        if (!_allowsRg4Entry(entry, publication, merged, current)) {
-          await queue.setAside(entry.id);
-          setAsideCount++;
+        if (!current.canWrite || commonHeld) {
+          if (wasAside) setAsideCount++;
           continue;
+        }
+        var merged = publication.merge(
+          wasAside
+              ? FamilyDoc.empty(publication.listId)
+              : rg4DeltaOn(entry, publication),
+        );
+        final sent = entry.moves.isNotEmpty && publication.covers(entry.delta);
+        if (!sent &&
+            (wasAside ||
+                entry.moves.isNotEmpty ||
+                !_allowsRg4Entry(entry, publication, merged, current))) {
+          final plan = planGiftMoves(
+            entry,
+            publication,
+            current,
+            node: auth.deviceId,
+            moved: movedIds,
+          );
+          if (plan != null) {
+            final planned = plan.entry;
+            if (planned == null) {
+              movedIds.addAll(plan.ids);
+              if (plan.lost) discarded++;
+              rewritten[entry.id] = null;
+              continue;
+            }
+            entry = planned;
+            merged = publication.merge(rg4DeltaOn(entry, publication));
+          }
+          if (plan == null ||
+              !_allowsRg4Entry(entry, publication, merged, current)) {
+            rewritten.remove(entry.id);
+            if (!wasAside) await queue.setAside(entry.id);
+            setAsideCount++;
+            continue;
+          }
+          movedIds.addAll(plan.ids);
+          if (plan.lost) discarded++;
+          if (!sameGiftMoveEntry(entry, queued)) rewritten[entry.id] = entry;
         }
         admitted.add(entry.id);
         publication = merged;
@@ -4008,6 +4150,29 @@ class WebSyncEngine {
     if (receipts.isNotEmpty) {
       await queue.ackAll(receipts);
       _check(g);
+    }
+    if (rewritten.isNotEmpty) {
+      await queue.rewriteAtomic(
+        plan: (current, _) {
+          // Undo does not wait for this queue and may have removed an entry.
+          final kept = {for (final entry in current) entry.id};
+          final changes = {
+            for (final change in rewritten.entries)
+              if (kept.contains(change.key)) change.key: change.value,
+          };
+          return (
+            entries: changes,
+            acknowledgements: {
+              for (final change in changes.entries)
+                if (change.value == null)
+                  change.key: {'rg4': true, 'dropped': true},
+            },
+            data: null,
+          );
+        },
+      );
+      _check(g);
+      discardedSecretCount += discarded;
     }
 
     final publicationView = identical(fullDoc, confirmed)
@@ -4053,6 +4218,15 @@ class WebSyncEngine {
     }
     return admitted;
   }
+
+  bool _changesLiveGift(PendingEntry entry) =>
+      [Collections.gifts, Collections.surprises].any(
+        (collection) =>
+            entry.delta.collections[collection]?.values.any(
+              (record) => !record.isDeleted,
+            ) ==
+            true,
+      );
 
   bool _allowsRg4Entry(
     PendingEntry entry,

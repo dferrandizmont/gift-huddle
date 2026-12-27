@@ -1055,6 +1055,75 @@ class AuthorizedProjection {
   /// derivar las filas de deseos con [wishPlanRowsFor].
   final Map<String, FamilyDoc> scopeDocs;
 
+  /// This projection without the gifts and plans of [people] nor the ones in
+  /// [giftIds]. It never adds anything.
+  ///
+  /// Only [lockedPeople] become closed blocks. For the rest it is not known yet
+  /// if this phone opens them, and a block would say that it does not.
+  AuthorizedProjection withholding({
+    required Set<String> people,
+    required Set<String> lockedPeople,
+    required Set<String> giftIds,
+    required Set<String> hiddenGiftIds,
+  }) {
+    bool kept(String id, Object? person) =>
+        !giftIds.contains(id) && !people.contains(person);
+    // A plan has the id of the gift it is painted as. Left in its scope, its
+    // wish would still be «taken».
+    FamilyDoc remaining(FamilyDoc scope) => giftIds.isEmpty
+        ? scope
+        : FamilyDoc(
+            listId: scope.listId,
+            collections: {
+              for (final c in scope.collections.entries)
+                c.key: {
+                  for (final r in c.value.entries)
+                    if (!giftIds.contains(r.key)) r.key: r.value,
+                },
+            },
+          );
+    final gifts = {
+      for (final e
+          in doc.collections[Collections.gifts]?.entries ??
+              const <MapEntry<String, SyncRecord>>[])
+        if (kept(e.key, e.value['recipientId'])) e.key: e.value,
+    };
+    return AuthorizedProjection(
+      doc: FamilyDoc(
+        listId: doc.listId,
+        collections: {...doc.collections, Collections.gifts: gifts},
+      ),
+      year: _year,
+      includeArchived: _includeArchived,
+      hiddenGiftIds: hiddenGiftIds,
+      secretGiftIds: Set.unmodifiable(secretGiftIds.where(gifts.containsKey)),
+      lockedBlocks: List.unmodifiable(
+        [
+          ...lockedBlocks,
+          for (final person in lockedPeople)
+            if (!lockedBlocks.contains(SecretBlock(person)))
+              SecretBlock(person),
+        ]..sort((a, b) => a.personId.compareTo(b.personId)),
+      ),
+      openedScopes: Map.unmodifiable({
+        for (final e in openedScopes.entries)
+          if (!people.contains(e.key)) e.key: e.value,
+      }),
+      policies: policies,
+      plansByWish: {
+        for (final e in plansByWish.entries)
+          if (e.value.where((p) => kept(p.planId, p.recipientId)).toList()
+              case final plans when plans.isNotEmpty)
+            e.key: List<WishPlan>.unmodifiable(plans),
+      },
+      scopeDocs: Map.unmodifiable({
+        for (final e in scopeDocs.entries)
+          if (!people.contains(e.key)) e.key: remaining(e.value),
+      }),
+      planGiftIds: {...planGiftIds.where(gifts.containsKey)},
+    );
+  }
+
   /// Los deseos de [recipientId] con su estado para quien puede abrir su
   /// bloque (`available`, `claimed`, `conflictingClaims`, `removedFromList`).
   /// Vacío si este móvil no puede abrirlo: nunca hay filas para su propia
@@ -1888,6 +1957,25 @@ String publishedGiftId({
   return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
       '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
+
+/// El id de un regalo que pasa de [fromPerson] a [toPerson] cuando uno de los
+/// dos registros es una sorpresa (ADR 0011: una sorpresa no cambia de
+/// destinatario, se termina y se crea otra). Sale solo de lo que se mueve, así
+/// que dos dispositivos que hacen el mismo cambio dan un único regalo.
+/// [salt] es el [kPublishSaltField] del registro que se termina, si lo tiene.
+String movedGiftId({
+  required String listId,
+  required String fromPerson,
+  required String giftId,
+  required Object? salt,
+  required String toPerson,
+}) => publishedGiftId(
+  listId: listId,
+  personId: fromPerson,
+  giftId: giftId,
+  salt: '${salt ?? ''}\u0000recipient:$toPerson',
+  rev: 0,
+);
 
 /// La sal de un regalo que entra en el bloque secreto desde el común:
 /// HMAC-SHA256(subclave, "gift-huddle-salt-v1" ‖ 0 ‖ lista ‖ 0 ‖ id ‖ 0 ‖

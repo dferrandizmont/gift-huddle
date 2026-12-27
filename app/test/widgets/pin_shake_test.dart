@@ -30,6 +30,18 @@ List<String> recordHaptics(WidgetTester tester) {
   return haptics;
 }
 
+class _Probe extends StatefulWidget {
+  const _Probe();
+
+  @override
+  State<_Probe> createState() => _ProbeState();
+}
+
+class _ProbeState extends State<_Probe> {
+  @override
+  Widget build(BuildContext context) => const SizedBox(width: 20, height: 20);
+}
+
 void main() {
   test(
     'el muelle del temblor: primer pico de unos 10 px y apagado en ~560 ms',
@@ -131,6 +143,18 @@ void main() {
     await tester.pumpAndSettle();
     await pump(0);
     expect(dots().clearDuration, const Duration(milliseconds: 120));
+  });
+
+  testWidgets('ShakeX no vuelve a crear a su hijo al temblar', (tester) async {
+    final key = GlobalKey<ShakeXState>();
+    await pumpThemed(tester, ShakeX(key: key, child: const _Probe()));
+    final state = tester.state(find.byType(_Probe));
+    key.currentState!.shake();
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.state(find.byType(_Probe)), same(state));
+    await tester.pumpAndSettle();
+    expect(tester.state(find.byType(_Probe)), same(state));
   });
 
   testWidgets('ShakeX con «Reducir movimiento» no hace nada', (tester) async {

@@ -187,13 +187,20 @@ class ScreenHeader extends StatelessWidget {
                   children: [
                     if (eyebrow != null)
                       _foldable(Text(eyebrow, style: t.styles.caption)),
-                    Semantics(
-                      header: true,
-                      child: FitText(
-                        title,
-                        style: compactTitle
-                            ? t.styles.screenTitleSmall
-                            : t.styles.screenTitle,
+                    // Con la letra muy grande el título llena su hueco: que
+                    // no llegue a tocar los botones.
+                    Padding(
+                      padding: EdgeInsets.only(
+                        right: actions.isEmpty ? 0 : 8,
+                      ),
+                      child: Semantics(
+                        header: true,
+                        child: FitText(
+                          title,
+                          style: compactTitle
+                              ? t.styles.screenTitleSmall
+                              : t.styles.screenTitle,
+                        ),
                       ),
                     ),
                     if (subtitleWidget != null ||

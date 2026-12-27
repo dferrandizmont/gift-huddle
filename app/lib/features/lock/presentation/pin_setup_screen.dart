@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/motion/value_switcher.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../l10n/app_localizations.dart';
@@ -127,7 +128,7 @@ class _PinSetupScreenState extends ConsumerState<PinSetupScreen> {
       children: [
         Text(l10n.appTitle, style: t.styles.sectionTitle),
         const SizedBox(height: 20),
-        Text(
+        FitText(
           kind.offerTitle(l10n),
           style: t.styles.screenTitle,
           textAlign: TextAlign.center,
@@ -181,7 +182,7 @@ class _PinSetupScreenState extends ConsumerState<PinSetupScreen> {
                           style: t.styles.screenTitle,
                           child: ValueSwitcher(
                             alignment: Alignment.center,
-                            child: Text(
+                            child: FitText(
                               _confirming
                                   ? l10n.pinConfirmTitle
                                   : l10n.pinSetupTitle,

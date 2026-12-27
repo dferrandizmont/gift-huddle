@@ -107,8 +107,17 @@ class RecoveryStore {
         'transferred': {},
       };
     }
+    String? key;
+    var missing = false;
     try {
-      final key = await _secrets.read(recoveryJournalKey);
+      key = await _secrets.read(recoveryJournalKey);
+      missing = key == null;
+    } on Object {
+      // Handled below like any other unreadable journal.
+    }
+    // Erasing it forgets the code: only if its key is really gone.
+    if (missing) key = await rereadSecret(_secrets, recoveryJournalKey);
+    try {
       if (key == null || bytes.length < 29 || bytes[0] != 1) {
         throw const FormatException();
       }

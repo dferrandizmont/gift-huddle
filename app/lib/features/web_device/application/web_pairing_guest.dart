@@ -112,7 +112,7 @@ class WebPairingGuest {
           base: const Duration(seconds: 3),
           spread: const Duration(seconds: 1),
         )
-      : pacer.next();
+      : pacer.steady();
 
   /// Con el código a la vista y sin confirmar: solo se mira cada 3-4 s si el
   /// móvil sigue ahí (para decir «cancelado» si lo canceló).

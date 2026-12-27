@@ -43,7 +43,12 @@ class _EscapeIntent extends Intent {
 ///
 /// Ninguno actúa mientras se escribe en un campo. ↑, ↓ e Intro tampoco actúan
 /// con el foco dentro del editor ni de un diálogo u hoja.
-class BoardKeyboard extends StatelessWidget {
+///
+/// Valen también cuando el foco se ha quedado por encima del tablero (tras
+/// pulsar una sección de la barra lateral, cerrar el editor o pinchar en un
+/// hueco del panel después de escribir). Lo que pasa con un editor con cambios
+/// sin guardar lo decide su panel, venga de donde venga la tecla.
+class BoardKeyboard extends StatefulWidget {
   /// Crea los atajos.
   const BoardKeyboard({
     super.key,
@@ -89,6 +94,74 @@ class BoardKeyboard extends StatelessWidget {
 
   final Widget child;
 
+  @override
+  State<BoardKeyboard> createState() => _BoardKeyboardState();
+}
+
+class _BoardKeyboardState extends State<BoardKeyboard> {
+  static const Map<ShortcutActivator, Intent>
+  _shortcuts = <ShortcutActivator, Intent>{
+    SingleActivator(LogicalKeyboardKey.arrowUp): _StepIntent(-1),
+    SingleActivator(LogicalKeyboardKey.arrowDown): _StepIntent(1),
+    SingleActivator(LogicalKeyboardKey.arrowUp, alt: true): _PageIntent(-1),
+    SingleActivator(LogicalKeyboardKey.arrowDown, alt: true): _PageIntent(1),
+    SingleActivator(LogicalKeyboardKey.arrowLeft, control: true): _MoveIntent(
+      -1,
+    ),
+    SingleActivator(LogicalKeyboardKey.arrowRight, control: true): _MoveIntent(
+      1,
+    ),
+    SingleActivator(LogicalKeyboardKey.arrowLeft, meta: true): _MoveIntent(-1),
+    SingleActivator(LogicalKeyboardKey.arrowRight, meta: true): _MoveIntent(1),
+    SingleActivator(LogicalKeyboardKey.enter): _OpenIntent(),
+    SingleActivator(LogicalKeyboardKey.keyN): _NewIntent(),
+    SingleActivator(LogicalKeyboardKey.escape): _EscapeIntent(),
+  };
+
+  /// Sin nodo de accesibilidad propio, y sin pedir el foco: solo recoge las
+  /// teclas que le llegan de dentro.
+  final FocusNode _node = FocusNode(
+    debugLabel: 'BoardKeyboard',
+    skipTraversal: true,
+    canRequestFocus: false,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    FocusManager.instance.addEarlyKeyEventHandler(_onStrayKey);
+  }
+
+  @override
+  void dispose() {
+    FocusManager.instance.removeEarlyKeyEventHandler(_onStrayKey);
+    _node.dispose();
+    super.dispose();
+  }
+
+  /// Las teclas con el foco por encima del tablero, donde los atajos no las
+  /// verían. Va antes que los del sistema (que se quedarían las flechas); con
+  /// el foco dentro del tablero, en un diálogo o en una hoja no hace nada.
+  KeyEventResult _onStrayKey(KeyEvent event) {
+    final context = _node.context;
+    final focus = FocusManager.instance.primaryFocus;
+    if (context == null || focus == null || !_node.ancestors.contains(focus)) {
+      return KeyEventResult.ignored;
+    }
+    for (final MapEntry(key: activator, value: intent) in _shortcuts.entries) {
+      if (!activator.accepts(event, HardwareKeyboard.instance)) {
+        continue;
+      }
+      final action = Actions.maybeFind<Intent>(context, intent: intent);
+      if (action == null || !action.isEnabled(intent)) {
+        return KeyEventResult.ignored;
+      }
+      Actions.of(context).invokeAction(action, intent, context);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   static bool _typing() {
     final context = FocusManager.instance.primaryFocus?.context;
     if (context == null) {
@@ -127,61 +200,40 @@ class BoardKeyboard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Shortcuts(
       includeSemantics: false,
-      shortcuts: const <ShortcutActivator, Intent>{
-        SingleActivator(LogicalKeyboardKey.arrowUp): _StepIntent(-1),
-        SingleActivator(LogicalKeyboardKey.arrowDown): _StepIntent(1),
-        SingleActivator(LogicalKeyboardKey.arrowUp, alt: true): _PageIntent(-1),
-        SingleActivator(LogicalKeyboardKey.arrowDown, alt: true): _PageIntent(
-          1,
-        ),
-        SingleActivator(LogicalKeyboardKey.arrowLeft, control: true):
-            _MoveIntent(-1),
-        SingleActivator(LogicalKeyboardKey.arrowRight, control: true):
-            _MoveIntent(1),
-        SingleActivator(LogicalKeyboardKey.arrowLeft, meta: true): _MoveIntent(
-          -1,
-        ),
-        SingleActivator(LogicalKeyboardKey.arrowRight, meta: true): _MoveIntent(
-          1,
-        ),
-        SingleActivator(LogicalKeyboardKey.enter): _OpenIntent(),
-        SingleActivator(LogicalKeyboardKey.keyN): _NewIntent(),
-        SingleActivator(LogicalKeyboardKey.escape): _EscapeIntent(),
-      },
+      shortcuts: _shortcuts,
       child: Actions(
         actions: <Type, Action<Intent>>{
           _StepIntent: _Guarded<_StepIntent>(
             enabled: (_) => !_typing() && _boardFocus(),
-            onInvoke: (intent) => onStep(intent.delta),
+            onInvoke: (intent) => widget.onStep(intent.delta),
           ),
           _PageIntent: _Guarded<_PageIntent>(
             enabled: (_) => !_typing() && _boardFocus(),
-            onInvoke: (intent) => onPage(intent.delta),
+            onInvoke: (intent) => widget.onPage(intent.delta),
           ),
           _MoveIntent: _Guarded<_MoveIntent>(
-            enabled: (_) => !_typing() && _boardFocus() && moveEnabled(),
-            onInvoke: (intent) => onMove(intent.delta),
+            enabled: (_) => !_typing() && _boardFocus() && widget.moveEnabled(),
+            onInvoke: (intent) => widget.onMove(intent.delta),
           ),
           _OpenIntent: _Guarded<_OpenIntent>(
-            enabled: (_) => !_typing() && _noControl() && openEnabled(),
-            onInvoke: (_) => onOpen(),
+            enabled: (_) => !_typing() && _noControl() && widget.openEnabled(),
+            onInvoke: (_) => widget.onOpen(),
           ),
           _NewIntent: _Guarded<_NewIntent>(
             enabled: (_) => !_typing(),
-            onInvoke: (_) => onNew(),
+            onInvoke: (_) => widget.onNew(),
           ),
           _EscapeIntent: _Guarded<_EscapeIntent>(
-            enabled: (_) => escapeEnabled(),
-            onInvoke: (_) => onEscape(),
+            enabled: (_) => widget.escapeEnabled(),
+            onInvoke: (_) => widget.onEscape(),
           ),
         },
         child: Focus(
-          // Sin nodo de accesibilidad propio, y sin pedir el foco: solo
-          // recoge las teclas que le llegan de dentro.
+          focusNode: _node,
           includeSemantics: false,
           skipTraversal: true,
           canRequestFocus: false,
-          child: child,
+          child: widget.child,
         ),
       ),
     );

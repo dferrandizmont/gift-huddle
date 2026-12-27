@@ -3,6 +3,7 @@
 // lo que falta a cada regalo, ocasiones filtradas y el editor como panel fijo.
 // Solo en la web y desde 1280; el móvil, la tablet y la web estrecha no
 // cambian.
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -19,7 +20,9 @@ import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 import 'package:regalos/features/people/presentation/people_screen.dart';
 import 'package:regalos/features/web_board/application/board_lanes.dart';
 import 'package:regalos/features/web_board/application/board_metrics.dart';
+import 'package:regalos/features/web_board/presentation/board_cursor.dart';
 import 'package:regalos/features/web_board/presentation/board_editor_host.dart';
+import 'package:regalos/features/web_board/presentation/board_gift_table.dart';
 import 'package:regalos/features/web_board/presentation/board_lanes_view.dart';
 import 'package:regalos/features/web_board/presentation/board_occasion_strip.dart';
 import 'package:regalos/features/web_board/presentation/board_sidebar.dart';
@@ -360,6 +363,300 @@ void main() {
     );
 
     screenTest(
+      'los atajos siguen tras pulsar una sección de la barra y tras cerrar el '
+      'editor con Esc',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        final cursor = phone.container.read(boardGiftCursorProvider);
+        Finder section(String text) => find.descendant(
+          of: find.byType(BoardSidebar),
+          matching: find.text(text),
+        );
+        Future<void> open(String name) async {
+          await tester.tap(section(name), kind: PointerDeviceKind.mouse);
+          await settle(tester);
+        }
+
+        await open('Hoy');
+        await open('Reparto');
+        // Sin carriles a la vista no hay nada que marcar: la sección escondida
+        // no cuenta.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await settle(tester);
+        expect(cursor.current, isNull);
+        await open('Ocasiones');
+        await open('Hoy');
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await settle(tester);
+        // El marcado es uno de los que se ven en «Hoy».
+        expect(
+          find.byWidgetPredicate(
+            (w) => w is BoardCursorTarget && w.giftId == cursor.current,
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(section('Hoy'), kind: PointerDeviceKind.mouse);
+        await settle(tester);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+        await settle(tester);
+        expect(find.byType(GiftEditorScreen), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(find.byType(GiftEditorScreen), findsNothing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+        await settle(tester);
+        expect(find.byType(GiftEditorScreen), findsOneWidget);
+      },
+      size: const Size(1280, 720),
+      overrides: _web(),
+    );
+
+    screenTest(
+      'Esc cierra el editor tras pinchar un estado o un hueco del panel',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+        await settle(tester);
+        final editor = find.byType(GiftEditorScreen);
+        final title = find
+            .descendant(of: editor, matching: find.byType(TextField))
+            .first;
+        final cursor = phone.container.read(boardGiftCursorProvider);
+
+        // Escribir y pinchar un estado.
+        await tester.enterText(title, 'Cometa');
+        await tester.tap(
+          find.descendant(of: editor, matching: find.text('Comprado')).first,
+          kind: PointerDeviceKind.mouse,
+        );
+        await settle(tester);
+        // Con el foco aún en el título, ni las flechas ni N hacen nada.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+        await settle(tester);
+        expect(cursor.current, isNull);
+        expect(find.text('Cometa'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(find.text('¿Descartar los cambios?'), findsOneWidget);
+        await tester.tap(find.text('Seguir editando'));
+        await settle(tester);
+
+        // Volver al título y pinchar en un hueco del panel.
+        await tester.tap(title, kind: PointerDeviceKind.mouse);
+        await tester.pump();
+        await tester.tapAt(
+          tester.getBottomLeft(editor) + const Offset(8, -8),
+          kind: PointerDeviceKind.mouse,
+        );
+        await settle(tester);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(find.text('¿Descartar los cambios?'), findsOneWidget);
+        await tester.tap(find.widgetWithText(FilledButton, 'Descartar'));
+        await settle(tester);
+        expect(editor, findsNothing);
+      },
+      size: const Size(1280, 720),
+      overrides: _web(),
+    );
+
+    screenTest(
+      'con cambios sin guardar, con el foco en el tablero nada sustituye el '
+      'editor sin preguntar',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        final cursor = phone.container.read(boardGiftCursorProvider);
+        const first = 'Libro de dinosaurios con solapas';
+        const second = 'Patinete';
+        final editor = find.byType(GiftEditorScreen);
+        final title = find
+            .descendant(of: editor, matching: find.byType(TextField))
+            .first;
+        String typed() => tester.widget<TextField>(title).controller!.text;
+        Finder cardText(String name) =>
+            find.descendant(of: _rowOf(name), matching: find.text(name));
+        Future<void> click(String name) async {
+          await tester.tap(cardText(name), kind: PointerDeviceKind.mouse);
+          await settle(tester);
+        }
+
+        Future<void> focusCard(String name) async {
+          Focus.of(tester.element(cardText(name))).requestFocus();
+          await tester.pump();
+        }
+
+        Future<void> press(LogicalKeyboardKey key) async {
+          await tester.sendKeyEvent(key);
+          await settle(tester);
+        }
+
+        Future<void> keepEditing(String reason) async {
+          expect(
+            find.text('¿Descartar los cambios?'),
+            findsOneWidget,
+            reason: reason,
+          );
+          await tester.tap(find.text('Seguir editando'));
+          await settle(tester);
+          expect(typed(), 'Cometa', reason: reason);
+        }
+
+        await click(first);
+        await tester.enterText(title, 'Cometa');
+        await tester.pump();
+
+        // Las flechas mueven la marca y el editor se queda como estaba.
+        await focusCard(first);
+        for (final key in [
+          LogicalKeyboardKey.arrowDown,
+          LogicalKeyboardKey.arrowRight,
+          LogicalKeyboardKey.arrowUp,
+        ]) {
+          await press(key);
+          expect(typed(), 'Cometa', reason: key.keyLabel);
+          expect(find.text('¿Descartar los cambios?'), findsNothing);
+        }
+        await press(LogicalKeyboardKey.arrowDown);
+        expect(cursor.current, isNotNull);
+        expect(cursor.current, isNot('g2'));
+
+        // Enter, N y pinchar otra tarjeta preguntan: Enter sobre una tarjeta
+        // con el foco y, sin ningún control con él, sobre la marcada.
+        await focusCard(second);
+        await press(LogicalKeyboardKey.enter);
+        await keepEditing('Enter en otra tarjeta');
+        FocusManager.instance.primaryFocus?.unfocus();
+        await tester.pump();
+        await press(LogicalKeyboardKey.enter);
+        await keepEditing('Enter en la marcada');
+        await focusCard(first);
+        await press(LogicalKeyboardKey.keyN);
+        await keepEditing('N');
+        await click(second);
+        await keepEditing('otra tarjeta');
+
+        // Volver a pinchar la que se edita no pregunta ni cambia nada.
+        await click(first);
+        expect(find.text('¿Descartar los cambios?'), findsNothing);
+        expect(typed(), 'Cometa');
+
+        // Ctrl con flecha mueve el regalo de carril; lo escrito sigue.
+        cursor.set('g2');
+        await focusCard(first);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await press(LogicalKeyboardKey.arrowRight);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await settle(tester);
+        expect(find.text('¿Descartar los cambios?'), findsNothing);
+        expect(typed(), 'Cometa');
+
+        // Descartando, se abre lo pedido.
+        await click(second);
+        await tester.tap(find.widgetWithText(FilledButton, 'Descartar'));
+        await settle(tester);
+        expect(typed(), second);
+      },
+      size: const Size(1280, 720),
+      overrides: _web(),
+    );
+
+    screenTest(
+      'con cambios sin guardar, en la tabla de una persona tampoco se '
+      'sustituye el editor sin preguntar',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        phone.container.read(routerProvider).go('/people/aritz');
+        await settle(tester);
+        final editor = find.byType(GiftEditorScreen);
+        final title = find
+            .descendant(of: editor, matching: find.byType(TextField))
+            .first;
+        String typed() => tester.widget<TextField>(title).controller!.text;
+        Finder row(String name) => find.descendant(
+          of: find.byType(BoardGiftTableRow),
+          matching: find.text(name),
+        );
+        Future<void> click(String name) async {
+          await tester.tap(row(name), kind: PointerDeviceKind.mouse);
+          await settle(tester);
+        }
+
+        await click('Patinete');
+        await tester.enterText(title, 'Cometa');
+        await tester.pump();
+        Focus.of(tester.element(row('Patinete'))).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await settle(tester);
+        expect(typed(), 'Cometa');
+        expect(find.text('¿Descartar los cambios?'), findsNothing);
+        await click('Libro de dinosaurios con solapas');
+        expect(find.text('¿Descartar los cambios?'), findsOneWidget);
+        await tester.tap(find.text('Seguir editando'));
+        await settle(tester);
+        expect(typed(), 'Cometa');
+      },
+      size: const Size(1280, 720),
+      overrides: _web(),
+    );
+
+    screenTest(
+      'al volver a Reparto o a Ocasiones tras estrechar la ventana, todo está '
+      'ya en su sitio: no se ve irse el panel ni el último carril',
+      (tester, phone) async {
+        await _mountWeb(tester, phone);
+        Future<void> tapSection(String name) => tester.tap(
+          find.descendant(
+            of: find.byType(BoardSidebar),
+            matching: find.text(name),
+          ),
+        );
+        Future<void> open(String name) async {
+          await tapSection(name);
+          await settle(tester);
+        }
+
+        Future<void> resize(Size size) async {
+          tester.view.physicalSize = size;
+          await settle(tester);
+        }
+
+        final aside = find.text('Posibles duplicados');
+        await open('Reparto');
+        expect(aside, findsOneWidget);
+        await open('Ocasiones');
+        expect(_lane(BoardLane.ready), findsOneWidget);
+        await open('Hoy');
+        await resize(const Size(1280, 960));
+
+        await tapSection('Reparto');
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(aside, findsNothing);
+        await settle(tester);
+
+        await tapSection('Ocasiones');
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(_lane(BoardLane.ready), findsNothing);
+        await settle(tester);
+
+        // Con la ventana a la vista, el cambio sigue animado.
+        await open('Reparto');
+        tester.view.physicalSize = const Size(2200, 960);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        final midway = tester.getTopLeft(aside).dx;
+        await settle(tester);
+        expect(tester.getTopLeft(aside).dx, isNot(closeTo(midway, 1)));
+        expect(tester.takeException(), isNull);
+      },
+      size: const Size(2200, 960),
+      overrides: _web(),
+    );
+
+    screenTest(
       'una persona de la barra abre su lista sin flecha de volver',
       (tester, phone) async {
         await _mountWeb(tester, phone);
@@ -408,8 +705,7 @@ void main() {
           ('g4', 'Bici de 20" con cambios'),
           ('g5', 'Patinete'),
         ];
-        double rowY(String title) =>
-            tester.getTopLeft(find.text(title)).dy;
+        double rowY(String title) => tester.getTopLeft(find.text(title)).dy;
         rows.sort((a, b) => rowY(a.$2).compareTo(rowY(b.$2)));
         for (final (id, _) in rows) {
           expect(cursor.step(1), id);

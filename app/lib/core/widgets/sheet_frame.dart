@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../l10n/app_localizations.dart';
 import '../motion/sheet_motion.dart';
 import '../theme/regalos_tokens.dart';
+import 'error_reveal.dart';
 import 'regalos_switch.dart';
 
 /// Marco de las hojas inferiores de edición: título, contenido que se
@@ -14,6 +15,7 @@ class SheetFrame extends StatelessWidget {
     required this.children,
     required this.onSave,
     this.saveLabel,
+    this.reveal,
   });
 
   final String title;
@@ -23,6 +25,12 @@ class SheetFrame extends StatelessWidget {
   final VoidCallback? onSave;
   final String? saveLabel;
 
+  /// En una hoja con campos que pueden fallar al guardar, quien la lleva hasta
+  /// el aviso.
+  final ErrorReveal? reveal;
+
+  Widget _watched(Widget list) => reveal?.watch(list) ?? list;
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
@@ -31,38 +39,40 @@ class SheetFrame extends StatelessWidget {
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SafeArea(
         top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Semantics(
-                header: true,
-                child: Text(title, style: t.styles.screenTitleSmall),
-              ),
-              const SizedBox(height: 16),
-              ...children,
-              const SizedBox(height: 16),
-              // Con letra grande en una pantalla estrecha los botones pasan a
-              // dos líneas en vez de desbordar.
-              Wrap(
-                alignment: WrapAlignment.end,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                runSpacing: 4,
-                children: [
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: Text(l10n.actionCancel),
-                  ),
-                  FilledButton(
-                    onPressed: onSave,
-                    child: Text(saveLabel ?? l10n.actionSave),
-                  ),
-                ],
-              ),
-            ],
+        child: _watched(
+          SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Semantics(
+                  header: true,
+                  child: Text(title, style: t.styles.screenTitleSmall),
+                ),
+                const SizedBox(height: 16),
+                ...children,
+                const SizedBox(height: 16),
+                // Con letra grande en una pantalla estrecha los botones pasan a
+                // dos líneas en vez de desbordar.
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: Text(l10n.actionCancel),
+                    ),
+                    FilledButton(
+                      onPressed: onSave,
+                      child: Text(saveLabel ?? l10n.actionSave),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),

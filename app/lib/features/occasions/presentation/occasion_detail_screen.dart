@@ -44,10 +44,12 @@ import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/gifts_notice.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../family/presentation/gifts_pending.dart';
 import '../../family/presentation/occasion_sheet.dart';
 import '../../family/presentation/secret_blocks.dart';
 import '../../gifts/application/delivered_arm.dart';
@@ -169,6 +171,11 @@ class _BodyState extends ConsumerState<_Body> {
     // Con dos paneles el detalle es de escritorio: «Añadir regalo» va en la
     // cabecera (sin «+» flotante) y las casillas de resumen, en una fila.
     final panes = PaneScope.roleOf(context) == PaneRole.detail;
+    // Con los regalos ocultos, uno nuevo lo estaría también: no se ofrece.
+    final noAdding = ref.watch(giftsHiddenByRemovalProvider);
+    // Mientras falte algo por leer, ni «sin regalos», ni ceros, ni «no hay
+    // compras pendientes».
+    final reading = ref.watch(giftsNoticeProvider);
     if (occasion == null) {
       return Scaffold(
         body: SafeArea(
@@ -263,7 +270,10 @@ class _BodyState extends ConsumerState<_Body> {
     // vacías: un bloque arriba, a la izquierda, con lo que hacer. Si hay
     // personas en secreto, la ocasión no está vacía a la vista: lleva sus
     // bloques.
-    final bare = mine.isEmpty && lockedPeople.isEmpty && !hasWishes;
+    // Con los regalos ocultos tampoco: se dice una vez y ya está; solo se
+    // quedan los deseos, si los hay.
+    final bare =
+        mine.isEmpty && !hasWishes && (lockedPeople.isEmpty || noAdding);
 
     // Pendiente de comprar, agrupado por tienda (sin tienda, al final).
     final byStore = <String, List<Gift>>{};
@@ -401,7 +411,7 @@ class _BodyState extends ConsumerState<_Body> {
               fromPeople ? l10n.navPeople : l10n.navOccasions,
             ),
             actions: [
-              if (panes)
+              if (panes && !noAdding)
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
                   child: DesktopAddGiftButton(
@@ -443,11 +453,11 @@ class _BodyState extends ConsumerState<_Body> {
                   ),
           ),
         ),
-        if (bare)
+        if (bare || noAdding)
           block(
             _NoGiftsBlock(
               // En el móvil ya está el «+» flotante.
-              onAdd: panes
+              onAdd: panes && !noAdding
                   ? () => _openEditor(recipientId: birthdayPerson?.id)
                   : null,
             ),
@@ -456,38 +466,55 @@ class _BodyState extends ConsumerState<_Body> {
           block(
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-              child: panes
-                  ? _SummaryTiles(
-                      ideas: ideas.length,
-                      decided: decided.length,
-                      toArrive: toArrive,
-                      toWrap: toWrap,
-                    )
-                  // Las dos casillas en una fila, de 300 como mucho
-                  // cada una: en una columna ancha no se estiran.
-                  : Row(
+              // Sin poder leer, en vez de las casillas va qué pasa; mientras
+              // tanto guardan su sitio, sin cifras, y ahí se dice.
+              child: reading == GiftsNotice.unavailable
+                  ? const GiftsUnavailableNote(padding: EdgeInsets.zero)
+                  : Stack(
+                      alignment: AlignmentDirectional.centerStart,
                       children: [
-                        Flexible(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 300),
-                            child: _StatCard(
-                              glyph: visual.GiftStatus.wrapped,
-                              count: toWrap,
-                              label: l10n.occasionToWrap,
-                            ),
-                          ),
+                        GiftFigure(
+                          hidden: reading.pending,
+                          child: panes
+                              ? _SummaryTiles(
+                                  ideas: ideas.length,
+                                  decided: decided.length,
+                                  toArrive: toArrive,
+                                  toWrap: toWrap,
+                                )
+                              // Las dos casillas en una fila, de 300 como mucho
+                              // cada una: en una columna ancha no se estiran.
+                              : Row(
+                                  children: [
+                                    Flexible(
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          maxWidth: 300,
+                                        ),
+                                        child: _StatCard(
+                                          glyph: visual.GiftStatus.wrapped,
+                                          count: toWrap,
+                                          label: l10n.occasionToWrap,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Flexible(
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          maxWidth: 300,
+                                        ),
+                                        child: _StatCard(
+                                          glyph: visual.GiftStatus.bought,
+                                          count: toArrive,
+                                          label: l10n.occasionToArrive,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                         ),
-                        const SizedBox(width: 10),
-                        Flexible(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 300),
-                            child: _StatCard(
-                              glyph: visual.GiftStatus.bought,
-                              count: toArrive,
-                              label: l10n.occasionToArrive,
-                            ),
-                          ),
-                        ),
+                        if (reading.pending) const GiftsPending.inline(),
                       ],
                     ),
             ),
@@ -534,7 +561,8 @@ class _BodyState extends ConsumerState<_Body> {
                 ),
               ),
             ),
-          if (shownPeople.isEmpty && lockedPeople.isEmpty)
+          // Mientras falte algo por leer, lo dicen las casillas de arriba.
+          if (shownPeople.isEmpty && lockedPeople.isEmpty && !reading.pending)
             block(
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
@@ -587,21 +615,27 @@ class _BodyState extends ConsumerState<_Body> {
                 child: SecretBlockList(people: lockedPeople),
               ),
             ),
-          block(
-            SectionHeader(
-              title: l10n.occasionPendingBuySection,
-              trailing: l10n.giftCount(decided.length),
-              bordered: false,
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-            ),
-          ),
-          if (decided.isEmpty)
+          if (!noAdding) ...[
             block(
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Text(l10n.occasionPendingEmpty, style: t.styles.meta),
+              SectionHeader(
+                title: l10n.occasionPendingBuySection,
+                // Sin ninguno a la vista y con algo por leer, ni «Sin
+                // regalos» ni «No hay compras pendientes».
+                trailing: reading.pending && decided.isEmpty
+                    ? null
+                    : l10n.giftCount(decided.length),
+                bordered: false,
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
               ),
             ),
+            if (decided.isEmpty && !reading.pending)
+              block(
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                  child: Text(l10n.occasionPendingEmpty, style: t.styles.meta),
+                ),
+              ),
+          ],
         ]);
         // Lo pendiente de comprar, por tienda: al marcar uno como comprado su
         // fila se pliega, y la tienda que se queda vacía con ella.
@@ -703,7 +737,7 @@ class _BodyState extends ConsumerState<_Body> {
         // Mientras el detalle crece, el fondo lo pone el vuelo.
         backgroundColor: flying ? Colors.transparent : null,
         // El «+» se queda a 16 del borde derecho de la columna, no del panel.
-        floatingActionButton: flying || panes
+        floatingActionButton: flying || panes || noAdding
             ? null
             : ContentFloatingButton(
                 maxWidth: columnWidth,
@@ -830,6 +864,9 @@ class _NoGiftsBlock extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
+    final pending = ref.watch(
+      giftsNoticeProvider.select((notice) => notice.pending),
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 32, 16, 0),
       child: Align(
@@ -839,12 +876,15 @@ class _NoGiftsBlock extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                ref.watch(giftsHiddenByRemovalProvider)
-                    ? '${l10n.giftsHiddenTitle}. ${l10n.giftsHiddenBody}'
-                    : l10n.occasionNoGifts,
-                style: t.styles.body,
-              ),
+              if (pending)
+                const GiftsPending.inline()
+              else
+                Text(
+                  ref.watch(giftsHiddenByRemovalProvider)
+                      ? '${l10n.giftsHiddenTitle}. ${l10n.giftsHiddenBody}'
+                      : l10n.occasionNoGifts,
+                  style: t.styles.body,
+                ),
               if (onAdd != null) ...[
                 const SizedBox(height: 12),
                 DesktopAddGiftButton(onPressed: onAdd!),
@@ -1041,6 +1081,9 @@ class _PersonBlock extends ConsumerWidget {
     ];
     final total = counts.fold<int>(0, (a, b) => a + b);
     final hidden = ref.watch(giftsHiddenByRemovalProvider);
+    final reading = ref.watch(giftsNoticeProvider);
+    // Sin regalos a la vista y con algo por leer: no se cuentan.
+    final unread = !locked && gifts.isEmpty && reading.pending;
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1): los cogidos
     // ya salen como regalos.
     final freeWishes = wishes
@@ -1075,6 +1118,11 @@ class _PersonBlock extends ConsumerWidget {
                 Text(
                   locked
                       ? l10n.wishCount(wishes.length)
+                      : unread
+                      ? [
+                          if (freeWishes > 0) l10n.wishCount(freeWishes),
+                          giftsSlotText(l10n, reading),
+                        ].where((part) => part.isNotEmpty).join(' · ')
                       : giftsAndWishesText(l10n, gifts.length, freeWishes),
                   style: t.styles.meta,
                 ),
@@ -1084,8 +1132,13 @@ class _PersonBlock extends ConsumerWidget {
           if (gifts.isEmpty && wishes.isEmpty)
             Padding(
               padding: const EdgeInsets.only(left: 44, top: 2, bottom: 6),
+              // La línea se guarda: lo que pasa va arriba, junto al nombre.
               child: Text(
-                hidden ? l10n.giftsHiddenTitle : l10n.occasionNoGiftsYet,
+                unread
+                    ? '\u00A0'
+                    : (hidden
+                          ? l10n.giftsHiddenTitle
+                          : l10n.occasionNoGiftsYet),
                 style: t.styles.meta,
               ),
             ),

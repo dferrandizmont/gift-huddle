@@ -17,6 +17,48 @@ enum PendingKind {
   privateScope,
 }
 
+/// Where a gift created by a move comes from (RG 4, see `web_gift_move.dart`):
+/// what is needed to fit the move again to a common that changed meanwhile.
+class GiftMove {
+  const GiftMove({
+    required this.fromId,
+    required this.fromPerson,
+    required this.toPerson,
+    this.salt,
+  });
+
+  /// The record the move ends, and who it was for.
+  final String fromId, fromPerson;
+
+  /// Who the gift is for now.
+  final String toPerson;
+
+  /// The publication salt of the record it ends, if it had one.
+  final String? salt;
+
+  Map<String, Object?> toJson() => {
+    'from': fromId,
+    'person': fromPerson,
+    'to': toPerson,
+    'salt': ?salt,
+  };
+
+  static GiftMove? fromJson(Object? json) => switch (json) {
+    {
+      'from': final String fromId,
+      'person': final String fromPerson,
+      'to': final String toPerson,
+    } =>
+      GiftMove(
+        fromId: fromId,
+        fromPerson: fromPerson,
+        toPerson: toPerson,
+        salt: (json as Map)['salt'] as String?,
+      ),
+    _ => null,
+  };
+}
+
 class PendingEntry {
   PendingEntry(
     this.id,
@@ -34,6 +76,7 @@ class PendingEntry {
     this.queueRevision,
     this.legacyInboxPerson,
     this.migrationSource,
+    this.moves = const {},
   });
   final String id;
 
@@ -52,6 +95,10 @@ class PendingEntry {
   /// Original protected person when a legacy inbox entry was converted to RG 4.
   final String? legacyInboxPerson;
   final Map<String, Object?>? migrationSource;
+
+  /// The gifts the action created by moving another one to a new person, by
+  /// their new ID. The same delta holds the end of the record they come from.
+  final Map<String, GiftMove> moves;
 
   /// Wish plans the action created (a wish was claimed), for the inbox.
   final Set<String> newPlans;
@@ -100,6 +147,7 @@ class PendingEntry {
     int? queueRevision,
     String? legacyInboxPerson,
     Map<String, Object?>? migrationSource,
+    Map<String, GiftMove>? moves,
   }) => PendingEntry(
     id,
     delta ?? this.delta,
@@ -117,6 +165,7 @@ class PendingEntry {
     queueRevision: queueRevision ?? this.queueRevision,
     legacyInboxPerson: legacyInboxPerson ?? this.legacyInboxPerson,
     migrationSource: migrationSource ?? this.migrationSource,
+    moves: moves ?? this.moves,
   );
 }
 
@@ -141,6 +190,7 @@ class PendingQueue {
     bool commonV4 = false,
     bool setAside = false,
     String? legacyInboxPerson,
+    Map<String, GiftMove> moves = const {},
   }) => vault.serial(() async {
     final current = await _current();
     final open = vault.opened;
@@ -162,6 +212,7 @@ class PendingQueue {
       commonV4: commonV4,
       queueRevision: nextRevision,
       legacyInboxPerson: legacyInboxPerson,
+      moves: moves,
     );
     final sealed = await vault.crypto.seal(
       _encodeEntry(entry),
@@ -214,6 +265,10 @@ class PendingQueue {
       if (entry.queueRevision != null) 'queueRev': entry.queueRevision,
       'legacyInbox': ?entry.legacyInboxPerson,
       'migrationSource': ?entry.migrationSource,
+      if (entry.moves.isNotEmpty)
+        'moves': {
+          for (final move in entry.moves.entries) move.key: move.value.toJson(),
+        },
       if (entry.publishAfter != null)
         'publishAfter': entry.publishAfter!.millisecondsSinceEpoch,
     };
@@ -261,6 +316,10 @@ class PendingQueue {
       legacyInboxPerson: value['legacyInbox'] as String?,
       migrationSource: (value['migrationSource'] as Map?)
           ?.cast<String, Object?>(),
+      moves: {
+        for (final move in ((value['moves'] as Map?) ?? const {}).entries)
+          move.key as String: ?GiftMove.fromJson(move.value),
+      },
     );
   }
 

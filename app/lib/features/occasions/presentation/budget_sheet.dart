@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/format/money_input.dart';
 import '../../../core/sync/model.dart';
+import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/picker_field.dart';
 import '../../../core/widgets/sheet_frame.dart';
 import '../../../l10n/app_localizations.dart';
@@ -144,11 +147,17 @@ class _BudgetSheetState extends State<_BudgetSheet> {
     super.dispose();
   }
 
+  /// Lleva la hoja hasta el aviso de lo que no se puede guardar.
+  final _errorReveal = ErrorReveal();
+  final _amountKey = GlobalKey();
+
   void _save() {
     final value = _value;
     final id = _occasionId;
     if (!value.valid || id == null) {
       setState(() => _tried = true);
+      // Sin ocasión no hay aviso que enseñar.
+      unawaited(_errorReveal.show(_amountKey));
       return;
     }
     if (value.cents == _originalCents) {
@@ -163,6 +172,7 @@ class _BudgetSheetState extends State<_BudgetSheet> {
     final l10n = AppLocalizations.of(context);
     final occasion = widget.occasion;
     return SheetFrame(
+      reveal: _errorReveal,
       title: occasion == null
           ? l10n.budgetSetAction
           : l10n.budgetSheetTitle(widget.nameOf(occasion)),
@@ -180,27 +190,30 @@ class _BudgetSheetState extends State<_BudgetSheet> {
           ),
           const SizedBox(height: 16),
         ],
-        TextField(
-          key: const ValueKey<String>('budget-sheet-field'),
-          controller: _amount,
-          focusNode: _focus,
-          autofocus: true,
-          keyboardType: moneyKeyboard,
-          inputFormatters: moneyInputFormatters,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _save(),
-          onChanged: (_) {
-            if (_tried) {
-              setState(() {});
-            }
-          },
-          decoration: InputDecoration(
-            labelText: l10n.budgetFigure,
-            helperText: l10n.budgetSheetHint,
-            helperMaxLines: 3,
-            suffixText: '€',
-            errorText: _tried && !_value.valid ? l10n.giftPriceInvalid : null,
-            errorMaxLines: 3,
+        KeyedSubtree(
+          key: _amountKey,
+          child: TextField(
+            key: const ValueKey<String>('budget-sheet-field'),
+            controller: _amount,
+            focusNode: _focus,
+            autofocus: true,
+            keyboardType: moneyKeyboard,
+            inputFormatters: moneyInputFormatters,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _save(),
+            onChanged: (_) {
+              if (_tried) {
+                setState(() {});
+              }
+            },
+            decoration: InputDecoration(
+              labelText: l10n.budgetFigure,
+              helperText: l10n.budgetSheetHint,
+              helperMaxLines: 3,
+              suffixText: '€',
+              errorText: _tried && !_value.valid ? l10n.giftPriceInvalid : null,
+              errorMaxLines: 3,
+            ),
           ),
         ),
       ],

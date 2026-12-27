@@ -520,7 +520,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       _serial(_current).then(
         (_) => ref
             .read(v2FamilyLockProvider)
-            .run(
+            .runSoon(
               () => _serial(() async {
                 await requireNoPendingRestore(ref);
                 return action();
@@ -1164,6 +1164,13 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         if (!change.rotates) {
           state = AsyncData(current.copyWith(identity: identity));
           return ChangeSelfPersonResult.unchanged;
+        }
+        // Until somebody approves the new record this phone opens nothing,
+        // and the writer of a slot can be removed in the meantime.
+        final ctx = await _protectionContext(current.doc);
+        for (final person in ctx?.slots.people ?? const <String>{}) {
+          if (person == personId) continue;
+          await _keepOpenSlots(ctx!, current.doc.listId, person);
         }
         await _store.prepareSelfPersonChange(
           personId: personId,
@@ -2153,7 +2160,10 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       return GiftWriteResult.giftUnavailable;
     }
     final view = await _usesCommonV4() ? await _personView(current.doc) : null;
-    if (view?.canWrite == false) return GiftWriteResult.giftUnavailable;
+    if (view?.canWrite == false ||
+        (view == null && await _movedOutOfSight(current, giftId))) {
+      return GiftWriteResult.giftUnavailable;
+    }
     final record = view != null
         ? view.giftRecord(giftId)
         : await _secretGift(giftId) ??
@@ -2407,6 +2417,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
             ? record
             : null;
       }
+      if (await _movedOutOfSight(current, id)) return null;
       return await _secretGift(
             id,
             current: current,
@@ -2541,7 +2552,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         await _commitPendingDelete(pendingId);
         return true;
       }
-      if (!commonV4 && await _giftEditBlocked(current, id)) return false;
+      if (!commonV4 &&
+          (await _giftEditBlocked(current, id) ||
+              await _movedOutOfSight(current, id))) {
+        return false;
+      }
       final legacyPublic = view == null
           ? current.doc.record(Collections.gifts, id)
           : null;
@@ -2695,7 +2710,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // with sync. Before the cutover Undo stays durable without the v2 lock and
     // takes its place in the queue right away, ahead of later flushes.
     if (!_commonV4ForDeleteNotices) return undo();
-    return ref.read(v2FamilyLockProvider).run(undo);
+    return ref.read(v2FamilyLockProvider).runSoon(undo);
   }
 
   String? _pendingDeleteId(String id) {
@@ -2709,6 +2724,16 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   DateTime? pendingGiftDeleteDeadline(String id) => _commonV4ForDeleteNotices
       ? null
       : _pending[_pendingDeleteId(id)]?.expiresAt;
+
+  /// Lo que queda para deshacer el borrado de [id], o `null` si no está
+  /// pendiente. Para no abrir un regalo que este móvil aún tiene a la vista.
+  Duration? pendingGiftDeleteTimeLeft(String id) {
+    final pendingId = _pendingDeleteId(id);
+    if (pendingId == null || _cancellingDeletes.contains(pendingId)) {
+      return null;
+    }
+    return _pending[pendingId]!.expiresAt.difference(clock.now());
+  }
 
   /// The deadline for a deletion the current person is allowed to undo.
   Future<DateTime?> visibleGiftDeleteDeadline(String id) async {
@@ -2976,12 +3001,19 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       }
       return true;
     }
+    // Somebody moved it to the viewer in the meantime. It is not the gift they
+    // deleted any more: keep it, as RG 4 does, and settle the intent.
+    if (await _movedOutOfSight(current, id)) return true;
     await _commitGiftId(current, id, intent.recipientId);
     if (intent.publishedId case final publishedId? when ref.mounted) {
       // The correspondence may have been saved before the matching common.
-      // Tombstone this ID even if the public record arrives on a later sync.
+      // Tombstone this ID even if the public record arrives on a later sync,
+      // but not if it has been moved to the viewer: writing there throws, and
+      // it would stop every later round.
+      final latest = await _current();
+      if (await _movedOutOfSight(latest, publishedId)) return true;
       await _commitGiftId(
-        await _current(),
+        latest,
         publishedId,
         intent.recipientId,
         published: true,

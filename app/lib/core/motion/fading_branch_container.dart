@@ -18,7 +18,8 @@ import 'flat_fade.dart';
 /// 150 ms. Cambiar el tamaño de la ventana no lo dispara.
 ///
 /// Las ramas que no se ven siguen al día de los datos, pero no del tamaño: se
-/// vuelven a medir al volver a ellas ([_HeldWhileHidden]).
+/// vuelven a medir al volver a ellas ([_HeldWhileHidden]). Lo que se anima al
+/// cambiar el ancho no lo hace en ese fotograma ([justReturned]).
 class FadingBranchContainer extends StatefulWidget {
   /// Crea el contenedor.
   const FadingBranchContainer({
@@ -35,6 +36,17 @@ class FadingBranchContainer extends StatefulWidget {
 
   /// Lo que dura el fundido de la pestaña que llega.
   static const Duration duration = Duration(milliseconds: 100);
+
+  /// Si la rama de [context] vuelve a verse en este mismo fotograma: lo que
+  /// se mide ahora ya tenía que estar así, y quien anima un cambio de ancho lo
+  /// pone sin animación (si no, se vería irse lo que había antes de que la
+  /// ventana cambiara). Solo se lee: no crea dependencia ni reconstruye nada.
+  static bool justReturned(BuildContext context) =>
+      context
+          .getInheritedWidgetOfExactType<_BranchReturn>()
+          ?.state
+          ._returning ??
+      false;
 
   @override
   State<FadingBranchContainer> createState() => _FadingBranchContainerState();
@@ -131,16 +143,41 @@ class _HeldWhileHidden extends StatefulWidget {
 class _HeldWhileHiddenState extends State<_HeldWhileHidden> {
   MediaQueryData? _held;
 
+  // Solo durante el fotograma en el que vuelve a verse.
+  bool _returning = false;
+
+  @override
+  void didUpdateWidget(_HeldWhileHidden old) {
+    super.didUpdateWidget(old);
+    if (widget.shown && !old.shown) {
+      _returning = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _returning = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final now = MediaQuery.of(context);
     final data = widget.shown ? now : _held ?? now;
     _held = data;
-    return MediaQuery(
-      data: data,
-      child: _HeldLayout(shown: widget.shown, child: widget.child),
+    return _BranchReturn(
+      state: this,
+      child: MediaQuery(
+        data: data,
+        child: _HeldLayout(shown: widget.shown, child: widget.child),
+      ),
     );
   }
+}
+
+/// Da a la rama el estado que sabe si acaba de volver a verse.
+class _BranchReturn extends InheritedWidget {
+  const _BranchReturn({required this.state, required super.child});
+
+  final _HeldWhileHiddenState state;
+
+  @override
+  bool updateShouldNotify(_BranchReturn old) => false;
 }
 
 class _HeldLayout extends SingleChildRenderObjectWidget {

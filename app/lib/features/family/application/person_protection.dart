@@ -153,7 +153,7 @@ extension PersonProtectionActions on FamilyController {
     await _current();
     return _protectionRef
         .read(v2FamilyLockProvider)
-        .run(
+        .runSoon(
           () => _serial(() async {
             await _recoverProtection();
             if (await _usesCommonV4()) await _finishSelfPersonChange();
@@ -190,6 +190,13 @@ extension PersonProtectionActions on FamilyController {
 
   /// La regla RG 4 de la familia cargada, también durante su primera proyección.
   bool get usesCommon4IdentityRules => _commonV4ForDeleteNotices;
+
+  /// The floor of RG 4 is about to be saved: its identity rules apply to the
+  /// lists from now on, without waiting for its first view.
+  void noteCommonV4Rules() => _commonV4ForDeleteNotices = true;
+
+  /// The floor could not be saved: this phone is still in the older format.
+  void dropCommonV4Rules() => _commonV4ForDeleteNotices = false;
 
   /// The current mobile RG 4 projection, with pending deletes applied by
   /// default. A null result means this installation uses the legacy view.
@@ -291,14 +298,24 @@ extension PersonProtectionActions on FamilyController {
       // The persisted registry or its keys could not establish this identity.
       registry = null;
     }
+    // A phone alone after leaving, or after everybody else left, still belongs
+    // to the person its last group had approved: it goes on reading the secret
+    // gifts of the others, and its own stay hidden.
+    final continues =
+        status == PersonIdentityState.local &&
+        !identity.inheritedSharedList &&
+        person != null &&
+        identity.formerSelf.contains(person) &&
+        registry?.livePeople.contains(person) == true;
     // Una ficha fundadora local no acredita quién mira un común heredado.
     final mobile =
         common4 &&
-            status != PersonIdentityState.local &&
+            (status != PersonIdentityState.local || continues) &&
             !(identity.inheritedSharedList && registry?.alone == true)
         ? registry
         : null;
-    final evidence = common4 && status == PersonIdentityState.local
+    final evidence =
+        common4 && status == PersonIdentityState.local && !continues
         ? _localPersonEvidence(identity)
         : mobile != null
         ? PersonViewIdentity.mobile(
@@ -700,6 +717,14 @@ extension PersonProtectionActions on FamilyController {
       if (identity == null) return AloneRestorePlan.none;
       final ctx = await _protectionContext(current.doc);
       if (ctx == null) return AloneRestorePlan.none;
+      // The new generation starts without the slots and the keys of this one.
+      for (final person in ctx.slots.people) {
+        try {
+          await _keepOpenSlots(ctx, current.doc.listId, person);
+        } on Object {
+          // The others can still be copied.
+        }
+      }
       return planAloneRestore(
         view: ctx.view,
         held: {
@@ -713,6 +738,30 @@ extension PersonProtectionActions on FamilyController {
       return AloneRestorePlan.none;
     }
   });
+
+  /// Adds to the local copy of the surprises for [person] what this phone
+  /// still opens in the sealed slots, before it loses the right, the keys or
+  /// the slots. A round that stopped while it prepared the RG 4 cut leaves
+  /// gifts that are nowhere else. Nothing is opened for the viewer's person.
+  Future<void> _keepOpenSlots(
+    _ProtectionContext ctx,
+    String listId,
+    String person,
+  ) async {
+    final opened = await openScope(
+      personId: person,
+      slots: ctx.slots,
+      keyring: ctx.keyring,
+      view: ctx.view,
+    );
+    if (opened == null ||
+        opened.doc.collections.values.every((records) => records.isEmpty)) {
+      return;
+    }
+    final saved = await _store.readScope(person) ?? FamilyDoc.empty(listId);
+    final merged = saved.merge(opened.doc);
+    if (!saved.sameContents(merged)) await _store.saveScope(person, merged);
+  }
 
   /// QA 1.0.6, M1: ya estrenada la generación sin nadie, vuelve a sellar para
   /// este móvil, con una clave nueva cuya audiencia es solo él, las sorpresas
@@ -1175,13 +1224,12 @@ extension PersonProtectionActions on FamilyController {
           oldPerson != person &&
           (source == Collections.surprises || target == Collections.surprises);
       final id = relocated
-          ? publishedGiftId(
+          ? movedGiftId(
               listId: doc.listId,
-              personId: oldPerson!,
+              fromPerson: oldPerson!,
               giftId: gift.id,
-              salt:
-                  '${previous[kPublishSaltField] ?? ''}\u0000recipient:$person',
-              rev: 0,
+              salt: previous[kPublishSaltField],
+              toPerson: person,
             )
           : gift.id;
       if (doc.hasGiftRecipientConflict(id) ||
@@ -1382,6 +1430,13 @@ extension PersonProtectionActions on FamilyController {
       return GiftWriteResult.recipientUnavailable;
     }
     final previousPerson = previous?['recipientId'];
+    // Somebody moved the open gift to the viewer. Saying so would spoil the
+    // surprise: it is just not available any more.
+    if (original != null &&
+        (ctx.ownHidden.contains(source) ||
+            ctx.ownHidden.contains(previousPerson))) {
+      return GiftWriteResult.giftUnavailable;
+    }
     // Capa de pantalla (1.0.6): este móvil no escribe regalos para su
     // persona mientras esté acompañado, ni mueve los que no ve.
     for (final involved in {
@@ -1819,6 +1874,16 @@ extension PersonProtectionActions on FamilyController {
       await ctx.open(pendingRecipient);
     }
     return null;
+  }
+
+  /// Before RG 4: whether the common has moved the gift [id] to a person
+  /// whose gifts this phone hides. Every action on it is answered as if it
+  /// were gone, never with a reason that names that person.
+  Future<bool> _movedOutOfSight(FamilyState current, String id) async {
+    final record = current.doc.record(Collections.gifts, id);
+    if (record == null || record.isDeleted) return false;
+    final ctx = await _protectionContext(current.doc);
+    return ctx != null && ctx.ownHidden.contains(record['recipientId']);
   }
 
   Future<SyncRecord?> _localSecretRecord(

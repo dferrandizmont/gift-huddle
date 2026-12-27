@@ -18,7 +18,9 @@ class GiftEditorRequest {
     required this.status,
     required this.chooseRecipient,
     required this.onOwnPerson,
-  });
+    Completer<String?>? done,
+    this.draft,
+  }) : _done = done ?? Completer<String?>();
 
   /// Número de orden: pedir otro regalo con el panel abierto cambia el editor.
   final int serial;
@@ -37,7 +39,25 @@ class GiftEditorRequest {
   /// móvil (solo deseos): ver `GiftEditorScreen.onOwnPerson`.
   final void Function(String personId, VisibleWishPatch draft)? onOwnPerson;
 
-  final Completer<String?> _done = Completer<String?>();
+  /// Lo escrito y sin guardar de un editor que cambia de sitio (del panel a una
+  /// hoja al estrecharse la ventana, o al revés). Es del editor, que lo deja al
+  /// desmontarse; vive solo en memoria y se suelta al terminar la petición.
+  Object? draft;
+
+  final Completer<String?> _done;
+
+  GiftEditorRequest _again(int serial) => GiftEditorRequest._(
+    serial: serial,
+    gift: gift,
+    recipientId: recipientId,
+    occasionId: occasionId,
+    giverId: giverId,
+    status: status,
+    chooseRecipient: chooseRecipient,
+    onOwnPerson: onOwnPerson,
+    done: _done,
+    draft: draft,
+  );
 }
 
 /// El panel del editor de regalo del tablero de la web de escritorio
@@ -46,8 +66,8 @@ class GiftEditorRequest {
 ///
 /// Lo abre `openGiftEditor` cuando hay un [host] (el marco del tablero) y
 /// devuelve, como la hoja de siempre, el id del regalo guardado o `null`. Pedir
-/// otro regalo con uno abierto lo sustituye (el anterior sin guardar se
-/// descarta, como al elegir otra fila en la maqueta).
+/// otro regalo con uno abierto lo sustituye, salvo que tenga cambios sin
+/// guardar: entonces antes se pregunta, como al cerrarlo.
 class GiftEditorPanelController extends ChangeNotifier {
   int _serial = 0;
   int _hosts = 0;
@@ -84,22 +104,63 @@ class GiftEditorPanelController extends ChangeNotifier {
   /// Si el formulario abierto tiene cambios sin guardar.
   bool get isDirty => isOpen && (dirtyCheck?.call() ?? false);
 
-  /// El marco del tablero se monta.
-  void attach() => _hosts++;
+  /// Quién abre en una hoja el editor que el panel deja a medias (lo pone el
+  /// marco de la app; sin él, el editor se descarta).
+  void Function(GiftEditorRequest request)? onCarry;
 
-  /// El marco del tablero se va: lo abierto se cierra sin guardar.
+  /// El editor que está en una hoja porque venía del panel: lo que le devuelve
+  /// a él cuando el panel reaparece.
+  void Function()? onHostBack;
+
+  /// El marco del tablero se monta.
+  void attach() {
+    _hosts++;
+    onHostBack?.call();
+  }
+
+  /// El marco del tablero se va. Lo abierto se cierra sin guardar, salvo que el
+  /// editor haya dejado cambios sin guardar ([stash]): entonces pasa a
+  /// [onCarry].
   void detach() {
     _hosts = _hosts > 0 ? _hosts - 1 : 0;
-    if (_hosts == 0) {
-      final open = _request;
-      _request = null;
-      if (open != null && !open._done.isCompleted) {
-        open._done.complete(null);
-      }
+    if (_hosts > 0) return;
+    final open = _request;
+    _request = null;
+    if (open == null) return;
+    final carry = onCarry;
+    if (open.draft != null && carry != null) {
+      carry(open);
+    } else {
+      finish(open);
     }
   }
 
+  /// El editor de [request] se desmonta: [draft] es lo que tiene sin guardar, o
+  /// `null` si no tiene nada. Solo cuenta si sigue siendo lo abierto.
+  void stash(GiftEditorRequest request, Object? draft) {
+    if (identical(_request, request)) request.draft = draft;
+  }
+
+  /// Vuelve a abrir en el panel un editor que había salido de él, con su
+  /// borrador. `false` si no hay panel o ya enseña otra cosa.
+  bool takeBack(GiftEditorRequest request) {
+    if (!hosted || isOpen) return false;
+    _request = request._again(++_serial);
+    request.draft = null;
+    notifyListeners();
+    return true;
+  }
+
+  /// Termina [request] (fuera del panel) y suelta su borrador.
+  void finish(GiftEditorRequest request, [String? result]) {
+    request.draft = null;
+    if (!request._done.isCompleted) request._done.complete(result);
+  }
+
   /// Abre el editor. Devuelve el id del regalo guardado, o `null`.
+  ///
+  /// Con cambios sin guardar, pedir el regalo que ya se edita no hace nada y
+  /// pedir cualquier otra cosa pregunta antes si se descartan.
   Future<String?> open({
     Gift? gift,
     String? recipientId,
@@ -109,6 +170,22 @@ class GiftEditorPanelController extends ChangeNotifier {
     bool chooseRecipient = false,
     void Function(String personId, VisibleWishPatch draft)? onOwnPerson,
   }) {
+    if (isDirty) {
+      if (gift != null && gift.id == _request!.gift?.id) {
+        return Future<String?>.value();
+      }
+      return _openAfterClosing(
+        () => open(
+          gift: gift,
+          recipientId: recipientId,
+          occasionId: occasionId,
+          giverId: giverId,
+          status: status,
+          chooseRecipient: chooseRecipient,
+          onOwnPerson: onOwnPerson,
+        ),
+      );
+    }
     final previous = _request;
     if (previous != null && !previous._done.isCompleted) {
       previous._done.complete(null);
@@ -128,6 +205,17 @@ class GiftEditorPanelController extends ChangeNotifier {
     return next._done.future;
   }
 
+  /// Pide cerrar lo que hay y, si se cierra, abre lo pedido con [next]. Si se
+  /// sigue editando (o se está guardando), lo pedido se deja estar.
+  Future<String?> _openAfterClosing(Future<String?> Function() next) async {
+    final editing = _request;
+    await requestClose();
+    if (identical(_request, editing) || !hosted) {
+      return null;
+    }
+    return next();
+  }
+
   /// Cierra el panel; [result] es el id del regalo guardado, si lo hubo.
   void close([String? result]) {
     final open = _request;
@@ -135,9 +223,7 @@ class GiftEditorPanelController extends ChangeNotifier {
       return;
     }
     _request = null;
-    if (!open._done.isCompleted) {
-      open._done.complete(result);
-    }
+    finish(open, result);
     notifyListeners();
   }
 }

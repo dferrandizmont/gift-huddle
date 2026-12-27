@@ -21,6 +21,7 @@ import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
+import 'package:regalos/features/family/data/storage.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 
 import '../helpers/memory_stores.dart';
@@ -89,6 +90,32 @@ class _Secrets extends MemorySecretStore {
   Future<void> delete(String key) => faults.mutate(() => super.delete(key));
   @override
   Future<void> eraseAllSecrets() => faults.mutate(super.eraseAllSecrets);
+}
+
+/// The same key store seen through its inventory. [losesDirectory] makes the
+/// directory read as missing, as a key store that fails without an error.
+/// [losesPointerAfter] does it with the pointer of a v1 family, after that
+/// many good reads.
+class _ListableSecrets extends MemorySecretStore
+    implements ListableSecretStore {
+  bool losesDirectory = false;
+  int? losesPointerAfter;
+  bool failsToList = false;
+
+  @override
+  Future<String?> read(String key) async {
+    if (losesDirectory && key == generationDirectoryKey) return null;
+    if (losesPointerAfter case final left?
+        when key == legacyFamilyNamespaceKey) {
+      if (left == 0) return null;
+      losesPointerAfter = left - 1;
+    }
+    return super.read(key);
+  }
+
+  @override
+  Future<List<String>> listKeys() async =>
+      failsToList ? throw _Interrupted() : values.keys.toList();
 }
 
 class _Files extends MemoryFileStore {
@@ -321,10 +348,260 @@ Future<void> installCommon(
 }
 
 void main() {
+  final unavailable = throwsA(isA<FamilyStoreException>());
   late _Phone source;
   setUpAll(() async {
     source = _Phone();
     await source.seed();
+  });
+
+  group('startup sweep of a family restored with its code', () {
+    final now = DateTime.utc(2026, 12, 20);
+    late _ListableSecrets secrets;
+    late MemoryFileStore files;
+    late GenerationStore generations;
+    late String prefix;
+    late String mark;
+
+    // The installed family lives in its own namespace and still has the mark
+    // that every version up to 1.0.17 left there.
+    setUp(() async {
+      final phone = source.copy();
+      await phone.generations.startLocalGeneration();
+      secrets = _ListableSecrets()..values.addAll(phone.secrets.values);
+      secrets.values.remove(renewalJournalEncryptionKey);
+      files = MemoryFileStore()..files.addAll(phone.files.files);
+      generations = GenerationStore(secrets: secrets, files: files);
+      final directory = (await GenerationDirectory.read(secrets))!;
+      prefix = directory.prefixFor(directory.active);
+      expect(prefix, startsWith('generation.'));
+      mark = '$prefix$recoveryWorkspaceAgeFile';
+      files.files[mark] = Uint8List.fromList(
+        utf8.encode(
+          '${now.subtract(const Duration(days: 31)).millisecondsSinceEpoch}',
+        ),
+      );
+    });
+
+    Future<void> sweep({int days = 0}) => withClock(
+      Clock.fixed(now.add(Duration(days: days))),
+      () => generations.pruneRecoveryWorkspaces(null),
+    );
+    Map<String, Object> contents() => {
+      ...secrets.values,
+      for (final name in files.files.keys) name: 'file',
+    };
+
+    test('survives a directory that reads as missing', () async {
+      final before = contents();
+      secrets.losesDirectory = true;
+      await expectLater(sweep(), throwsA(isA<FamilyStoreException>()));
+      await expectLater(sweep(days: 40), throwsA(isA<FamilyStoreException>()));
+      expect(contents(), before);
+      secrets.losesDirectory = false;
+      final active = await generations.open(
+        (await generations.activeSyncId())!,
+      );
+      expect((await active.family.load())!.identity.listId, 'list-1');
+    });
+
+    test('a renewed one asks to try again too', () async {
+      secrets.values[renewalJournalEncryptionKey] = 'key';
+      secrets.losesDirectory = true;
+      await expectLater(GenerationDirectory.read(secrets), unavailable);
+      secrets.values.remove(generationDirectoryKey);
+      await expectLater(
+        GenerationDirectory.read(secrets),
+        throwsFormatException,
+      );
+    });
+
+    test('survives when the inventory fails too', () async {
+      final before = contents();
+      secrets
+        ..losesDirectory = true
+        ..failsToList = true;
+      await sweep();
+      await sweep(days: 40);
+      expect(contents(), before);
+    });
+
+    test('survives when nothing shows an installed family', () async {
+      secrets.values.remove(generationDirectoryKey);
+      secrets.values.remove('family.identity');
+      final before = contents();
+      await sweep();
+      await sweep(days: 40);
+      expect(contents(), before);
+    });
+
+    test('loses the mark of a temporary workspace and nothing else', () async {
+      final before = contents()..remove(mark);
+      await sweep();
+      expect(contents(), before);
+    });
+
+    test('clearing it as a workspace does nothing', () async {
+      final before = contents();
+      secrets.losesDirectory = true;
+      final operation = prefix.split('.')[1];
+      await generations
+          .recoveryStaging(operation)
+          .family
+          .clearRecoveryWorkspace();
+      expect(contents(), before);
+    });
+
+    // An older family is still whole in the original namespace. Taking it for
+    // the installed one would replace the directory and lose this family.
+    test('nothing replaces a directory that reads as missing', () async {
+      final before = contents();
+      secrets.losesDirectory = true;
+      await expectLater(generations.adoptCurrent(), unavailable);
+      await expectLater(generations.recoverySource(), unavailable);
+      await expectLater(
+        generations.activateRecovery(
+          operationId: 'c' * 22,
+          syncId: _destinationId,
+          source: {'active': null, 'activation': 0, 'replaceV1': true},
+        ),
+        unavailable,
+      );
+      await expectLater(
+        FamilyStore(
+          secrets: secrets,
+          files: files,
+          deviceKeys: DeviceKeysStore(secrets),
+        ).installLegacyFamily((await source.family.load())!),
+        unavailable,
+      );
+      expect(contents(), before);
+    });
+  });
+
+  group('startup sweep of a family joined over v1', () {
+    final now = DateTime.utc(2027, 1, 3);
+    late _ListableSecrets secrets;
+    late MemoryFileStore files;
+    late GenerationStore generations;
+    late FamilyStore family;
+    late String prefix;
+    late String mark;
+
+    // It has no directory, only the pointer. The family it replaced is still
+    // in the original namespace, and versions 1.0.11 to 1.0.15 marked the
+    // installed one as temporary.
+    setUp(() async {
+      secrets = _ListableSecrets()..values.addAll(source.secrets.values);
+      files = MemoryFileStore()..files.addAll(source.files.files);
+      generations = GenerationStore(secrets: secrets, files: files);
+      family = FamilyStore(
+        secrets: secrets,
+        files: files,
+        deviceKeys: DeviceKeysStore(secrets),
+      );
+      await family.installLegacyFamily(
+        StoredFamily(
+          identity: const FamilyIdentity(
+            listId: 'list-v1',
+            node: 'v1-device',
+            deviceName: 'Pixel',
+          ),
+          key: await FamilyKey.generate(),
+          doc: FamilyDoc.empty('list-v1'),
+        ),
+      );
+      prefix = await legacyFamilyPrefix(secrets);
+      expect(prefix, startsWith('generation.'));
+      mark = '$prefix$recoveryWorkspaceAgeFile';
+      files.files[mark] = Uint8List.fromList(
+        utf8.encode(
+          '${now.subtract(const Duration(days: 31)).millisecondsSinceEpoch}',
+        ),
+      );
+    });
+
+    Future<void> sweep({int days = 0}) => withClock(
+      Clock.fixed(now.add(Duration(days: days))),
+      () => generations.pruneRecoveryWorkspaces(null),
+    );
+    Map<String, Object> contents() => {
+      ...secrets.values,
+      for (final name in files.files.keys)
+        if (name != mark) name: 'file',
+    };
+
+    for (final reads in [0, 1, 2]) {
+      test('survives a pointer that reads as missing after $reads', () async {
+        final before = contents();
+        for (final days in [0, 40]) {
+          secrets.losesPointerAfter = reads;
+          if (reads == 0) {
+            await expectLater(
+              sweep(days: days),
+              throwsA(isA<FamilyStoreException>()),
+            );
+          } else {
+            await sweep(days: days);
+          }
+        }
+        expect(contents(), before);
+        secrets.losesPointerAfter = null;
+        expect((await family.load())!.identity.listId, 'list-v1');
+      });
+    }
+
+    test('loses the mark of a temporary workspace and nothing else', () async {
+      final before = contents();
+      await sweep();
+      expect(contents(), before);
+      expect(files.files, isNot(contains(mark)));
+    });
+
+    test('clearing it as a workspace does nothing', () async {
+      final before = contents();
+      secrets.losesPointerAfter = 0;
+      await generations
+          .recoveryStaging(prefix.split('.')[1])
+          .family
+          .clearRecoveryWorkspace();
+      expect(contents(), before);
+      expect(files.files, contains(mark));
+    });
+
+    test('nothing replaces a pointer that reads as missing', () async {
+      final before = contents();
+      secrets.losesPointerAfter = 0;
+      await expectLater(generations.adoptCurrent(), unavailable);
+      await expectLater(generations.recoverySource(), unavailable);
+      await expectLater(
+        family.installLegacyFamily((await source.family.load())!),
+        unavailable,
+      );
+      expect(contents(), before);
+    });
+  });
+
+  test('an abandoned workspace still expires beside an original family', () async {
+    final secrets = _ListableSecrets()..values.addAll(source.secrets.values);
+    final files = MemoryFileStore()..files.addAll(source.files.files);
+    expect(secrets.values, isNot(contains(generationDirectoryKey)));
+    final generations = GenerationStore(secrets: secrets, files: files);
+    final now = DateTime.utc(2026, 12, 20);
+    await withClock(Clock.fixed(now), () async {
+      final reader = generations.recoveryReader(_destinationId);
+      await reader.family.touchRecoveryWorkspace();
+      await reader.family.saveRecoverySlotBlock('nora/x', 1, Uint8List(1));
+    });
+    final original = {
+      for (final name in files.files.keys)
+        if (!name.startsWith('recovery.read.')) name,
+    };
+    await withClock(
+      Clock.fixed(now.add(const Duration(days: 31))),
+      () => generations.pruneRecoveryWorkspaces(null),
+    );
+    expect(files.files.keys.toSet(), original);
   });
 
   for (final startup in [false, true]) {
@@ -417,9 +694,34 @@ void main() {
     );
   }
 
-  for (final damaged in [false, true]) {
+  test('RG 4 continuing reset with a deleted person starts closed', () async {
+    final disk = source.copy();
+    final stored = (await disk.family.load())!;
+    await disk.family.saveIdentity(stored.identity.copyWith(paired: true));
+    await disk.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+    await disk.family.saveDoc(
+      stored.doc.delete(
+        HlcClock(node: stored.identity.node, last: stored.doc.maxStamp),
+        Collections.recipients,
+        'aritz',
+      ),
+    );
+    await disk.generations.startLocalGeneration(continueFamily: true);
+    final identity = (await disk.family.load())!.identity;
+    expect(identity.selfRecipientId, isNull);
+    expect(identity.inheritedSharedList, isTrue);
+    expect(identity.formerSelf, contains('aritz'));
+  });
+
+  for (final (damaged, continues) in [
+    (false, false),
+    (true, false),
+    (false, true),
+    (true, true),
+  ]) {
     test('RG 4 local reset with a ${damaged ? 'damaged' : 'missing'} '
-        'registry keeps gifts closed without an identity', () async {
+        'registry keeps gifts closed without an identity '
+        '(${continues ? 'continuing' : 'leaving'})', () async {
       final disk = source.copy();
       final stored = (await disk.family.load())!;
       await disk.family.saveIdentity(
@@ -446,7 +748,7 @@ void main() {
         await disk.files.delete('family.registry');
       }
 
-      await disk.generations.startLocalGeneration();
+      await disk.generations.startLocalGeneration(continueFamily: continues);
       disk.restart();
       final local = (await disk.family.load())!;
       expect(local.identity.inheritedSharedList, isTrue);

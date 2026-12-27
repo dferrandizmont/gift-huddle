@@ -59,6 +59,13 @@ class FlutterSecretStore implements ErasableSecretStore {
     return result;
   }
 
+  Future<List<String>> listPhysicalKeys() => _serial(() async {
+    final all = await _storage.readAll();
+    // It was remembered as absent and it is there: next time it is read again.
+    _reads.removeWhere((key, value) => value == null && all.containsKey(key));
+    return all.keys.toList();
+  });
+
   @override
   Future<void> eraseAllSecrets() => _serial(() {
     _reads.clear();

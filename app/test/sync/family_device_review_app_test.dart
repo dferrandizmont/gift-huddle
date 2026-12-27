@@ -79,13 +79,17 @@ void main() {
     FakePhone host,
     FakePhone guestPhone, {
     String? personId,
+    String deviceName = '',
   }) async {
     await hostWithPerson(host);
     final h = host.container.read(pairingV2HostProvider.notifier);
     await h.start(guestPerson: personId ?? kGuestGiver);
     final link = host.container.read(pairingV2HostProvider).link!;
     final guest = guestPhone.container.read(pairingV2GuestProvider.notifier);
-    await guest.begin(link.substring(link.indexOf('#') + 1));
+    await guest.begin(
+      link.substring(link.indexOf('#') + 1),
+      deviceName: deviceName,
+    );
     await eventually(
       () =>
           host.container.read(pairingV2HostProvider).phase ==
@@ -173,6 +177,41 @@ void main() {
     }
     return (host, guest);
   }
+
+  test('two phones of one person that joined in RG 4 show their names', () async {
+    newFamiliesStartInCommonV4 = true;
+    final host = await ownerWith(null);
+    await acceptRg4PrivacyNotice(host);
+    const names = ['Pixel de Nora', 'OnePlus de Nora'];
+    final guests = <FakePhone>[];
+    for (final name in names) {
+      final guest = await phone();
+      await connectV2(host, guest, personId: 'nora', deviceName: name);
+      await acceptRg4PrivacyNotice(guest);
+      guests.add(guest);
+    }
+    for (final phone in [...guests, host, ...guests]) {
+      await syncOf(phone).syncNow();
+    }
+    for (final phone in [host, ...guests]) {
+      final rows = (await phone.container.read(familyDeviceRowsProvider.future))!
+          .where((row) => row.personId == 'nora');
+      expect(rows.map((row) => row.deviceName), unorderedEquals(names));
+      expect(rows.map((row) => row.namedAt), everyElement(isNotNull));
+    }
+    // Once: a normal round neither writes nor asks for anything else.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    for (final phone in [host, ...guests]) {
+      await syncOf(phone).waitForCurrentSync();
+    }
+    final writes = worker.calls['PUT list'];
+    final reads = worker.calls['GET list']!;
+    for (final phone in [host, ...guests]) {
+      await syncOf(phone).syncNow();
+    }
+    expect(worker.calls['PUT list'], writes);
+    expect(worker.calls['GET list'], reads + 3);
+  });
 
   // Simula un móvil admitido antes del corte que todavía estaba en «Nadie».
   Future<void> seedUnassignedMember(FakePhone phone) async {

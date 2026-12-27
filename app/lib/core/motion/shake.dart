@@ -49,14 +49,20 @@ class ShakeXState extends State<ShakeX> with SingleTickerProviderStateMixin {
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _controller,
-    child: widget.child,
-    builder: (context, child) {
-      final dx = _controller.value;
-      return dx == 0
-          ? child!
-          : Transform.translate(offset: Offset(dx, 0), child: child);
-    },
-  );
+  Widget build(BuildContext context) {
+    // Con movimiento, el árbol es el mismo quieto y temblando: quitar y poner
+    // el Transform volvía a crear el hijo, y un campo de texto se quedaba con
+    // el foco pero sin teclado. Un desplazamiento puro no crea capa.
+    if (RegalosMotion.of(context).reduce) {
+      return widget.child;
+    }
+    return AnimatedBuilder(
+      animation: _controller,
+      child: widget.child,
+      builder: (context, child) => Transform.translate(
+        offset: Offset(_controller.value, 0),
+        child: child,
+      ),
+    );
+  }
 }

@@ -1,5 +1,7 @@
 import '../../web_device/application/web_app_provider.dart';
 
+import 'dart:math' as math;
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,8 +12,10 @@ import '../../../core/platform/gifts_secure_scope.dart';
 import '../../../core/format/money.dart';
 import '../../../core/layout/content_gutter.dart';
 import '../../../core/layout/content_width.dart';
+import '../../../core/layout/large_text.dart';
 import '../../../core/layout/pane_scope.dart';
 import '../../../core/layout/two_pane.dart';
+import '../../../core/layout/window_class.dart';
 import '../../../core/motion/animated_rows.dart';
 import '../../../core/motion/avatar_hero.dart';
 import '../../../core/motion/completion_ring.dart';
@@ -59,9 +63,11 @@ import '../../family/application/common_v4_notices.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/gifts_notice.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../family/presentation/gifts_pending.dart';
 import '../../family/presentation/pending_gifts_sheet.dart';
 import '../../family/presentation/person_sheet.dart';
 import '../../family/presentation/protection_sheet.dart';
@@ -127,6 +133,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
   // la tarjeta de presupuesto, los filtros y el resumen de debajo del nombre
   // se van y quedan el avatar y el nombre; vuelven al subir.
   late final AnimationController _fold = AnimationController(vsync: this);
+  // Donde anotó su orden para las flechas, para borrarlo al irse.
+  BoardGiftCursor? _order;
   final ScrollController _scroll = ScrollController();
   final GlobalKey _foldKey = GlobalKey();
 
@@ -137,6 +145,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
   double _lastPixels = 0;
   double _run = 0;
   bool _foldEnabled = true;
+
+  /// Si la cabecera va hacia plegada (o ya lo está).
+  bool _foldTarget = false;
 
   /// Lo que hay que bajar en un sentido para plegar o desplegar la cabecera;
   /// así vale también el desplazamiento lento o el de la rueda del ratón.
@@ -151,6 +162,39 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
   /// Cuánto margen de lista debe quedar al plegar: si no, al plegarse la lista
   /// dejaría de desplazarse y no se podría volver a desplegar.
   static const double _foldRoom = 96;
+
+  /// El alto que pide la página para dejar la cabecera, el presupuesto y los
+  /// filtros fuera de la lista. Con menos (un móvil apaisado, media pantalla,
+  /// una ventana baja, la letra muy grande) bajan dentro de ella. Todo eso
+  /// crece con la letra ([scale]), y un aviso ([notice]) suma lo suyo; con la
+  /// letra normal no cambia nada. Las medidas, en
+  /// `person_room_sweep_test.dart`.
+  static double _roomNeeded(
+    double scale, {
+    required double width,
+    required bool notice,
+  }) {
+    // Hasta el doble, la cabecera fija con su plegado todavía deja sitio en un
+    // móvil en vertical (bastan 700 de alto), salvo en los muy estrechos,
+    // donde todo se parte en más líneas; por encima del doble, la cabecera
+    // crece más que la página y va todo en la lista.
+    final need = scale <= 1.3
+        ? 440.0
+        : scale <= 2 && width >= 340
+        ? (600 * scale - 300).clamp(500.0, 700.0)
+        : math.max(500.0, 600 * scale - 300);
+    return notice && scale > 1.15 ? need + 120 * scale : need;
+  }
+
+  /// El alto de la página y el de la ventana, medidos sin teclado: esta
+  /// pantalla no tiene campos, así que el teclado es de lo que la tapa.
+  double? _room;
+
+  /// La forma en que se pintó (todo dentro de la lista; también la cabecera) y
+  /// lo que mide lo que bajó, para no perder el sitio al cambiar.
+  (bool, bool)? _laidOut;
+  final GlobalKey _topKey = GlobalKey();
+  double _topExtent = 0;
 
   // Avisos a las filas: cuál iluminar al guardar y por cuáles pasa la ola de
   // luz al completar a la persona.
@@ -186,6 +230,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     if (!mounted || (_fold.value == (folded ? 1 : 0) && !_fold.isAnimating)) {
       return;
     }
+    _foldTarget = folded;
     final reduce = RegalosMotion.of(context).reduce;
     if (folded) {
       _fold.animateTo(
@@ -204,12 +249,60 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     }
   }
 
+  /// La cabecera, el presupuesto y los filtros entran en la lista o salen de
+  /// ella (al girar, al cambiar la letra): las mismas filas siguen a la vista.
+  /// Lo que ya se había bajado pasa de contar sin lo de arriba a contar con
+  /// ello, o al revés; desde el principio, se queda en el principio.
+  void _keepPlace({required bool wasInList, required bool isInList}) {
+    if (!_scroll.hasClients) {
+      return;
+    }
+    final from = _scroll.position.pixels;
+    final before = wasInList ? _topExtent : 0.0;
+    if (from <= 0) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) {
+        return;
+      }
+      final after = isInList
+          ? _topKey.currentContext?.size?.height ?? before
+          : 0.0;
+      final position = _scroll.position;
+      position.jumpTo(
+        math.max(0, math.min(from - before + after, position.maxScrollExtent)),
+      );
+    });
+  }
+
   /// Lo que se pliega al bajar: la tarjeta de presupuesto y los filtros, más
   /// el resumen de debajo del nombre.
   double _foldedExtent() {
     final box = _foldKey.currentContext?.findRenderObject();
     final own = box is RenderBox && box.hasSize ? box.size.height : 240;
     return own + 48;
+  }
+
+  /// La cabecera entera y el «+» a la vista: la lista está arriba sin que
+  /// nadie la haya subido.
+  void _unfoldAtTop() {
+    _lastPixels = 0;
+    _run = 0;
+    _fabHidden.value = false;
+    if (_foldTarget) {
+      _setFolded(false);
+    }
+  }
+
+  /// Si la lista cambia de alto (girar, la letra, filtrar, borrar) y se queda
+  /// arriba, no hay gesto que lo avise: la corrección no pasa por
+  /// [_onScrollTick]. Solo llega cuando cambian las medidas.
+  bool _onListMetrics(ScrollMetricsNotification notification) {
+    if (notification.depth == 0 && notification.metrics.pixels <= 0) {
+      _unfoldAtTop();
+    }
+    return false;
   }
 
   void _onScrollTick() {
@@ -260,6 +353,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
 
   @override
   void dispose() {
+    _order?.unregister(this);
     _scroll.dispose();
     _fold.dispose();
     _fabHidden.dispose();
@@ -465,12 +559,6 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     // Con dos paneles (escritorio): el botón de añadir va en la cabecera, las
     // filas en columnas si caben y la persona sin regalos lleva su bloque.
     final desktop = isDetail;
-    // La cabecera solo se pliega en una sola columna (móvil y tablet
-    // vertical) y con una lista que se desplace.
-    _foldEnabled = !desktop && !locked;
-    if (!_foldEnabled && _fold.value != 0) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _setFolded(false));
-    }
     final table = widget.boardTable && desktop;
     final columnWidth = table ? double.infinity : detailColumnWidth(context);
     // En la tabla del tablero, la tarjeta ocupa el ancho de la tabla (sus
@@ -523,6 +611,11 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final freeWishes = ref.watch(freeWishCountsProvider).ofPerson(person.id);
     // Quitado este móvil de la familia, la lista no está vacía: está oculta.
     final hidden = ref.watch(giftsHiddenByRemovalProvider);
+    // Mientras se comprueba un cambio en los móviles (o si no se han podido
+    // leer), que falten regalos no quiere decir que no haya.
+    final reading = ref.watch(giftsNoticeProvider);
+    // Con los regalos ocultos, uno nuevo lo estaría también: no se ofrece.
+    final offerAdd = canAdd && !hidden;
     // Una persona cuyos regalos este móvil no enseña (solo su bloque) no
     // enseña ninguno: queda su lista de deseos.
     final gifts = locked
@@ -745,11 +838,16 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     if (table) {
       // El orden de las flechas del teclado: el de la tabla.
       final visibleGiftIds = {for (final gift in shown) gift.id};
-      ref.read(boardGiftCursorProvider).register([
-        for (final s in sections)
-          if (!s.id.startsWith('section-') && visibleGiftIds.contains(s.id))
-            s.id,
-      ]);
+      (_order ??= ref.read<BoardGiftCursor>(boardGiftCursorProvider)).register(
+        this,
+        [
+          for (final s in sections)
+            if (!s.id.startsWith('section-') && visibleGiftIds.contains(s.id))
+              s.id,
+        ],
+        visible: () =>
+            mounted && TickerMode.getValuesNotifier(this.context).value.enabled,
+      );
     }
     // Las dos tiras cuentan lo comprado sobre el total de los regalos (precio
     // real o, si falta, el previsto): la de la persona, de todos sus regalos
@@ -783,16 +881,32 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     );
 
     // Con dos paneles, «Añadir regalo» va en la cabecera, relleno, junto a
-    // «Editar»; no hay «+» flotante.
+    // «Editar»; no hay «+» flotante. Con la letra de accesibilidad en una
+    // tablet, solo el «+».
+    final compactActions =
+        desktop &&
+        MediaQuery.textScalerOf(context).scale(16) > 32 &&
+        MediaQuery.sizeOf(context).width < RegalosBreakpoints.desktop;
     final addButton = Padding(
       padding: const EdgeInsets.only(right: 4),
       child: DesktopAddGiftButton(
         key: const ValueKey<String>('add-gift-header'),
+        compact: compactActions,
         onPressed: () => _addGift(person.id),
       ),
     );
 
     // El bloque fijo de una persona cuyos regalos este móvil no enseña.
+    // Sin lista que desplazar (sin regalos, o nada con ese filtro) tampoco.
+    // Mientras se espera a los regalos, la cabecera se queda como estaba.
+    if (!locked &&
+        !reading.pending &&
+        entries.isEmpty &&
+        (_foldTarget || _fabHidden.value)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _unfoldAtTop();
+      });
+    }
     final lockedBlock = _entrance(
       0,
       Padding(
@@ -821,11 +935,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     // Con el bloque de la persona cerrado en este móvil (sin su clave) no se
     // le puede guardar una sorpresa, pero sí sugerirle un deseo visible: el
     // botón abre el formulario con «Visible para» fijo.
-    final suggestOnly = locked && !ownPerson && canAdd && canSuggest;
+    final suggestOnly = locked && !ownPerson && offerAdd && canSuggest;
     final suggestButton = Padding(
       padding: const EdgeInsets.only(right: 4),
       child: DesktopAddGiftButton(
         key: const ValueKey<String>('suggest-wish-header'),
+        compact: compactActions,
         label: l10n.wishSuggest,
         onPressed: () => _suggestWish(person.id),
       ),
@@ -836,6 +951,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       padding: const EdgeInsets.only(right: 4),
       child: DesktopAddGiftButton(
         key: const ValueKey<String>('add-wish-header'),
+        compact: compactActions,
         label: l10n.wishAdd,
         onPressed: () => _addWish(person.id),
       ),
@@ -849,11 +965,254 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                     ? null
                     : labels.of(occasionsById[id]!)));
 
+    // Regalos en secreto de esta persona (el estado, si está pedida o activa)
+    // y los pendientes de guardar.
+    final notices = <Widget>[
+      column(
+        ProtectionRow(
+          personId: person.id,
+          onlyWhenProtected: true,
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+        ),
+      ),
+      column(PendingGiftsNotice(personId: person.id)),
+      // Con la lista a la vista, por qué le falta algo (vacía, lo dice el
+      // hueco de los regalos).
+      if (entries.isNotEmpty)
+        column(
+          const GiftsUnavailableNote(
+            padding: EdgeInsets.fromLTRB(16, 6, 16, 0),
+          ),
+        ),
+    ];
+    // La tarjeta de presupuesto y los filtros: se pliegan al bajar.
+    final summary = <Widget>[
+      // Actualizando guarda su sitio; sin poder leer, un hueco gris no dice
+      // nada y empujaría lo que sí lo explica.
+      if (!(desktop && !hasAny && !reading.pending) &&
+          reading != GiftsNotice.unavailable)
+        narrowColumn(
+          _entrance(
+            0,
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+              decoration: BoxDecoration(
+                color: t.surface,
+                borderRadius: RegalosShape.card,
+              ),
+              child: Sheen(
+                key: _budgetSheen,
+                borderRadius: RegalosShape.card,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 11, 14, 13),
+                  child: GiftFigure(
+                    hidden: reading.pending,
+                    child: _BudgetPair(
+                      person: BudgetMeter(
+                        label: person.name,
+                        leadLabel: l10n.budgetBought,
+                        valueText: (
+                          spent: money(personTotals.boughtCents),
+                          planned: money(personTotals.expectedCents),
+                          ofWord: l10n.budgetOf,
+                        ),
+                        spentOnlyLabel: personTotals.expectedCents > 0
+                            ? null
+                            : l10n.budgetBought,
+                        fraction: fraction(personTotals),
+                        semanticLabel: l10n.budgetBoughtBarLabel(
+                          money(personTotals.boughtCents),
+                          money(personTotals.expectedCents),
+                        ),
+                        barHeight: table ? 10 : 4,
+                        barRadius: table ? 4 : null,
+                        entrance: table,
+                      ),
+                      house: BudgetMeter(
+                        label: l10n.budgetHouseTotal,
+                        leadLabel: l10n.budgetBought,
+                        valueText: (
+                          spent: money(houseTotals.boughtCents),
+                          planned: money(houseTotals.expectedCents),
+                          ofWord: l10n.budgetOf,
+                        ),
+                        spentOnlyLabel: houseTotals.expectedCents > 0
+                            ? null
+                            : l10n.budgetBought,
+                        fraction: fraction(houseTotals),
+                        semanticLabel: l10n.budgetBoughtBarLabel(
+                          money(houseTotals.boughtCents),
+                          money(houseTotals.expectedCents),
+                        ),
+                        barHeight: table ? 10 : 4,
+                        barRadius: table ? 4 : null,
+                        entrance: table,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      // Sobre una lista que no se puede leer no hay nada que filtrar.
+      if (!(desktop && !hasAny && !reading.pending) &&
+          !(reading == GiftsNotice.unavailable && entries.isEmpty))
+        column(
+          _entrance(
+            1,
+            Padding(
+              // En la tabla del tablero, a 16 como el avatar, la
+              // tarjeta y la tabla.
+              padding: EdgeInsets.symmetric(horizontal: table ? 16 : 12),
+              child: SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    FilterPill(
+                      label: l10n.filtersButton,
+                      icon: AppIcons.filter,
+                      haptic: false,
+                      onTap: _openFilters,
+                    ),
+                    if (_filter.occasionId != null) ...[
+                      FilterPill(
+                        label: occasionName(_filter.occasionId) ?? '',
+                        selected: true,
+                        trailingIcon: AppIcons.close,
+                        semanticLabel: l10n.filterRemove(
+                          occasionName(_filter.occasionId) ?? '',
+                        ),
+                        onTap: () => setState(
+                          () => _filter = _filter.copyWith(clearOccasion: true),
+                        ),
+                      ),
+                    ],
+                    if (_filter.giverId != null) ...[
+                      FilterPill(
+                        label: giverNameFor(l10n, givers[_filter.giverId]),
+                        selected: true,
+                        trailingIcon: AppIcons.close,
+                        semanticLabel: l10n.filterRemove(
+                          giverNameFor(l10n, givers[_filter.giverId]),
+                        ),
+                        onTap: () => setState(
+                          () => _filter = _filter.copyWith(clearGiver: true),
+                        ),
+                      ),
+                    ],
+                    if (_filter.status != null) ...[
+                      StatusChip(
+                        status: _filter.status!.visualStatus,
+                        selected: true,
+                        onTap: () => setState(
+                          () => _filter = _filter.copyWith(clearStatus: true),
+                        ),
+                      ),
+                    ],
+                    FilterPill(
+                      label: l10n.filterNeedsBuy,
+                      selected: _filter.needsBuy,
+                      onTap: () => setState(
+                        () => _filter = _filter.copyWith(
+                          needsBuy: !_filter.needsBuy,
+                        ),
+                      ),
+                    ),
+                    FilterPill(
+                      label: l10n.filterNeedsWrap,
+                      selected: _filter.needsWrap,
+                      onTap: () => setState(
+                        () => _filter = _filter.copyWith(
+                          needsWrap: !_filter.needsWrap,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+    ];
+    // Lo de debajo del nombre: en la cabecera o, con poco alto, en la lista.
+    final subtitle = locked
+        ? (age == null && wishEntries.isEmpty
+              ? null
+              : DotLine(
+                  style: t.styles.meta,
+                  parts: [
+                    if (age != null) DotPart(age),
+                    if (wishEntries.isNotEmpty)
+                      DotPart(l10n.wishCount(wishEntries.length)),
+                  ],
+                ))
+        : !canAdd
+        // Quien solo regala (1.0.6): sin cuenta de regalos.
+        ? DotLine(
+            style: t.styles.meta,
+            parts: [
+              if (age != null) DotPart(age),
+              DotPart(l10n.personNoGiftsLabel),
+            ],
+          )
+        : reading.pending && gifts.isEmpty
+        // Sin la cifra: lo que hay en su sitio.
+        ? _pendingSubtitle(
+            l10n,
+            t,
+            age: age,
+            slot: giftsSlotText(l10n, reading),
+            wishText: freeWishes == 0 ? null : l10n.wishCount(freeWishes),
+          )
+        : _Subtitle(
+            age: age,
+            count: gifts.length,
+            text: hidden ? l10n.giftsHiddenTitle : l10n.giftCount(gifts.length),
+            // Los deseos sin coger, aparte de los regalos.
+            wishText: freeWishes == 0 ? null : l10n.wishCount(freeWishes),
+          );
+    // «Todo comprado» no se dice mientras falte algo por leer.
+    final complete = completion.complete && !reading.pending;
+    final completionLine = completion.total > 0 && completion.occasion != null
+        ? GiftFigure(
+            hidden: reading.pending,
+            child: _CompletionLine(
+              completion: completion,
+              occasionName: labels.of(completion.occasion!),
+            ),
+          )
+        : null;
+    // Sin nada que enseñar y sin poder decir que no hay nada: el hueco de los
+    // regalos dice qué pasa.
+    final waiting = reading.pending && entries.isEmpty;
+    // Los avisos de encima de la lista (regalos en secreto, pendientes de
+    // guardar): suman alto.
+    final notice =
+        reading == GiftsNotice.unavailable && entries.isNotEmpty ||
+        !locked &&
+            ((ref.watch(protectionAvailableProvider) &&
+                    (ref
+                            .watch(giftRecipientAccessProvider)
+                            .value
+                            ?.any(
+                              (a) =>
+                                  a.recipient.id == widget.recipientId &&
+                                  a.isProtected,
+                            ) ??
+                        false)) ||
+                hasPendingGiftsNotice(ref, widget.recipientId));
+    // Lo que se ve depende del alto que hay: si cambia sin cambiar de forma
+    // (el teclado de una hoja de encima) no se reconstruye nada.
+    (bool, bool, bool)? shape;
+    late Widget page;
+
     return Scaffold(
       // El «+» se queda a 16 del borde derecho de la columna, no del panel.
       // Con dos paneles no hay «+»: «Añadir regalo» va en la cabecera.
       floatingActionButton:
-          desktop || (locked && !ownPerson && !suggestOnly) || !canAdd
+          desktop || (locked && !ownPerson && !suggestOnly) || !offerAdd
           ? null
           : ValueListenableBuilder<bool>(
               valueListenable: _fabHidden,
@@ -901,454 +1260,374 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
         // En dos paneles el detalle ya cambia con su propio eje: no repite
         // la entrada escalonada.
         animate: PaneScope.roleOf(context) != PaneRole.detail,
-        child: SafeArea(
-          bottom: false,
-          child: Column(
-            children: [
-              column(
-                ScreenHeader(
-                  eyebrow: onBack == null ? null : l10n.navPeople,
-                  title: person.name,
-                  folded: _fold,
-                  subtitleWidget: locked
-                      ? (age == null && wishEntries.isEmpty
-                            ? null
-                            : DotLine(
-                                style: t.styles.meta,
-                                parts: [
-                                  if (age != null) DotPart(age),
-                                  if (wishEntries.isNotEmpty)
-                                    DotPart(l10n.wishCount(wishEntries.length)),
-                                ],
-                              ))
-                      : !canAdd
-                      // Quien solo regala (1.0.6): sin cuenta de regalos.
-                      ? DotLine(
-                          style: t.styles.meta,
-                          parts: [
-                            if (age != null) DotPart(age),
-                            DotPart(l10n.personNoGiftsLabel),
-                          ],
-                        )
-                      : _Subtitle(
-                          age: age,
-                          count: gifts.length,
-                          text: hidden
-                              ? l10n.giftsHiddenTitle
-                              : l10n.giftCount(gifts.length),
-                          // Los deseos sin coger, aparte de los regalos.
-                          wishText: freeWishes == 0
-                              ? null
-                              : l10n.wishCount(freeWishes),
+        child: GiftsAnnouncer(
+          // Con solo deseos a la vista, el aviso va en la cabecera.
+          enabled: gifts.isEmpty && entries.isNotEmpty,
+          child: SafeArea(
+            bottom: false,
+            child: LayoutBuilder(
+              builder: (_, room) {
+                final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+                if (_room == null || View.of(context).viewInsets.bottom == 0) {
+                  _room = room.maxHeight;
+                }
+                final height = _room!;
+                final needed = _roomNeeded(
+                  scale,
+                  width: room.maxWidth,
+                  notice: notice,
+                );
+                final short = !desktop && height < needed;
+                // En el panel de detalle de una tablet con letra grande y la
+                // ventana baja: la lista se quedaba sin sitio. Aquí se mira la
+                // ventana, no la página, y el panel es más estrecho: un margen.
+                final window = MediaQuery.sizeOf(context).height;
+                final cramped =
+                    short ||
+                    desktop && isLargeText(context) && window < needed + 60;
+                // Ni la cabecera deja sitio: también ella baja a la lista.
+                final tiny = short && height < 132 + 30 * scale;
+                // Lo de debajo del nombre baja con lo demás cuando la cabecera
+                // tiene que quedarse corta.
+                final slim = short || cramped && window < 280 * scale;
+                // La cabecera solo se pliega en una sola columna (móvil y
+                // tablet vertical) y con una lista que se desplace. Con poco
+                // alto no hay nada que plegar: va todo en la lista.
+                _foldEnabled = !desktop && !locked && !short;
+                if (!_foldEnabled && _fold.value != 0) {
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _setFolded(false),
+                  );
+                }
+                final laidOut = (cramped && !locked, tiny);
+                if (_laidOut != null && _laidOut != laidOut) {
+                  _keepPlace(wasInList: _laidOut!.$1, isInList: laidOut.$1);
+                }
+                _laidOut = laidOut;
+                if (shape == (slim, cramped, tiny)) return page;
+                shape = (slim, cramped, tiny);
+                final header = column(
+                  ScreenHeader(
+                    eyebrow: onBack == null || slim ? null : l10n.navPeople,
+                    title: person.name,
+                    folded: _fold,
+                    subtitleWidget: slim ? null : subtitle,
+                    footer: slim ? null : completionLine,
+                    onBack: onBack,
+                    keepBackInPane: onBack != null,
+                    backLabel: onBack == null
+                        ? null
+                        : l10n.backTo(_originName(l10n)),
+                    // El avatar vuela desde la fila de Personas; la cabecera no se
+                    // escalona (el título entra con la pantalla).
+                    leading: CompletionAvatar(
+                      avatarSize: 46,
+                      fraction: completion.total == 0
+                          ? 0
+                          : completion.bought / completion.total,
+                      complete: complete,
+                      celebration: _celebration,
+                      quiet: _quiet,
+                      showRing:
+                          completion.total > 0 &&
+                          !(reading.pending && completion.complete),
+                      // En el tablero de la web, el avatar de la barra lateral
+                      // vuela hasta aquí (`FlightTarget`); en el resto no hay
+                      // salida pendiente y no hace nada.
+                      child: FlightTarget(
+                        flightKey: AvatarHero.flightKeyFor(person.id),
+                        ghost: (context, size) => PersonAvatar(
+                          name: person.name,
+                          colorIndex: person.colorIndex,
+                          size: size.shortestSide,
                         ),
-                  footer: completion.total > 0 && completion.occasion != null
-                      ? _CompletionLine(
-                          completion: completion,
-                          occasionName: labels.of(completion.occasion!),
-                        )
-                      : null,
-                  onBack: onBack,
-                  keepBackInPane: onBack != null,
-                  backLabel: onBack == null
-                      ? null
-                      : l10n.backTo(_originName(l10n)),
-                  // El avatar vuela desde la fila de Personas; la cabecera no se
-                  // escalona (el título entra con la pantalla).
-                  leading: CompletionAvatar(
-                    avatarSize: 46,
-                    fraction: completion.total == 0
-                        ? 0
-                        : completion.bought / completion.total,
-                    complete: completion.complete,
-                    celebration: _celebration,
-                    quiet: _quiet,
-                    showRing: completion.total > 0,
-                    // En el tablero de la web, el avatar de la barra lateral
-                    // vuela hasta aquí (`FlightTarget`); en el resto no hay
-                    // salida pendiente y no hace nada.
-                    child: FlightTarget(
-                      flightKey: AvatarHero.flightKeyFor(person.id),
-                      ghost: (context, size) => PersonAvatar(
-                        name: person.name,
-                        colorIndex: person.colorIndex,
-                        size: size.shortestSide,
-                      ),
-                      child: AvatarHero(
-                        personId: person.id,
-                        name: person.name,
-                        colorIndex: person.colorIndex,
-                        size: 46,
+                        child: AvatarHero(
+                          personId: person.id,
+                          name: person.name,
+                          colorIndex: person.colorIndex,
+                          size: 46,
+                        ),
                       ),
                     ),
+                    actions: [
+                      if (desktop && !locked && !ownPerson && offerAdd)
+                        addButton,
+                      if (desktop && suggestOnly) suggestButton,
+                      if (desktop && ownPerson && offerAdd) wishButton,
+                      editButton,
+                    ],
                   ),
-                  actions: [
-                    if (desktop && !locked && !ownPerson && canAdd) addButton,
-                    if (desktop && suggestOnly) suggestButton,
-                    if (desktop && ownPerson && canAdd) wishButton,
-                    editButton,
-                  ],
-                ),
-              ),
-              if (locked && entries.isEmpty && ownHidden)
-                // La lista de deseos vacía de la propia persona: el bloque fijo
-                // arriba y, debajo, el vacío de siempre con su acción. Todo en
-                // una lista: con letra grande o en horizontal se desplaza.
-                Expanded(
-                  child: ContentListView(
-                    maxWidth: columnWidth,
-                    padding: const EdgeInsets.only(bottom: 88),
-                    children: [
-                      lockedBlock,
-                      const SizedBox(height: 16),
-                      StaggerItem(
-                        index: 1,
-                        child: EmptyState(
-                          icon: tablerStar,
-                          color: t.bg,
-                          title: l10n.wishEmptyTitle,
-                          message: l10n.wishEmptyMessage,
-                          action: DesktopAddGiftButton(
-                            key: const ValueKey<String>('empty-wish-add'),
-                            label: l10n.wishAdd,
-                            onPressed: () => _addWish(person.id),
+                );
+                // Lo que baja dentro de la lista y se desplaza con las filas.
+                final underName = <Widget>[
+                  if (tiny) header,
+                  if (slim && (subtitle != null || completionLine != null))
+                    column(
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [?subtitle, ?completionLine],
+                        ),
+                      ),
+                    ),
+                ];
+                final top = cramped && !locked
+                    ? Column(
+                        key: _topKey,
+                        children: [...underName, ...notices, ...summary],
+                      )
+                    : null;
+                if (top != null) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    final size = _topKey.currentContext?.size;
+                    if (size != null) {
+                      _topExtent = size.height;
+                    }
+                  });
+                }
+                Widget scrolling(Widget child) => top == null
+                    ? child
+                    : ContentListView(
+                        maxWidth: columnWidth,
+                        padding: const EdgeInsets.only(bottom: 88),
+                        children: [top, child],
+                      );
+                return page = Column(
+                  children: [
+                    if (!tiny) header,
+                    if (locked && entries.isEmpty && ownHidden)
+                      // La lista de deseos vacía de la propia persona: el bloque fijo
+                      // arriba y, debajo, el vacío de siempre con su acción. Todo en
+                      // una lista: con letra grande o en horizontal se desplaza.
+                      Expanded(
+                        child: ContentListView(
+                          maxWidth: columnWidth,
+                          padding: const EdgeInsets.only(bottom: 88),
+                          children: [
+                            ...underName,
+                            lockedBlock,
+                            const SizedBox(height: 16),
+                            if (reading.pending)
+                              const GiftsPending()
+                            else
+                              StaggerItem(
+                                index: 1,
+                                child: EmptyState(
+                                  icon: tablerStar,
+                                  color: t.bg,
+                                  title: l10n.wishEmptyTitle,
+                                  message: l10n.wishEmptyMessage,
+                                  action: DesktopAddGiftButton(
+                                    key: const ValueKey<String>(
+                                      'empty-wish-add',
+                                    ),
+                                    label: l10n.wishAdd,
+                                    onPressed: () => _addWish(person.id),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      )
+                    else if (locked)
+                      Expanded(
+                        child: ContentListView(
+                          maxWidth: columnWidth,
+                          padding: const EdgeInsets.only(bottom: 88),
+                          children: [
+                            ...underName,
+                            lockedBlock,
+                            if (entries.isNotEmpty)
+                              AnimatedRows(
+                                rows: sections,
+                                deleted: ref.watch(recentlyDeletedProvider),
+                                quiet: fromRemote,
+                                onDeletedGone: (id) => ref
+                                    .read(recentlyDeletedProvider.notifier)
+                                    .clear(id),
+                              ),
+                          ],
+                        ),
+                      )
+                    else ...[
+                      if (!cramped) ...[
+                        ...notices,
+                        FoldBox(
+                          key: _foldKey,
+                          folded: _fold,
+                          child: Column(children: summary),
+                        ),
+                      ],
+                      Expanded(
+                        child: StateSwitcher(
+                          // Con el presupuesto dentro de la lista no hay fundido
+                          // hacia un estado sin filas ni desde él: las dos copias
+                          // compartirían la tarjeta y su clave.
+                          key: ValueKey<String>(
+                            top == null || (hasAny && entries.isNotEmpty)
+                                ? ''
+                                : (waiting
+                                      ? 'waiting'
+                                      : (hasAny ? 'no-results' : 'empty')),
                           ),
+                          stateKey: waiting
+                              ? 'waiting'
+                              : !hasAny
+                              ? 'empty'
+                              : (entries.isEmpty ? 'no-results' : 'list'),
+                          child: waiting
+                              ? scrolling(const GiftsPending())
+                              : !hasAny
+                              ? (desktop
+                                    ? column(
+                                        _EmptyPerson(
+                                          title: hidden
+                                              ? l10n.giftsHiddenTitle
+                                              : l10n.giftsEmptyTitle(
+                                                  person.name,
+                                                ),
+                                          message: hidden
+                                              ? l10n.giftsHiddenBody
+                                              : canAdd
+                                              ? l10n.giftsEmptyMessage
+                                              : l10n.giftsEmptyOnlyGivesMessage,
+                                          occasions: [
+                                            for (final next
+                                                in ref
+                                                    .watch(
+                                                      upcomingOccasionsProvider,
+                                                    )
+                                                    .where(
+                                                      (n) =>
+                                                          n
+                                                                  .occasion
+                                                                  .recipientId ==
+                                                              null ||
+                                                          n
+                                                                  .occasion
+                                                                  .recipientId ==
+                                                              person.id,
+                                                    )
+                                                    .take(offerAdd ? 3 : 0))
+                                              (
+                                                id: next.occasion.id,
+                                                label: labels.of(next.occasion),
+                                                date: shortDate(
+                                                  next.date,
+                                                  l10n.localeName,
+                                                ),
+                                              ),
+                                          ],
+                                          onAdd: offerAdd
+                                              ? () => _addGift(person.id)
+                                              : null,
+                                          onAddFor: (id) => _addGift(
+                                            person.id,
+                                            occasionId: id,
+                                          ),
+                                        ),
+                                      )
+                                    : scrolling(
+                                        EmptyState(
+                                          // Apaisado, más ancho: menos líneas.
+                                          maxWidth: top == null ? 320 : 480,
+                                          icon: hidden
+                                              ? SettingsIcons.cloudOff
+                                              : AppIcons.people,
+                                          color: t.bg,
+                                          title: hidden
+                                              ? l10n.giftsHiddenTitle
+                                              : l10n.giftsEmptyTitle(
+                                                  person.name,
+                                                ),
+                                          message: hidden
+                                              ? l10n.giftsHiddenBody
+                                              : canAdd
+                                              ? l10n.giftsEmptyMessage
+                                              : l10n.giftsEmptyOnlyGivesMessage,
+                                        ),
+                                      ))
+                              : entries.isEmpty
+                              ? scrolling(
+                                  Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          l10n.filterNoResults,
+                                          style: t.styles.body,
+                                        ),
+                                        TextButton(
+                                          onPressed: () => setState(
+                                            () => _filter = const GiftFilter(),
+                                          ),
+                                          child: Text(l10n.filterClear),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              : _TableFrame(
+                                  enabled: table,
+                                  withData: {
+                                    if (shown.any((g) => _filled(g.store)))
+                                      BoardColumn.store,
+                                    if (shown.any((g) => _filled(g.size)))
+                                      BoardColumn.size,
+                                    if (shown.any(
+                                      (g) =>
+                                          _filled(g.note) ||
+                                          _filled(g.requestNote) ||
+                                          g.requestedBy != null,
+                                    ))
+                                      BoardColumn.note,
+                                    if (shown.any((g) => _filled(g.url)))
+                                      BoardColumn.link,
+                                  },
+                                  child: _list(
+                                    table: table,
+                                    columnWidth: columnWidth,
+                                    rows: sections,
+                                    quiet: fromRemote,
+                                    header: top,
+                                    footer: desktop && offerAdd && !ownPerson
+                                        ? _AddGiftInline(
+                                            onTap: () => _addGift(person.id),
+                                          )
+                                        : null,
+                                  ),
+                                ),
                         ),
                       ),
                     ],
-                  ),
-                )
-              else if (locked)
-                Expanded(
-                  child: ContentListView(
-                    maxWidth: columnWidth,
-                    padding: const EdgeInsets.only(bottom: 88),
-                    children: [
-                      lockedBlock,
-                      if (entries.isNotEmpty)
-                        AnimatedRows(
-                          rows: sections,
-                          deleted: ref.watch(recentlyDeletedProvider),
-                          quiet: fromRemote,
-                          onDeletedGone: (id) => ref
-                              .read(recentlyDeletedProvider.notifier)
-                              .clear(id),
-                        ),
-                    ],
-                  ),
-                )
-              else ...[
-                // Regalos en secreto de esta persona (el estado, si está
-                // pedida o activa) y los pendientes de guardar.
-                column(
-                  ProtectionRow(
-                    personId: person.id,
-                    onlyWhenProtected: true,
-                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-                  ),
-                ),
-                column(PendingGiftsNotice(personId: person.id)),
-                FoldBox(
-                  key: _foldKey,
-                  folded: _fold,
-                  child: Column(
-                    children: [
-                      if (!(desktop && !hasAny))
-                        narrowColumn(
-                          _entrance(
-                            0,
-                            Container(
-                              margin: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-                              decoration: BoxDecoration(
-                                color: t.surface,
-                                borderRadius: RegalosShape.card,
-                              ),
-                              child: Sheen(
-                                key: _budgetSheen,
-                                borderRadius: RegalosShape.card,
-                                child: Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    14,
-                                    11,
-                                    14,
-                                    13,
-                                  ),
-                                  child: Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Expanded(
-                                        child: BudgetMeter(
-                                          label: person.name,
-                                          leadLabel: l10n.budgetBought,
-                                          valueText: (
-                                            spent: money(
-                                              personTotals.boughtCents,
-                                            ),
-                                            planned: money(
-                                              personTotals.expectedCents,
-                                            ),
-                                            ofWord: l10n.budgetOf,
-                                          ),
-                                          spentOnlyLabel:
-                                              personTotals.expectedCents > 0
-                                              ? null
-                                              : l10n.budgetBought,
-                                          fraction: fraction(personTotals),
-                                          semanticLabel: l10n
-                                              .budgetBoughtBarLabel(
-                                                money(personTotals.boughtCents),
-                                                money(
-                                                  personTotals.expectedCents,
-                                                ),
-                                              ),
-                                          barHeight: table ? 10 : 4,
-                                          barRadius: table ? 4 : null,
-                                          entrance: table,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 20),
-                                      Expanded(
-                                        child: BudgetMeter(
-                                          label: l10n.budgetHouseTotal,
-                                          leadLabel: l10n.budgetBought,
-                                          valueText: (
-                                            spent: money(
-                                              houseTotals.boughtCents,
-                                            ),
-                                            planned: money(
-                                              houseTotals.expectedCents,
-                                            ),
-                                            ofWord: l10n.budgetOf,
-                                          ),
-                                          spentOnlyLabel:
-                                              houseTotals.expectedCents > 0
-                                              ? null
-                                              : l10n.budgetBought,
-                                          fraction: fraction(houseTotals),
-                                          semanticLabel: l10n
-                                              .budgetBoughtBarLabel(
-                                                money(houseTotals.boughtCents),
-                                                money(
-                                                  houseTotals.expectedCents,
-                                                ),
-                                              ),
-                                          barHeight: table ? 10 : 4,
-                                          barRadius: table ? 4 : null,
-                                          entrance: table,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      if (!(desktop && !hasAny))
-                        column(
-                          _entrance(
-                            1,
-                            Padding(
-                              // En la tabla del tablero, a 16 como el avatar, la
-                              // tarjeta y la tabla.
-                              padding: EdgeInsets.symmetric(
-                                horizontal: table ? 16 : 12,
-                              ),
-                              child: SizedBox(
-                                width: double.infinity,
-                                child: Wrap(
-                                  spacing: 8,
-                                  children: [
-                                    FilterPill(
-                                      label: l10n.filtersButton,
-                                      icon: AppIcons.filter,
-                                      haptic: false,
-                                      onTap: _openFilters,
-                                    ),
-                                    if (_filter.occasionId != null) ...[
-                                      FilterPill(
-                                        label:
-                                            occasionName(_filter.occasionId) ??
-                                            '',
-                                        selected: true,
-                                        trailingIcon: AppIcons.close,
-                                        semanticLabel: l10n.filterRemove(
-                                          occasionName(_filter.occasionId) ??
-                                              '',
-                                        ),
-                                        onTap: () => setState(
-                                          () => _filter = _filter.copyWith(
-                                            clearOccasion: true,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                    if (_filter.giverId != null) ...[
-                                      FilterPill(
-                                        label: giverNameFor(
-                                          l10n,
-                                          givers[_filter.giverId],
-                                        ),
-                                        selected: true,
-                                        trailingIcon: AppIcons.close,
-                                        semanticLabel: l10n.filterRemove(
-                                          giverNameFor(
-                                            l10n,
-                                            givers[_filter.giverId],
-                                          ),
-                                        ),
-                                        onTap: () => setState(
-                                          () => _filter = _filter.copyWith(
-                                            clearGiver: true,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                    if (_filter.status != null) ...[
-                                      StatusChip(
-                                        status: _filter.status!.visualStatus,
-                                        selected: true,
-                                        onTap: () => setState(
-                                          () => _filter = _filter.copyWith(
-                                            clearStatus: true,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                    FilterPill(
-                                      label: l10n.filterNeedsBuy,
-                                      selected: _filter.needsBuy,
-                                      onTap: () => setState(
-                                        () => _filter = _filter.copyWith(
-                                          needsBuy: !_filter.needsBuy,
-                                        ),
-                                      ),
-                                    ),
-                                    FilterPill(
-                                      label: l10n.filterNeedsWrap,
-                                      selected: _filter.needsWrap,
-                                      onTap: () => setState(
-                                        () => _filter = _filter.copyWith(
-                                          needsWrap: !_filter.needsWrap,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: StateSwitcher(
-                    stateKey: !hasAny
-                        ? 'empty'
-                        : (entries.isEmpty ? 'no-results' : 'list'),
-                    child: !hasAny
-                        ? (desktop
-                              ? column(
-                                  _EmptyPerson(
-                                    title: hidden
-                                        ? l10n.giftsHiddenTitle
-                                        : l10n.giftsEmptyTitle(person.name),
-                                    message: hidden
-                                        ? l10n.giftsHiddenBody
-                                        : l10n.giftsEmptyMessage,
-                                    occasions: [
-                                      for (final next
-                                          in ref
-                                              .watch(upcomingOccasionsProvider)
-                                              .where(
-                                                (n) =>
-                                                    n.occasion.recipientId ==
-                                                        null ||
-                                                    n.occasion.recipientId ==
-                                                        person.id,
-                                              )
-                                              .take(3))
-                                        (
-                                          id: next.occasion.id,
-                                          label: labels.of(next.occasion),
-                                          date: shortDate(
-                                            next.date,
-                                            l10n.localeName,
-                                          ),
-                                        ),
-                                    ],
-                                    onAdd: () => _addGift(person.id),
-                                    onAddFor: (id) =>
-                                        _addGift(person.id, occasionId: id),
-                                  ),
-                                )
-                              : EmptyState(
-                                  icon: hidden
-                                      ? SettingsIcons.cloudOff
-                                      : AppIcons.people,
-                                  color: t.bg,
-                                  title: hidden
-                                      ? l10n.giftsHiddenTitle
-                                      : l10n.giftsEmptyTitle(person.name),
-                                  message: hidden
-                                      ? l10n.giftsHiddenBody
-                                      : l10n.giftsEmptyMessage,
-                                ))
-                        : entries.isEmpty
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  l10n.filterNoResults,
-                                  style: t.styles.body,
-                                ),
-                                TextButton(
-                                  onPressed: () => setState(
-                                    () => _filter = const GiftFilter(),
-                                  ),
-                                  child: Text(l10n.filterClear),
-                                ),
-                              ],
-                            ),
-                          )
-                        : _TableFrame(
-                            enabled: table,
-                            withData: {
-                              if (shown.any((g) => _filled(g.store)))
-                                BoardColumn.store,
-                              if (shown.any((g) => _filled(g.size)))
-                                BoardColumn.size,
-                              if (shown.any(
-                                (g) =>
-                                    _filled(g.note) ||
-                                    _filled(g.requestNote) ||
-                                    g.requestedBy != null,
-                              ))
-                                BoardColumn.note,
-                              if (shown.any((g) => _filled(g.url)))
-                                BoardColumn.link,
-                            },
-                            child: _list(
-                              table: table,
-                              columnWidth: columnWidth,
-                              rows: sections,
-                              quiet: fromRemote,
-                              footer: desktop && canAdd && !ownPerson
-                                  ? _AddGiftInline(
-                                      onTap: () => _addGift(person.id),
-                                    )
-                                  : null,
-                            ),
-                          ),
-                  ),
-                ),
-              ],
-            ],
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  /// La línea bajo el nombre sin la cifra de regalos, que no se sabe: en su
+  /// sitio, «Actualizando…» o «No disponible» (y nada mientras se espera,
+  /// guardando la línea).
+  static Widget _pendingSubtitle(
+    AppLocalizations l10n,
+    RegalosTokens t, {
+    required String? age,
+    required String slot,
+    required String? wishText,
+  }) {
+    final parts = <String>[?age, if (slot.isNotEmpty) slot, ?wishText];
+    return DotLine(
+      style: t.styles.meta,
+      parts: [
+        for (final part in parts.isEmpty ? const ['\u00A0'] : parts)
+          DotPart(part),
+      ],
     );
   }
 
@@ -1358,6 +1637,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     required double columnWidth,
     required List<AnimatedRowItem> rows,
     required bool quiet,
+    required Widget? header,
     required Widget? footer,
   }) {
     final padding = EdgeInsets.only(
@@ -1366,26 +1646,31 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final deleted = ref.watch(recentlyDeletedProvider);
     void gone(String id) =>
         ref.read(recentlyDeletedProvider.notifier).clear(id);
-    return ContentSliverView(
-      controller: _scroll,
-      maxWidth: columnWidth,
-      padding: padding,
-      semanticChildCount: rows.length + (footer == null ? 0 : 1),
-      slivers: [
-        SliverAnimatedRows(
-          rows: rows,
-          deleted: deleted,
-          quiet: quiet,
-          onDeletedGone: gone,
-          highlight: _highlight,
-          reveal: table
-              ? _cursorReveal ??= BoardCursorReveal(
-                  ref.read(boardGiftCursorProvider),
-                )
-              : null,
-        ),
-        if (footer != null) SliverToBoxAdapter(child: footer),
-      ],
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: _onListMetrics,
+      child: ContentSliverView(
+        controller: _scroll,
+        maxWidth: columnWidth,
+        padding: padding,
+        semanticChildCount:
+            rows.length + (header == null ? 0 : 1) + (footer == null ? 0 : 1),
+        slivers: [
+          if (header != null) SliverToBoxAdapter(child: header),
+          SliverAnimatedRows(
+            rows: rows,
+            deleted: deleted,
+            quiet: quiet,
+            onDeletedGone: gone,
+            highlight: _highlight,
+            reveal: table
+                ? _cursorReveal ??= BoardCursorReveal(
+                    ref.read(boardGiftCursorProvider),
+                  )
+                : null,
+          ),
+          if (footer != null) SliverToBoxAdapter(child: footer),
+        ],
+      ),
     );
   }
 
@@ -1649,7 +1934,7 @@ class _EmptyPerson extends StatelessWidget {
   final String title;
   final String message;
   final List<({String id, String label, String date})> occasions;
-  final VoidCallback onAdd;
+  final VoidCallback? onAdd;
   final ValueChanged<String> onAddFor;
 
   @override
@@ -1681,8 +1966,10 @@ class _EmptyPerson extends StatelessWidget {
                 message,
                 style: t.styles.body.copyWith(color: t.textSecondary),
               ),
-              const SizedBox(height: 16),
-              DesktopAddGiftButton(onPressed: onAdd),
+              if (onAdd != null) ...[
+                const SizedBox(height: 16),
+                DesktopAddGiftButton(onPressed: onAdd!),
+              ],
               if (occasions.isNotEmpty) ...[
                 const SizedBox(height: 28),
                 Text(l10n.giftsEmptyOccasionsHint, style: t.styles.meta),
@@ -2014,5 +2301,34 @@ class _TableFrame extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Las dos barras de la tarjeta de presupuesto, una al lado de la otra. Con la
+/// letra de accesibilidad, media tarjeta no da ni para una palabra
+/// («Househol/d»): van una debajo de la otra.
+class _BudgetPair extends StatelessWidget {
+  const _BudgetPair({required this.person, required this.house});
+
+  final Widget person;
+  final Widget house;
+
+  @override
+  Widget build(BuildContext context) {
+    final stacked = MediaQuery.textScalerOf(context).scale(16) > 32;
+    return stacked
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [person, const SizedBox(height: 14), house],
+          )
+        : Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: person),
+              const SizedBox(width: 20),
+              Expanded(child: house),
+            ],
+          );
   }
 }

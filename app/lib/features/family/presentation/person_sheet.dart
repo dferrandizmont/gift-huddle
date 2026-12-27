@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -10,6 +12,7 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/theme/accent_palette.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/person_avatar.dart';
 import '../../../core/widgets/release_text_focus.dart';
 import '../../../core/widgets/sheet_frame.dart';
@@ -98,10 +101,15 @@ class _PersonSheetState extends State<_PersonSheet> {
     }
   }
 
+  /// Lleva la hoja hasta el aviso de lo que no se puede guardar.
+  final _errorReveal = ErrorReveal();
+  final _nameKey = GlobalKey();
+
   void _save() {
     final name = _name.text.trim();
     if (name.isEmpty) {
       setState(() => _showNameError = true);
+      unawaited(_errorReveal.show(_nameKey));
       return;
     }
     final relation = _relation.text.trim();
@@ -133,10 +141,12 @@ class _PersonSheetState extends State<_PersonSheet> {
               .format(DateTime(2000, _month!, _day!))
         : dateText;
     return SheetFrame(
+      reveal: _errorReveal,
       title: widget.initial == null ? l10n.personNew : l10n.personEdit,
       onSave: _save,
       children: [
         TextField(
+          key: _nameKey,
           controller: _name,
           autofocus: widget.initial == null,
           textCapitalization: TextCapitalization.words,

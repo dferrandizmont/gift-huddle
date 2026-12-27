@@ -13,6 +13,8 @@ import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/protected_doc.dart'
+    show ProtectedPersonException, ProtectedPersonReason;
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/storage_providers.dart';
@@ -151,6 +153,71 @@ void main() {
       notices.close();
       await time.elapse(const Duration(minutes: 5));
       expect(reads, initial + 2);
+      expect(time.nonPeriodicTimerCount + time.periodicTimerCount, 0);
+    });
+  });
+
+  test('a socket that opens and drops waits longer each time', () async {
+    await _withFakeTimers((time) async {
+      final sockets = <StreamController<SyncEvent>>[];
+      final engine = WebSyncEngine(
+        transport: SyncV2Client(
+          base: h.client.base,
+          sendRequest: (method, uri, {body, headers = const {}}) =>
+              Future.value(snapshot),
+          openSocket: (_, _) {
+            final socket = StreamController<SyncEvent>();
+            sockets.add(socket);
+            return socket.stream;
+          },
+        ),
+        vault: h.vault,
+        queue: h.queue,
+        commonV2Ready: false,
+        now: time.now,
+      );
+      Future<void> drop() async {
+        sockets.last.add(const SyncOpenEvent());
+        await time.elapse(const Duration(milliseconds: 100));
+        sockets.last.close();
+        await time.elapse(Duration.zero);
+      }
+
+      engine.start();
+      await time.elapse(Duration.zero);
+      for (final seconds in [1, 2, 5, 15, 30, 30]) {
+        final before = sockets.length;
+        await drop();
+        await time.elapse(Duration(milliseconds: seconds * 1000 - 200));
+        expect(sockets, hasLength(before), reason: 'before $seconds s');
+        await time.elapse(const Duration(milliseconds: 200));
+        expect(sockets, hasLength(before + 1), reason: 'after $seconds s');
+      }
+
+      // The network of the browser comes back: no wait.
+      await drop();
+      var opened = sockets.length;
+      engine.online();
+      await time.elapse(Duration.zero);
+      expect(sockets, hasLength(opened + 1));
+
+      // A connection that lasts starts from the shortest wait again.
+      await drop();
+      await time.elapse(const Duration(seconds: 1));
+      sockets.last.add(const SyncOpenEvent());
+      await time.elapse(Duration.zero);
+      await time.elapse(const Duration(seconds: 30));
+      opened = sockets.length;
+      sockets.last.close();
+      await time.elapse(Duration.zero);
+      await time.elapse(const Duration(seconds: 1));
+      expect(sockets, hasLength(opened + 1));
+
+      engine.stop();
+      for (final socket in sockets) {
+        socket.close();
+      }
+      await time.elapse(const Duration(minutes: 5));
       expect(time.nonPeriodicTimerCount + time.periodicTimerCount, 0);
     });
   });
@@ -1221,16 +1288,27 @@ void main() {
     );
   }
 
-  test('moving an existing gift to a blocked person and editing away from one are apart', () async {
+  test('before RG 4, moving a gift to a blocked person or away from one is refused, never queued', () async {
+    Future<void> refused(String person, String blocked) => expectLater(
+      h.engine.save(h.engine.candidate!, edit(h.engine.candidate!, person)),
+      throwsA(
+        isA<ProtectedPersonException>()
+            .having((e) => e.personId, 'person', blocked)
+            .having((e) => e.savedLocally, 'saved', isFalse)
+            .having(
+              (e) => e.reason,
+              'reason',
+              ProtectedPersonReason.webUseMobile,
+            ),
+      ),
+    );
     await h.publish(
       doc: h.phone.doc.set(h.phone.clock, Collections.policies, 'leo', {
         'hideOwnGifts': false,
       }),
     );
     await h.engine.sync();
-    final before = h.engine.candidate!;
-    await h.engine.save(before, edit(before, 'leo'));
-    expect((await h.queue.entries()).single.setAside, isTrue);
+    await refused('leo', 'leo');
     // Now the old person is blocked; moving out must not launder its contents.
     await h.publish(
       doc: h.phone.doc.set(h.phone.clock, Collections.policies, 'nora', {
@@ -1238,11 +1316,9 @@ void main() {
       }),
     );
     await h.engine.sync();
-    await h.engine.save(
-      h.engine.candidate!,
-      edit(h.engine.candidate!, 'aritz'),
-    );
-    expect((await h.queue.entries()).every((e) => e.setAside), isTrue);
+    await refused('aritz', 'nora');
+    expect(await h.queue.entries(), isEmpty);
+    expect(h.engine.setAsideCount, 0);
     expect(
       h.engine.candidate!.record(Collections.gifts, 'gift')!['recipientId'],
       'nora',

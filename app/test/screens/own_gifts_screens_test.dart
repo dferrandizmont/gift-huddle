@@ -4,6 +4,7 @@
 // tarjeta de Compartir.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/app/router.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart' show SecretBlock;
 import 'package:regalos/core/widgets/secret_block.dart';
@@ -56,6 +57,49 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final (layout, size) in [
+    ('un panel', const Size(400, 900)),
+    ('dos paneles', const Size(1280, 800)),
+  ]) {
+    screenTest(
+      'quien solo regala y no tiene regalos: en $layout no se ofrece añadir',
+      (tester, phone) async {
+        // La persona de más de la muestra, sin regalos.
+        await seedSample(tester, phone, extraPeople: 1);
+        await tester.runAsync(
+          () => familyOf(phone).upsertRecipient(
+            const Recipient(
+              id: 'extra0',
+              name: 'Extra 1',
+              colorIndex: 3,
+              archived: false,
+              noGifts: true,
+              inReparto: false,
+            ),
+          ),
+        );
+        await pumpRegalos(tester, phone);
+        phone.container.read(routerProvider).go('/people/extra0');
+        await settle(tester);
+        expect(find.text('Aún no hay regalos para Extra 1'), findsOneWidget);
+        expect(
+          find.text('Esta persona solo regala, así que su lista está vacía.'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Apunta una idea'), findsNothing);
+        expect(find.byType(FloatingActionButton), findsNothing);
+        expect(find.text('Añadir regalo'), findsNothing);
+        expect(find.byTooltip('Añadir regalo'), findsNothing);
+        expect(
+          find.text('O apunta el primero para una próxima ocasión'),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+      },
+      size: size,
+    );
+  }
 
   group('la ficha de la propia persona (1.0.6)', () {
     setUp(useLegacyFamilyFormat);

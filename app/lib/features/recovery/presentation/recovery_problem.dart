@@ -8,6 +8,10 @@ enum RecoveryProblem {
   /// Sin red o el servidor no responde: se puede reintentar.
   offline,
 
+  /// El servidor responde, pero no admite más por ahora: demasiados intentos o
+  /// demasiados cambios de código en un día.
+  tooMany,
+
   /// El código no abre ninguna copia.
   wrongCode,
 
@@ -44,13 +48,18 @@ enum RecoveryProblem {
   /// ya no es el de la persona actual: hay que crear uno nuevo.
   personChanged,
 
+  /// Falta aceptar el aviso de cómo se guardan las sorpresas.
+  notice,
+
   /// Cualquier otra cosa.
   other,
 }
 
 /// El grupo de un código de error o de una causa de estado.
 RecoveryProblem recoveryProblemOf(String? code) => switch (code) {
-  'network' || 'server' || 'rateLimited' => RecoveryProblem.offline,
+  'network' || 'server' => RecoveryProblem.offline,
+  // La lista lo dice con el nombre del fallo; las copias, con el del servidor.
+  'rateLimited' || 'rate_limited' => RecoveryProblem.tooMany,
   'not_found' ||
   'invalid_code_or_capsule' ||
   'invalid_capsule' => RecoveryProblem.wrongCode,
@@ -70,6 +79,7 @@ RecoveryProblem recoveryProblemOf(String? code) => switch (code) {
   'different_family' || 'existing_v1_family' => RecoveryProblem.otherFamily,
   'publication_pending' => RecoveryProblem.notReady,
   'restore_pending' => RecoveryProblem.restorePending,
+  'privacy_notice_required' => RecoveryProblem.notice,
   'missing_common_keyring' ||
   'incomplete_remote' ||
   'incomplete_installation' ||
@@ -111,9 +121,11 @@ bool recoveryProblemAllowsOtherCode(RecoveryProblem problem) =>
 /// Los problemas que se arreglan reintentando.
 bool recoveryProblemAllowsRetry(RecoveryProblem problem) =>
     problem == RecoveryProblem.offline ||
+    problem == RecoveryProblem.tooMany ||
     problem == RecoveryProblem.incomplete ||
     problem == RecoveryProblem.busy ||
     problem == RecoveryProblem.notReady ||
+    problem == RecoveryProblem.notice ||
     problem == RecoveryProblem.other;
 
 /// Los que piden confirmar antes de sustituir la familia de este móvil.
@@ -124,6 +136,7 @@ bool recoveryProblemNeedsReplace(RecoveryProblem problem) =>
 String recoveryProblemTitle(AppLocalizations l10n, RecoveryProblem problem) =>
     switch (problem) {
       RecoveryProblem.offline => l10n.recoveryProblemOfflineTitle,
+      RecoveryProblem.tooMany => l10n.recoveryProblemTooManyTitle,
       RecoveryProblem.wrongCode => l10n.recoveryProblemWrongTitle,
       RecoveryProblem.retired => l10n.recoveryProblemRetiredTitle,
       RecoveryProblem.removed => l10n.recoveryProblemRemovedTitle,
@@ -135,6 +148,7 @@ String recoveryProblemTitle(AppLocalizations l10n, RecoveryProblem problem) =>
       RecoveryProblem.notReady => l10n.recoveryProblemNotReadyTitle,
       RecoveryProblem.restorePending => l10n.recoveryProblemPendingTitle,
       RecoveryProblem.personChanged => l10n.recoveryProblemPersonTitle,
+      RecoveryProblem.notice => l10n.recoveryProblemNoticeTitle,
       RecoveryProblem.other => l10n.recoveryProblemOtherTitle,
     };
 
@@ -142,6 +156,7 @@ String recoveryProblemTitle(AppLocalizations l10n, RecoveryProblem problem) =>
 String recoveryProblemBody(AppLocalizations l10n, RecoveryProblem problem) =>
     switch (problem) {
       RecoveryProblem.offline => l10n.recoveryProblemOfflineBody,
+      RecoveryProblem.tooMany => l10n.recoveryProblemTooManyBody,
       RecoveryProblem.wrongCode => l10n.recoveryProblemWrongBody,
       RecoveryProblem.retired => l10n.recoveryProblemRetiredBody,
       RecoveryProblem.removed => l10n.recoveryProblemRemovedBody,
@@ -153,5 +168,6 @@ String recoveryProblemBody(AppLocalizations l10n, RecoveryProblem problem) =>
       RecoveryProblem.notReady => l10n.recoveryProblemNotReadyBody,
       RecoveryProblem.restorePending => l10n.recoveryProblemPendingBody,
       RecoveryProblem.personChanged => l10n.recoveryProblemPersonBody,
+      RecoveryProblem.notice => l10n.recoveryProblemNoticeBody,
       RecoveryProblem.other => l10n.recoveryProblemOtherBody,
     };

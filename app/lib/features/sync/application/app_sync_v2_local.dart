@@ -17,13 +17,14 @@ import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/model.dart' show Collections;
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/person_view_provider.dart';
 import '../../family/application/protection_providers.dart'
-    show pendingProtectedGiftsProvider;
+    show ownHiddenOfDeviceProvider, pendingProtectedGiftsProvider;
 import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
 import 'common_v2.dart';
@@ -46,6 +47,7 @@ class AppSyncV2Local
         SurpriseMigrationProjectionLocal,
         RegistryRevisionLocal,
         ProtectionSyncLocal,
+        DeviceNameSyncLocal,
         RecoverySyncLocal,
         RecoveryBootstrapLocal,
         V2RevocationObserver {
@@ -112,11 +114,11 @@ class AppSyncV2Local
   }
 
   final Ref _ref;
-  final void Function({bool preservesProjection})? _onProjectionChange;
+  final void Function(ProjectionChange change)? _onProjectionChange;
 
   /// Notify the controller before writing inputs used by the projection.
   AppSyncV2Local trackProjectionChanges(
-    void Function({bool preservesProjection}) onChange,
+    void Function(ProjectionChange change) onChange,
   ) => AppSyncV2Local._(_ref, identity, _storedKeys, node, familyKey, onChange);
 
   @override
@@ -177,10 +179,13 @@ class AppSyncV2Local
       });
 
   @override
+  Future<void> publishDeviceName() => _ref
+      .read(familyControllerProvider.notifier)
+      .publishDeviceNameWithinLock();
+
+  @override
   Future<void> reconcileProtectionBeforePublish() async {
-    await _ref
-        .read(familyControllerProvider.notifier)
-        .publishDeviceNameWithinLock();
+    await publishDeviceName();
     await _ref
         .read(familyControllerProvider.notifier)
         .reconcileProtectedPeopleWithinLock();
@@ -215,9 +220,26 @@ class AppSyncV2Local
   @override
   Future<SlotSet> slots() => _store.readSlots();
 
+  static ProjectionChange _changeOf(bool preservesProjection) =>
+      preservesProjection
+      ? ProjectionChange.resealed
+      : ProjectionChange.contents;
+
+  /// Purging what belonged to somebody deleted from the family withdraws
+  /// nothing about the others. Any other purge is a loss of access.
+  ProjectionChange _purgeOf(Set<String> people) {
+    final doc = _ref.read(familyControllerProvider).value?.doc;
+    return people.every(
+          (person) =>
+              doc?.record(Collections.recipients, person)?.isDeleted == true,
+        )
+        ? ProjectionChange.contents
+        : ProjectionChange.access;
+  }
+
   @override
   Future<void> saveSlots(SlotSet slots, {bool preservesProjection = false}) {
-    _onProjectionChange?.call(preservesProjection: preservesProjection);
+    _onProjectionChange?.call(_changeOf(preservesProjection));
     return _store.saveSlots(slots);
   }
 
@@ -235,7 +257,8 @@ class AppSyncV2Local
         update,
         onChange: _onProjectionChange == null
             ? null
-            : () => _onProjectionChange(),
+            : ({required removedPeople}) =>
+                  _onProjectionChange(_purgeOf(removedPeople)),
       );
 
   @override
@@ -251,7 +274,7 @@ class AppSyncV2Local
     if (onChange != null) {
       final current = await _store.readScope(personId);
       if (current?.canonicalJson() == scope.canonicalJson()) return;
-      onChange(preservesProjection: preservesProjection);
+      onChange(_changeOf(preservesProjection));
     }
     await _store.saveScope(personId, scope);
   }
@@ -261,7 +284,7 @@ class AppSyncV2Local
     personId,
     beforeDelete: _onProjectionChange == null
         ? null
-        : () => _onProjectionChange(),
+        : () => _onProjectionChange(_purgeOf({personId})),
   );
 
   @override
@@ -347,9 +370,22 @@ class AppSyncV2Local
         format == kCommonEnvelopeV4Version &&
         format > await commonFormatFloor();
     if (switching) {
-      _onProjectionChange?.call(preservesProjection: false);
+      // The RG 4 view of this phone replaces the projection when it is ready.
+      _onProjectionChange?.call(ProjectionChange.contents);
+      _ref.read(familyControllerProvider.notifier).noteCommonV4Rules();
+      _ref.invalidate(ownHiddenOfDeviceProvider);
     }
-    await _store.raiseCommonFormatFloor(format);
+    try {
+      await _store.raiseCommonFormatFloor(format);
+    } on Object {
+      // With the rules of RG 4 over the older format no view would ever be
+      // ready, and the lists would stay as they were until a restart.
+      if (switching && _ref.mounted) {
+        _ref.read(familyControllerProvider.notifier).dropCommonV4Rules();
+        _ref.invalidate(ownHiddenOfDeviceProvider);
+      }
+      rethrow;
+    }
     if (switching && _ref.mounted) _ref.invalidate(personViewProvider);
   }
 

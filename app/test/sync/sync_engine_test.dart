@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -453,7 +455,96 @@ void main() {
       expect(server.watchers(syncId), 2);
     });
 
-    test('el WebSocket que se abre reinicia la espera de reconexión', () async {
+    test(
+      'el WebSocket que aguanta abierto reinicia la espera de reconexión',
+      () async {
+        final a = await newPhone(
+          timing: const SyncTiming(
+            debounce: Duration(milliseconds: 30),
+            backoff: [Duration(milliseconds: 80)],
+            watchBackoff: [Duration(milliseconds: 60), Duration(hours: 1)],
+            watchStableAfter: Duration(milliseconds: 20),
+          ),
+        );
+        await a.createPairedFamily();
+        final syncId = await SyncKeys.syncId(a.family.familyKey!);
+        // Si la cuenta de cortes no se reiniciara, el segundo corte esperaría
+        // una hora.
+        for (var i = 0; i < 3; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          a.transport.dropSockets(syncId);
+          await eventually(
+            () => server.watchers(syncId) == 1,
+            reason: 'reconexión $i',
+          );
+        }
+      },
+    );
+
+    test('a WebSocket that opens and drops does not feed the rounds', () async {
+      final a = await newPhone(
+        timing: const SyncTiming(
+          debounce: Duration(milliseconds: 30),
+          backoff: [Duration(milliseconds: 80)],
+          watchBackoff: [
+            Duration(milliseconds: 50),
+            Duration(milliseconds: 100),
+            Duration(milliseconds: 200),
+            Duration(milliseconds: 400),
+          ],
+        ),
+      );
+      await a.createPairedFamily();
+      final syncId = await SyncKeys.syncId(a.family.familyKey!);
+      var opened = 0;
+      final flapping = Timer.periodic(const Duration(milliseconds: 5), (_) {
+        if (server.watchers(syncId) == 0) return;
+        opened++;
+        a.transport.dropSockets(syncId);
+      });
+      addTearDown(flapping.cancel);
+      await Future<void>.delayed(const Duration(seconds: 2));
+      // 50 + 100 + 200 + 400 + 400 + 400… Without the wait there are hundreds.
+      expect(opened, inInclusiveRange(4, 9));
+      // A change of this phone still leaves at once.
+      final version = server.versionOf(syncId)!;
+      await a.putGift('g1', 'Con la red a saltos');
+      await eventually(
+        () => server.versionOf(syncId)! > version,
+        reason: 'subida',
+      );
+    });
+
+    test('coming back to the app does not wait for the backoff', () async {
+      final a = await newPhone(
+        timing: const SyncTiming(
+          debounce: Duration(milliseconds: 30),
+          backoff: [Duration(milliseconds: 80)],
+          watchBackoff: [Duration(hours: 1)],
+        ),
+      );
+      await a.createPairedFamily();
+      final syncId = await SyncKeys.syncId(a.family.familyKey!);
+      void lifecycle(AppLifecycleState state) =>
+          WidgetsBinding.instance.handleAppLifecycleStateChanged(state);
+      for (final away in [
+        // The notification centre: the app is never in the background.
+        [AppLifecycleState.inactive],
+        [AppLifecycleState.inactive, AppLifecycleState.paused],
+      ]) {
+        a.transport.dropSockets(syncId);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(server.watchers(syncId), 0);
+        away.forEach(lifecycle);
+        lifecycle(AppLifecycleState.resumed);
+        await eventually(
+          () => server.watchers(syncId) == 1,
+          reason: 'after $away',
+        );
+      }
+    });
+
+    test('a network that comes back does not wait for the backoff', () async {
       final a = await newPhone(
         timing: const SyncTiming(
           debounce: Duration(milliseconds: 30),
@@ -463,15 +554,13 @@ void main() {
       );
       await a.createPairedFamily();
       final syncId = await SyncKeys.syncId(a.family.familyKey!);
-      // Si la cuenta de cortes no se reiniciara al abrir, el segundo corte
-      // esperaría una hora.
-      for (var i = 0; i < 3; i++) {
-        a.transport.dropSockets(syncId);
-        await eventually(
-          () => server.watchers(syncId) == 1,
-          reason: 'reconexión $i',
-        );
-      }
+      a.transport.offline = true;
+      a.transport.dropSockets(syncId);
+      // The new connection fails, and the next one is an hour away.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      a.transport.offline = false;
+      await a.putGift('g1', 'De vuelta');
+      await eventually(() => server.watchers(syncId) == 1, reason: 'vuelta');
     });
   });
 

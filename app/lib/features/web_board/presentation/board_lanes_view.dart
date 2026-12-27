@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/motion/fading_branch_container.dart';
 import '../../../core/format/money.dart';
 import '../../../core/layout/touch_targets.dart';
 import '../../../core/motion/animated_rows.dart';
@@ -176,6 +177,8 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
   late final ValueNotifier<BoardLane?> _reveal = ref.read(
     boardLaneRevealProvider,
   );
+  // Donde anotó su orden para las flechas, para borrarlo al irse.
+  BoardGiftCursor? _order;
 
   // Si «Listo» va plegado en la última medida.
   bool _folded = false;
@@ -211,6 +214,7 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
     _pointer.removeListener(_onPointer);
     _autoScroll?.cancel();
     _scroll.dispose();
+    _order?.unregister(this);
     super.dispose();
   }
 
@@ -314,16 +318,25 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
         // regalos de un «Listo» que no se ve.
         _folded = fold;
         // (con el panel de «Listo» abierto, sí se ven y entran en el orden).
-        ref.read(boardGiftCursorProvider).register([
-          for (final lane in BoardLane.values)
-            if (!(fold && lane == BoardLane.ready && !_readyOpen))
-              for (final gift in groups[lane] ?? const <Gift>[]) gift.id,
-        ]);
+        (_order ??= ref.read<BoardGiftCursor>(
+          boardGiftCursorProvider,
+        )).register(
+          this,
+          [
+            for (final lane in BoardLane.values)
+              if (!(fold && lane == BoardLane.ready && !_readyOpen))
+                for (final gift in groups[lane] ?? const <Gift>[]) gift.id,
+          ],
+          visible: () =>
+              mounted &&
+              TickerMode.getValuesNotifier(this.context).value.enabled,
+        );
         return TweenAnimationBuilder<double>(
           tween: Tween<double>(end: fold ? 1 : 0),
           // «Listo» se pliega con `snap`; con «Reducir movimiento», un fundido.
-          duration: RegalosMotion.of(context)
-              .duration(RegalosSprings.snapDuration),
+          duration: FadingBranchContainer.justReturned(context)
+              ? Duration.zero
+              : RegalosMotion.of(context).duration(RegalosSprings.snapDuration),
           curve: RegalosMotion.of(context).curve(RegalosCurves.snap),
           builder: (context, rawPhase, _) {
             // `snap` pasa un 0,4 % de largo: el plegado no.
@@ -490,8 +503,9 @@ class _FoldedReady extends StatelessWidget {
               d.data.gift.status != BoardLane.ready.status,
           onAcceptWithDetails: (d) => onDrop(d.data, d.offset),
           builder: (context, candidates, rejected) => AnimatedContainer(
-            duration: RegalosMotion.of(context)
-                .duration(RegalosSprings.snapDuration),
+            duration: RegalosMotion.of(
+              context,
+            ).duration(RegalosSprings.snapDuration),
             curve: RegalosMotion.of(context).curve(RegalosCurves.snap),
             decoration: BoxDecoration(
               color: candidates.isNotEmpty ? t.soft : t.surface,

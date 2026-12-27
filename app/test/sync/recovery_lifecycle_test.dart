@@ -619,7 +619,11 @@ void main() {
     });
     await (await p.maintenance(w)).cancel();
     expect(await p.recovery.readMaintenance(sid), isNull);
-    expect(await p.recovery.readMaterial(sid), old);
+    // It is not prepared again at once.
+    expect(await p.recovery.readMaterial(sid), {
+      ...old,
+      'postponedAt': isA<int>(),
+    });
   });
 
   for (final cause in [

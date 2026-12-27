@@ -1,6 +1,7 @@
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/picker_field.dart';
@@ -9,6 +10,7 @@ import 'package:regalos/features/family/presentation/reparto_grid.dart';
 import 'package:regalos/features/family/presentation/reparto_sheet.dart';
 import 'package:regalos/features/people/presentation/people_screen.dart';
 
+import '../helpers/fonts.dart';
 import '../helpers/screens.dart';
 
 /// El desplazamiento horizontal de la rejilla (no el de los chips de ocasión).
@@ -90,6 +92,8 @@ Finder _inSheet(String label) => find.descendant(
 );
 
 void main() {
+  setUpAll(loadInter);
+
   void checkGrid(WidgetTester tester) {
     expect(tester.takeException(), isNull);
     // Tres personas en filas y seis regaladores en columnas.
@@ -504,6 +508,30 @@ void main() {
     await tester.binding.handlePopRoute();
     await settle(tester);
     expect(find.bySemanticsLabel('1 sin asignar'), findsNothing);
+  }, size: const Size(390, 1500));
+
+  screenTest('en inglés a 390 px «1 unassigned» no se parte dentro de la '
+      'palabra', (tester, phone) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('en')];
+    tester.platformDispatcher.localeTestValue = const Locale('en');
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    await tester.tap(find.text('Who gives').last);
+    await settle(tester);
+    await tester.tap(find.text('All'));
+    await settle(tester);
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.descendant(
+        of: find.text('1 unassigned'),
+        matching: find.byType(RichText),
+      ),
+    );
+    final word = paragraph.getBoxesForSelection(
+      const TextSelection(baseOffset: 2, extentOffset: 12),
+    );
+    expect(word.map((b) => b.top).toSet(), hasLength(1));
+    expect(paragraph.didExceedMaxLines, isFalse);
+    expect(tester.takeException(), isNull);
   }, size: const Size(390, 1500));
 
   screenTest('con «Reducir movimiento» la hoja solo se funde, en 150 ms', (

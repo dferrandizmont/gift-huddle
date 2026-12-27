@@ -12,12 +12,19 @@ let port = 8790;
 // --br compresses like Cloudflare does (each file once, on its first request):
 // needed to measure a first visit.
 let brotli = false;
+// The production sync hosts refuse localhost (403), so by default they are taken
+// out of the CSP: the browser fails the same way without sending anything.
+// --real-sync keeps the CSP as published, e.g. when the test tool answers for
+// https://web.gifthuddle.app with these files.
+const syncHosts = /\s(?:https|wss):\/\/(?:sync\.gifthuddle\.app|sync-gh\.mainshai\.com)(?=[\s;]|$)/g;
+let realSync = false;
 for (let i = 2; i < process.argv.length; i++) {
   const flag = process.argv[i];
   if (flag === '--dir' && process.argv[i + 1]) root = resolve(appDir, process.argv[++i]);
   else if (flag === '--port' && process.argv[i + 1]) port = Number(process.argv[++i]);
   else if (flag === '--br') brotli = true;
-  else throw new Error('Usage: node app/tool/serve_web.mjs [--dir build/web_probe] [--port 8790] [--br]');
+  else if (flag === '--real-sync') realSync = true;
+  else throw new Error('Usage: node app/tool/serve_web.mjs [--dir build/web_probe] [--port 8790] [--br] [--real-sync]');
 }
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid port');
 root = await realpath(root);
@@ -37,7 +44,11 @@ for (const line of (await readFile(resolve(root, '_headers'), 'utf8')).split(/\r
   } else {
     const colon = line.indexOf(':');
     if (!current || colon < 0) throw new Error('Invalid _headers rule');
-    current.headers[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    current.headers[name] = name.toLowerCase() === 'content-security-policy' && !realSync
+      ? value.replace(syncHosts, '')
+      : value;
   }
 }
 // Without _redirects (and without 404.html) Pages serves index.html for
@@ -149,6 +160,6 @@ const server = createServer(async (req, res) => {
 });
 server.on('error', error => { console.error(error.message); process.exitCode = 1; });
 server.listen(port, '127.0.0.1', () => {
-  console.log(`Serving ${root} at http://localhost:${port} (PID ${process.pid})`);
+  console.log(`Serving ${root} at http://localhost:${port} (PID ${process.pid})${realSync ? '' : '; production sync hosts blocked, --real-sync allows them'}`);
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close());

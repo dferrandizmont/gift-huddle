@@ -58,6 +58,15 @@ PendingProtectedGiftsRead? _confirmedRead(
   AsyncValue<PendingProtectedGiftsRead> pending,
 ) => pending.isLoading ? null : pending.asData?.value;
 
+/// Si [PendingGiftsNotice] tiene algo que decir de [personId].
+bool hasPendingGiftsNotice(WidgetRef ref, String? personId) =>
+    _accessConfirmed(ref.watch(syncProjectionRevokedProvider)) &&
+    (_pendingOf(
+          _confirmedRead(ref.watch(pendingProtectedGiftsProvider)),
+          personId,
+        )?.isNotEmpty ??
+        false);
+
 /// Aviso discreto «N regalos pendientes de guardar» con un «Ver» que abre la
 /// hoja. No ocupa nada si no hay pendientes; aparece y se va con un
 /// despliegue suave.

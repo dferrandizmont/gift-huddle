@@ -638,6 +638,18 @@ claves ni bajar suelos. Respetar Retry-After y reintentar al volver conexión.
 Preparada solo tras GET + abrir revisión confirmada; pendiente mientras quede
 dirty; necesita atención con causa si no puede completarse.
 
+Enmienda (1.0.18): «dirty» no basta para decidir. En modo por época, la clave
+nueva puede tenerla solo el móvil que la creó, y una cápsula sin ella no abre la
+lista. Igual con las claves de sorpresa mientras la familia no ha pasado a RG 4. El
+material guarda los `kid` de la última cápsula verificada (`keys`) y
+las copias del día UTC (`saved`). Si falta la clave en uso o una propia
+utilizable, la copia sale en la vuelta que sigue al cambio, sin esperar las 4 h,
+y se reintenta sola. Desde la cuarta copia del día, los cambios de clave seguidos
+esperan 10 min para compartir una. Lo demás viene con la lista: espera 4 h, como
+mucho 3 copias al día, y el estado es «preparada». Un 429 al sustituir vuelve a la
+captura y no se repite hasta `Retry-After`; mientras falte la clave el estado es
+pendiente. Material sin `keys` (1.0.17 o anterior) y dirty cuenta como que falta.
+
 Cambio de persona: ampliar el diario existente `prepareSelfPersonChange` con
 obligación durable `recoveryInvalidation={rid,expectedRevision,status}` ANTES de
 purgar claves/cambiar identidad. Si hay candidata de rotación, se incluye su

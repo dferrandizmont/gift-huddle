@@ -7,6 +7,8 @@ import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/core/widgets/regalos_switch.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/sharing/presentation/share_screen.dart';
+import 'package:regalos/features/sync/application/sync_controller.dart';
+import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/invites/invite_guest.dart';
 import 'package:regalos/features/sync/invites/invite_host.dart';
 import 'package:regalos/features/sync/presentation/invite_approval_view.dart';
@@ -201,6 +203,11 @@ void main() {
             .read(familyControllerProvider.notifier)
             .markPaired(peerName: 'Móvil de Nora');
         await Future<void>.delayed(const Duration(milliseconds: 100));
+        await a.c.read(syncControllerProvider.notifier).syncNow();
+        await eventually(
+          () => a.c.read(syncControllerProvider).phase == SyncPhase.synced,
+          reason: 'la lista está al día',
+        );
       });
       addTearDown(a.dispose);
       await tester.pumpWidget(screenApp(a.c, const ShareScreen()));

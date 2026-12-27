@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/widgets.dart';
@@ -20,10 +22,15 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/recovery_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
+import 'package:regalos/features/family/data/gift_delete_store.dart';
+import 'package:regalos/features/recovery/presentation/recovery_problem.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart'
     show AppSyncV2Local, v2FamilyLockProvider;
+import 'package:regalos/features/sync/application/recovery_controller.dart';
+import 'package:regalos/features/sync/application/recovery_engine.dart';
 import 'package:regalos/features/sync/application/recovery_providers.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/surprise_migration.dart';
@@ -45,6 +52,7 @@ import '../helpers/host_person.dart';
 import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
+import '../helpers/unread_secret_store.dart';
 import 'recovery_engine_test.dart' show RecoveryWorker;
 import 'sync_harness.dart' show eventually, kFastTiming;
 
@@ -148,6 +156,7 @@ void main() {
 
   Future<FakePhone> phone({
     MemoryFileStore? files,
+    MemorySecretStore? secrets,
     SyncTransport? v1,
     bool Function()? recoveryAvailable,
     V2FamilyLock? lock,
@@ -155,6 +164,7 @@ void main() {
     final p = FakePhone(
       temp: temp,
       files: files,
+      secrets: secrets,
       prefs: await mockPrefs(),
       syncHost: null,
       extraOverrides: [
@@ -1535,7 +1545,11 @@ void main() {
       );
       await app.cancelMaintenance();
       expect(await store.readMaintenance(identity.syncId), isNull);
-      expect(await store.readMaterial(identity.syncId), material);
+      // It is not prepared again at once.
+      expect(await store.readMaterial(identity.syncId), {
+        ...material,
+        'postponedAt': isA<int>(),
+      });
     },
   );
 
@@ -1652,6 +1666,31 @@ void main() {
     },
   );
 
+  test('A2 a selector that reads as missing does not blame the code', () async {
+    final a = await phone();
+    await create(a);
+    final display = await a.container
+        .read(recoveryApplicationProvider.notifier)
+        .createCode();
+    final secrets = UnreadSecretStore();
+    final b = await phone(secrets: secrets);
+    secrets.values[generationDirectoryKey] = '{}';
+    secrets.unread[generationDirectoryKey] = kAlways;
+    Object? error;
+    try {
+      await b.container
+          .read(recoveryApplicationProvider.notifier)
+          .restoreQr(display.qrText);
+    } on RecoveryApplicationException catch (e) {
+      error = e;
+    }
+    final problem = recoveryProblemOfException(
+      error! as RecoveryApplicationException,
+    );
+    expect(recoveryProblemAllowsRetry(problem), isTrue);
+    expect(recoveryProblemAllowsOtherCode(problem), isFalse);
+  });
+
   test('A2 unreadable journal is discarded before family startup', () async {
     final p = await phone();
     await create(p);
@@ -1767,10 +1806,118 @@ void main() {
         () => p.container.read(recoveryStatusProvider).cause == 'network',
         reason: 'the maintenance failure',
       );
-      expect(p.container.read(syncControllerProvider).phase, SyncPhase.synced);
+      // The round still looks at the keys of the copy before it ends.
+      await eventually(
+        () =>
+            p.container.read(syncControllerProvider).phase == SyncPhase.synced,
+        reason: 'an ordinary round that ends well',
+      );
       expect(await recovery.readMaintenance(sid), isNotNull);
     },
   );
+
+  for (final undone in [true, false]) {
+    test('M1 a deletion that can be undone is not an incomplete copy '
+        '(${undone ? 'undone' : 'deleted'})', () async {
+      final p = await phone();
+      await create(p);
+      await hostWithPerson(p);
+      final family = p.container.read(familyControllerProvider.notifier);
+      await edit(p, 1);
+      expect(
+        await family.upsertGift(
+          Gift(
+            id: 'gift',
+            recipientId: 'p1',
+            title: 'Libro',
+            status: GiftStatus.idea,
+            rawStatus: 'idea',
+            surprise: false,
+            year: 2026,
+          ),
+        ),
+        isTrue,
+      );
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      await app.confirmCreatedCode(await app.createCode());
+      final sync = p.container.read(syncControllerProvider.notifier);
+      await sync.waitForCurrentSync();
+      final store = p.container.read(familyStoreProvider);
+      final sid = (await store.readSyncV2())!.syncId;
+      final recovery = p.container.read(recoveryStoreProvider);
+      await recovery.finishMaintenance(sid, {
+        ...(await recovery.readMaterial(sid))!,
+        'uploadedAt': 0,
+      });
+      await store.saveIdentity(
+        (await store.load())!.identity.copyWith(deviceName: 'Nora'),
+      );
+      final causes = <String?>{};
+      final subscription = p.container.listen(
+        recoveryStatusProvider,
+        (_, next) => causes.add(next.cause),
+      );
+      addTearDown(subscription.close);
+
+      expect(await family.deleteGiftWithUndo('gift'), isTrue);
+      await sync.syncNow();
+      final waiting = p.container.read(recoveryStatusProvider);
+      // Only the name of the phone is behind: the code is ready.
+      expect(waiting.readiness, RecoveryReadiness.prepared);
+      expect(waiting.cause, isNull);
+      expect(await recovery.readMaintenance(sid), isNull);
+
+      if (undone) {
+        expect(await family.undoDeleteGift('gift'), isTrue);
+        await sync.syncNow();
+      }
+      await eventually(
+        () async =>
+            (await recovery.readMaterial(sid))!['uploadedAt'] != 0 &&
+            await store.recoveryDirty() == null,
+        reason: 'the capsule update',
+      );
+      expect(causes, everyElement(isNull));
+    });
+  }
+
+  test('M1 a deletion that never finishes is reported', () async {
+    final p = await phone();
+    await create(p);
+    final app = p.container.read(recoveryApplicationProvider.notifier);
+    await app.confirmCreatedCode(await app.createCode());
+    final sync = p.container.read(syncControllerProvider.notifier);
+    await sync.waitForCurrentSync();
+    final store = p.container.read(familyStoreProvider);
+    final sid = (await store.readSyncV2())!.syncId;
+    final identity = (await store.load())!.identity;
+    final exporter = RecoveryExporter(
+      p.container.read(generationStoreProvider),
+      p.container.read(recoveryReaderProvider)!,
+    );
+    final expiresAt = DateTime.now();
+    await p.container.read(giftDeleteStoreProvider).save(identity, {
+      'gift': GiftDeleteIntent(expiresAt: expiresAt, recipientId: 'p1'),
+    });
+    Future<bool> waitsAfter(Duration time) => withClock(
+      Clock.fixed(expiresAt.add(time)),
+      () => exporter.hasPendingDeletes(sid),
+    );
+    expect(await waitsAfter(const Duration(seconds: -7)), isTrue);
+    expect(await waitsAfter(const Duration(seconds: 59)), isTrue);
+    expect(await waitsAfter(const Duration(minutes: 1)), isFalse);
+    expect(await waitsAfter(const Duration(days: 3)), isFalse);
+    await expectLater(
+      exporter.capture(sid),
+      throwsA(
+        isA<RecoveryIncomplete>().having(
+          (e) => e.code,
+          'code',
+          'local_resources_pending',
+        ),
+      ),
+    );
+  });
 
   for (final pending in [false, true]) {
     test('M1 an edit after the round waits for its upload '
@@ -1836,7 +1983,8 @@ void main() {
 
       await app.refresh();
       final waiting = p.container.read(recoveryStatusProvider);
-      expect(waiting.readiness, RecoveryReadiness.updatePending);
+      // Only the name of the phone is behind: the code is ready.
+      expect(waiting.readiness, RecoveryReadiness.prepared);
       expect(waiting.cause, isNull);
 
       w.interceptSync = null;

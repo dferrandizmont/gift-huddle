@@ -8,6 +8,8 @@ import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/sync/application/invite_poll_pacer.dart';
 
+const _long = Duration(seconds: 20);
+
 void main() {
   late Duration elapsed;
   InvitePollPacer pacer({int? budget = kInvitePollBudget}) => InvitePollPacer(
@@ -52,6 +54,38 @@ void main() {
       expect(inWindow.length, lessThanOrEqualTo(kInvitePollBudget));
     }
     expect(sent.length, greaterThan(9 * 20), reason: 'it keeps polling');
+  });
+
+  test('whoever waits for another person never stops asking for long', () {
+    (Duration, int) longestWait(Duration Function(InvitePollPacer p) wait) {
+      elapsed = Duration.zero;
+      final p = pacer();
+      final sent = <Duration>[];
+      var longest = Duration.zero;
+      // The offer and the answer.
+      for (var i = 0; i < 2; i++) {
+        p.sent();
+        sent.add(elapsed);
+      }
+      while (elapsed < const Duration(minutes: 10)) {
+        final w = wait(p);
+        if (w > longest) longest = w;
+        elapsed += w;
+        p.sent();
+        sent.add(elapsed);
+      }
+      final most = [
+        for (final t in sent)
+          sent.where((s) => s >= t && s - t < kInvitePollWindow).length,
+      ].reduce(max);
+      return (longest, most);
+    }
+
+    // At 1-2 s the budget runs out and an approval could go unseen for long.
+    expect(longestWait((p) => p.next()).$1, greaterThan(_long));
+    final (longest, most) = longestWait((p) => p.steady());
+    expect(longest, lessThan(const Duration(seconds: 4)));
+    expect(most, lessThanOrEqualTo(kInvitePollBudget));
   });
 
   test('the budget only slows down once it is spent', () {

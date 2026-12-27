@@ -875,6 +875,61 @@ void main() {
     }
   });
 
+  test('a change set aside before the cut never holds it back, and a move goes out after it', () async {
+    final f = _Rg4Fixture();
+    await f.setUp();
+    await f.familyStore.acceptRg4PrivacyNotice();
+    final initial = await f.engine.savedCommon();
+    final clock = HlcClock(node: 'aritz-phone', last: initial.maxStamp);
+    final remote = initial.set(clock, Collections.surprises, 's-moved', {
+      'recipientId': 'leo',
+      'title': 'Microscopio',
+      'status': 'idea',
+      'year': 2026,
+      'archived': false,
+      'surprise': true,
+    });
+    final aside = await f.queue.add(
+      FamilyDoc.empty(_kListId).set(clock, Collections.gifts, 's-moved', {
+        'recipientId': 'aritz',
+      }),
+      giftPeople: const {
+        's-moved': ['leo', 'aritz'],
+      },
+      setAside: true,
+    );
+    // Nobody can answer for a change that never leaves this browser.
+    final other = await f.queue.add(
+      FamilyDoc.empty(_kListId).set(clock, Collections.gifts, 'other', {
+        'title': 'Edit',
+      }),
+      giftPeople: const {
+        'other': ['leo'],
+      },
+      setAside: true,
+    );
+    await f.engine.sync();
+    expect(f.engine.setAsideCount, 2);
+    final declared = f.transport.inventories['web-nora']!.inventory.entries;
+    expect(declared, isEmpty);
+    expect((await f.queue.entries()).map((e) => e.id), [aside, other]);
+
+    await f.publishRemoteRg4Simple(remote, revision: 2);
+    await f.engine.sync();
+    final after = await f.openRemoteRg4Simple();
+    expect(after.record(Collections.surprises, 's-moved')!.isDeleted, isTrue);
+    final moved = [
+      for (final collection in [Collections.gifts, Collections.surprises])
+        for (final record in after.recordsIn(collection))
+          if (record['title'] == 'Microscopio')
+            (collection, record['recipientId']),
+    ];
+    // Aritz shows their gifts in this family.
+    expect(moved, [(Collections.gifts, 'aritz')]);
+    expect(f.engine.setAsideCount, 1);
+    expect((await f.queue.entries()).map((e) => e.id), [other]);
+  });
+
   test('late return with no authenticated mailbox result keeps the sent revision pending', () async {
     final f = _Rg4Fixture();
     await f.setUp();
@@ -1244,7 +1299,7 @@ void main() {
   );
 
   test(
-    'inventory includes apart, undoable and unclassified encrypted sources',
+    'inventory includes undoable encrypted sources, not the set aside ones',
     () async {
       final f = _Rg4Fixture();
       await f.setUp();
@@ -1265,13 +1320,8 @@ void main() {
       await f.familyStore.acceptRg4PrivacyNotice();
       await f.engine.sync();
       final inventory = f.transport.inventories['web-nora']!.inventory;
-      expect(inventory.entries.map((entry) => entry.id), unorderedEquals(ids));
-      expect(
-        inventory.entries
-            .singleWhere((entry) => entry.id == ids.first)
-            .personId,
-        ids.first,
-      );
+      // The unclassified one was set aside by the first reading of the queue.
+      expect(inventory.entries.map((entry) => entry.id), [ids.last]);
       for (final entry in inventory.entries) {
         f.transport.requests.add(
           V2MigrationRequest(

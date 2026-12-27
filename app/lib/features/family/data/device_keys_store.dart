@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/device_keys.dart';
+import 'family_store.dart' show FamilyStoreUnavailable;
 import 'generation_storage.dart';
 import 'storage.dart';
 import 'storage_providers.dart';
@@ -102,16 +103,22 @@ class DeviceKeysStore {
 
   /// Crea y guarda las claves de este móvil. Nunca las regenera en
   /// silencio: si ya hay unas, lanza [DeviceKeysStoreException] (perderlas
-  /// es un caso que decide la fase 2, no algo que se tape).
+  /// es un caso que decide la fase 2, no algo que se tape). Si el almacén
+  /// las tenía y al leerlas no respondió, [FamilyStoreUnavailable].
   Future<DeviceKeys> create() => _serial(() async {
     _guard();
-    if (await (_secrets as GenerationSecretStore).managed) {
+    final scoped = _secrets as GenerationSecretStore;
+    if (await scoped.managed) {
       throw const DeviceKeysStoreException(
         'usa la preparación durable de generación',
       );
     }
     if (await _secrets.read(kDeviceKeysSecret) != null) {
       throw const DeviceKeysStoreException('este móvil ya tiene claves');
+    }
+    final name = '${await scoped.prefix()}$kDeviceKeysSecret';
+    if (await rereadSecret(scoped.root, name) != null) {
+      throw const FamilyStoreUnavailable();
     }
     final fresh = await DeviceKeys.generate();
     await _secrets.write(kDeviceKeysSecret, jsonEncode(fresh.toJson()));
@@ -166,7 +173,7 @@ class DeviceKeysStore {
   Future<SurpriseKeyring> updateKeyring(
     String listId,
     SurpriseKeyring Function(SurpriseKeyring current) update, {
-    void Function()? onChange,
+    void Function({required Set<String> removedPeople})? onChange,
   }) => _serial(() async {
     _guard();
     final stored = await _readStoredKeyring();
@@ -181,7 +188,7 @@ class DeviceKeysStore {
     if (onChange != null &&
         !identical(current, next) &&
         jsonEncode(current.toJson()) != jsonEncode(next.toJson())) {
-      onChange();
+      onChange(removedPeople: {...current.people}..removeAll(next.people));
     }
     await _writeKeyring(listId, next, excluded);
     return next;

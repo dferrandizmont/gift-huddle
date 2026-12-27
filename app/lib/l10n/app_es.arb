@@ -855,8 +855,32 @@
   "@giftsEmptyMessage": {
     "description": "Explicación del estado vacío de la lista de una persona."
   },
+  "giftsEmptyOnlyGivesMessage": "Esta persona solo regala, así que su lista está vacía.",
+  "@giftsEmptyOnlyGivesMessage": {
+    "description": "Explicación del estado vacío de la lista de quien solo regala (no recibe regalos)."
+  },
   "giftsHiddenTitle": "Regalos ocultos",
   "giftsHiddenBody": "Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.",
+  "giftsUpdatingList": "Actualizando la lista…",
+  "@giftsUpdatingList": {
+    "description": "Lo que va donde irían los regalos mientras se comprueba un cambio en los móviles de la familia. Sale pasados 300 ms; el lector de pantalla lo anuncia una vez."
+  },
+  "giftsUpdatingShort": "Actualizando…",
+  "@giftsUpdatingShort": {
+    "description": "Lo mismo, donde iría la cifra de regalos de una fila."
+  },
+  "giftsUnavailableShort": "Lista no disponible",
+  "@giftsUnavailableShort": {
+    "description": "Donde iría la cifra de regalos de una fila cuando no se pueden leer."
+  },
+  "giftsUnavailableTitle": "Ahora no se puede leer la lista",
+  "@giftsUnavailableTitle": {
+    "description": "Título cuando no se pueden leer los regalos en este móvil."
+  },
+  "giftsUnavailableBody": "Los regalos no se han borrado. Toca «Reintentar»; si sigue igual, cierra la app y vuelve a abrirla.",
+  "@giftsUnavailableBody": {
+    "description": "Explicación bajo giftsUnavailableTitle. «Reintentar» es el botón healthRetry."
+  },
   "giftTagSurprise": "Sorpresa",
   "@giftTagSurprise": {
     "description": "Etiqueta de un regalo sorpresa."
@@ -5208,6 +5232,14 @@
   "@recoveryPendingBody": {
     "description": "Explicación mientras se prepara o actualiza la copia."
   },
+  "recoveryPostponedTitle": "El código todavía no cubre el último cambio",
+  "@recoveryPostponedTitle": {
+    "description": "Título cuando el servidor no admite más copias hoy y la guardada no tiene las claves actuales de la familia."
+  },
+  "recoveryPostponedBody": "Al añadir o quitar móviles hace falta otra copia y hoy ya no se pueden guardar más. Hasta entonces, las palabras solas podrían no recuperar la lista: conserva este móvil y abre la app mañana con conexión.",
+  "@recoveryPostponedBody": {
+    "description": "Qué hacer mientras la copia no cubre el último cambio de móviles."
+  },
   "recoveryAttentionTitle": "Hay que revisar el código",
   "@recoveryAttentionTitle": {
     "description": "Título del estado que necesita atención en Código de recuperación."
@@ -5428,6 +5460,14 @@
   "@recoveryCloseLater": {
     "description": "Botón que cierra el flujo del código sin esperar a la copia."
   },
+  "recoveryProblemTooManyTitle": "Demasiados intentos por ahora",
+  "@recoveryProblemTooManyTitle": {
+    "description": "Título cuando el servidor no admite más copias o intentos por ahora."
+  },
+  "recoveryProblemTooManyBody": "El servidor ha puesto un límite para proteger tu lista. Se conserva lo que has hecho. Inténtalo más tarde; si hoy has cambiado el código varias veces, espera a mañana.",
+  "@recoveryProblemTooManyBody": {
+    "description": "Qué hacer cuando se han agotado las copias o los intentos de hoy."
+  },
   "recoveryProblemOfflineTitle": "Sin conexión",
   "@recoveryProblemOfflineTitle": {
     "description": "Título del problema de red al recuperar o mantener el código."
@@ -5467,6 +5507,14 @@
   "recoveryProblemIncompleteBody": "Falta una parte de la lista. Lo descargado se conserva. Inténtalo de nuevo cuando tengas conexión. Si tienes otro móvil conectado a esta familia, también puedes abrir allí la app un momento.",
   "@recoveryProblemIncompleteBody": {
     "description": "Explicación del problema de recuperación incompleta."
+  },
+  "recoveryProblemNoticeTitle": "Falta aceptar el aviso",
+  "@recoveryProblemNoticeTitle": {
+    "description": "Título cuando no se ha aceptado el aviso de cómo se guardan las sorpresas al crear el código."
+  },
+  "recoveryProblemNoticeBody": "Para preparar el código hay que aceptar antes «Cómo se guardan las sorpresas». No ha cambiado nada: pulsa «Continuar» para verlo otra vez.",
+  "@recoveryProblemNoticeBody": {
+    "description": "Explicación cuando falta aceptar el aviso de las sorpresas."
   },
   "recoveryProblemBusyTitle": "Hay otra operación en marcha",
   "@recoveryProblemBusyTitle": {

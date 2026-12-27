@@ -42,6 +42,8 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/gifts_notice.dart';
+import '../../family/presentation/gifts_pending.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/presentation/family_texts.dart';
@@ -379,8 +381,15 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
       onTap: _add,
     );
     // Sin regalos no hay nada que buscar: sin lupa.
-    // Los deseos también se buscan (ADR 0010).
-    final hasGifts = view.gifts.isNotEmpty || view.visibleWishes.isNotEmpty;
+    // Los deseos también se buscan (ADR 0010). Con la búsqueda abierta, que
+    // los regalos falten un momento no la quita.
+    final pendingGifts = ref.watch(
+      giftsNoticeProvider.select((notice) => notice.pending),
+    );
+    final hasGifts =
+        view.gifts.isNotEmpty ||
+        view.visibleWishes.isNotEmpty ||
+        (pendingGifts && _searchOpen);
     final searching =
         people.isNotEmpty &&
         hasGifts &&
@@ -419,198 +428,213 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         // fuera de pantalla.
         body: StaggerScope(
           color: t.bg,
-          child: SafeArea(
-            bottom: false,
-            child: Column(
-              children: [
-                ContentWidth(
-                  maxWidth: RegalosLayout.listColumn,
-                  child: ScreenHeader(
-                    title: l10n.navPeople,
-                    actions: [if (hasGifts) searchButton, addButton],
+          child: GiftsAnnouncer(
+            // Con dos paneles lo dice la ficha de al lado: una sola vez.
+            enabled: people.isNotEmpty && !panes,
+            child: SafeArea(
+              bottom: false,
+              child: Column(
+                children: [
+                  ContentWidth(
+                    maxWidth: RegalosLayout.listColumn,
+                    child: ScreenHeader(
+                      title: l10n.navPeople,
+                      actions: [if (hasGifts) searchButton, addButton],
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: StateSwitcher(
-                    stateKey: people.isEmpty ? 'empty' : 'list',
-                    child: people.isEmpty
-                        ? Column(
-                            children: [
-                              Expanded(
-                                child: EmptyState(
-                                  icon: AppIcons.people,
-                                  title: l10n.emptyPeopleTitle,
-                                  message: l10n.emptyPeopleMessage,
-                                  color: t.bg,
-                                ),
-                              ),
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 24),
-                                // Entra tras el título y la frase, a 40 ms de
-                                // distancia, como el resto del estado vacío.
-                                child: StaggerScope(
-                                  step: const Duration(milliseconds: 40),
-                                  delay: const Duration(milliseconds: 120),
-                                  maxItems: 1,
-                                  color: t.bg,
-                                  child: StaggerItem(
-                                    index: 0,
-                                    dy: 8,
-                                    // Centrado: sus bordes caen a medio píxel.
-                                    margin: const EdgeInsets.all(1),
-                                    child: FilledButton(
-                                      onPressed: _add,
-                                      child: Text(l10n.obPeopleAdd),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          )
-                        : _withSearch(
-                            context,
-                            hasGifts: hasGifts,
-                            searching: searching,
-                            child: ContentListView(
-                              maxWidth: RegalosLayout.listColumn,
-                              storageKey: const PageStorageKey<String>(
-                                'people-list',
-                              ),
-                              padding: EdgeInsets.only(
-                                bottom: addGiftButtonClearance(context),
-                              ),
+                  Expanded(
+                    child: StateSwitcher(
+                      stateKey: people.isEmpty ? 'empty' : 'list',
+                      child: people.isEmpty
+                          ? Column(
                               children: [
-                                // Regalos en secreto guardados solo en este móvil.
-                                const PendingGiftsNotice(),
-                                // En un móvil quitado de la familia, por qué
-                                // las filas no llevan regalos.
-                                if (ref.watch(giftsHiddenByRemovalProvider))
-                                  const Padding(
-                                    padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
-                                    child: HiddenGiftsNote(),
+                                Expanded(
+                                  child: EmptyState(
+                                    icon: AppIcons.people,
+                                    title: l10n.emptyPeopleTitle,
+                                    message: l10n.emptyPeopleMessage,
+                                    color: t.bg,
                                   ),
-                                if (upcoming.isNotEmpty &&
-                                    widget.upcomingStyle == UpcomingStyle.row)
-                                  StaggerItem(
-                                    index: order++,
-                                    child: Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        8,
-                                        0,
-                                        8,
-                                        8,
-                                      ),
-                                      child: DecoratedBox(
-                                        decoration: BoxDecoration(
-                                          border: Border(
-                                            bottom: BorderSide(
-                                              color: t.separator,
-                                            ),
-                                          ),
-                                        ),
-                                        child: Padding(
-                                          padding: const EdgeInsets.only(
-                                            bottom: 8,
-                                          ),
-                                          child: UpcomingOccasionRow(
-                                            next: upcoming.first,
-                                          ),
-                                        ),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 24),
+                                  // Entra tras el título y la frase, a 40 ms de
+                                  // distancia, como el resto del estado vacío.
+                                  child: StaggerScope(
+                                    step: const Duration(milliseconds: 40),
+                                    delay: const Duration(milliseconds: 120),
+                                    maxItems: 1,
+                                    color: t.bg,
+                                    child: StaggerItem(
+                                      index: 0,
+                                      dy: 8,
+                                      // Centrado: sus bordes caen a medio píxel.
+                                      margin: const EdgeInsets.all(1),
+                                      child: FilledButton(
+                                        onPressed: _add,
+                                        child: Text(l10n.obPeopleAdd),
                                       ),
                                     ),
                                   ),
-                                if (upcoming.isNotEmpty &&
-                                    widget.upcomingStyle ==
-                                        UpcomingStyle.carousel) ...[
-                                  StaggerItem(
-                                    index: order++,
-                                    child: SectionHeader(
-                                      title: l10n.peopleUpcomingTitle,
-                                      trailing: l10n.todayShort(now),
-                                      bordered: false,
-                                      padding: const EdgeInsets.fromLTRB(
+                                ),
+                              ],
+                            )
+                          : _withSearch(
+                              context,
+                              hasGifts: hasGifts,
+                              searching: searching,
+                              child: ContentListView(
+                                maxWidth: RegalosLayout.listColumn,
+                                storageKey: const PageStorageKey<String>(
+                                  'people-list',
+                                ),
+                                padding: EdgeInsets.only(
+                                  bottom: addGiftButtonClearance(context),
+                                ),
+                                children: [
+                                  // Regalos en secreto guardados solo en este móvil.
+                                  const PendingGiftsNotice(),
+                                  // Sin poder leer los regalos, qué pasa y qué
+                                  // hacer.
+                                  if (!panes)
+                                    const GiftsUnavailableNote(
+                                    padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
+                                  ),
+                                  // En un móvil quitado de la familia, por qué
+                                  // las filas no llevan regalos.
+                                  if (ref.watch(giftsHiddenByRemovalProvider))
+                                    const Padding(
+                                      padding: EdgeInsets.fromLTRB(
                                         16,
                                         4,
                                         16,
                                         8,
                                       ),
+                                      child: HiddenGiftsNote(),
                                     ),
-                                  ),
-                                  StaggerItem(
-                                    index: order++,
-                                    child: CountdownCarousel(
-                                      items: upcoming,
-                                      now: now,
-                                    ),
-                                  ),
-                                ],
-                                // Con dos paneles, el título de la cabecera ya dice
-                                // «Personas»: la lista empieza en la primera fila.
-                                if (!panes)
-                                  StaggerItem(
-                                    index: order++,
-                                    child: SectionHeader(
-                                      title: l10n.navPeople,
-                                      trailing: '${people.length}',
-                                      padding: const EdgeInsets.fromLTRB(
-                                        16,
-                                        12,
-                                        16,
-                                        8,
-                                      ),
-                                    ),
-                                  ),
-                                SelectionScope(
-                                  selectedId: palette == null
-                                      ? null
-                                      : widget.selectedId,
-                                  fill: palette == null
-                                      ? t.surface
-                                      : (t.isDark
-                                            ? palette.tintD
-                                            : palette.pastel),
-                                  border: palette == null
-                                      ? t.separator
-                                      : (t.isDark
-                                            ? palette.tintaD
-                                            : palette.tinta),
-                                  child: AnimatedRows(
-                                    quiet: fromRemote,
-                                    rows: [
-                                      for (final person in people)
-                                        AnimatedRowItem(
-                                          id: person.id,
-                                          child: StaggerItem(
-                                            index: order++,
-                                            // Con dos paneles, el recuadro de
-                                            // la fila elegida va por detrás.
-                                            flat:
-                                                !(panes &&
-                                                    person.id ==
-                                                        widget.selectedId),
-                                            margin: panes
-                                                ? EdgeInsets.zero
-                                                : kEntranceVeilMargin,
-                                            child: _PersonRow(
-                                              person: person,
-                                              now: now,
-                                              panes: panes,
-                                              selected:
-                                                  panes &&
-                                                  person.id ==
-                                                      widget.selectedId,
+                                  if (upcoming.isNotEmpty &&
+                                      widget.upcomingStyle == UpcomingStyle.row)
+                                    StaggerItem(
+                                      index: order++,
+                                      child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          8,
+                                          0,
+                                          8,
+                                          8,
+                                        ),
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            border: Border(
+                                              bottom: BorderSide(
+                                                color: t.separator,
+                                              ),
+                                            ),
+                                          ),
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(
+                                              bottom: 8,
+                                            ),
+                                            child: UpcomingOccasionRow(
+                                              next: upcoming.first,
                                             ),
                                           ),
                                         ),
-                                    ],
+                                      ),
+                                    ),
+                                  if (upcoming.isNotEmpty &&
+                                      widget.upcomingStyle ==
+                                          UpcomingStyle.carousel) ...[
+                                    StaggerItem(
+                                      index: order++,
+                                      child: SectionHeader(
+                                        title: l10n.peopleUpcomingTitle,
+                                        trailing: l10n.todayShort(now),
+                                        bordered: false,
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          4,
+                                          16,
+                                          8,
+                                        ),
+                                      ),
+                                    ),
+                                    StaggerItem(
+                                      index: order++,
+                                      child: CountdownCarousel(
+                                        items: upcoming,
+                                        now: now,
+                                      ),
+                                    ),
+                                  ],
+                                  // Con dos paneles, el título de la cabecera ya dice
+                                  // «Personas»: la lista empieza en la primera fila.
+                                  if (!panes)
+                                    StaggerItem(
+                                      index: order++,
+                                      child: SectionHeader(
+                                        title: l10n.navPeople,
+                                        trailing: '${people.length}',
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          12,
+                                          16,
+                                          8,
+                                        ),
+                                      ),
+                                    ),
+                                  SelectionScope(
+                                    selectedId: palette == null
+                                        ? null
+                                        : widget.selectedId,
+                                    fill: palette == null
+                                        ? t.surface
+                                        : (t.isDark
+                                              ? palette.tintD
+                                              : palette.pastel),
+                                    border: palette == null
+                                        ? t.separator
+                                        : (t.isDark
+                                              ? palette.tintaD
+                                              : palette.tinta),
+                                    child: AnimatedRows(
+                                      quiet: fromRemote,
+                                      rows: [
+                                        for (final person in people)
+                                          AnimatedRowItem(
+                                            id: person.id,
+                                            child: StaggerItem(
+                                              index: order++,
+                                              // Con dos paneles, el recuadro de
+                                              // la fila elegida va por detrás.
+                                              flat:
+                                                  !(panes &&
+                                                      person.id ==
+                                                          widget.selectedId),
+                                              margin: panes
+                                                  ? EdgeInsets.zero
+                                                  : kEntranceVeilMargin,
+                                              child: _PersonRow(
+                                                person: person,
+                                                now: now,
+                                                panes: panes,
+                                                selected:
+                                                    panes &&
+                                                    person.id ==
+                                                        widget.selectedId,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -719,7 +743,11 @@ class _PersonRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final complete = ref.watch(personCompletionProvider(person.id)).complete;
+    // Mientras falte algo por leer: ni «Sin regalos» ni «todo comprado».
+    final reading = ref.watch(giftsNoticeProvider);
+    final complete =
+        ref.watch(personCompletionProvider(person.id)).complete &&
+        !reading.pending;
     // Con regalos en secreto que este móvil no ve, la fila no lleva cifras: ni
     // cuántos regalos hay ni cuántos faltan; en su lugar, el bloque fijo.
     final locked = ref.watch(lockedPeopleProvider).contains(person.id);
@@ -733,24 +761,32 @@ class _PersonRow extends ConsumerWidget {
     // Quien solo regala (1.0.6) no recibe regalos: en vez de «0 regalos», lo
     // dice la etiqueta.
     final onlyGives = person.noGifts;
-    final pendingText = locked || onlyGives || total == 0
+    final pendingText =
+        locked || onlyGives || total == 0 || (reading.pending && pending == 0)
         ? null
         : (pending > 0 ? l10n.personPendingBuy(pending) : l10n.personAllBought);
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1).
     final freeWishes = ref.watch(freeWishCountsProvider).ofPerson(person.id);
     final hidden = ref.watch(giftsHiddenByRemovalProvider);
-    final meta = <String>[
+    final unknown = reading.pending && total == 0 && !locked && !onlyGives;
+    final parts = <String>[
       ?person.relation,
       ?ageText(l10n, person, now),
       if (onlyGives)
         l10n.personNoGiftsLabel
-      else if (!locked) ...[
+      else if (unknown) ...[
+        // La cifra no se sabe: en su sitio, qué pasa (tras la espera).
+        if (freeWishes > 0) l10n.wishCount(freeWishes),
+        giftsSlotText(l10n, reading),
+      ] else if (!locked) ...[
         // Sin regalos pero con deseos: solo «4 deseos» (QA 1.0.7, m11).
         hidden && freeWishes == 0
             ? l10n.giftsHiddenTitle
             : giftsAndWishesText(l10n, total, freeWishes),
       ],
-    ].join(' · ');
+    ].where((part) => part.isNotEmpty).join(' · ');
+    // La línea se guarda aunque aún no diga nada.
+    final meta = unknown && parts.isEmpty ? '\u00A0' : parts;
     final semanticLabel =
         '${person.name}. ${[if (meta.isNotEmpty) meta, ?pendingText, if (locked) secretBlockLabel(l10n, person.name, web: web, title: surprises)].join(' · ')}';
     void open() {
@@ -814,7 +850,10 @@ class _PersonRow extends ConsumerWidget {
                   if (locked) ...[
                     const SizedBox(height: 6),
                     SizedBox(
-                      height: 36,
+                      height: secretStripHeight(
+                        context,
+                        lines: surprises == null ? 2 : 1,
+                      ),
                       child: SecretStrip(
                         key: ValueKey<String>('secret-strip:${person.id}'),
                         shown: true,
@@ -910,7 +949,10 @@ class _PersonRow extends ConsumerWidget {
                               if (locked) ...[
                                 const SizedBox(height: 8),
                                 SizedBox(
-                                  height: 36,
+                                  height: secretStripHeight(
+                                    context,
+                                    lines: surprises == null ? 2 : 1,
+                                  ),
                                   child: SecretStrip(
                                     key: ValueKey<String>(
                                       'secret-strip:${person.id}',

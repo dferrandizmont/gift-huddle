@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/storage.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/lock/presentation/lock_gate.dart';
 import 'package:regalos/features/lock/presentation/lock_screen.dart';
@@ -55,6 +56,17 @@ Future<void> settle(WidgetTester tester) async {
   await tester.pump();
 }
 
+/// Repinta hasta que sale [expected]. Por el camino nunca debe verse la app ni
+/// la propuesta de crear un PIN, salvo que sea lo que se espera.
+Future<void> settleUntil(WidgetTester tester, Finder expected) async {
+  for (var i = 0; i < 100 && expected.evaluate().isEmpty; i++) {
+    expect(find.text('LA APP'), findsNothing);
+    expect(find.byType(PinSetupScreen), findsNothing);
+    await settle(tester);
+  }
+  expect(expected, findsOneWidget);
+}
+
 Future<void> typePin(WidgetTester tester, String pin) async {
   for (final digit in pin.split('')) {
     await tester.tap(find.text(digit));
@@ -74,6 +86,19 @@ class LockFailingStore extends MemorySecretStore {
     }
     return super.read(key);
   }
+}
+
+/// Almacén que tiene la identidad pero responde que no está.
+class UnreadIdentityStore extends MemorySecretStore
+    implements ListableSecretStore {
+  bool unread = false;
+
+  @override
+  Future<String?> read(String key) async =>
+      unread && key == 'family.identity' ? null : super.read(key);
+
+  @override
+  Future<List<String>> listKeys() async => values.keys.toList();
 }
 
 void main() {
@@ -104,6 +129,53 @@ void main() {
     // Ya se lee el bloqueo: sin PIN toca crearlo, y la app sigue tapada.
     expect(find.byType(PinSetupScreen), findsOneWidget);
     expect(find.text('LA APP'), findsNothing);
+  });
+
+  testWidgets('si la lista no se puede leer ahora, lo dice y reintenta', (
+    tester,
+  ) async {
+    final store = UnreadIdentityStore();
+    final broken = FakePhone(secrets: store);
+    addTearDown(broken.dispose);
+    await tester.runAsync(
+      () => broken.container
+          .read(familyControllerProvider.notifier)
+          .createFamily(deviceName: 'A'),
+    );
+    store.unread = true;
+    broken.restart();
+    await pumpGate(tester, broken);
+    await settleUntil(
+      tester,
+      find.text('No se ha podido leer la lista de este móvil'),
+    );
+    expect(find.text('LA APP'), findsNothing);
+
+    // Si sigue sin responder, no pasa a la bienvenida.
+    await tester.tap(find.text('Reintentar'));
+    await tester.pump();
+    await settleUntil(tester, find.text('Reintentar'));
+    expect(find.text('LA APP'), findsNothing);
+
+    store.unread = false;
+    await tester.tap(find.text('Reintentar'));
+    await tester.pump();
+    await settleUntil(tester, find.byType(PinSetupScreen));
+    expect(find.text('Reintentar'), findsNothing);
+  });
+
+  testWidgets('una lista dañada no tapa Ajustes', (tester) async {
+    await tester.runAsync(
+      () => phone.container
+          .read(familyControllerProvider.notifier)
+          .createFamily(deviceName: 'A'),
+    );
+    phone.secrets.values.remove('family.localKey');
+    phone.restart();
+    await pumpGate(tester, phone);
+    expect(phone.container.read(familyControllerProvider).hasError, isTrue);
+    expect(find.text('LA APP'), findsOneWidget);
+    expect(find.text('Reintentar'), findsNothing);
   });
 
   testWidgets('sin familia no hay nada que proteger', (tester) async {

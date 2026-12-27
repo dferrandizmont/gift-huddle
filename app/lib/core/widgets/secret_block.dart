@@ -178,6 +178,8 @@ class SecretBlockCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
+    // Con letra grande no se recorta nada: el bloque crece lo que haga falta.
+    final large = MediaQuery.textScalerOf(context).scale(16) > 16 * 1.3;
     final card = ClipRRect(
       borderRadius: RegalosShape.card,
       child: DecoratedBox(
@@ -232,8 +234,10 @@ class SecretBlockCard extends StatelessWidget {
                         children: [
                           Text(
                             title ?? l10n.secretBlockTitle(name),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
+                            maxLines: large ? null : 2,
+                            overflow: large
+                                ? TextOverflow.visible
+                                : TextOverflow.ellipsis,
                             textAlign: TextAlign.start,
                             style: t.styles.rowTitle.copyWith(
                               fontWeight: FontWeight.w600,
@@ -242,8 +246,8 @@ class SecretBlockCard extends StatelessWidget {
                           Text(
                             note ?? secretBlockNoteText(l10n, web: web),
                             textAlign: TextAlign.start,
-                            maxLines: note == null ? 2 : null,
-                            overflow: note == null
+                            maxLines: note == null && !large ? 2 : null,
+                            overflow: note == null && !large
                                 ? TextOverflow.ellipsis
                                 : TextOverflow.visible,
                             style: t.styles.meta,
@@ -400,6 +404,15 @@ class _StripLabel extends StatelessWidget {
       },
     );
   }
+}
+
+/// El alto de una [SecretStrip] bajo un nombre: 36, y con letra grande lo que
+/// pidan sus [lines] líneas (con 36 el texto salía cortado por abajo).
+double secretStripHeight(BuildContext context, {required int lines}) {
+  final scaler = MediaQuery.textScalerOf(context);
+  return scaler.scale(16) <= 16 * 1.3
+      ? 36
+      : math.max(36, scaler.scale(12) * 1.2 * lines + 8);
 }
 
 /// La versión en franja del bloque, para el hueco de las celdas de una fila de

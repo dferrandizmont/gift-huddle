@@ -7,12 +7,14 @@ import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/motion/animated_rows.dart' show recentlyDeletedProvider;
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/sync/pairing_v2.dart'
     show syncProtocolOf, kSyncProtocolV2;
+import '../../../core/sync/person_view.dart' show PersonViewIdentity;
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
 import '../../../core/sync/wish_plan.dart';
@@ -143,12 +145,14 @@ final ownHiddenPeopleProvider = Provider<Set<String>>((ref) {
   // conectó, por si ese móvil cambia de persona.
   final extra = ref.read(familyStoreProvider).screenExtraHiddenPeople;
   if (extra.isNotEmpty) {
-    return {...ref.watch(_ownHiddenOfDevice), ...extra};
+    return {...ref.watch(ownHiddenOfDeviceProvider), ...extra};
   }
-  return ref.watch(_ownHiddenOfDevice);
+  return ref.watch(ownHiddenOfDeviceProvider);
 });
 
-final _ownHiddenOfDevice = Provider<Set<String>>((ref) {
+/// [ownHiddenPeopleProvider] sin lo que añade la web. No lo leas directamente:
+/// es público solo para que el corte a RG 4 lo vuelva a calcular.
+final ownHiddenOfDeviceProvider = Provider<Set<String>>((ref) {
   final family = ref.watch(familyControllerProvider).value;
   final identity = family?.identity;
   if (family == null || identity == null) return const <String>{};
@@ -157,7 +161,14 @@ final _ownHiddenOfDevice = Provider<Set<String>>((ref) {
     if (snapshot != null && snapshot.viewer == viewerKeyOf(identity)) {
       return snapshot.view.ownPeople;
     }
-    return {...identity.formerSelf, ?identity.selfRecipientId};
+    // Mientras llega la primera vista RG 4, tampoco lo de quien fue antes este
+    // móvil según sus propias fichas.
+    final view = ref.watch(screenRegistryViewProvider).value;
+    return {
+      ...identity.formerSelf,
+      ?identity.selfRecipientId,
+      if (view != null) ...PersonViewIdentity.formerPeopleOf(view),
+    };
   }
   final registry = ref.watch(screenRegistryViewProvider);
   final fallback = ownHiddenPeople(
@@ -431,34 +442,66 @@ final _stableOwnHiddenProvider = Provider<Set<String>>((ref) {
 
 /// La última proyección que se pintó y de quién era.
 class _RetainedProjection {
-  (String, String, String?, bool, String, String)? viewer;
+  (String, String, String?, bool, String)? viewer;
   _ProjectionInputs? inputs;
   FamilyDoc? common;
   Set<String>? hiddenGiftIds;
   Object? familyAuthorization;
   Object? syncAuthorization;
+  Object? syncAccess;
   (String, Object)? syncRevision;
   Map<String, FamilyDoc>? protectedGiftTombstones;
   AuthorizedProjection? value;
+
+  /// Regalos cuyo borrado ya se ha guardado en este móvil desde entonces.
+  final deletedGiftIds = <String>{};
+
+  /// Lo que ya se ha retirado de [value]. No vuelve hasta que se verifica una
+  /// proyección nueva, aunque la causa deje de poder leerse por el camino.
+  final withheldPeople = <String>{};
+  final withheldGiftIds = <String>{};
 }
 
 final _retainedProjection = Provider<_RetainedProjection>(
   (ref) => _RetainedProjection(),
 );
 
-/// Mientras termina el isolate, compone el común vigente con los ámbitos
-/// ya abiertos si los permisos de este espectador siguen vigentes.
-final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
+/// Lo que se pinta y si le falta algo mientras llega la proyección nueva.
+typedef _PaintedRead = ({AuthorizedProjection? projection, bool withheld});
+
+const _PaintedRead _nothingPainted = (projection: null, withheld: false);
+
+/// Lo que se pinta mientras se guarda material nuevo o termina el isolate.
+///
+/// La última proyección verificada sigue en pantalla, **entera y sin mezclar**,
+/// hasta que la nueva la sustituye de una vez: durante la espera nunca entra
+/// nada nuevo, solo puede salir. Sale todo si cambia quién mira, si el
+/// registro cambia, si este móvil pierde el acceso o si algo falla
+/// ([ProjectionChange.access]); y salen los regalos sueltos que lo ya leído
+/// quita a este espectador ([_withheldFrom]). Que los contenidos sean otros
+/// no es motivo para ocultar: hasta que se abren, este móvil no sabe más que
+/// antes de recibirlos.
+///
+/// Un cambio solo del común se compone con los ámbitos ya abiertos si los
+/// permisos siguen siendo los mismos.
+final _paintedReadProvider = Provider<_PaintedRead>((ref) {
   final current = ref.watch(familyControllerProvider);
-  if (current.isLoading || current.hasError) return null;
+  if (current.isLoading || current.hasError) return _nothingPainted;
   final family = current.value;
+  final retained = ref.read(_retainedProjection);
   final v4 = ref.watch(_v4ReadProvider);
   switch (v4.mode) {
     case _ReadMode.v4:
-      return v4.projection;
+      // Desde el corte manda la vista RG 4: lo anterior ya no se reutiliza.
+      retained.value = null;
+      return (projection: v4.projection, withheld: false);
     case _ReadMode.unknown:
-      // Sin vista de esta identidad no se pinta nada del documento.
-      return null;
+      // Sin vista de esta identidad no se pinta nada del documento, salvo
+      // lo que ya se veía mientras llega la primera después del corte.
+      final first = ref.watch(personViewProvider);
+      if (first.hasError || first.value?.snapshot != null) {
+        return _nothingPainted;
+      }
     case _ReadMode.legacy:
       break;
   }
@@ -476,10 +519,10 @@ final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
           identity.selfRecipientId,
           identity.paired,
           ([...identity.formerSelf]..sort()).join(','),
-          ([...own]..sort()).join(','),
         );
   final registry = ref.watch(localRegistryViewProvider);
   final revoked = ref.watch(syncProjectionRevokedProvider);
+  final revokedViewer = ref.watch(syncProjectionRevokedViewerProvider);
   final currentInputs = ref.watch(_projectionInputsProvider);
   final inputsKnown =
       !registry.isLoading &&
@@ -492,8 +535,11 @@ final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
       !currentInputs.hasError &&
       currentInputs.hasValue;
   final inputs = currentInputs.value;
-  final retained = ref.read(_retainedProjection);
-  if (!updating && !projected.isLoading && !projected.hasError && inputsKnown) {
+  if (v4.mode == _ReadMode.legacy &&
+      !updating &&
+      !projected.isLoading &&
+      !projected.hasError &&
+      inputsKnown) {
     final value = projected.value;
     retained
       ..viewer = viewer
@@ -502,86 +548,284 @@ final _paintedProjectionProvider = Provider<AuthorizedProjection?>((ref) {
       ..hiddenGiftIds = family?.hiddenGiftIds
       ..familyAuthorization = family?.authorizationRevision
       ..syncAuthorization = write.authorizationRevision
+      ..syncAccess = write.accessRevision
       ..syncRevision = write.revision
       ..protectedGiftTombstones = family?.protectedGiftTombstones
-      ..value = value;
-    return value;
+      ..value = value
+      ..deletedGiftIds.clear()
+      ..withheldPeople.clear()
+      ..withheldGiftIds.clear();
+    return (projection: value, withheld: false);
   }
   final previousInputs = retained.inputs;
   final previousCommon = retained.common;
   final previous = retained.value;
-  if ((!projected.isLoading && !updating) ||
-      projected.hasError ||
-      currentInputs.hasError ||
-      family == null ||
+  if (family == null ||
       viewer == null ||
-      retained.viewer != viewer ||
       previousInputs == null ||
       previousCommon == null ||
       previous == null) {
-    return null;
+    return _nothingPainted;
   }
+  final common = family.doc;
+  final view = registry.value;
+  if (retained.viewer != viewer ||
+      retained.syncAccess != write.accessRevision ||
+      common.listId != previousCommon.listId ||
+      syncProtocolOf(common) != syncProtocolOf(previousCommon) ||
+      projected.hasError ||
+      currentInputs.hasError ||
+      registry.hasError ||
+      revoked.hasError ||
+      revoked.value == true ||
+      revokedViewer == (identity!.listId, identity.node) ||
+      // Una lectura terminada sin vista o sin entradas no acredita nada.
+      (!registry.isLoading && view == null) ||
+      (inputsKnown && !updating && inputs == null) ||
+      !_keepsAccess(
+        previousInputs,
+        previous,
+        common,
+        view ?? previousInputs.view,
+        inputsKnown && !updating ? inputs : null,
+      )) {
+    // Lo que se retira no vuelve hasta que se verifica otra vez.
+    retained.value = null;
+    return _nothingPainted;
+  }
+  retained.deletedGiftIds
+    ..addAll(ref.read(recentlyDeletedProvider))
+    ..addAll([
+      for (final scope in family.protectedGiftTombstones.values)
+        ...?scope.collections[Collections.gifts]?.keys,
+    ]);
+
   final newTombstones =
       family.protectedGiftTombstones != retained.protectedGiftTombstones;
   final resealed =
-      write.revision?.$1 == family.doc.listId &&
+      write.revision?.$1 == common.listId &&
       write.revision != retained.syncRevision;
   // El borrado local solo añade lápidas y el resellado verificado conserva
-  // los ámbitos. Una escritura incierta invalida esta autorización retenida.
+  // los ámbitos.
   final verifiedWrites =
       family.authorizationRevision == retained.familyAuthorization &&
       write.authorizationRevision == retained.syncAuthorization &&
       (resealed || newTombstones) &&
       !registry.isLoading &&
-      !registry.hasError &&
-      identical(registry.value, previousInputs.view) &&
+      identical(view, previousInputs.view) &&
       !revoked.isLoading &&
-      !revoked.hasError &&
       revoked.value == previousInputs.revoked;
-  if (inputsKnown && !updating) {
-    if (inputs == null ||
-        !inputs.samePermissions(
-          previousInputs,
-          verifiedWrites: verifiedWrites,
-        )) {
-      return null;
+  final sameInputs =
+      v4.mode == _ReadMode.legacy &&
+      retained.withheldPeople.isEmpty &&
+      retained.withheldGiftIds.isEmpty &&
+      setEquals(own, previousInputs.screenFor(identity).ownPeople) &&
+      (inputsKnown && !updating
+          ? inputs!.samePermissions(
+              previousInputs,
+              verifiedWrites: verifiedWrites,
+            )
+          : verifiedWrites) &&
+      mapEquals(publishedPolicies(common), publishedPolicies(previousCommon));
+  if (sameInputs) {
+    if (identical(common, previousCommon) &&
+        !newTombstones &&
+        setEquals(family.hiddenGiftIds, retained.hiddenGiftIds)) {
+      return (projection: previous, withheld: false);
     }
-  } else if (!verifiedWrites) {
-    return null;
+    final (:ownPeople, :alone) = previousInputs.screenFor(identity);
+    return (
+      projection: composeAuthorized(
+        common: common,
+        opened: previous.openedScopes,
+        slots: previousInputs.slots,
+        keyPeople: previousInputs.keyring.people,
+        view: previousInputs.view,
+        currentYear: clock.now().year,
+        includeArchived: true,
+        hiddenGiftIds: family.hiddenGiftIds,
+        localScopes: {
+          ...previousInputs.scopes,
+          if (newTombstones)
+            for (final e in family.protectedGiftTombstones.entries)
+              e.key: previousInputs.scopes[e.key]?.merge(e.value) ?? e.value,
+        },
+        ownPeople: ownPeople,
+        alone: alone,
+      ),
+      withheld: false,
+    );
   }
-  final common = family.doc;
-  if (identical(common, previousCommon) &&
-      !newTombstones &&
-      setEquals(family.hiddenGiftIds, retained.hiddenGiftIds)) {
-    return previous;
-  }
-  if (common.listId != previousCommon.listId ||
-      syncProtocolOf(common) != syncProtocolOf(previousCommon) ||
-      !mapEquals(
-        publishedPolicies(common),
-        publishedPolicies(previousCommon),
-      )) {
-    return null;
-  }
-  final (:ownPeople, :alone) = previousInputs.screenFor(identity);
-  return composeAuthorized(
+
+  final withheld = _withheldFrom(
+    previous,
     common: common,
-    opened: previous.openedScopes,
-    slots: previousInputs.slots,
-    keyPeople: previousInputs.keyring.people,
-    view: previousInputs.view,
-    currentYear: clock.now().year,
-    includeArchived: true,
-    hiddenGiftIds: family.hiddenGiftIds,
-    localScopes: {
-      ...previousInputs.scopes,
-      if (newTombstones)
-        for (final e in family.protectedGiftTombstones.entries)
-          e.key: previousInputs.scopes[e.key]?.merge(e.value) ?? e.value,
-    },
-    ownPeople: ownPeople,
-    alone: alone,
+    own: own,
+    view: view ?? previousInputs.view,
+    slots: inputsKnown && !updating ? inputs!.slots : previousInputs.slots,
+    keyring: inputsKnown && !updating
+        ? inputs!.keyring
+        : previousInputs.keyring,
   );
+  final people = retained.withheldPeople..addAll(withheld.people);
+  final giftIds = retained.withheldGiftIds..addAll(withheld.giftIds);
+  final deleted = retained.deletedGiftIds.where(
+    (id) => previous.doc.record(Collections.gifts, id) != null,
+  );
+  if (people.isEmpty &&
+      giftIds.isEmpty &&
+      deleted.isEmpty &&
+      own.every((p) => previous.lockedBlocks.contains(SecretBlock(p))) &&
+      setEquals(family.hiddenGiftIds, retained.hiddenGiftIds)) {
+    return (projection: previous, withheld: false);
+  }
+  return (
+    projection: previous.withholding(
+      people: people,
+      lockedPeople: own,
+      giftIds: {...giftIds, ...deleted},
+      hiddenGiftIds: family.hiddenGiftIds,
+    ),
+    withheld: people.isNotEmpty || giftIds.isNotEmpty,
+  );
+});
+
+/// Si este espectador conserva todo el acceso con el que se verificó
+/// [projection]. [inputs] solo se conoce cuando ya se han vuelto a leer.
+///
+/// Las claves de alguien borrado de la familia se purgan sin que este móvil
+/// pierda nada de los demás.
+bool _keepsAccess(
+  _ProjectionInputs previous,
+  AuthorizedProjection projection,
+  FamilyDoc common,
+  RegistryView view,
+  _ProjectionInputs? inputs,
+) {
+  final opened = projection.openedScopes.keys.where(
+    (person) =>
+        common.record(Collections.recipients, person)?.isDeleted != true,
+  );
+  return !view.revokedByOthers &&
+      view.me == previous.view.me &&
+      view.myPerson == previous.view.myPerson &&
+      (view.selfApproved || !previous.view.selfApproved) &&
+      opened.every(view.selfEntitled) &&
+      (inputs == null ||
+          (!inputs.revoked && inputs.keyring.people.containsAll(opened)));
+}
+
+/// Lo que [projection] ya no puede enseñar según lo que se ha leído: los
+/// regalos de las personas propias, los de quien pasa a estar protegido sin
+/// que este móvil pueda abrir su bloque, y los que el común ha pasado a una
+/// de esas personas.
+({Set<String> people, Set<String> giftIds}) _withheldFrom(
+  AuthorizedProjection projection, {
+  required FamilyDoc common,
+  required Set<String> own,
+  required RegistryView view,
+  required SlotSet slots,
+  required SurpriseKeyring keyring,
+}) {
+  final closed = <String, bool>{};
+  bool isClosed(Object? person) =>
+      person is String &&
+      closed.putIfAbsent(person, () {
+        if (own.contains(person) || view.myPerson == person) {
+          // La excepción del móvil solo ya está en [own].
+          return own.contains(person);
+        }
+        final hasKey = keyring.people.contains(person);
+        if (hasKey && view.selfEntitled(person)) return false;
+        return lockedPolicy(
+          common: common,
+          slots: slots,
+          view: view,
+          personId: person,
+          hasKey: hasKey,
+        ).hideOwnGifts;
+      });
+  final moved = common.collections[Collections.gifts] ?? const {};
+  final people = <String>{};
+  final giftIds = <String>{};
+  final gifts = projection.doc.collections[Collections.gifts] ?? const {};
+  for (final MapEntry(key: id, value: gift) in gifts.entries) {
+    if (gift.isDeleted) continue;
+    final person = gift['recipientId'];
+    if (isClosed(person)) people.add(person as String);
+    final now = moved[id];
+    if (now != null && !now.isDeleted && isClosed(now['recipientId'])) {
+      giftIds.add(id);
+    }
+  }
+  return (people: people, giftIds: giftIds);
+}
+
+final _paintedProjectionProvider = Provider<AuthorizedProjection?>(
+  (ref) => ref.watch(_paintedReadProvider.select((read) => read.projection)),
+);
+
+/// Si las listas de regalos ya dicen todo lo que este móvil puede ver.
+enum GiftsReadState {
+  /// Una lista vacía está vacía de verdad.
+  ready,
+
+  /// Se está actualizando y falta algo por pintar: no hay que tomar una lista
+  /// vacía por «no hay regalos».
+  updating,
+
+  /// No se han podido leer los regalos en este móvil; siguen guardados.
+  unavailable,
+}
+
+/// Lo que tienen que mirar las pantallas antes de decir que no hay regalos.
+/// En la web y en las familias v1, siempre [GiftsReadState.ready].
+final giftsReadStateProvider = Provider<GiftsReadState>((ref) {
+  if (!ref.read(familyStoreProvider).supportsSecretScopes) {
+    return GiftsReadState.ready;
+  }
+  final current = ref.watch(familyControllerProvider);
+  final family = current.value;
+  if (family == null || !family.hasFamily) return GiftsReadState.ready;
+  // El móvil retirado tiene su propio aviso ([giftsHiddenByRemovalProvider]).
+  if (ref.watch(syncProjectionRevokedProvider).value == true) {
+    return GiftsReadState.ready;
+  }
+  final painted = ref.watch(_paintedReadProvider);
+  if (painted.withheld) return GiftsReadState.updating;
+  if (painted.projection != null) return GiftsReadState.ready;
+  final registry = ref.watch(localRegistryReadProvider);
+  if (ref.watch(_v4ReadProvider).mode == _ReadMode.unknown &&
+      registry.value?.hasV2Identity != true &&
+      ref
+              .read(familyControllerProvider.notifier)
+              .initialLocalPersonView(family) !=
+          null) {
+    return GiftsReadState.ready;
+  }
+  if (syncProtocolOf(family.doc) != kSyncProtocolV2 &&
+      registry.value?.hasV2Identity == false) {
+    return GiftsReadState.ready;
+  }
+  final view = ref.watch(localRegistryViewProvider);
+  final person = ref.watch(personViewProvider);
+  final projected = ref.watch(authorizedProjectionProvider);
+  if (current.hasError ||
+      registry.hasError ||
+      view.hasError ||
+      person.hasError ||
+      projected.hasError) {
+    return GiftsReadState.unavailable;
+  }
+  return current.isLoading ||
+          registry.isLoading ||
+          view.isLoading ||
+          person.isLoading ||
+          projected.isLoading ||
+          ref.watch(syncProjectionWriteProvider).updatingList ==
+              family.doc.listId
+      ? GiftsReadState.updating
+      : GiftsReadState.unavailable;
 });
 
 /// The only application document intended for derived views.
@@ -663,7 +907,10 @@ final webPendingSecretGiftIdsProvider = Provider<Set<String>>((ref) {
 /// La decisión de ocultar es síncrona (1.0.6, QA M2): mientras la proyección
 /// carga (por ejemplo un fotograma al girar) o falla, no se vuelve a «no hay
 /// bloques», que pintaba un instante la ficha normal de quien no debe ver sus
-/// regalos; se usa la política publicada y la persona de este móvil.
+/// regalos: la persona de este móvil está cerrada siempre, también mientras se
+/// lee. A las demás, protegidas, no se las da por cerradas hasta saberlo: sus
+/// regalos no se pintan, pero el estado es el de [giftsReadStateProvider] y no
+/// se dice que este móvil no los enseña (1.0.19).
 final secretBlocksProvider = Provider<List<SecretBlock>>((ref) {
   final projection = ref.watch(_paintedProjectionProvider);
   if (projection != null) return projection.lockedBlocks;
@@ -674,6 +921,7 @@ final secretBlocksProvider = Provider<List<SecretBlock>>((ref) {
   if (family == null) return const [];
   final published = family.commonPolicies;
   final own = ref.watch(ownHiddenPeopleProvider);
+  final known = ref.watch(giftsReadStateProvider) == GiftsReadState.ready;
   // La web (1.0.6): lo que abre no es un bloque.
   final opened =
       ref.read(familyStoreProvider).openedSecretPeople ?? const <String>{};
@@ -683,7 +931,8 @@ final secretBlocksProvider = Provider<List<SecretBlock>>((ref) {
   final people = {
     for (final record in family.doc.recordsIn(Collections.recipients))
       if (Recipient.fromRecord(record) case final Recipient person
-          when (published[person.id]?.hideOwnGifts == true &&
+          when (known &&
+                  published[person.id]?.hideOwnGifts == true &&
                   !opened.contains(person.id)) ||
               own.contains(person.id))
         person.id,

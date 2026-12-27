@@ -40,11 +40,14 @@ import '../../gifts/presentation/gift_actions.dart'
     show advanceGiftStatus, canChangeGiftStatus, showGiftStatusPicker;
 import '../../gifts/application/pending_gift_status.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
+import '../../gifts/presentation/pending_gift_delete.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
+import '../application/gifts_notice.dart';
 import '../application/wish_service.dart';
 import '../../gifts/presentation/wish_editor.dart' show wishProblemText;
 import 'family_texts.dart';
+import 'gifts_pending.dart';
 import 'giver_person_flow.dart';
 import 'giver_picker.dart';
 import 'reparto_grid.dart';
@@ -1137,6 +1140,10 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
 
   void _pick(Gift gift, String? giverId) {
     if (!ref.read(giftGiverEditableProvider(gift.id))) return;
+    if (showPendingDeleteNotice(context, gift)) {
+      setState(() => _openId = null);
+      return;
+    }
     final view = ref.read(familyViewProvider);
     if (giverId == view.resolveGiver(gift.giverId)?.id &&
         view.giversByOriginalId[gift.giverId]?.archived != true) {
@@ -1166,6 +1173,10 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
   /// Asigna una persona de la familia como quién regala, al momento. En un
   /// regalo secreto pasa antes por el paso explícito.
   Future<void> _pickPerson(Gift gift, GiverPersonCandidate candidate) async {
+    if (showPendingDeleteNotice(context, gift)) {
+      setState(() => _openId = null);
+      return;
+    }
     unawaited(flush());
     final previous = ref.read(familyViewProvider).repartoGiverId(gift);
     WishResult? planFailure;
@@ -1379,9 +1390,15 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
         ? formatCents(cents, l10n.localeName)
         : l10n.familyNoPrice;
 
+    // Sin ningún regalo a la vista y con algo por leer, la hoja no dice que
+    // nadie regala nada.
+    final reading = ref.watch(giftsNoticeProvider);
     final Widget title;
     final String sub;
-    if (allAssigned) {
+    if (reading.pending && gifts.isEmpty) {
+      title = const GiftsPending.inline();
+      sub = '';
+    } else if (allAssigned) {
       title = Text(
         l10n.repartoSheetAllAssigned(person.name),
         style: t.styles.screenTitleSmall.copyWith(fontSize: 18, height: 1.3),

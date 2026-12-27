@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -32,6 +33,7 @@ import '../../../core/widgets/danger_button.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/edge_swipe_back.dart';
 import '../../../core/widgets/editor_sheet_body.dart';
+import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/link_icon_button.dart';
 import '../../../core/widgets/more_details.dart';
 import '../../../core/widgets/occasion_icons.dart';
@@ -48,6 +50,7 @@ import '../../family/application/family_actions.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/application/wish_service.dart';
 import '../../family/application/self_recipient_provider.dart';
 import '../../family/presentation/family_texts.dart';
@@ -59,6 +62,7 @@ import '../../lock/application/lock_controller.dart';
 import '../../web_board/application/gift_editor_panel.dart';
 import '../../web_board/application/web_board.dart';
 import '../../web_device/application/web_app_provider.dart';
+import '../../web_device/application/web_device_providers.dart';
 import '../../web_device/application/web_pending_work.dart';
 import '../application/delivered_arm.dart';
 import '../application/person_completion.dart';
@@ -66,6 +70,7 @@ import '../domain/store_from_url.dart';
 import 'gift_actions.dart';
 import 'gift_link_actions.dart';
 import 'editor_footer_row.dart';
+import 'pending_gift_delete.dart';
 import 'wish_editor.dart'
     show openWishEditor, openWishPlanEditor, showWishProblem;
 
@@ -107,6 +112,12 @@ Future<String?> openGiftEditor(
   // recibir el regalo (o viene ya elegida), el alta pasa directa al editor de
   // deseos, con la ocasión de origen; si se elige después, en cualquier
   // selector, el editor se cierra llevando lo escrito y se abre el de deseos.
+  // Quitado el móvil de la familia, lo nuevo saldría ya oculto: las pantallas
+  // no lo ofrecen y los atajos de teclado no abren nada.
+  if (gift == null &&
+      ProviderScope.containerOf(context).read(giftsHiddenByRemovalProvider)) {
+    return Future.value();
+  }
   if (gift == null) {
     final reader = ProviderScope.containerOf(context).read(wishReaderProvider);
     if (reader != null) {
@@ -135,7 +146,13 @@ Future<String?> openGiftEditor(
       }
     }
   }
+  // Recién borrado: no se abre, se dice (con «Deshacer»).
+  if (gift != null && showPendingDeleteNotice(context, gift)) {
+    return Future.value();
+  }
   final handoff = <(String, VisibleWishPatch)>[];
+  // Si el editor cambia de sitio, la pantalla que lo abrió puede no estar ya.
+  final navigator = Navigator.maybeOf(context, rootNavigator: true);
   return _openGiftEditorFrame(
     context,
     gift: gift,
@@ -147,9 +164,18 @@ Future<String?> openGiftEditor(
     suggestVisible: suggestVisible,
     onOwnPerson: (id, draft) => handoff.add((id, draft)),
   ).then((id) async {
-    if (handoff.isNotEmpty && context.mounted) {
+    if (handoff.isNotEmpty) {
       final (person, draft) = handoff.first;
-      return openWishEditor(context, recipientId: person, draft: draft);
+      if (context.mounted) {
+        return openWishEditor(context, recipientId: person, draft: draft);
+      }
+      if (navigator != null && navigator.mounted) {
+        return openWishEditor(
+          navigator.context,
+          recipientId: person,
+          draft: draft,
+        );
+      }
     }
     return id;
   });
@@ -239,6 +265,122 @@ Future<String?> _openGiftEditorFrame(
       : showCardSheet<String>(context, builder: editor);
 }
 
+/// Abre en la hoja de siempre el editor que el panel del tablero deja a medias
+/// porque la ventana se ha estrechado, con lo que tenía escrito. Si el panel
+/// vuelve con cambios sin guardar, el editor regresa a él.
+///
+/// Si la app se va (bloqueo, desconexión) o la web pide antes un aval, el
+/// borrador se descarta.
+void carryGiftEditor(
+  BuildContext context,
+  ProviderContainer container,
+  GiftEditorPanelController panel,
+  GiftEditorRequest request,
+) {
+  // Se llama a mitad de un desmontaje: ni [context] ni [container] (que puede
+  // estar ya cerrado) se miran hasta después. Y la pantalla estrecha que
+  // sustituye al panel pide el foco al acabar el fotograma: la hoja se abre en
+  // el siguiente, para quedarse ella con él.
+  _afterNextFrame(() {
+    final draft = request.draft;
+    if (!context.mounted ||
+        draft is! _EditorDraft ||
+        container.read(webDeviceStateProvider).needsVoucher) {
+      panel.finish(request);
+      return;
+    }
+    final navigator = Navigator.of(context, rootNavigator: true);
+    _closeEditorPopups(navigator, draft.dialogs);
+    if (panel.takeBack(request)) return;
+    var returned = false;
+    showCardSheet<String>(
+      context,
+      builder: (sheet) => GiftEditorScreen(
+        gift: request.gift,
+        initialRecipientId: request.recipientId,
+        initialOccasionId: request.occasionId,
+        initialGiverId: request.giverId,
+        initialStatus: request.status,
+        chooseRecipient: request.chooseRecipient,
+        onOwnPerson: request.onOwnPerson,
+        draft: draft,
+        onReturnToPanel: (latest) {
+          request.draft = latest;
+          if (!panel.takeBack(request)) return;
+          returned = true;
+          Navigator.of(sheet).pop();
+        },
+      ),
+    ).then((id) {
+      if (!returned) panel.finish(request, id);
+    });
+  });
+}
+
+void _afterNextFrame(VoidCallback then) {
+  final binding = WidgetsBinding.instance;
+  binding.addPostFrameCallback((_) {
+    binding.addPostFrameCallback((_) => then());
+    binding.scheduleFrame();
+  });
+}
+
+/// Cierra lo que el editor tenía abierto encima (selectores y preguntas) al
+/// irse con su sitio. [open] es su registro, vivo: lo que ya se cerró solo (un
+/// desplegable que pierde su campo) no está. Nunca quita una pantalla.
+void _closeEditorPopups(NavigatorState navigator, Map<Object, String?> open) {
+  var left = open.length;
+  if (left == 0) return;
+  navigator.popUntil((route) => route is! PopupRoute || left-- <= 0);
+}
+
+/// Lo que un editor de regalo lleva escrito y elegido, para volver a montarlo
+/// igual en otro sitio. Solo en memoria.
+class _EditorDraft {
+  const _EditorDraft({
+    required this.texts,
+    required this.recipientId,
+    required this.giverId,
+    required this.giverPersonId,
+    required this.occasionId,
+    required this.status,
+    required this.surprise,
+    required this.visible,
+    required this.isRequest,
+    required this.requestedBy,
+    required this.moreOpen,
+    required this.storeTouched,
+    required this.autoStore,
+    required this.tried,
+    required this.rejected,
+    required this.focused,
+    required this.dialogs,
+  });
+
+  /// Los campos, en el orden de `_fields`, con su cursor.
+  final List<TextEditingValue> texts;
+  final String recipientId;
+  final String giverId;
+  final String? giverPersonId;
+  final String occasionId;
+  final GiftStatus status;
+  final bool surprise;
+  final bool visible;
+  final bool isRequest;
+  final String requestedBy;
+  final bool moreOpen;
+  final bool storeTouched;
+  final String? autoStore;
+  final bool tried;
+  final String? rejected;
+
+  /// El campo con el foco, o `null`.
+  final int? focused;
+
+  /// El registro de lo que el editor tenía abierto encima.
+  final Map<Object, String?> dialogs;
+}
+
 const String _none = '__none__';
 
 /// El valor «ninguno» de los selectores del editor (sin ocasión, sin quien
@@ -266,7 +408,19 @@ class GiftEditorScreen extends ConsumerStatefulWidget {
     this.asDialog = false,
     this.asPanel = false,
     this.onClose,
+    this.panelRequest,
+    this.draft,
+    this.onReturnToPanel,
   });
+
+  /// En el panel, su petición: al desmontarse deja ahí lo no guardado.
+  final GiftEditorRequest? panelRequest;
+
+  /// Lo que se llevaba escrito al cambiar de sitio (de [carryGiftEditor]).
+  final Object? draft;
+
+  /// En la hoja de un editor que venía del panel: lo devuelve a él.
+  final ValueChanged<Object>? onReturnToPanel;
 
   /// El regalo que se edita, o `null` para uno nuevo.
   final Gift? gift;
@@ -340,6 +494,11 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
   final _actualKey = GlobalKey();
   final _moreKey = GlobalKey();
   final _requestNameKey = GlobalKey();
+  final _recipientKey = GlobalKey();
+  final _rejectedKey = GlobalKey();
+
+  /// Lleva la vista al motivo de un guardado que no sale.
+  final _errorReveal = ErrorReveal();
   final _plannedFocus = FocusNode();
   final _actualFocus = FocusNode();
   final _requestNameFocus = FocusNode();
@@ -648,6 +807,19 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       _originalDraft = _draft();
     }
     _initialSignature ??= _signature();
+    // Se toma ya: al desmontarse ya no hay por dónde buscarlo.
+    _rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
+    // Después de anotar cómo estaba al abrirse: lo traído cuenta como cambios.
+    final draft = widget.draft;
+    if (!_restored && draft is _EditorDraft) {
+      _restored = true;
+      _restore(draft);
+    }
+    if (widget.onReturnToPanel != null && _returnRef == null) {
+      final panel = ref.read(giftEditorPanelProvider);
+      panel.onHostBack = _returnToPanel;
+      _returnRef = panel;
+    }
     if (widget.asPanel && _panelRef == null) {
       final panel = ref.read(giftEditorPanelProvider);
       panel.dirtyCheck = _isDirty;
@@ -656,8 +828,163 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     }
   }
 
+  bool _restored = false;
+  NavigatorState? _rootNavigator;
+
+  /// El nodo que envuelve el formulario entero.
+  final _formFocus = FocusNode(skipTraversal: true);
+  GiftEditorPanelController? _returnRef;
+
+  List<TextEditingController> get _fields => [
+    _title,
+    _planned,
+    _actual,
+    _store,
+    _url,
+    _note,
+    _description,
+    _size,
+    _requestNote,
+    _requestName,
+  ];
+
+  _EditorDraft _snapshot() {
+    final fields = _fields;
+    // Solo si el foco está dentro del formulario: al desmontarse, lo de fuera
+    // puede estar ya a medio desmontar y no se puede preguntar por ello.
+    final primary = FocusManager.instance.primaryFocus;
+    final focused = primary != null && primary.ancestors.contains(_formFocus)
+        ? primary.context
+              ?.findAncestorStateOfType<EditableTextState>()
+              ?.widget
+              .controller
+        : null;
+    final index = fields.indexWhere((c) => identical(c, focused));
+    return _EditorDraft(
+      texts: [for (final c in fields) c.value],
+      recipientId: _recipientId,
+      giverId: _giverId,
+      giverPersonId: _giverPersonId,
+      occasionId: _occasionId,
+      status: _status,
+      surprise: _surprise,
+      visible: _visible,
+      isRequest: _isRequest,
+      requestedBy: _requestedBy,
+      moreOpen: _moreOpen,
+      storeTouched: _storeTouched,
+      autoStore: _autoStore,
+      tried: _tried,
+      rejected: _rejected,
+      focused: index < 0 ? null : index,
+      dialogs: _dialogs,
+    );
+  }
+
+  void _restore(_EditorDraft draft) {
+    final fields = _fields;
+    for (var i = 0; i < fields.length; i++) {
+      fields[i].value = draft.texts[i].copyWith(composing: TextRange.empty);
+    }
+    _recipientId = draft.recipientId;
+    _giverId = draft.giverId;
+    _giverPersonId = draft.giverPersonId;
+    _occasionId = draft.occasionId;
+    _status = draft.status;
+    _surprise = draft.surprise;
+    _visible = draft.visible;
+    _isRequest = draft.isRequest;
+    _requestedBy = draft.requestedBy;
+    _moreOpen = draft.moreOpen;
+    _storeTouched = draft.storeTouched;
+    _autoStore = draft.autoStore;
+    _tried = draft.tried;
+    _rejected = draft.rejected;
+    final focused = draft.focused;
+    if (focused != null) _refocus(fields[focused], draft.texts[focused]);
+  }
+
+  /// Devuelve el foco al campo de [controller] cuando ya está montado. El
+  /// formulario es perezoso: si el campo queda lejos, baja hasta él.
+  void _refocus(
+    TextEditingController controller,
+    TextEditingValue value, [
+    int steps = 0,
+  ]) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      EditableText? field;
+      void visit(Element element) {
+        final child = element.widget;
+        if (child is EditableText && identical(child.controller, controller)) {
+          field = child;
+        } else if (field == null) {
+          element.visitChildren(visit);
+        }
+      }
+
+      context.visitChildElements(visit);
+      if (field == null) {
+        if (steps >= 12 || !_scroll.hasClients) return;
+        final position = _scroll.position;
+        if (position.pixels >= position.maxScrollExtent) return;
+        _scroll.jumpTo(
+          math.min(
+            position.maxScrollExtent,
+            position.pixels + position.viewportDimension * 0.8,
+          ),
+        );
+        _refocus(controller, value, steps + 1);
+        return;
+      }
+      field!.focusNode.requestFocus();
+      // En el navegador, tomar el foco selecciona todo: se repone el cursor.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) controller.selection = value.selection;
+      });
+      WidgetsBinding.instance.scheduleFrame();
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  /// El panel ha reaparecido: con cambios sin guardar, el editor vuelve a él
+  /// (si no tiene otra cosa encima). Sin cambios se queda en su hoja.
+  void _returnToPanel() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_needsConfirm ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      widget.onReturnToPanel!(_snapshot());
+    });
+  }
+
+  @override
+  void deactivate() {
+    // Antes de desmontar los campos: todavía se sabe cuál tiene el foco.
+    final request = widget.panelRequest;
+    if (request != null) {
+      final dirty = _needsConfirm;
+      _panelRef?.stash(request, dirty ? _snapshot() : null);
+      // Sin nada que llevarse, lo que tuviera abierto no se queda suelto.
+      final navigator = _rootNavigator;
+      if (!dirty && navigator != null && _dialogs.isNotEmpty) {
+        final open = _dialogs;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (navigator.mounted) _closeEditorPopups(navigator, open);
+        });
+      }
+    }
+    super.deactivate();
+  }
+
   @override
   void dispose() {
+    final returning = _returnRef;
+    if (returning != null && returning.onHostBack == _returnToPanel) {
+      returning.onHostBack = null;
+    }
     final token = _workToken;
     if (token != null) _pendingWork?.unregister(token);
     // Otro editor del panel ya pudo ocupar el sitio: solo se suelta lo propio.
@@ -681,6 +1008,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       c.dispose();
     }
     _titleFocus.dispose();
+    _formFocus.dispose();
     _plannedFocus.dispose();
     _actualFocus.dispose();
     _requestNameFocus.dispose();
@@ -839,12 +1167,20 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     );
     // La persona de este móvil no recibe regalos: lo suyo es un deseo propio.
     final service = ref.read(wishServiceProvider);
-    final result = _isOwnPerson
-        ? await service.createOwn(patch)
-        : await service.suggest(_recipientId, patch);
+    // Si revienta (el disco, IndexedDB), es un «no se ha guardado» más: el
+    // editor no se queda «guardando».
+    WishResult result;
+    try {
+      result = _isOwnPerson
+          ? await service.createOwn(patch)
+          : await service.suggest(_recipientId, patch);
+    } on Object {
+      result = const WishResult.failed(WishProblem.failed);
+    }
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);
+      closeKeyboardIfShort(context);
       showWishProblem(
         context,
         ref,
@@ -979,6 +1315,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         // Otro móvil cambió algo mientras se editaba: no se ha guardado nada,
         // el aviso dice por qué y no se dibuja el visto.
         setState(() => _busy = false);
+        closeKeyboardIfShort(context);
         showRegalosSnackBar(
           context,
           SnackBar(
@@ -1025,6 +1362,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         // No se ha guardado nada y el formulario se conserva: el motivo, junto
         // a los campos.
         ref.read(hapticsProvider).medium();
+        closeKeyboardIfShort(context);
         final message = protectedGiftRejectedText(
           l10n,
           e.reason,
@@ -1035,11 +1373,12 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
           _busy = false;
           _rejected = message;
         });
-        unawaited(_scrollToTop());
+        unawaited(_errorReveal.show(_rejectedKey, fromTop: true));
       }
     } on Object {
       if (mounted) {
         setState(() => _busy = false);
+        closeKeyboardIfShort(context);
         showRegalosSnackBar(
           context,
           SnackBar(content: Text(l10n.giftSaveError)),
@@ -1127,94 +1466,27 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     ].join(' · ');
   }
 
-  Future<void> _scrollToTop() async {
-    if (!_scroll.hasClients || _scroll.offset <= 0) {
-      return;
-    }
-    final reduce = RegalosMotion.of(context).reduce;
-    await _scroll.animateTo(
-      0,
-      duration: reduce ? Duration.zero : RegalosSprings.snapDuration,
-      curve: RegalosCurves.snap,
-    );
-  }
-
-  /// La clave del campo que lleva el foco [focus].
-  GlobalKey? _titleKeyFor(FocusNode focus) => identical(focus, _titleFocus)
-      ? _titleKey
-      : (identical(focus, _requestNameFocus)
-            ? _requestNameKey
-            : (identical(focus, _actualFocus) ? _actualKey : _priceKey));
-
-  /// Lleva la vista hasta el primer campo con error, de arriba abajo.
+  /// Lleva la vista hasta el primer campo con error, de arriba abajo, con su
+  /// aviso a la vista.
   Future<void> _showFirstError() async {
-    final reduce = RegalosMotion.of(context).reduce;
-    BuildContext? target;
-    final FocusNode focus;
     if (_recipientId.isEmpty) {
-      // El aviso de la persona está arriba del todo.
-      if (_scroll.hasClients && _scroll.offset > 0) {
-        await _scroll.animateTo(
-          0,
-          duration: reduce ? Duration.zero : RegalosSprings.snapDuration,
-          curve: RegalosCurves.snap,
-        );
-      }
+      // Lo siguiente es elegir persona: con poco alto, sin teclado.
+      closeKeyboardIfShort(context);
+      await _errorReveal.show(_recipientKey, fromTop: true);
       return;
-    } else if (_title.text.trim().isEmpty) {
-      target = _titleKey.currentContext;
-      focus = _titleFocus;
-    } else if (_badPrice(_planned)) {
-      target = _priceKey.currentContext;
-      focus = _plannedFocus;
-    } else if (_badPrice(_actual)) {
-      // «Más detalles» acaba de abrirse: el campo aparece en un par de
-      // cuadros.
-      for (var i = 0; i < 3 && _actualKey.currentContext == null; i++) {
-        await WidgetsBinding.instance.endOfFrame;
-        if (!mounted) return;
-      }
-      target = _actualKey.currentContext;
-      focus = _actualFocus;
-    } else {
-      target = _requestNameKey.currentContext;
-      focus = _requestNameFocus;
     }
-    if (target == null || !target.mounted) {
-      // La lista no tiene montado ese campo (está lejos): primero se lleva
-      // hasta arriba, donde están los campos, y luego se afina.
-      if (!_scroll.hasClients) {
-        return;
-      }
-      await _scroll.animateTo(
-        0,
-        duration: reduce ? Duration.zero : RegalosSprings.snapDuration,
-        curve: RegalosCurves.snap,
-      );
-      if (!mounted) {
-        return;
-      }
-      target = _titleKeyFor(focus)?.currentContext;
-      if (target == null || !target.mounted) {
-        return;
-      }
-    }
-    // Solo se mueve lo que haga falta para verlo: cada política mueve en un
-    // sentido (hacia arriba o hacia abajo) y la otra no hace nada.
-    Future<void> reveal(ScrollPositionAlignmentPolicy policy) =>
-        Scrollable.ensureVisible(
-          target!,
-          alignmentPolicy: policy,
-          duration: reduce ? Duration.zero : RegalosSprings.snapDuration,
-          curve: RegalosCurves.snap,
-        );
-    final scrolling = Future.wait([
-      reveal(ScrollPositionAlignmentPolicy.keepVisibleAtStart),
-      reveal(ScrollPositionAlignmentPolicy.keepVisibleAtEnd),
-    ]);
+    final (key, focus) = _title.text.trim().isEmpty
+        ? (_titleKey, _titleFocus)
+        : _badPrice(_planned)
+        ? (_priceKey, _plannedFocus)
+        : _badPrice(_actual)
+        ? (_actualKey, _actualFocus)
+        : (_requestNameKey, _requestNameFocus);
+    await _errorReveal.show(key);
     // El cursor se queda en el campo que hay que corregir.
-    focus.requestFocus();
-    await scrolling;
+    if (mounted) {
+      focus.requestFocus();
+    }
   }
 
   /// Cambia la persona: si la ocasión elegida es el cumpleaños de otra, ya no
@@ -1300,10 +1572,8 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       setState(() => _giverPersonId = personId);
       return;
     }
-    final added = await addPersonAsGiverExplicitly(
-      context,
-      ref,
-      candidate.person,
+    final added = await _trackedDialog(
+      () => addPersonAsGiverExplicitly(context, ref, candidate.person),
     );
     if (added != null && mounted) {
       setState(() => _giverPersonId = personId);
@@ -1315,9 +1585,8 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
   Future<void> _addPerson() async {
     final l10n = AppLocalizations.of(context);
     final people = ref.read(familyFullViewProvider).recipients;
-    final result = await showPersonSheet(
-      context,
-      defaultColorIndex: people.length,
+    final result = await _trackedDialog(
+      () => showPersonSheet(context, defaultColorIndex: people.length),
     );
     if (result == null || !mounted) {
       return;
@@ -1742,6 +2011,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
           // El guardado se rechazó: el motivo, arriba, y el formulario
           // intacto.
           UnfoldSection(
+            key: _rejectedKey,
             show: _rejected != null,
             child: Padding(
               padding: const EdgeInsets.only(bottom: 16),
@@ -1753,12 +2023,14 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
           ),
           if (_choosing) ...[
             _RecipientChooser(
+              key: _recipientKey,
               label: l10n.fieldFor,
               options: personOptions,
               value: _recipientId,
               invalid: _tried && _recipientId.isEmpty,
               onChanged: _pickRecipient,
               onAddPerson: _addPerson,
+              track: (open) => _trackedDialog(open),
             ),
             recipientNotice,
             gap,
@@ -1811,6 +2083,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
           ],
           if (!_choosing) ...[
             PickerField<String>(
+              track: (open) => _trackedDialog(open),
               label: l10n.fieldFor,
               value: _recipientId,
               options: personOptions,
@@ -1825,6 +2098,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 PickerField<String>(
+                  track: (open) => _trackedDialog(open),
                   label: l10n.fieldGiver,
                   value: chosenPerson != null
                       ? (chosenActive ?? '$_personPrefix$chosenPerson')
@@ -1893,6 +2167,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             ),
           ),
           PickerField<String>(
+            track: (open) => _trackedDialog(open),
             label: l10n.fieldOccasion,
             value: occasions.any((o) => o.id == _occasionId)
                 ? _occasionId
@@ -2066,6 +2341,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                     children: [
                       const SizedBox(height: 12),
                       PickerField<String>(
+                        track: (open) => _trackedDialog(open),
                         label: l10n.giftRequestedByField,
                         value:
                             _requestedBy == _other ||
@@ -2173,6 +2449,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         ];
         return ListView(
           controller: _scroll,
+          scrollCacheExtent: _errorReveal.listCacheExtent,
           // En el diálogo la lista mide lo que su contenido y solo
           // se desplaza si no cabe en la ventana.
           shrinkWrap: dialog,
@@ -2204,14 +2481,23 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                       ),
                     ],
                   ),
+                  const ShortSheetFooter(),
                 ]
-              : [const ShortSheetHeader(), ...identity, gap, ...details],
+              : [
+                  const ShortSheetHeader(),
+                  ...identity,
+                  gap,
+                  ...details,
+                  const ShortSheetFooter(),
+                ],
         );
       },
     );
     // Los campos del panel miden lo mismo que los de la hoja: 48 de alto, del
     // tema.
-    final body = hideForm ? const SizedBox.expand() : bodyList;
+    final body = hideForm
+        ? const SizedBox.expand()
+        : _errorReveal.watch(bodyList);
     // Esc cierra el editor, como la «x» de la cabecera (la hoja no se cierra
     // tocando fuera: tiene datos sin guardar). Ya guardado o guardando, no. El
     // foco es de la tarjeta desde que se abre (en un regalo nuevo lo toma el
@@ -2227,6 +2513,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         }
       },
       child: Focus(
+        focusNode: _formFocus,
         autofocus: !(_isNew && (!_choosing || _recipientId.isNotEmpty)),
         skipTraversal: true,
         // Sin nodo de accesibilidad propio: uniría lo de debajo en uno solo.
@@ -2374,12 +2661,14 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
 /// hay ninguna persona, la invitación a crear la primera.
 class _RecipientChooser extends StatelessWidget {
   const _RecipientChooser({
+    super.key,
     required this.label,
     required this.options,
     required this.value,
     required this.invalid,
     required this.onChanged,
     required this.onAddPerson,
+    required this.track,
   });
 
   final String label;
@@ -2388,6 +2677,9 @@ class _RecipientChooser extends StatelessWidget {
   final bool invalid;
   final ValueChanged<String> onChanged;
   final VoidCallback onAddPerson;
+
+  /// Ver [PickerField.track].
+  final Future<String?> Function(Future<String?> Function() open) track;
 
   @override
   Widget build(BuildContext context) {
@@ -2407,6 +2699,7 @@ class _RecipientChooser extends StatelessWidget {
     } else {
       body = PickerField<String>(
         key: const ValueKey('recipient-picker'),
+        track: track,
         label: label,
         value: value,
         options: options,

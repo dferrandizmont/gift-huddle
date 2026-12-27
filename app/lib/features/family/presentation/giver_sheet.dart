@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
+import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/person_avatar.dart';
 import '../../../core/widgets/picker_field.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
@@ -100,6 +103,10 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
         initial;
   }
 
+  /// Lleva la hoja hasta el aviso de lo que no se puede guardar.
+  final _errorReveal = ErrorReveal();
+  final _nameKey = GlobalKey();
+
   void _save() {
     final current = _current;
     // Enlazado, el nombre y el color son los de la persona: aquí no se editan
@@ -119,6 +126,7 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     var name = _name.text.trim();
     if (name.isEmpty) {
       setState(() => _showError = true);
+      unawaited(_errorReveal.show(_nameKey));
       return;
     }
     // Si el texto sigue como se cargó o se actualizó desde el documento (la
@@ -298,10 +306,12 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     final person = personId == null ? null : full.allRecipientsById[personId];
     final linked = personId != null;
     return SheetFrame(
+      reveal: _errorReveal,
       title: initial == null ? l10n.giverNew : l10n.giverEdit,
       onSave: _save,
       children: [
         TextField(
+          key: _nameKey,
           controller: _name,
           autofocus: initial == null,
           enabled: !linked,

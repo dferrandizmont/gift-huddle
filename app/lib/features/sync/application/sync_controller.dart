@@ -41,6 +41,7 @@ import 'family_devices.dart'
     show leaveFamily, localView, queueDeviceRemoval;
 import 'family_snapshot.dart';
 import 'generation_v2.dart';
+import 'giving_way.dart';
 import 'identity_rules_provider.dart' show identityRulesProvider;
 import 'migration_v2.dart';
 import 'pairing_v2_controller.dart'
@@ -143,6 +144,12 @@ class SyncController extends Notifier<SyncStatus> {
   Timer? _watchRetry;
   Timer? _peerPoll;
   Timer? _migrationPoll;
+
+  /// The next try to save the copy of the code when the family has keys that it
+  /// lacks. After [_kCopyRetries] in a row it waits for another round.
+  Timer? _copyRetry;
+  int _copyRetries = 0;
+  static const _kCopyRetries = 8;
   StreamSubscription<SyncEvent>? _watch;
   _Lifecycle? _observer;
 
@@ -194,6 +201,14 @@ class SyncController extends Notifier<SyncStatus> {
   /// el QR: este móvil no tiene a nadie emparejado ni va a invitar.
   bool _pollOnly = false;
   int _watchFailures = 0;
+
+  /// Since the current WebSocket opened.
+  Stopwatch? _watchOpen;
+
+  /// The last WebSocket opened and dropped before [SyncTiming.watchStableAfter].
+  /// The next one waits for its turn even if a round ends first: opening it
+  /// asks for another round, and they would follow one another without a pause.
+  bool _watchDropped = false;
 
   /// Si el WebSocket se cortó y al reabrirlo hay que ponerse al día.
   bool _catchUp = false;
@@ -252,6 +267,7 @@ class SyncController extends Notifier<SyncStatus> {
 
   void _dispose() {
     _debounce?.cancel();
+    _copyRetry?.cancel();
     _retry?.cancel();
     _watchRetry?.cancel();
     _migrationPoll?.cancel();
@@ -317,11 +333,17 @@ class SyncController extends Notifier<SyncStatus> {
 
   /// Completes a durable code removal while holding v2FamilyLockProvider.
   /// Returns true after retiring the remote list and selecting a local generation.
-  Future<bool> finishRecoveryRemovalWithinLock() async {
+  ///
+  /// With [givesWay], what it reads is given up when somebody waits for the
+  /// family.
+  Future<bool> finishRecoveryRemovalWithinLock({bool givesWay = false}) async {
     final store = ref.read(familyStoreProvider);
     final local = await AppSyncV2Local.load(ref);
-    final transport = ref.read(syncV2TransportProvider);
-    if (local == null || transport == null) throw SyncNotReadyException(state);
+    final wire = ref.read(syncV2TransportProvider);
+    if (local == null || wire == null) throw SyncNotReadyException(state);
+    final transport = givesWay
+        ? givingWay(wire, ref.read(v2FamilyLockProvider))
+        : wire;
     final recovery = ref.read(recoveryStoreProvider);
     if ((await recovery.readMaterial(local.identity.syncId))?['retired'] !=
         true) {
@@ -367,7 +389,7 @@ class SyncController extends Notifier<SyncStatus> {
       _v2Auth = null;
       await startNewGenerationV2(
         ref,
-        continueFamily: wasEpoch,
+        continueFamily: true,
         useSimpleCommonKey: wasEpoch,
       );
       if (ref.mounted) {
@@ -437,7 +459,10 @@ class SyncController extends Notifier<SyncStatus> {
         livePeople: const {},
       );
       if (view.pending.isNotEmpty || view.revokedByOthers) return false;
-      final transport = ref.read(syncV2TransportProvider)!;
+      final transport = givingWay(
+        ref.read(syncV2TransportProvider)!,
+        ref.read(v2FamilyLockProvider),
+      );
       final auth = V2Auth(
         syncId: local.identity.syncId,
         deviceId: local.identity.deviceId,
@@ -523,8 +548,22 @@ class SyncController extends Notifier<SyncStatus> {
   /// otros dentro los dejaba sin salida, porque su syncId no vuelve). Después
   /// este móvil estrena una generación propia sin otros móviles
   /// ([startNewGenerationV2]): para volver hay que conectarlo otra vez.
-  Future<void> stopSyncing() =>
-      _stopping ??= _stopSyncing().whenComplete(() => _stopping = null);
+  ///
+  /// The phone keeps its person and everything it could read. If the key store
+  /// does not answer, it throws before asking the server; if that happens
+  /// afterwards, [FamilyStore.departurePending] lets a retry, or the next
+  /// round, finish the same exit instead of taking it for a removal.
+  Future<void> stopSyncing() => _stopping ??= _stopSyncing()
+      .onError<FamilyStoreUnavailable>(
+        (_, stack) => Error.throwWithStackTrace(
+          const SyncTransportException(
+            SyncFailure.protocol,
+            'the key store did not answer',
+          ),
+          stack,
+        ),
+      )
+      .whenComplete(() => _stopping = null);
 
   Future<void> _stopSyncing() async {
     final transport = _transport;
@@ -562,12 +601,42 @@ class SyncController extends Notifier<SyncStatus> {
       if (!ref.mounted) return;
       _resetSession();
       state = SyncStatus(SyncPhase.disabled, lastSyncAt: before.lastSyncAt);
+      Future<void> resume() async {
+        if (!wasOn || !ref.mounted) return;
+        await _writeEnabled(listId, true);
+        if (!ref.mounted) return;
+        state = before;
+        if (wasWatching) _ensureWatch();
+        final familyNow = ref.read(familyControllerProvider).value;
+        if (wasDebouncing ||
+            !identical(familyBefore?.doc, familyNow?.doc) ||
+            familyBefore?.protectionRevision != familyNow?.protectionRevision) {
+          _scheduleUpload();
+        } else if (wasRetrying) {
+          _scheduleRetry(_timing.backoffFor(1));
+        }
+      }
+
       var retireLegacy = false;
+      var refused = false;
       try {
         await _withLoadedFamilyLock(() async {
-          await store.savePendingAutomaticRetirement(
-            syncId: v2.identity.syncId,
-          );
+          await store.confirmGenerationReadable();
+          if (!await store.departurePending(v2.identity.syncId)) {
+            await store.savePendingAutomaticRetirement(
+              syncId: v2.identity.syncId,
+            );
+          }
+          // Who this phone belongs to is read again when it has already left:
+          // find out now if that cannot be done. A damaged register does not
+          // hold anybody in the group.
+          try {
+            await family_devices.localView(v2);
+          } on FamilyStoreUnavailable {
+            rethrow;
+          } on Object {
+            // The new generation starts without a person, as nothing was seen.
+          }
         });
         retireLegacy = await _stopV2(v2, v2Transport);
       } on Object catch (error, stack) {
@@ -616,24 +685,10 @@ class SyncController extends Notifier<SyncStatus> {
           _ => error,
         };
         if (failure != null) {
-          if (wasOn && ref.mounted) {
-            await _writeEnabled(listId, true);
-            if (ref.mounted) {
-              state = before;
-              if (wasWatching) _ensureWatch();
-              final familyNow = ref.read(familyControllerProvider).value;
-              if (wasDebouncing ||
-                  !identical(familyBefore?.doc, familyNow?.doc) ||
-                  familyBefore?.protectionRevision !=
-                      familyNow?.protectionRevision) {
-                _scheduleUpload();
-              } else if (wasRetrying) {
-                _scheduleRetry(_timing.backoffFor(1));
-              }
-            }
-          }
+          await resume();
           Error.throwWithStackTrace(failure, stack);
         }
+        refused = true;
         retireLegacy = true;
       }
       if (!ref.mounted) return;
@@ -646,12 +701,26 @@ class SyncController extends Notifier<SyncStatus> {
       // una vuelta que llegue a la vez (y que, al ver la lista borrada,
       // estrenaría otra) espera a que esta generación quede entera. Quien
       // llama aquí (Compartir, «Borrar todo») no tiene el cerrojo.
-      await ref.read(v2FamilyLockProvider).run(() async {
-        if (!ref.mounted) return;
-        // Fuera de la familia ya no hay invitaciones que prueben la clave v1.
-        await store.saveV1ProofKey(null);
-        if (ref.mounted) await startNewGenerationV2(ref);
-      });
+      try {
+        await ref.read(v2FamilyLockProvider).run(() async {
+          if (!ref.mounted) return;
+          // Fuera de la familia ya no hay invitaciones que prueben la clave v1.
+          await store.saveV1ProofKey(null);
+          if (!ref.mounted) return;
+          await startNewGenerationV2(
+            ref,
+            continueFamily: await _keepsPerson(
+              v2.identity.syncId,
+              refused: refused,
+            ),
+          );
+        });
+      } on Object {
+        // Out on the server, not finished here: the next round, or another
+        // try, goes on from the mark.
+        await resume();
+        rethrow;
+      }
       if (ref.mounted) ref.invalidate(localRegistryReadProvider);
       return;
     }
@@ -1294,6 +1363,9 @@ class SyncController extends Notifier<SyncStatus> {
     _peerPoll = null;
     _migrationPoll?.cancel();
     _migrationPoll = null;
+    _copyRetry?.cancel();
+    _copyRetry = null;
+    _copyRetries = 0;
     _migrationConservation = null;
     _versionDuringSync = null;
     _closeWatch();
@@ -1307,7 +1379,11 @@ class SyncController extends Notifier<SyncStatus> {
 
   void _onForeground() {
     _foreground = true;
+    // Somebody is looking: do not make them wait for the longest backoff.
+    _watchFailures = 0;
+    _watchDropped = false;
     _legacyChecked = false;
+    _copyRetries = 0;
     if (state.active) {
       unawaited(syncNow());
     }
@@ -1444,16 +1520,28 @@ class SyncController extends Notifier<SyncStatus> {
     _retry = null;
     _peerPoll?.cancel();
     _peerPoll = null;
-    final restore = await ref.read(recoveryStoreProvider).readRestore();
+    final RecoveryJournal? restore;
+    try {
+      restore = await ref.read(recoveryStoreProvider).readRestore();
+    } on FamilyStoreUnavailable {
+      _fail(SyncIssue.unknown, retry: true);
+      return false;
+    }
     if (!ref.mounted) return true;
     if (restore != null && restore.phase != RecoveryPhase.active) {
       if (restore.phase == RecoveryPhase.needsAttention) {
         _fail(SyncIssue.unreadable);
         return false;
       }
-      await resumeRecoveryBeforeFamily(ref);
-      if (!ref.mounted) return true;
-      final current = await ref.read(recoveryStoreProvider).readRestore();
+      final RecoveryJournal? current;
+      try {
+        await resumeRecoveryBeforeFamily(ref);
+        if (!ref.mounted) return true;
+        current = await ref.read(recoveryStoreProvider).readRestore();
+      } on FamilyStoreUnavailable {
+        _fail(SyncIssue.unknown, retry: true);
+        return false;
+      }
       if (current?.phase != RecoveryPhase.active) {
         _fail(SyncIssue.server, retry: true);
         return false;
@@ -1631,6 +1719,8 @@ class SyncController extends Notifier<SyncStatus> {
       state = const SyncStatus(SyncPhase.notConfigured);
       return true;
     }
+    // For what is asked with the family lock taken.
+    final briefly = givingWay(transport, ref.read(v2FamilyLockProvider));
     final auth = V2Auth(
       syncId: local.identity.syncId,
       deviceId: local.identity.deviceId,
@@ -1656,30 +1746,28 @@ class SyncController extends Notifier<SyncStatus> {
 
     var engineStarted = false;
     int? quietSince;
-    var projectionChanged = false;
-    var projectionAuthorizationChanged = false;
-    void projectionWillChange({bool preservesProjection = false}) {
+    ProjectionChange? projectionChange;
+    void projectionWillChange(ProjectionChange change) {
+      final previous = projectionChange;
       if (!ref.mounted ||
-          projectionAuthorizationChanged ||
-          (projectionChanged && preservesProjection)) {
+          (previous != null && change.index <= previous.index)) {
         return;
       }
-      projectionChanged = true;
-      projectionAuthorizationChanged = !preservesProjection;
+      projectionChange = change;
       ref
           .read(_syncProjectionStateProvider.notifier)
-          .startWrite(local.identity.listId, preservesProjection);
+          .startWrite(local.identity.listId, change);
     }
 
     void finishProjectionWrite() {
-      if (!ref.mounted || !projectionChanged) return;
-      if (projectionAuthorizationChanged) {
+      final change = projectionChange;
+      if (!ref.mounted || change == null) return;
+      if (change != ProjectionChange.resealed) {
         ref.invalidate(localRegistryReadProvider);
         ref.invalidate(identityRulesProvider);
       }
       ref.read(_syncProjectionStateProvider.notifier).finishWrite();
-      projectionChanged = false;
-      projectionAuthorizationChanged = false;
+      projectionChange = null;
     }
 
     Future<T> withinLock<T>(Future<T> Function() action) {
@@ -1750,7 +1838,7 @@ class SyncController extends Notifier<SyncStatus> {
         if (acknowledgement != null) {
           try {
             if (acknowledgement['syncId'] == auth.syncId) {
-              await transport.releaseInviteCheckpoint(
+              await briefly.releaseInviteCheckpoint(
                 acknowledgement['inviteId']!,
                 credential: local.keys.serviceCredential,
               );
@@ -1769,7 +1857,10 @@ class SyncController extends Notifier<SyncStatus> {
         }
         if (await store.recoveryRemovalPending()) {
           try {
-            final maintenance = await recoveryMaintenanceWithinLock(ref);
+            final maintenance = await recoveryMaintenanceWithinLock(
+              ref,
+              givesWay: true,
+            );
             final recovery = ref.read(recoveryStoreProvider);
             final pending = await recovery.readMaintenance(auth.syncId);
             final retired =
@@ -1780,7 +1871,9 @@ class SyncController extends Notifier<SyncStatus> {
               await store.setRecoveryRemovalPending(false);
             } else {
               await maintenance.retire();
-              if (await finishRecoveryRemovalWithinLock()) return null;
+              if (await finishRecoveryRemovalWithinLock(givesWay: true)) {
+                return null;
+              }
             }
           } on Object catch (error) {
             if ((error is RecoveryTransportException && error.retryable) ||
@@ -1818,7 +1911,7 @@ class SyncController extends Notifier<SyncStatus> {
           auth.syncId,
         );
         if (retirementVersion != null) {
-          final got = await transport.getList(
+          final got = await briefly.getList(
             auth,
             ifNoneMatch: retirementVersion,
           );
@@ -1851,10 +1944,16 @@ class SyncController extends Notifier<SyncStatus> {
             trigger == _SyncTrigger.startup &&
             pending.health?.formatPendingDevices.isNotEmpty == true &&
             pending.health?.selfFormatPending == false;
+        // Until the cut to RG 4 ends, a round that nobody asked for says
+        // nothing: with phones that open one after the other the cut takes
+        // days, and the card would show «syncing» at every step.
+        final migrationStatus = ref.read(surpriseMigrationStatusProvider);
         final quietWhileWaiting =
             trigger == _SyncTrigger.automatic &&
-            ref.read(surpriseMigrationStatusProvider) ==
-                SurpriseMigrationStatus.waitingForCapabilities;
+            (migrationStatus ==
+                    SurpriseMigrationStatus.waitingForCapabilities ||
+                (migrationStatus == SurpriseMigrationStatus.waiting &&
+                    state.phase == SyncPhase.synced));
         if (quietAtStartup ||
             quietWhileWaiting ||
             (state.phase == SyncPhase.synced &&
@@ -1886,7 +1985,8 @@ class SyncController extends Notifier<SyncStatus> {
           withinLock: withinLock,
           local: local.trackProjectionChanges(projectionWillChange),
           migrationConservation: _migrationConservation!.state,
-          onProjectionChange: () => projectionWillChange(),
+          onProjectionChange: projectionWillChange,
+          delayMigration: _timing.delayMigration,
           onLegacyUpload: quietAtStartup || (quietWhileWaiting && uploadPending)
               ? () {
                   if (quietSince != null && ref.mounted) {
@@ -1951,6 +2051,11 @@ class SyncController extends Notifier<SyncStatus> {
         if (await confirmedRemoved()) {
           await _markRemoved(local);
           return true;
+        }
+        if (out.remoteConfirmed == true &&
+            await familyStore.departurePending(auth.syncId)) {
+          // The credential still works: that exit never reached the server.
+          await familyStore.savePendingAutomaticRetirement(syncId: auth.syncId);
         }
         _version = out.version;
         unbackedCredentials = out.unbackedCredentials;
@@ -2081,6 +2186,12 @@ class SyncController extends Notifier<SyncStatus> {
       _fail(SyncIssue.server);
     } on SyncTransportException catch (e) {
       if (e.failure == SyncFailure.unauthorized) {
+        // Alone it does not say why; after asking to leave, it does.
+        if (await _finishOwnDeparture(local)) return true;
+        if (await _credentialRevoked(local)) {
+          await _markRemoved(local);
+          return true;
+        }
         _fail(SyncIssue.auth, retry: true);
         return false;
       }
@@ -2126,17 +2237,92 @@ class SyncController extends Notifier<SyncStatus> {
     return false;
   }
 
-  /// La lista ya no existe. Solo una retirada automática iniciada por este
-  /// móvil conserva la identidad fija y la aceptación del aviso de sorpresas.
-  Future<bool> _finishGoneV2WithinLock(AppSyncV2Local local) async {
-    final retirementVersion = await ref
-        .read(familyStoreProvider)
-        .pendingAutomaticRetirementVersion(local.identity.syncId);
-    // Explicit departure waits for this round and handles the missing list.
-    if (_stopping != null) return true;
+  /// Whether this phone goes on being of its approved person now that it no
+  /// longer has the list [syncId] on the server: when it was this phone that
+  /// left or withdrew it, and when the list is simply gone (it expired or was
+  /// deleted), unless it is recorded here that others removed the phone. A
+  /// credential just [refused] closes what was inherited (ADR 0011).
+  ///
+  /// Who that person is, and that the signed register approved them and holds
+  /// no revocation, is checked by [GenerationStore.startLocalGeneration].
+  Future<bool> _keepsPerson(String syncId, {bool refused = false}) async {
+    final store = ref.read(familyStoreProvider);
+    await store.confirmGenerationReadable();
+    if (await store.departurePending(syncId) ||
+        await store.pendingAutomaticRetirementVersion(syncId) != null) {
+      return true;
+    }
+    return !refused && !await syncServiceRevoked(ref);
+  }
+
+  /// Finishes an exit of this phone that the server had already accepted.
+  /// Returns false if there was none. Runs under the family lock.
+  Future<bool> _finishOwnDeparture(AppSyncV2Local local) async {
+    final store = ref.read(familyStoreProvider);
+    if (!await store.departurePending(local.identity.syncId)) return false;
+    // An exit in progress finishes by itself.
+    if (_stopping != null || !ref.mounted) return true;
+    _again = false;
     _resetSession();
     _v2Auth = null;
-    await startNewGenerationV2(ref, continueFamily: retirementVersion != null);
+    await store.saveV1ProofKey(null);
+    // Off first, as in [_stopSyncing]: the new generation must not find a
+    // synchronization to go on with.
+    await _writeEnabled(local.identity.listId, false);
+    try {
+      await startNewGenerationV2(ref, continueFamily: true);
+    } on Object {
+      // Still the old generation, and still marked: try again.
+      if (!ref.mounted) return true;
+      await _writeEnabled(local.identity.listId, true);
+      _fail(SyncIssue.unknown, retry: true);
+      return true;
+    }
+    if (!ref.mounted) return true;
+    ref.invalidate(localRegistryReadProvider);
+    state = SyncStatus(SyncPhase.disabled, lastSyncAt: state.lastSyncAt);
+    return true;
+  }
+
+  /// Whether the server says that somebody revoked this credential. Reading
+  /// the list only answers 401, the same as for a credential that it does not
+  /// know; the migration route, which reads nothing here, tells them apart.
+  /// Without that exact answer nobody has removed this phone.
+  Future<bool> _credentialRevoked(AppSyncV2Local local) async {
+    final transport = ref.read(syncV2TransportProvider);
+    if (transport == null) return false;
+    try {
+      await transport
+          .getMigration(
+            V2Auth(
+              syncId: local.identity.syncId,
+              deviceId: local.identity.deviceId,
+              credential: local.keys.serviceCredential,
+            ),
+            version: 1,
+          )
+          .timeout(const Duration(seconds: 10));
+      return false;
+    } on V2ForbiddenException catch (error) {
+      return error.code == 'revoked';
+    } on Object {
+      return false;
+    }
+  }
+
+  /// La lista ya no existe. Este móvil estrena la suya y conserva la
+  /// identidad fija y la aceptación del aviso de sorpresas, salvo si consta
+  /// que otros lo quitaron ([_keepsPerson]).
+  Future<bool> _finishGoneV2WithinLock(AppSyncV2Local local) async {
+    // Explicit departure waits for this round and handles the missing list.
+    if (_stopping != null) return true;
+    if (await _finishOwnDeparture(local)) return true;
+    _resetSession();
+    _v2Auth = null;
+    await startNewGenerationV2(
+      ref,
+      continueFamily: await _keepsPerson(local.identity.syncId),
+    );
     if (ref.mounted) {
       ref.invalidate(localRegistryReadProvider);
       state = SyncStatus(
@@ -2151,8 +2337,10 @@ class SyncController extends Notifier<SyncStatus> {
     bool localEditsPending = false,
   }) async {
     try {
-      await (await recoveryMaintenanceWithinLock(ref))
-          ?.maintain(localEditsPending: localEditsPending);
+      await (await recoveryMaintenanceWithinLock(
+        ref,
+        givesWay: true,
+      ))?.maintain(localEditsPending: localEditsPending);
       await ref.read(recoveryApplicationProvider.notifier).refresh();
     } on Object catch (error) {
       if (ref.mounted) {
@@ -2161,6 +2349,38 @@ class SyncController extends Notifier<SyncStatus> {
             .reportMaintenanceFailure(error);
       }
     }
+    if (ref.mounted) await _retryMissingCopyWithinLock();
+  }
+
+  /// Another round soon while the code lacks keys of the family: nothing else
+  /// would start one if the copy could not be saved. Returns whether it does.
+  Future<bool> _retryMissingCopyWithinLock({bool now = false}) async {
+    _copyRetry?.cancel();
+    _copyRetry = null;
+    Duration? wait;
+    try {
+      wait = await (await recoveryMaintenanceWithinLock(ref))
+          ?.missingKeysRetry();
+    } on Object {
+      return false; // The upkeep reports it.
+    }
+    if (!ref.mounted) return false;
+    if (wait == null) {
+      _copyRetries = 0;
+      return false;
+    }
+    if (now) return true;
+    if (_copyRetries >= _kCopyRetries || wait > const Duration(minutes: 15)) {
+      return true; // The next round, or the next time the app opens.
+    }
+    final backoff = _timing.backoffFor(++_copyRetries);
+    _copyRetry = Timer(wait > backoff ? wait : backoff, () {
+      _copyRetry = null;
+      if (state.active) {
+        unawaited(_startSync(trigger: _SyncTrigger.automatic));
+      }
+    });
+    return true;
   }
 
   /// La copia v1 que queda tras migrar se fusiona y se borra cuando ya han
@@ -2253,7 +2473,12 @@ class SyncController extends Notifier<SyncStatus> {
       ).sync();
       await _withLoadedFamilyLock(() async {
         await v2.assertSyncWritable();
-        await _retireUnsharedListWithinLock(v2, outcome);
+        if (await _retireUnsharedListWithinLock(v2, outcome)) return;
+        // The removal may have changed the keys: the copy of the code follows
+        // at once, without the person waiting for it.
+        if (await _retryMissingCopyWithinLock(now: true)) {
+          unawaited(_startSync(trigger: _SyncTrigger.automatic));
+        }
       });
       return change;
     } finally {
@@ -2314,6 +2539,51 @@ class SyncController extends Notifier<SyncStatus> {
 
   /// Devuelve si la lista v2 ya no existe y se puede retirar su copia v1.
   /// Si quedan otros móviles, solo revoca la credencial de este móvil.
+  /// Whether another phone of the signed register may still use the copy.
+  /// [snapshot] has no other active credential. A phone the relay does not
+  /// name may be there all the same; one it names as revoked can no longer
+  /// read or write. With every one of them out, the last changes are kept here
+  /// before the copy is deleted. Any doubt, or a recovery code, leaves it.
+  Future<bool> _othersMayRemain(
+    AppSyncV2Local local,
+    SyncV2Transport transport,
+    V2Snapshot snapshot,
+  ) async {
+    final view = await family_devices.localView(local);
+    if (!hasKnownRemainingMobile(view)) return false;
+    final refused = {
+      for (final device in snapshot.devices)
+        if (device.revoked) device.deviceId,
+    };
+    final store = ref.read(familyStoreProvider);
+    if (!view.registry.records.every(
+          (record) =>
+              record.kind != DeviceKind.mobile ||
+              record.deviceId == view.me ||
+              !view.everMembers.contains(record.deviceId) ||
+              view.explicitlyRevoked.contains(record.deviceId) ||
+              refused.contains(record.deviceId),
+        ) ||
+        await store.recoveryConfigured() ||
+        await store.recoveryActivationPending() ||
+        await store.readRecoverySetup() != null) {
+      return true;
+    }
+    try {
+      return !await _withLoadedFamilyLock(
+        () => SyncV2Engine(
+          transport: transport,
+          local: local,
+          readOnly: true,
+        ).mergeSnapshotForRetirement(snapshot),
+      );
+    } on FamilyStoreUnavailable {
+      rethrow;
+    } on Object {
+      return true;
+    }
+  }
+
   Future<bool> _stopV2(AppSyncV2Local local, SyncV2Transport transport) async {
     final auth = V2Auth(
       syncId: local.identity.syncId,
@@ -2329,10 +2599,10 @@ class SyncController extends Notifier<SyncStatus> {
         if (!hasOthers &&
             (got.snapshot.minCommonFormat == kCommonEnvelopeV4Version ||
                 await local.commonFormatFloor() == kCommonEnvelopeV4Version)) {
-          hasOthers = hasKnownRemainingMobile(
-            await family_devices.localView(local),
-          );
+          hasOthers = await _othersMayRemain(local, transport, got.snapshot);
         }
+        // The credential has just worked, so nobody has removed this phone.
+        await ref.read(familyStoreProvider).markDeparturePending(auth.syncId);
         if (hasOthers) {
           await family_devices.leaveFamily(
             transport: transport,
@@ -2658,6 +2928,7 @@ class SyncController extends Notifier<SyncStatus> {
     if (!_foreground || _watch != null || _claimingRecovery) {
       return;
     }
+    if (_watchDropped && _watchRetry != null) return;
     final retryAt = _sessionRetryAt(_listId, v2Auth?.syncId);
     if (retryAt != null && clock.now().isBefore(retryAt)) {
       return;
@@ -2675,12 +2946,13 @@ class SyncController extends Notifier<SyncStatus> {
     _watch = events.listen(
       (event) async {
         if (event is SyncOpenEvent) {
-          // Conexión buena: se reinicia la espera y, si venía de un corte,
-          // se pide lo que se haya podido perder mientras no escuchaba.
-          _watchFailures = 0;
+          // Si venía de un corte, se pide lo que se haya podido perder
+          // mientras no escuchaba. La espera no se reinicia todavía: una red
+          // que abre y corta enseguida pediría una vuelta cada segundo.
+          _watchOpen = clock.stopwatch()..start();
           if (_catchUp && state.active) {
             _catchUp = false;
-            unawaited(syncNow());
+            unawaited(_startSync(trigger: _SyncTrigger.automatic));
           }
           return;
         }
@@ -2688,7 +2960,7 @@ class SyncController extends Notifier<SyncStatus> {
         if (event is SyncVersionEvent &&
             (_version == null || event.version > _version!)) {
           if (_running == null) {
-            unawaited(syncNow());
+            unawaited(_startSync(trigger: _SyncTrigger.automatic));
           } else if (_versionDuringSync == null ||
               event.version > _versionDuringSync!) {
             _versionDuringSync = event.version;
@@ -2719,24 +2991,10 @@ class SyncController extends Notifier<SyncStatus> {
             }
           });
         } else if (event is SyncGoneEvent && v2Auth != null) {
+          // Confirm it over HTTP: only that answer starts a list of its own
+          // here. Sync retries if the network is down.
           _closeWatch();
-          final retirementVersion = await ref
-              .read(familyStoreProvider)
-              .pendingAutomaticRetirementVersion(v2Auth.syncId);
-          if (!ref.mounted ||
-              _v2Auth?.syncId != v2Auth.syncId ||
-              _v2Auth?.deviceId != v2Auth.deviceId) {
-            return;
-          }
-          if (retirementVersion != null) {
-            // Confirm the removal over HTTP. Sync retries if the network is down.
-            unawaited(syncNow());
-          } else {
-            state = SyncStatus(
-              SyncPhase.disabled,
-              lastSyncAt: state.lastSyncAt,
-            );
-          }
+          unawaited(syncNow());
         } else if (event is SyncGoneEvent && state.active) {
           // La lista ya no está en el servidor: se vuelve a subir.
           _version = null;
@@ -2752,9 +3010,14 @@ class SyncController extends Notifier<SyncStatus> {
 
   void _onWatchEnded() {
     _watch = null;
+    final open = _watchOpen?.elapsed;
+    _watchOpen = null;
     if (!ref.mounted || !_foreground || !state.active) {
       return;
     }
+    final stable = open != null && open >= _timing.watchStableAfter;
+    _watchDropped = open != null && !stable;
+    if (stable) _watchFailures = 0;
     _watchFailures++;
     _catchUp = true;
     _watchRetry?.cancel();
@@ -2777,6 +3040,7 @@ class SyncController extends Notifier<SyncStatus> {
   /// Conserva el motivo también si el servicio cortó antes de bajar la firma.
   /// No renueva la generación: el aviso y la copia local sobreviven al cierre.
   Future<void> _markRemoved(AppSyncV2Local local) async {
+    if (await _finishOwnDeparture(local)) return;
     noteSyncProjectionRevoked(ref, local.identity);
     _again = false;
     _resetSession();
@@ -2801,6 +3065,7 @@ class SyncController extends Notifier<SyncStatus> {
   void _closeWatch() {
     _watchRetry?.cancel();
     _watchRetry = null;
+    _watchOpen = null;
     final watch = _watch;
     _watch = null;
     if (watch != null) {
@@ -2885,6 +3150,7 @@ typedef SyncProjectionWrite = ({
   String? updatingList,
   (String, Object)? revision,
   Object authorizationRevision,
+  Object accessRevision,
 });
 typedef _SyncProjectionState = ({
   SyncProjectionWrite write,
@@ -2898,17 +3164,21 @@ class _SyncProjectionStatus extends Notifier<_SyncProjectionState> {
       updatingList: null,
       revision: null,
       authorizationRevision: Object(),
+      accessRevision: Object(),
     ),
     revokedDevice: null,
   );
 
-  void startWrite(String listId, bool preservesProjection) => state = (
+  void startWrite(String listId, ProjectionChange change) => state = (
     write: (
       updatingList: listId,
       revision: (listId, Object()),
-      authorizationRevision: preservesProjection
+      authorizationRevision: change == ProjectionChange.resealed
           ? state.write.authorizationRevision
           : Object(),
+      accessRevision: change == ProjectionChange.access
+          ? Object()
+          : state.write.accessRevision,
     ),
     revokedDevice: state.revokedDevice,
   );
@@ -2918,6 +3188,7 @@ class _SyncProjectionStatus extends Notifier<_SyncProjectionState> {
       updatingList: null,
       revision: state.write.revision,
       authorizationRevision: state.write.authorizationRevision,
+      accessRevision: state.write.accessRevision,
     ),
     revokedDevice: state.revokedDevice,
   );
@@ -2932,7 +3203,8 @@ final _syncProjectionStateProvider =
     );
 
 /// A fresh projection waits for writes to finish. Only content-preserving
-/// writes keep the authorization revision of the last verified snapshot.
+/// writes keep the authorization revision of the last verified snapshot, and
+/// only those that cannot change who sees what keep the access revision.
 final syncProjectionWriteProvider = Provider<SyncProjectionWrite>(
   (ref) =>
       ref.watch(_syncProjectionStateProvider.select((value) => value.write)),

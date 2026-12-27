@@ -23,6 +23,7 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/danger_button.dart';
 import '../../../core/widgets/edge_swipe_back.dart';
 import '../../../core/widgets/editor_sheet_body.dart';
+import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/picker_field.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
@@ -246,6 +247,7 @@ class _EditorFrame extends StatelessWidget {
     this.primary,
     this.guarded = false,
     this.autofocusFrame = true,
+    this.reveal,
   });
 
   final String title;
@@ -266,6 +268,13 @@ class _EditorFrame extends StatelessWidget {
 
   /// El botón principal (Guardar, «Lo regalo yo»), o `null` si no hay.
   final Widget? primary;
+
+  /// En un editor con campos que pueden fallar al guardar, quien lleva la
+  /// lista hasta el aviso.
+  final ErrorReveal? reveal;
+
+  /// La lista, vigilada si hay [reveal].
+  Widget _watched(Widget list) => reveal?.watch(list) ?? list;
 
   @override
   Widget build(BuildContext context) {
@@ -303,10 +312,13 @@ class _EditorFrame extends StatelessWidget {
         children: [
           ScreenHeader(title: title, compactTitle: true),
           Flexible(
-            child: ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
-              children: children,
+            child: _watched(
+              ListView(
+                shrinkWrap: true,
+                scrollCacheExtent: reveal?.listCacheExtent,
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+                children: children,
+              ),
             ),
           ),
           Container(
@@ -334,9 +346,16 @@ class _EditorFrame extends StatelessWidget {
         backLabel: l10n.actionClose,
         compactTitle: true,
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-        children: [const ShortSheetHeader(), ...children],
+      body: _watched(
+        ListView(
+          scrollCacheExtent: reveal?.listCacheExtent,
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+          children: [
+            const ShortSheetHeader(),
+            ...children,
+            const ShortSheetFooter(),
+          ],
+        ),
       ),
       primary: primary,
     );
@@ -394,6 +413,8 @@ class _WishEditorState extends ConsumerState<WishEditor> {
   late String _occasionId =
       widget.wish?.occasionId ?? widget.initialDraft?.occasionId ?? kPickerNone;
   bool _tried = false;
+  final _titleKey = GlobalKey();
+  final _errorReveal = ErrorReveal();
   bool _busy = false;
   bool _closing = false;
   late final String _initial;
@@ -480,6 +501,7 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     setState(() => _tried = true);
     if (_title.text.trim().isEmpty) {
       ref.read(hapticsProvider).medium();
+      unawaited(_errorReveal.show(_titleKey));
       return;
     }
     setState(() => _busy = true);
@@ -493,6 +515,7 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);
+      closeKeyboardIfShort(context);
       showWishProblem(context, ref, result);
       return;
     }
@@ -543,12 +566,14 @@ class _WishEditorState extends ConsumerState<WishEditor> {
       guarded: true,
       autofocusFrame: !_isNew,
       onClose: _requestClose,
+      reveal: _errorReveal,
       primary: FilledButton(
         onPressed: _busy ? null : _save,
         child: Text(l10n.actionSave),
       ),
       children: [
         TextField(
+          key: _titleKey,
           autofillHints: _editorAutofillHints,
           controller: _title,
           autofocus: _isNew,
@@ -907,6 +932,10 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
   late String _giverId = widget.plan.giverId ?? kPickerNone;
   late GiftStatus _status = widget.plan.status;
   bool _tried = false;
+  final _plannedKey = GlobalKey();
+  final _actualKey = GlobalKey();
+  final _urlKey = GlobalKey();
+  final _errorReveal = ErrorReveal();
   bool _busy = false;
   bool _closing = false;
   String? _initial;
@@ -1079,6 +1108,12 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     setState(() => _tried = true);
     if (_bad(_planned) || _bad(_actual) || _badUrl) {
       ref.read(hapticsProvider).medium();
+      // El primero que falla, de arriba abajo.
+      unawaited(
+        _errorReveal.show(
+          _bad(_planned) ? _plannedKey : (_bad(_actual) ? _actualKey : _urlKey),
+        ),
+      );
       return true;
     }
     return false;
@@ -1141,6 +1176,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     if (!mounted) return;
     if (!result.ok) {
       setState(() => _busy = false);
+      closeKeyboardIfShort(context);
       showWishProblem(context, ref, result, name: _personName);
       return;
     }
@@ -1297,6 +1333,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
       asDialog: widget.asDialog,
       guarded: true,
       onClose: _requestClose,
+      reveal: _errorReveal,
       primary: FilledButton(
         onPressed: _busy || uncertain ? null : _save,
         child: Text(l10n.actionSave),
@@ -1392,6 +1429,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                 children: [
                   Expanded(
                     child: TextField(
+                      key: _plannedKey,
                       autofillHints: _editorAutofillHints,
                       controller: _planned,
                       keyboardType: moneyKeyboard,
@@ -1409,6 +1447,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: TextField(
+                      key: _actualKey,
                       autofillHints: _editorAutofillHints,
                       controller: _actual,
                       keyboardType: moneyKeyboard,
@@ -1434,6 +1473,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
               ),
               _gap,
               TextField(
+                key: _urlKey,
                 autofillHints: _editorAutofillHints,
                 controller: _purchaseUrl,
                 keyboardType: TextInputType.url,

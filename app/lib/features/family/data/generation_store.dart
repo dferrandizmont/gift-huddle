@@ -179,6 +179,7 @@ class GenerationStore {
         identity.deviceId != family.identity.node) {
       throw StateError('no complete installed v2 generation');
     }
+    await requireNoUnreadSelector(_secrets, legacyPrefix: prefix);
     await GenerationDirectory(
       active: identity.syncId,
       entries: {
@@ -237,6 +238,8 @@ class GenerationStore {
 
   /// Sweep temporary namespaces at startup. Legacy workspaces without a
   /// timestamp start aging when first seen. A live restore keeps its buffers.
+  /// Throws [FamilyStoreUnavailable] if the inventory shows a selector that
+  /// cannot be read: loading now could open an older family in its place.
   Future<void> pruneRecoveryWorkspaces(RecoveryJournal? restore) => _queue.run(
     () async {
       final files = _files;
@@ -246,13 +249,45 @@ class GenerationStore {
       final identity = payload is Map ? payload['identity'] : null;
       final readerId = identity is Map ? identity['sid'] : null;
       final now = clock.now().millisecondsSinceEpoch;
+      var unread = false;
       try {
         final directory = await GenerationDirectory.read(_secrets);
+        Set<String>? keys;
+        if (secrets is ListableSecretStore) {
+          try {
+            keys = (await secrets.listKeys()).toSet();
+          } on Object {
+            // Still sweep workspaces found in the files if enumeration fails.
+          }
+        }
+        // Read once: every check below must talk about the same namespace.
+        final legacyPrefix = directory == null
+            ? await legacyFamilyPrefix(_secrets)
+            : '';
+        if (keys != null &&
+            installedGenerationUnknown(keys, directory, legacyPrefix)) {
+          // Listing makes the store forget the miss: ask once more.
+          unread = installedGenerationUnknown(
+            keys,
+            await GenerationDirectory.read(_secrets),
+            await legacyFamilyPrefix(_secrets),
+          );
+          if (unread) throw const FamilyStoreUnavailable();
+          return;
+        }
+        // Without a directory the installed family can only be the original
+        // one or a v1 join. If the key store does not show it, a workspace may
+        // be the family itself: leave them all for another startup.
+        if (directory == null &&
+            (keys == null ||
+                !keys.contains('${legacyPrefix}family.identity'))) {
+          return;
+        }
         // Without a directory, a v1 join lives in its own namespace: it is the
         // installed family, not a temporary workspace.
         final installed = {
           if (directory == null)
-            await legacyFamilyPrefix(_secrets)
+            legacyPrefix
           else
             for (final entry in directory.entries.entries)
               directory.storagePrefixes[entry.key] ??
@@ -260,14 +295,8 @@ class GenerationStore {
         };
         final names = {
           if (files is ListableFileStore) ...await files.listNames(),
+          ...?keys,
         };
-        if (secrets is ListableSecretStore) {
-          try {
-            names.addAll(await secrets.listKeys());
-          } on Object {
-            // Still sweep workspaces found in the files if enumeration fails.
-          }
-        }
         final workspaces = {
           for (final name in names)
             if (_recoveryWorkspacePrefix.firstMatch(name) case final match?)
@@ -276,6 +305,11 @@ class GenerationStore {
         for (final entry in workspaces.entries) {
           final prefix = entry.key;
           final (isReader: isReader, id: id) = entry.value;
+          if (installed.contains(prefix) &&
+              names.contains('$prefix$recoveryWorkspaceAgeFile')) {
+            // Installed by a version that left it marked as temporary.
+            await files.delete('$prefix$recoveryWorkspaceAgeFile');
+          }
           if (installed.contains(prefix) ||
               (isReader &&
                   restore != null &&
@@ -296,9 +330,20 @@ class GenerationStore {
         }
       } on Object {
         // Startup can continue if temporary storage could not be swept.
+        if (unread) rethrow;
       }
     },
   );
+
+  /// An installed family is not a temporary workspace. Startup removes the
+  /// mark if this is interrupted.
+  Future<void> _forgetRecoveryWorkspaceAge(String prefix) async {
+    try {
+      await _files.delete('$prefix$recoveryWorkspaceAgeFile');
+    } on Object {
+      // The activation is already durable.
+    }
+  }
 
   /// Capture under the family lock before discovery/claim. Existing v2 data is
   /// retained; a v1 family needs the explicit replacement flow, not an overwrite.
@@ -306,6 +351,7 @@ class GenerationStore {
       _queue.run(() async {
         var directory = await GenerationDirectory.read(_secrets);
         if (directory == null) {
+          await requireNoUnreadSelector(_secrets);
           final family = FamilyStore(
             secrets: _secrets,
             files: _files,
@@ -359,12 +405,14 @@ class GenerationStore {
     final directory = await GenerationDirectory.read(_secrets);
     if (directory?.active == syncId &&
         directory?.storagePrefixes[syncId] == prefix) {
+      await _forgetRecoveryWorkspaceAge(prefix);
       return;
     }
     if (directory?.active != source['active'] ||
         (directory?.activation ?? 0) != source['activation']) {
       throw const RecoverySourceException('different_family');
     }
+    if (directory == null) await requireNoUnreadSelector(_secrets);
     if (directory == null && source['replaceV1'] != true) {
       final root = FamilyStore(
         secrets: _secrets,
@@ -415,6 +463,7 @@ class GenerationStore {
       recoveryRetained: retained,
       activation: (directory?.activation ?? 0) + 1,
     ).save(_secrets);
+    await _forgetRecoveryWorkspaceAge(prefix);
   });
 
   /// Local reset after confirmed server retirement. Uses the same durable
@@ -565,12 +614,21 @@ class GenerationStore {
       } else {
         registry = await source.family.readRegistry();
       }
+    } on FamilyStoreUnavailable {
+      // The key store did not answer: reading again can work, and going on
+      // would drop the person of this phone. The source stays installed.
+      rethrow;
     } on FamilyStoreException {
       // Keep the durable local anchors if the source registry is unreadable.
     }
-    final continuingPerson =
+    // Somebody deleted from the list belongs to nobody any more.
+    final approvedPerson =
         previous != null && previous.selfApproved && !previous.revokedByOthers
         ? previous.self.personId
+        : null;
+    final continuingPerson =
+        previous?.livePeople.contains(approvedPerson) == true
+        ? approvedPerson
         : null;
     final stayedLocal =
         !identity.paired &&
@@ -585,6 +643,11 @@ class GenerationStore {
               record.kind == DeviceKind.mobile &&
               record.personId == identity.selfRecipientId,
         );
+    // A person picked over an inherited list proves nothing about who was
+    // reading it, and no other phone has joined since then to change that.
+    final stillInherited =
+        identity.inheritedSharedList &&
+        (registry?.records.every((r) => r.deviceId == identity.node) ?? true);
     // Cancelar una primera invitación conserva la elección del anfitrión.
     // Al salir de la familia compartida, la identidad pasa al historial.
     return FamilyIdentity(
@@ -594,7 +657,8 @@ class GenerationStore {
       selfRecipientId: stayedLocal
           ? identity.selfRecipientId
           : continuingPerson,
-      inheritedSharedList: !stayedLocal && continuingPerson == null,
+      inheritedSharedList:
+          !stayedLocal && (continuingPerson == null || stillInherited),
       formerSelf: stayedLocal
           ? const <String>{}
           : {

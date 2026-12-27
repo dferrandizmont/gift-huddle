@@ -27,12 +27,14 @@ import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
+import '../application/gifts_notice.dart';
 import '../application/gift_logic.dart';
 import '../application/hidden_gifts.dart';
 import '../application/reparto_view_provider.dart';
 import '../application/self_recipient_provider.dart';
 import '../domain/next_occasion.dart';
 import 'family_texts.dart';
+import 'gifts_pending.dart';
 import 'occasion_chips.dart';
 import 'reparto_flight.dart';
 import 'reparto_grid.dart';
@@ -564,7 +566,10 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
               e.key: [for (final g in e.value) g.label],
           }
         : const <String, List<String>>{};
-    final stats = _cellStats(shown, grid);
+    // Mientras falte algo por leer, una celda sin regalos no es «nada» ni una
+    // con todo comprado está completa.
+    final reading = ref.watch(giftsNoticeProvider);
+    final stats = _cellStats(shown, grid, settled: !reading.pending);
 
     final subtitle = mode == RepartoView.occasion
         ? l10n.repartoViewOccasion
@@ -687,8 +692,17 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                             ),
                           ),
                         ),
+                      // Sin poder leer, dentro de lo que se desplaza: con
+                      // letra grande no cabe fija.
+                      const SliverToBoxAdapter(
+                        child: GiftsUnavailableNote(
+                          padding: EdgeInsets.fromLTRB(16, 4, 16, 0),
+                        ),
+                      ),
                       const SliverToBoxAdapter(child: SizedBox(height: 10)),
                       RepartoGrid(
+                        noAdding: ref.watch(giftsHiddenByRemovalProvider),
+                        unread: reading.pending,
                         recipients: grid.recipients,
                         givers: grid.givers,
                         stats: stats,
@@ -820,7 +834,10 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                       );
                 final header = ScreenHeader(
                   title: l10n.navFamily,
-                  subtitle: subtitle,
+                  // Actualizando, lo dice donde iba el filtro que se ve.
+                  subtitle: reading == GiftsNotice.updating
+                      ? l10n.giftsUpdatingList
+                      : subtitle,
                   actions: [
                     if (!empty)
                       RepartoViewToggle(view: mode, onChanged: _setView),
@@ -844,7 +861,11 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
         ),
       ),
     );
-    return widget.board ? RepartoBoardMode(child: scaffold) : scaffold;
+    final announced = GiftsAnnouncer(
+      enabled: !empty && mode == RepartoView.grid,
+      child: scaffold,
+    );
+    return widget.board ? RepartoBoardMode(child: announced) : announced;
   }
 
   /// En escritorio (dos paneles), el ancho de la columna donde empieza y acaba
@@ -960,8 +981,9 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
   /// segundo trozo va vacío).
   static Map<String, RepartoCellStats> _cellStats(
     FamilyView shown,
-    FamilyGrid grid,
-  ) {
+    FamilyGrid grid, {
+    required bool settled,
+  }) {
     final lists = <String, List<Gift>>{};
     for (final gift in shown.gifts) {
       final row = shown.repartoGiverId(gift);
@@ -977,6 +999,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
           bought: e.value.where((g) => g.status.isBoughtOrLater).length,
           cents: _centsOf(e.key, grid),
           ids: [for (final g in e.value) g.id],
+          settled: settled,
         ),
     };
   }

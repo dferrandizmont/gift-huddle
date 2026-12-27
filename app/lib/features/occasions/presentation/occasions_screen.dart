@@ -38,11 +38,13 @@ import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/gifts_notice.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/domain/occasion_order.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../family/presentation/gifts_pending.dart';
 import '../../family/presentation/occasion_sheet.dart';
 import '../../family/presentation/secret_blocks.dart';
 import '../../settings/application/appearance_provider.dart';
@@ -354,130 +356,149 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
         // fuera de pantalla.
         body: StaggerScope(
           color: t.bg,
-          child: SafeArea(
-            bottom: false,
-            child: Column(
-              children: [
-                ContentWidth(
-                  maxWidth: RegalosLayout.listColumn,
-                  child: ScreenHeader(
-                    title: l10n.navOccasions,
-                    actions: [addButton],
+          child: GiftsAnnouncer(
+            // Con dos paneles lo dice el detalle de al lado: una sola vez.
+            enabled: occasions.isNotEmpty && !panes,
+            child: SafeArea(
+              bottom: false,
+              child: Column(
+                children: [
+                  ContentWidth(
+                    maxWidth: RegalosLayout.listColumn,
+                    child: ScreenHeader(
+                      title: l10n.navOccasions,
+                      actions: [addButton],
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: StateSwitcher(
-                    stateKey: occasions.isEmpty ? 'empty' : 'list',
-                    child: occasions.isEmpty
-                        ? Column(
-                            children: [
-                              ?budgetCard,
-                              if (!web)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 8),
-                                  child: ContentWidth(
-                                    maxWidth: RegalosLayout.listColumn,
-                                    child: SelectionScope(
-                                      selectedId: panes ? selectedId : null,
-                                      fill: t.selection,
-                                      border: t.ink,
-                                      child: nativeBudgetRow,
-                                    ),
-                                  ),
-                                ),
-                              Expanded(
-                                child: EmptyState(
-                                  icon: AppIcons.occasions,
-                                  title: l10n.emptyOccasionsTitle,
-                                  message: l10n.emptyOccasionsMessage,
-                                  color: t.bg,
-                                ),
-                              ),
-                            ],
-                          )
-                        : ContentListView(
-                            maxWidth: RegalosLayout.listColumn,
-                            storageKey: const PageStorageKey<String>(
-                              'occasions-list',
-                            ),
-                            padding: EdgeInsets.only(
-                              top: 8,
-                              bottom:
-                                  addGiftButtonClearance(context) +
-                                  MediaQuery.paddingOf(context).bottom,
-                            ),
-                            children: [
-                              // El recuadro de la fila elegida viaja por detrás
-                              // de las filas; las filas elegidas dejan su fondo
-                              // transparente.
-                              SelectionScope(
-                                selectedId: panes ? selectedId : null,
-                                // En oscuro, el 12 % del color de la ocasión (como
-                                // el ratón) y su borde: el tono apagado se perdía
-                                // sobre la banda de la lista.
-                                fill: selectionPalette == null
-                                    ? t.selection
-                                    : (t.isDark
-                                          ? selectionPalette.tintaD.withValues(
-                                              alpha: 0.12,
-                                            )
-                                          : selectionPalette.pastel),
-                                border: selectionPalette == null
-                                    ? t.ink
-                                    : (t.isDark
-                                          ? selectionPalette.tintaD
-                                          : selectionPalette.tinta),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    if (budgetCard != null)
-                                      StaggerItem(
-                                        index: 0,
-                                        flat:
-                                            !(panes &&
-                                                selectedId == kBudgetRowId),
-                                        child: budgetCard,
-                                      )
-                                    else if (!web)
-                                      StaggerItem(
-                                        index: 0,
-                                        flat:
-                                            !(panes &&
-                                                selectedId == kBudgetRowId),
+                  Expanded(
+                    child: StateSwitcher(
+                      stateKey: occasions.isEmpty ? 'empty' : 'list',
+                      child: occasions.isEmpty
+                          ? Column(
+                              children: [
+                                ?budgetCard,
+                                if (!web)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 8),
+                                    child: ContentWidth(
+                                      maxWidth: RegalosLayout.listColumn,
+                                      child: SelectionScope(
+                                        selectedId: panes ? selectedId : null,
+                                        fill: t.selection,
+                                        border: t.ink,
                                         child: nativeBudgetRow,
                                       ),
-                                    // El hueco que dejaba la cabecera del primer grupo.
-                                    SizedBox(height: panes ? 4 : 12),
-                                    if (ref.watch(giftsHiddenByRemovalProvider))
-                                      const Padding(
+                                    ),
+                                  ),
+                                Expanded(
+                                  child: EmptyState(
+                                    icon: AppIcons.occasions,
+                                    title: l10n.emptyOccasionsTitle,
+                                    message: l10n.emptyOccasionsMessage,
+                                    color: t.bg,
+                                  ),
+                                ),
+                              ],
+                            )
+                          : ContentListView(
+                              maxWidth: RegalosLayout.listColumn,
+                              storageKey: const PageStorageKey<String>(
+                                'occasions-list',
+                              ),
+                              padding: EdgeInsets.only(
+                                top: 8,
+                                bottom:
+                                    addGiftButtonClearance(context) +
+                                    MediaQuery.paddingOf(context).bottom,
+                              ),
+                              children: [
+                                // El recuadro de la fila elegida viaja por detrás
+                                // de las filas; las filas elegidas dejan su fondo
+                                // transparente.
+                                SelectionScope(
+                                  selectedId: panes ? selectedId : null,
+                                  // En oscuro, el 12 % del color de la ocasión (como
+                                  // el ratón) y su borde: el tono apagado se perdía
+                                  // sobre la banda de la lista.
+                                  fill: selectionPalette == null
+                                      ? t.selection
+                                      : (t.isDark
+                                            ? selectionPalette.tintaD
+                                                  .withValues(alpha: 0.12)
+                                            : selectionPalette.pastel),
+                                  border: selectionPalette == null
+                                      ? t.ink
+                                      : (t.isDark
+                                            ? selectionPalette.tintaD
+                                            : selectionPalette.tinta),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (budgetCard != null)
+                                        StaggerItem(
+                                          index: 0,
+                                          flat:
+                                              !(panes &&
+                                                  selectedId == kBudgetRowId),
+                                          child: budgetCard,
+                                        )
+                                      else if (!web)
+                                        StaggerItem(
+                                          index: 0,
+                                          flat:
+                                              !(panes &&
+                                                  selectedId == kBudgetRowId),
+                                          child: nativeBudgetRow,
+                                        ),
+                                      // El hueco que dejaba la cabecera del primer grupo.
+                                      SizedBox(height: panes ? 4 : 12),
+                                      // Sin poder leer los regalos, qué pasa
+                                      // y qué hacer.
+                                      if (!panes)
+                                        const GiftsUnavailableNote(
                                         padding: EdgeInsets.fromLTRB(
                                           16,
                                           0,
                                           16,
                                           12,
                                         ),
-                                        child: HiddenGiftsNote(),
                                       ),
-                                    AnimatedRows(quiet: fromRemote, rows: rows),
-                                    // Regalos en secreto que este móvil no ve:
-                                    // el bloque fijo, sin cifras.
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 6),
-                                      child: SecretBlockList(
-                                        people: ref.watch(
-                                          lockedRecipientsProvider,
+                                      if (ref.watch(
+                                        giftsHiddenByRemovalProvider,
+                                      ))
+                                        const Padding(
+                                          padding: EdgeInsets.fromLTRB(
+                                            16,
+                                            0,
+                                            16,
+                                            12,
+                                          ),
+                                          child: HiddenGiftsNote(),
+                                        ),
+                                      AnimatedRows(
+                                        quiet: fromRemote,
+                                        rows: rows,
+                                      ),
+                                      // Regalos en secreto que este móvil no ve:
+                                      // el bloque fijo, sin cifras.
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 6),
+                                        child: SecretBlockList(
+                                          people: ref.watch(
+                                            lockedRecipientsProvider,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
+                              ],
+                            ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -532,15 +553,21 @@ class _OccasionRow extends ConsumerWidget {
         : (days == 0
               ? l10n.occasionDaysLeft(0)
               : '$days ${l10n.daysUnit(days)}');
-    // Una ocasión que solo tiene deseos dice cuántos, no «Sin regalos».
-    final giftsText =
-        wishCountValue == 0 && ref.watch(giftsHiddenByRemovalProvider)
+    // Una ocasión que solo tiene deseos dice cuántos, no «Sin regalos». Y
+    // mientras falte algo por leer, en vez del cero va qué pasa.
+    final reading = ref.watch(giftsNoticeProvider);
+    final giftsText = reading.pending && giftCountValue == 0
+        ? [
+            if (wishCountValue > 0) l10n.wishCount(wishCountValue),
+            giftsSlotText(l10n, reading),
+          ].where((part) => part.isNotEmpty).join(' · ')
+        : wishCountValue == 0 && ref.watch(giftsHiddenByRemovalProvider)
         ? l10n.giftsHiddenTitle
         : giftsAndWishesText(l10n, giftCountValue, wishCountValue);
     final spoken = [
       date,
       days == null ? l10n.occasionPassed : l10n.occasionDaysLeft(days),
-      giftsText,
+      if (giftsText.isNotEmpty) giftsText,
     ].join(' · ');
     final motif = GarlandMotif.forTheme(theme);
     void open() {
@@ -588,7 +615,7 @@ class _OccasionRow extends ConsumerWidget {
             dy: 0,
             child: Text(date, key: ValueKey(date), style: t.styles.meta),
           ),
-          Text(' · ', style: t.styles.meta),
+          if (giftsText.isNotEmpty) Text(' · ', style: t.styles.meta),
           _Rolling(
             text: giftsText,
             value: wishCountValue == 0 && giftCountValue > 0

@@ -250,6 +250,11 @@ void main() {
       isEmpty,
     );
     expect((await c.start(code)).phase, RecoveryPhase.active);
+    // The restored family is no longer a temporary workspace.
+    expect(
+      f.files.keys.where((k) => k.endsWith(recoveryWorkspaceAgeFile)),
+      isEmpty,
+    );
   });
 
   test(

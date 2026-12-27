@@ -9,6 +9,7 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
+import '../../family/data/family_store.dart' show FamilyStoreUnavailable;
 import '../../recovery/application/recovery_hold.dart';
 import '../../review/application/review_providers.dart';
 import '../../sync/application/replace_join_hold.dart';
@@ -184,7 +185,12 @@ class _LockGateState extends ConsumerState<LockGate>
       LockGateContent.none => null,
       LockGateContent.loading => const _Cover(named: false),
       LockGateContent.error => _RetryCover(
-        onRetry: () => ref.invalidate(lockControllerProvider),
+        message: AppLocalizations.of(context).lockLoadError,
+        onRetry: _retry,
+      ),
+      LockGateContent.familyUnavailable => _RetryCover(
+        message: AppLocalizations.of(context).recoveryFileProblemStorageTitle,
+        onRetry: _retry,
       ),
       LockGateContent.setup => PinSetupScreen(
         onPinChosen: ref.read(lockControllerProvider.notifier).setPin,
@@ -265,6 +271,17 @@ class _LockGateState extends ConsumerState<LockGate>
           ),
       ],
     );
+  }
+
+  /// Both come from the same key store: what one could not read, the other may
+  /// have read wrong. The lock is always read again, so it asks for the PIN.
+  void _retry() {
+    ref.invalidate(lockControllerProvider);
+    final family = ref.read(familyControllerProvider);
+    if (family.error is FamilyStoreUnavailable ||
+        (family.hasError && !family.hasValue)) {
+      ref.invalidate(familyControllerProvider);
+    }
   }
 
   void _startReveal() {
@@ -484,10 +501,12 @@ class _Cover extends StatelessWidget {
   }
 }
 
-/// Tapa la app cuando no se puede leer el estado del bloqueo, con un botón
-/// para repetir la lectura.
+/// Tapa la app cuando no se puede leer el estado del bloqueo o la lista, con
+/// un botón para repetir la lectura.
 class _RetryCover extends StatelessWidget {
-  const _RetryCover({required this.onRetry});
+  const _RetryCover({required this.message, required this.onRetry});
+
+  final String message;
 
   final VoidCallback onRetry;
 
@@ -505,11 +524,7 @@ class _RetryCover extends StatelessWidget {
             children: [
               Text(l10n.appTitle, style: t.styles.screenTitle),
               const SizedBox(height: 12),
-              Text(
-                l10n.lockLoadError,
-                style: t.styles.meta,
-                textAlign: TextAlign.center,
-              ),
+              Text(message, style: t.styles.meta, textAlign: TextAlign.center),
               const SizedBox(height: 16),
               FilledButton(onPressed: onRetry, child: Text(l10n.lockRetry)),
             ],

@@ -2,7 +2,68 @@
 
 All notable changes to Gift Huddle are listed here. Store versions may skip numbers.
 
-## Unreleased
+## 1.0.19 · 2026-12-27
+
+- While the phone checks a change in the family's devices, the screens no longer say that there are no gifts, or show zeros or "everything bought": they keep the place, say that the list is updating if it takes more than a moment, and if it cannot be read they say that the gifts have not been deleted and offer to try again.
+- While the list is being checked, or if it cannot be read, no screen says any more that a person's gifts are secret and that this phone does not show them. That is only said once it is known; the gifts of the person of this phone stay closed all the time.
+- Other people's gifts no longer disappear and come back every few seconds while the phones sync, for example when one of them has not been updated yet. They stay on screen until the new list is ready; what a phone must not see is still hidden at once.
+- With a connection that keeps dropping, a phone no longer syncs again and again without a pause, which could end in "too many requests": it waits a little longer after each drop. While the phones finish changing to the new way of keeping surprises, "Syncing..." only shows for what you do, not for every step.
+- If someone changes who a gift is for while you have it open, saving, moving or deleting it only says that the gift is no longer available, and never whom it is for now.
+- Syncing no longer stops for good when somebody gives the person of this phone a gift that was waiting to be deleted here.
+- Families with a browser: a change that the web could not send, for example moving a gift to somebody else, no longer keeps the whole family waiting to finish the change to the new way of keeping surprises. That browser has to be opened once with this version; a gift that was waiting to change hands is then sent, and never shows on the phone of the person it is for.
+
+## 1.0.18 · 2026-12-24
+
+Released on the App Store only.
+
+- Phones in landscape and small or split windows: a person's gifts can be seen again, even when there are only one or two. The budget and filters now scroll with the list instead of taking the screen; the same happens on any phone in portrait with a very large system font, where the page used to overflow and no gift could be reached.
+- Web: changing who a gift is for now works for everybody you can see, with all its details, and reaches the phones as one change. Before, the gift stayed with the old person or could not be saved; changes that had been left waiting on your computer for this reason are sent now, and if one can no longer be applied the web says so.
+- A phone that stops syncing keeps showing what it showed: other people's secret gifts included, still hiding its own. Before, they seemed to be gone and the app asked "Who are you?" again. The same happened to the phone that stayed when the only other one left or was removed; it shows them again as soon as this version opens. A phone that had already stopped syncing with an earlier version gets them back when it joins again.
+- If the sync copy expires or is deleted, each phone keeps its person and the gifts it was showing, unless it already knew that it had been removed from the family. Before, it asked "Who are you?" and other people's secret gifts seemed to be gone.
+- A phone that was removed from the family while the app was closed now finds out when it opens: it says so and how to come back. Before, it only said that the server did not accept this family's key. If only two phones shared the list, removing one also deletes the sync copy, so the removed one cannot tell: it keeps what it already had, without its own surprises and with nothing new.
+- When the last two phones stop syncing one after the other, the encrypted sync copy is now deleted, as the message before stopping says.
+- If the phone's key storage fails to answer while you stop syncing, the app says that it could not stop, and nothing is lost.
+- The right PIN is always accepted, even if the phone's key storage fails just after a wrong one.
+- Inviting someone or creating a recovery code no longer takes the phone out of its family without a word if the key storage fails to answer at that moment: it says that it could not be done, and works when you try again.
+- With "Remove animations" on, saving a new gift without choosing who it is for scrolls up to the message. Before, if you had scrolled down, nothing seemed to happen.
+- Joining a family: when the other person takes more than half a minute to approve, the new phone or browser now notices within a few seconds. Before, it could take much longer.
+- Tablets in landscape with the largest system font: the PIN keypad sits beside the title, so every key is reachable without scrolling.
+- With the largest system font, a screen title such as "People" no longer touches the buttons beside it.
+- With the largest system font, the PIN screens no longer break a word of the title in two.
+- Tablets in landscape with the largest system font: a person's gifts are visible again; the budget card and filters scroll with them instead of taking the whole screen.
+- "Who gives what": the gray "Surprises" and "not giving" strips now appear together with the rest of the grid instead of a moment before it.
+- Phones: a gift you have just deleted no longer opens or changes while it can still be undone; tapping it shows the Undo notice again. Before, it opened and then said this phone could no longer view it.
+- A person's page: the folded header (budget, filters, count) now comes back when the list no longer scrolls, for example after rotating, changing the text size or deleting gifts.
+- When a gift, a wish, a person, an occasion or a budget cannot be saved, the field that fails and the reason are now brought into view, above "Save" and the keyboard, whatever the screen size and also with "Remove animations". Before, in landscape with the keyboard open nothing seemed to happen. What you typed stays.
+- With a very large system font, the "Surprises" strip and card are no longer cut at the bottom, and a person's two budget bars sit one under the other instead of breaking words in half; on tablets the "Add gift" button of a person's page becomes a "+" so that the name keeps its room.
+- A suggested wish that fails to save now says so, instead of leaving the editor stuck.
+- Phones in landscape with a full-width keyboard: the field you type in now fits whole; while there is no room, "Save" moves to the end of the form.
+- Web: a list left open in the gift editor (for example "For whom") now closes when the window is narrowed, instead of staying underneath.
+- "By occasion" with slightly larger text: "Nothing for Christmas" now wraps instead of being cut off.
+- A phone removed from the family no longer shows empty counts or "nothing to buy" inside an occasion: it only says that the gifts are hidden.
+- Phones that joined the family by invitation now show their own name in "Family phones", so you can tell two phones of the same person apart. Phones that joined earlier add theirs the first time they sync with this version.
+- A family restored with its recovery code, or joined with an invitation from an older version, can no longer be mistaken for leftover temporary data and erased if the phone's key storage fails to answer once at startup.
+- In families created with version 1.0.9 or earlier that had not been updated on every phone, removing a phone could leave the recovery code unable to open the list for four hours or more. The backup is now saved straight after the change, and if it could not be, the next time the app opens.
+- The recovery code no longer stays on "Preparing the copy…" when it is already ready, and "Cancel the preparation" only appears when there is something to cancel. If no more copies can be saved that day, it now says so when you try to change the code, instead of "No connection".
+- Creating the first recovery code no longer says "No connection" when what is missing is accepting how surprises are stored: it asks for it first and then shows the words. If something fails halfway, "Continue" goes on with the same code.
+- On "This list has moved", the person whose gifts are hidden no longer reads that they have none.
+- The recovery backup no longer says it is incomplete while a gift you have just deleted can still be undone.
+- Web: narrowing or zooming the window no longer closes a gift you are editing and lose what you typed; the editor moves to the sheet and back to the side panel.
+- The empty list of a person who only gives now says so, instead of inviting you to note down an idea.
+- On tablets and wide screens, a person who only gives no longer shows an "Add gift" button in their empty list.
+- Web: opening another gift while the editor has unsaved changes now asks before discarding them, and the arrow keys only move the mark. Before, what you had typed was lost.
+- A phone removed from the family no longer offers to add gifts, since they would be hidden at once.
+- Phones in landscape with a large system font: a person's budget card and filters now scroll with the gifts instead of pushing them off the screen.
+- Web: coming back to "Who gives what" or "Occasions" after narrowing the window no longer shows the old side panel or last lane leaving.
+- In English on a narrow phone, "1 unassigned" in "Who gives what" no longer breaks inside the word.
+- Web: when moving up with the arrow keys, the list scrolls so the marked gift stays in view.
+- Web: the board keyboard shortcuts keep working after clicking a section in the sidebar or closing the gift editor with Esc, and they act on what is on screen.
+- Web: Esc closes the gift editor (asking first if there are changes) after clicking a status or an empty part of the panel.
+- Web and phones: after a wrong PIN or password, the field takes typing again straight away, without clicking it first.
+- If the phone's key storage fails to answer when you open Gift Huddle, the app now says it could not read the list and lets you try again, instead of showing the welcome screen as if there were no family.
+- If the phone's key storage fails to answer, Gift Huddle no longer takes it for a phone without a PIN: it says the lock could not be checked, and asks for the PIN as soon as it can be read. Failed attempts are not forgotten either.
+- A phone no longer forgets its recovery code, nor stops updating the backup, if the key storage fails to answer once.
+- With a slow connection, what you write while the recovery backup is being updated is now saved in about a second. Before, it could wait up to 20 seconds, and was lost if you closed the app meanwhile.
 
 ## 1.0.17 · 2026-12-23
 

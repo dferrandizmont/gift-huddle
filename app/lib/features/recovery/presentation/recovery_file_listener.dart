@@ -9,6 +9,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
+import '../../family/data/family_store.dart' show FamilyStoreUnavailable;
 import '../../sync/application/recovery_file_flow.dart';
 import 'recovery_file_parts.dart'
     show recoveryFileRestoringProvider, recoveryFileScreenOpenProvider;
@@ -94,7 +95,8 @@ class _RecoveryFileListenerState extends ConsumerState<RecoveryFileListener> {
     // Esperar el resultado evita que la redirección inicial retire la ruta.
     if (family.isLoading || context == null) return;
     if (family.hasError) {
-      if (_storageErrorShown) return;
+      // LockGate covers the app and offers the retry. The file waits.
+      if (_storageErrorShown || family.error is FamilyStoreUnavailable) return;
       _storageErrorShown = true;
       final l10n = AppLocalizations.of(context);
       final retry = await showRegalosConfirm(

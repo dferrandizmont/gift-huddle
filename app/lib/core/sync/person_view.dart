@@ -134,15 +134,11 @@ final class PersonViewIdentity {
     );
   }
 
-  static PersonViewIdentity _common4(
-    RegistryView mobile, {
-    required PersonIdentityState state,
-    required String? localPersonId,
-    required Set<String> history,
-  }) {
+  /// The people of the earlier records of the device of [mobile], whose gifts
+  /// RG 4 never shows there again.
+  static Set<String> formerPeopleOf(RegistryView mobile) {
     final self = mobile.self;
-    final former = {
-      ...history,
+    return {
       for (final record in mobile.registry.records)
         if (record.deviceId == self.deviceId &&
             record.kind == self.kind &&
@@ -150,6 +146,16 @@ final class PersonViewIdentity {
             constantTimeEquals(record.keys.signing, self.signingKey))
           ?record.personId,
     };
+  }
+
+  static PersonViewIdentity _common4(
+    RegistryView mobile, {
+    required PersonIdentityState state,
+    required String? localPersonId,
+    required Set<String> history,
+  }) {
+    final self = mobile.self;
+    final former = {...history, ...formerPeopleOf(mobile)};
     return PersonViewIdentity(
       state: state,
       listId: mobile.listId,

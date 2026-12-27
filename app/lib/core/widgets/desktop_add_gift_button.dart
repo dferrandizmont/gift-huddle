@@ -13,13 +13,22 @@ import 'stroke_icon.dart';
 /// tema de quien lo pinta: en Ocasiones, el de la ocasión.
 class DesktopAddGiftButton extends StatelessWidget {
   /// Crea el botón.
-  const DesktopAddGiftButton({super.key, required this.onPressed, this.label});
+  const DesktopAddGiftButton({
+    super.key,
+    required this.onPressed,
+    this.label,
+    this.compact = false,
+  });
 
   /// Lo que hace al pulsarlo (abre el editor).
   final VoidCallback onPressed;
 
   /// Otro texto en lugar de «Añadir regalo» («Añadir deseo»).
   final String? label;
+
+  /// Solo el «+», con el texto para quien no lo ve: en una cabecera estrecha
+  /// con la letra de accesibilidad el rótulo dejaba sin sitio al nombre.
+  final bool compact;
 
   /// El alto de los botones de la cabecera de los paneles de escritorio: el de
   /// los botones rellenos del tema («Guardar», «Añadir persona»), el de
@@ -33,6 +42,35 @@ class DesktopAddGiftButton extends StatelessWidget {
     final t = RegalosTokens.of(context);
     final background = t.fill;
     final foreground = t.onFill;
+    if (compact) {
+      final text = label ?? l10n.giftAdd;
+      return Semantics(
+        button: true,
+        label: text,
+        excludeSemantics: true,
+        onTap: onPressed,
+        child: Tooltip(
+          message: text,
+          excludeFromSemantics: true,
+          child: FilledButton(
+            onPressed: onPressed,
+            style: FilledButton.styleFrom(
+              backgroundColor: background,
+              foregroundColor: foreground,
+              visualDensity: VisualDensity.standard,
+              minimumSize: const Size.square(height),
+              padding: EdgeInsets.zero,
+            ),
+            child: StrokeIcon(
+              AppIcons.plus,
+              size: 22,
+              color: foreground,
+              strokeWidth: 1.9,
+            ),
+          ),
+        ),
+      );
+    }
     return FilledButton.icon(
       onPressed: onPressed,
       style: FilledButton.styleFrom(

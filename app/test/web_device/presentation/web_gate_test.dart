@@ -294,7 +294,9 @@ void main() {
       await tester.tap(button);
       await tester.pump(const Duration(milliseconds: 300));
       expect(actions.calls, ['choosePin:123456']);
-      for (final field in tester.widgetList<TextField>(find.byType(TextField))) {
+      for (final field in tester.widgetList<TextField>(
+        find.byType(TextField),
+      )) {
         expect(field.controller!.text, isEmpty);
       }
       expect(tester.testTextInput.hasAnyClients, isFalse);
@@ -396,7 +398,10 @@ void main() {
         tester,
       ) async {
         final actions = FakeGateActions();
-        await pumpWeb(tester, _gate(WebGateUnlock(takeover: takeover), actions));
+        await pumpWeb(
+          tester,
+          _gate(WebGateUnlock(takeover: takeover), actions),
+        );
         final field = tester.widget<TextField>(_fieldAt(0));
         await tester.enterText(_fieldAt(0), '246810');
         expect(tester.testTextInput.hasAnyClients, isTrue);
@@ -410,6 +415,36 @@ void main() {
         await unmount(tester);
       });
     }
+
+    testWidgets(
+      'tras un PIN erróneo enviado con Enter, el campo sigue recibiendo '
+      'lo que se escribe',
+      (tester) async {
+        final view = ValueNotifier<WebGateView>(const WebGateUnlock());
+        addTearDown(view.dispose);
+        await pumpWeb(
+          tester,
+          ValueListenableBuilder(
+            valueListenable: view,
+            builder: (_, value, _) => _gate(value, FakeGateActions()),
+          ),
+        );
+        await tester.enterText(_fieldAt(0), '246810');
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        // La respuesta del motor llega después, como la del servidor.
+        await tester.pump(const Duration(milliseconds: 100));
+        view.value = const WebGateUnlock(wrongPin: true, attemptsLeft: 4);
+        // Con el temblor entero, que es lo que dejaba el campo sin teclado.
+        await tester.pumpAndSettle();
+        final field = tester.widget<TextField>(_fieldAt(0));
+        expect(field.focusNode!.hasFocus, isTrue);
+        expect(tester.testTextInput.hasAnyClients, isTrue);
+        tester.testTextInput.enterText('1357');
+        await tester.pump();
+        expect(field.controller!.text, '1357');
+        await unmount(tester);
+      },
+    );
 
     for (final wrongPin in [false, true]) {
       testWidgets(
@@ -665,34 +700,35 @@ void main() {
       await unmount(tester);
     });
 
-    testWidgets('espera de la otra pestaña: el lector solo anuncia 10 s y 5 s', (
-      tester,
-    ) async {
-      final handle = tester.ensureSemantics();
-      await pumpWeb(
-        tester,
-        _gate(
-          const WebGateTakeoverWait(limit: Duration(seconds: 20)),
-          FakeGateActions(),
-        ),
-      );
-      final l10n = l10nOf(tester);
-      bool live(int seconds) => tester
-          .getSemantics(find.text(l10n.webGateTakeoverCountdown(seconds)))
-          .flagsCollection
-          .isLiveRegion;
-      expect(live(20), isFalse);
-      await tester.pump(const Duration(seconds: 1));
-      expect(live(19), isFalse);
-      await tester.pump(const Duration(seconds: 9));
-      expect(live(10), isTrue);
-      await tester.pump(const Duration(seconds: 1));
-      expect(live(9), isFalse);
-      await tester.pump(const Duration(seconds: 4));
-      expect(live(5), isTrue);
-      handle.dispose();
-      await unmount(tester);
-    });
+    testWidgets(
+      'espera de la otra pestaña: el lector solo anuncia 10 s y 5 s',
+      (tester) async {
+        final handle = tester.ensureSemantics();
+        await pumpWeb(
+          tester,
+          _gate(
+            const WebGateTakeoverWait(limit: Duration(seconds: 20)),
+            FakeGateActions(),
+          ),
+        );
+        final l10n = l10nOf(tester);
+        bool live(int seconds) => tester
+            .getSemantics(find.text(l10n.webGateTakeoverCountdown(seconds)))
+            .flagsCollection
+            .isLiveRegion;
+        expect(live(20), isFalse);
+        await tester.pump(const Duration(seconds: 1));
+        expect(live(19), isFalse);
+        await tester.pump(const Duration(seconds: 9));
+        expect(live(10), isTrue);
+        await tester.pump(const Duration(seconds: 1));
+        expect(live(9), isFalse);
+        await tester.pump(const Duration(seconds: 4));
+        expect(live(5), isTrue);
+        handle.dispose();
+        await unmount(tester);
+      },
+    );
 
     testWidgets('desconectada: «Conectar otra vez»', (tester) async {
       final actions = FakeGateActions();

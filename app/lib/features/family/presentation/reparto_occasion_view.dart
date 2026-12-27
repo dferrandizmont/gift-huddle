@@ -10,6 +10,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../family/application/hidden_gifts.dart';
 import '../../../core/format/dates.dart';
 import '../../../core/format/money.dart';
 import '../../../core/layout/content_width.dart';
@@ -33,13 +34,16 @@ import '../../../core/widgets/status_checkbox.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
+import '../../gifts/presentation/pending_gift_delete.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
+import '../application/gifts_notice.dart';
 import '../application/wish_service.dart';
 import '../../gifts/presentation/wish_editor.dart' show wishProblemText;
 import '../application/self_recipient_provider.dart';
 import '../domain/next_occasion.dart';
 import 'family_texts.dart';
+import 'gifts_pending.dart';
 import 'giver_person_flow.dart';
 import 'giver_picker.dart';
 import 'occasion_chips.dart';
@@ -250,6 +254,10 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
 
   void _pick(Gift gift, String? giverId) {
     if (!ref.read(giftGiverEditableProvider(gift.id))) return;
+    if (showPendingDeleteNotice(context, gift)) {
+      setState(() => _openId = null);
+      return;
+    }
     final view = ref.read(familyViewProvider);
     if (giverId == view.resolveGiver(gift.giverId)?.id &&
         view.giversByOriginalId[gift.giverId]?.archived != true) {
@@ -279,6 +287,10 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
   /// Asigna una persona de la familia como quién regala, al momento. En un
   /// regalo secreto pasa antes por el paso explícito.
   Future<void> _pickPerson(Gift gift, GiverPersonCandidate candidate) async {
+    if (showPendingDeleteNotice(context, gift)) {
+      setState(() => _openId = null);
+      return;
+    }
     flush();
     WishResult? planFailure;
     final plan = ref.read(wishPlanOfGiftProvider(gift.id));
@@ -422,6 +434,10 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
     final view = ref.watch(repartoFamilyViewProvider(occasion.id));
     // «Yo»: la persona dueña de este móvil lleva su etiqueta en la tarjeta.
     final selfId = ref.watch(selfRecipientIdProvider);
+    // Con los regalos ocultos no se ofrece apuntar: saldrían ya ocultos.
+    final hidden = ref.watch(giftsHiddenByRemovalProvider);
+    // Mientras falte algo por leer, ni «Nada todavía» ni ceros.
+    final reading = ref.watch(giftsNoticeProvider);
     final skipping = [
       for (final r in view.recipients)
         if (r.skipsOccasion(occasion.id)) r,
@@ -494,6 +510,11 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
         index: 4 + i,
         recipient: cards[i].item.recipient,
         isSelf: cards[i].item.recipient.id == selfId,
+        canAdd: !hidden,
+        // Sin regalos a la vista y con algo por leer.
+        unreadText: reading.pending && cards[i].item.gifts.isEmpty
+            ? giftsSlotText(l10n, reading)
+            : null,
         occasion: occasion,
         occasionTitle: title,
         gifts: cards[i].item.gifts,
@@ -529,8 +550,9 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                         o,
                         personName: full.recipientsById[o.recipientId]?.name,
                       ),
-                      dot: OccasionTheme.forOccasion(o)
-                          .mark(dark: RegalosTokens.of(context).isDark),
+                      dot: OccasionTheme.forOccasion(
+                        o,
+                      ).mark(dark: RegalosTokens.of(context).isDark),
                     ),
                 ],
                 selectedKey: occasion.id,
@@ -565,20 +587,40 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
               children: [
                 RepartoBlock(
                   index: 1,
-                  child: _Band(occasion: occasion, theme: theme, gifts: gifts),
+                  child: _Band(
+                    occasion: occasion,
+                    theme: theme,
+                    gifts: gifts,
+                    unread: reading.pending,
+                  ),
                 ),
-                if (gifts.isEmpty)
+                // Con regalos a la vista, por qué puede faltar alguno.
+                if (gifts.isNotEmpty)
+                  const GiftsUnavailableNote(
+                    padding: EdgeInsets.fromLTRB(16, 12, 16, 0),
+                  ),
+                if (gifts.isEmpty && reading.pending)
+                  const GiftsPending()
+                else if (gifts.isEmpty)
                   RepartoBlock(
                     index: 2,
                     child: _EmptyBlock(
                       icon: null,
                       occasion: occasion,
                       theme: theme,
-                      title: l10n.repartoOccasionEmptyTitle(title),
-                      message: l10n.repartoOccasionEmptyMessage,
-                      actionLabel: l10n.repartoSheetAddGift,
-                      onAction: () =>
-                          openGiftEditor(context, occasionId: occasion.id),
+                      title: hidden
+                          ? l10n.giftsHiddenTitle
+                          : l10n.repartoOccasionEmptyTitle(title),
+                      message: hidden
+                          ? l10n.giftsHiddenBody
+                          : l10n.repartoOccasionEmptyMessage,
+                      actionLabel: hidden ? null : l10n.repartoSheetAddGift,
+                      onAction: hidden
+                          ? null
+                          : () => openGiftEditor(
+                              context,
+                              occasionId: occasion.id,
+                            ),
                     ),
                   )
                 else ...[
@@ -601,6 +643,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                     child: _Packets(
                       recipients: people,
                       locked: locked,
+                      unread: reading.pending,
                       counts: {
                         for (final e in byRecipient.entries)
                           e.key: e.value.length,
@@ -694,7 +737,11 @@ class _Band extends StatelessWidget {
     required this.occasion,
     required this.theme,
     required this.gifts,
+    required this.unread,
   });
+
+  /// Si falta algo por leer: no se dice «0 regalos» ni «0 por comprar».
+  final bool unread;
 
   final Occasion occasion;
   final OccasionTheme theme;
@@ -733,11 +780,14 @@ class _Band extends StatelessWidget {
                   color: colors.ink,
                 ),
               ),
-              FitText(
-                l10n.repartoOccasionToBuy(toBuy),
-                style: base.copyWith(
-                  fontSize: 13,
-                  color: colors.ink.withValues(alpha: 0.85),
+              GiftFigure(
+                hidden: unread && toBuy == 0,
+                child: FitText(
+                  l10n.repartoOccasionToBuy(toBuy),
+                  style: base.copyWith(
+                    fontSize: 13,
+                    color: colors.ink.withValues(alpha: 0.85),
+                  ),
                 ),
               ),
             ],
@@ -782,8 +832,9 @@ class _Band extends StatelessWidget {
       label: [
         dateText,
         ?daysText,
-        l10n.giftCount(gifts.length),
-        if (gifts.isNotEmpty) l10n.repartoOccasionToBuy(toBuy),
+        if (gifts.isNotEmpty || !unread) l10n.giftCount(gifts.length),
+        if (gifts.isNotEmpty && !(unread && toBuy == 0))
+          l10n.repartoOccasionToBuy(toBuy),
       ].join(', '),
       excludeSemantics: true,
       child: Container(
@@ -824,7 +875,11 @@ class _Packets extends StatelessWidget {
     required this.counts,
     this.locked = const <String>{},
     this.itemWidth,
+    this.unread = false,
   });
+
+  /// Si falta algo por leer: una casilla sin regalos no lleva su cero.
+  final bool unread;
 
   final List<Recipient> recipients;
   final Map<String, int> counts;
@@ -860,6 +915,8 @@ class _Packets extends StatelessWidget {
                   container: true,
                   label: locked.contains(r.id)
                       ? '${r.name}: ${l10n.secretBlockTitle(r.name)}'
+                      : unread && (counts[r.id] ?? 0) == 0
+                      ? r.name
                       : '${r.name}: ${l10n.giftCount(counts[r.id] ?? 0)}',
                   excludeSemantics: true,
                   child: SizedBox(
@@ -900,12 +957,16 @@ class _Packets extends StatelessWidget {
                                       ),
                                     )
                                   else
-                                    Text(
-                                      '${counts[r.id] ?? 0}',
-                                      style: t.styles.body.copyWith(
-                                        fontSize: 20,
-                                        height: 1.15,
-                                        fontWeight: FontWeight.w700,
+                                    GiftFigure(
+                                      hidden:
+                                          unread && (counts[r.id] ?? 0) == 0,
+                                      child: Text(
+                                        '${counts[r.id] ?? 0}',
+                                        style: t.styles.body.copyWith(
+                                          fontSize: 20,
+                                          height: 1.15,
+                                          fontWeight: FontWeight.w700,
+                                        ),
                                       ),
                                     ),
                                   // Un nombre largo con letra grande baja el
@@ -1082,6 +1143,8 @@ class _RecipientCard extends StatelessWidget {
     required this.index,
     required this.recipient,
     required this.isSelf,
+    required this.canAdd,
+    required this.unreadText,
     required this.occasion,
     required this.occasionTitle,
     required this.gifts,
@@ -1100,6 +1163,13 @@ class _RecipientCard extends StatelessWidget {
 
   /// Si es la persona dueña de este móvil («Yo»).
   final bool isSelf;
+
+  /// Si se ofrece apuntarle un regalo.
+  final bool canAdd;
+
+  /// Sin regalos a la vista y con algo por leer: lo que va en vez de «Nada en
+  /// la ocasión» (vacío mientras se espera), sin «Añadir».
+  final String? unreadText;
   final Occasion occasion;
   final String occasionTitle;
   final List<Gift> gifts;
@@ -1123,7 +1193,9 @@ class _RecipientCard extends StatelessWidget {
     // Con letra grande el nombre y el resumen no caben lado a lado: el resumen
     // baja debajo del nombre, para que el nombre no se quede en dos letras.
     final large = isLargeText(context);
-    final summary = gifts.isEmpty
+    final summary = unreadText != null
+        ? (unreadText!.isEmpty ? '\u00A0' : unreadText!)
+        : gifts.isEmpty
         ? l10n.repartoOccasionNothingIn(occasionTitle)
         : '${gifts.length} · ${cents > 0 ? formatCents(cents, l10n.localeName) : l10n.familyNoPrice}';
     final Widget name = RepartoAnchor(
@@ -1250,12 +1322,14 @@ class _RecipientCard extends StatelessWidget {
                           ),
                           child: Text(
                             summary,
-                            maxLines: large ? 2 : 1,
+                            // «Nada en la ocasión» baja de línea antes que
+                            // cortarse: la ocasión puede tener un nombre largo.
+                            maxLines: gifts.isEmpty ? 3 : (large ? 2 : 1),
                             overflow: TextOverflow.ellipsis,
                             style: t.styles.caption.copyWith(fontSize: 13),
                           ),
                         ),
-                        if (gifts.isEmpty) ...[
+                        if (gifts.isEmpty && canAdd && unreadText == null) ...[
                           _AddChip(
                             label: l10n.repartoOccasionAddShort,
                             semantics:

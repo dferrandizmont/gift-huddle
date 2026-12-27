@@ -5,8 +5,11 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/family/data/generation_storage.dart';
+import 'package:regalos/features/family/data/listable_storage_native.dart';
 import 'package:regalos/features/family/data/secure_wipe_native.dart';
-import 'package:regalos/features/family/data/storage_native.dart';
+import 'package:regalos/features/family/data/storage.dart';
+import 'package:regalos/features/family/data/storage_native.dart'
+    hide createSecretStore;
 
 import '../helpers/fake_keychain.dart';
 
@@ -40,6 +43,25 @@ void main() {
     expect(await keychain.read(key), isNull);
     expect(await keychain.read(otherKey), isNull);
     expect(keychain.reads, {key: 6, otherKey: 2});
+  });
+
+  test('a listed key that read as missing is read again', () async {
+    final keychain = FakeKeychain();
+    final app = createSecretStore() as ListableSecretStore;
+    const key = 'family.identity';
+    const absent = 'family.generations';
+    keychain.values[key] = 'aritz';
+    keychain.unread.add(key);
+    expect(await app.read(key), isNull);
+    expect(await app.read(absent), isNull);
+    keychain.unread.clear();
+    expect(await app.read(key), isNull, reason: 'a miss is remembered');
+
+    expect(await app.listKeys(), [key]);
+    expect(await app.read(key), 'aritz');
+    // What is really missing is not asked for again.
+    expect(await app.read(absent), isNull);
+    expect(keychain.reads, {key: 2, absent: 1});
   });
 
   test('pending native reads and mutations complete in order', () async {

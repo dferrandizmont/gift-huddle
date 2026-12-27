@@ -20,6 +20,7 @@ class EmptyState extends StatelessWidget {
     required this.message,
     this.action,
     this.color,
+    this.maxWidth = 320,
   });
 
   final StrokeIconBuilder icon;
@@ -32,6 +33,10 @@ class EmptyState extends StatelessWidget {
   /// El color liso y opaco que hay detrás, para entrar sin capas fuera de
   /// pantalla; `null` si no lo hay.
   final Color? color;
+
+  /// Lo ancho que puede ser el texto. Con poco alto y mucho ancho (apaisado),
+  /// más, para que ocupe menos líneas.
+  final double maxWidth;
 
   // Centrados, sus bordes caen a medio píxel; alrededor solo hay hueco.
   static const EdgeInsets _veil = EdgeInsets.all(1);
@@ -47,7 +52,7 @@ class EmptyState extends StatelessWidget {
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 320),
+            constraints: BoxConstraints(maxWidth: maxWidth),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [

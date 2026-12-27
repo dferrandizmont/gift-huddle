@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/motion/fading_branch_container.dart';
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/platform/user_link.dart';
 import '../../../core/theme/gift_status.dart';
@@ -160,7 +161,9 @@ class _Slot extends StatelessWidget {
     final reduce = RegalosMotion.of(context).reduce;
     return TweenAnimationBuilder<double>(
       tween: Tween<double>(end: visible ? 1 : 0),
-      duration: RegalosMotion.fade,
+      duration: FadingBranchContainer.justReturned(context)
+          ? Duration.zero
+          : RegalosMotion.fade,
       curve: Curves.easeOut,
       builder: (context, v, _) {
         if (v == 0) {

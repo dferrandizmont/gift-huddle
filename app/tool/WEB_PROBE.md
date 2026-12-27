@@ -23,6 +23,11 @@ node app/tool/serve_web.mjs --dir build/web_probe_wasm
 curl -sI http://localhost:8790/w
 ```
 
+The production sync hosts are left out of the served CSP, because they refuse
+`localhost` and every load would count as rejected requests there. The page shows
+the same connection error. Add `--real-sync` to serve the CSP exactly as
+published, or when a test tool answers for `https://web.gifthuddle.app`.
+
 Run only one server on port 8790 at a time. Its startup line prints its PID;
 stop that PID after checking. It binds to loopback. It serves existing files
 first, then, like Pages without `_redirects` or `404.html`, falls back to `index.html`, and applies matching `_headers`

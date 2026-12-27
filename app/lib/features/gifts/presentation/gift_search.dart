@@ -11,6 +11,8 @@ import '../../../core/widgets/tag_label.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_search.dart';
+import '../../family/application/gifts_notice.dart';
+import '../../family/presentation/gifts_pending.dart';
 import '../../../core/sync/wish_plan.dart';
 import 'wish_plan_note.dart';
 import 'wish_editor.dart';
@@ -219,8 +221,14 @@ class GiftSearchResults extends ConsumerWidget {
         ),
     ];
     final found = limit == null ? all : all.take(limit!).toList();
+    // Mientras falte algo por leer, no encontrar no es que no haya.
+    final pending = ref.watch(
+      giftsNoticeProvider.select((notice) => notice.pending),
+    );
     // Los resultados enseñan regalos: sin capturas en la versión de tienda.
-    return GiftsSecureScope(child: _results(context, t, l10n, people, found));
+    return GiftsSecureScope(
+      child: _results(context, t, l10n, people, found, pending: pending),
+    );
   }
 
   Widget _results(
@@ -228,8 +236,9 @@ class GiftSearchResults extends ConsumerWidget {
     RegalosTokens t,
     AppLocalizations l10n,
     Map<String, Recipient> people,
-    List<_Hit> found,
-  ) {
+    List<_Hit> found, {
+    required bool pending,
+  }) {
     if (found.isEmpty) {
       return Padding(
         // El texto de las filas va a 12 del borde de su fondo.
@@ -239,11 +248,16 @@ class GiftSearchResults extends ConsumerWidget {
           padding.right + 12,
           8,
         ),
-        child: Text(
-          l10n.boardSearchNone,
-          key: const ValueKey<String>('gift-search-none'),
-          style: t.styles.meta,
-        ),
+        child: pending
+            ? const Align(
+                alignment: Alignment.topLeft,
+                child: GiftsPending.inline(),
+              )
+            : Text(
+                l10n.boardSearchNone,
+                key: const ValueKey<String>('gift-search-none'),
+                style: t.styles.meta,
+              ),
       );
     }
     Widget row(_Hit g) => Semantics(

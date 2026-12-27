@@ -40,6 +40,7 @@ const _scopePeopleKey = 'family.scopePeople';
 const _syncV2Key = 'family.syncV2';
 const _syncV2StateKey = 'family.syncV2State';
 const _pendingAutomaticRetirementKey = 'family.pendingAutomaticRetirement';
+const _departureMark = 'leaving';
 const _legacyV1Key = 'family.legacyV1';
 const _v1ProofKey = 'family.v1ProofKey';
 const _pendingV2Key = 'family.pendingV2';
@@ -81,6 +82,12 @@ class FamilyStoreException implements Exception {
 
   @override
   String toString() => 'FamilyStoreException: $message';
+}
+
+/// The key store holds something of the family that it has just read as
+/// missing. Nothing is damaged: reading again can work.
+class FamilyStoreUnavailable extends FamilyStoreException {
+  const FamilyStoreUnavailable() : super('el almacén seguro no responde');
 }
 
 /// Quién es este móvil dentro de la familia.
@@ -285,6 +292,49 @@ class FamilyStore {
   Future<T> runFamilyTask<T>(Future<T> Function() task) =>
       _runDocumentTask(task);
 
+  /// What the key store holds in this namespace, consulted only when a read
+  /// finds nothing. Null if it cannot be listed.
+  Future<Set<String>?> _listedKeys() async {
+    final root = (_secrets as GenerationSecretStore).root;
+    if (root is! ListableSecretStore) return const {};
+    try {
+      return (await root.listKeys()).toSet();
+    } on Object {
+      return null;
+    }
+  }
+
+  /// [key] again after it read as missing, or null if it really is.
+  Future<String?> _readListed(String key, Set<String>? keys) async {
+    if (keys == null) throw const FamilyStoreUnavailable();
+    final prefix = await (_secrets as GenerationSecretStore).prefix();
+    if (!keys.contains('$prefix$key')) return null;
+    return await _secrets.read(key) ?? (throw const FamilyStoreUnavailable());
+  }
+
+  /// The saved identity, or null if there is no family. A document left
+  /// without an identity that the key store still lists, or a selector it has
+  /// failed to read, is a family that cannot be read now.
+  Future<String?> _readIdentity() async {
+    final raw = await _secrets.read(_identityKey);
+    final scoped = _secrets as GenerationSecretStore;
+    if (raw != null || scoped.recoveryStaging) return raw;
+    final hasDoc = await _files.read(_docFile) != null;
+    final selects = !scoped.fixedNamespace && scoped.syncId == null;
+    if (!hasDoc && !selects) return null;
+    final keys = await _listedKeys();
+    if (selects &&
+        keys != null &&
+        installedGenerationUnknown(
+          keys,
+          await GenerationDirectory.read(scoped.root),
+          await legacyFamilyPrefix(scoped.root),
+        )) {
+      throw const FamilyStoreUnavailable();
+    }
+    return hasDoc ? _readListed(_identityKey, keys) : null;
+  }
+
   /// Lee lo guardado, o `null` si es el primer arranque.
   ///
   /// Lanza [FamilyStoreException] si hay datos pero no se pueden leer.
@@ -293,7 +343,7 @@ class FamilyStore {
     if (_loadedActivation != activation) _slotsCache = null;
     _loadedActivation = activation;
     if (!await isTransferred()) await finishSelfPersonChange();
-    final rawIdentity = await _secrets.read(_identityKey);
+    final rawIdentity = await _readIdentity();
     if (rawIdentity == null) {
       return null;
     }
@@ -304,7 +354,9 @@ class FamilyStore {
     } catch (_) {
       throw const FamilyStoreException('identidad dañada');
     }
-    final rawKey = await _secrets.read(_familyKeyKey);
+    final rawKey =
+        await _secrets.read(_familyKeyKey) ??
+        await _readListed(_familyKeyKey, await _listedKeys());
     if (rawKey == null) {
       throw const FamilyStoreException('falta la clave de la familia');
     }
@@ -320,7 +372,9 @@ class FamilyStore {
     }
     var doc = FamilyDoc.empty(identity.listId);
     if (bytes != null) {
-      final localKey = await _secrets.read(_localKeyKey);
+      final localKey =
+          await _secrets.read(_localKeyKey) ??
+          await _readListed(_localKeyKey, await _listedKeys());
       if (localKey == null) {
         throw const FamilyStoreException('falta la clave local');
       }
@@ -436,7 +490,9 @@ class FamilyStore {
   }) async {
     final bytes = await _files.read(file);
     if (bytes == null) return null;
-    final localKey = await _secrets.read(_localKeyKey);
+    final localKey =
+        await _secrets.read(_localKeyKey) ??
+        await _readListed(_localKeyKey, await _listedKeys());
     if (localKey == null) {
       throw const FamilyStoreException('falta la clave local');
     }
@@ -1307,6 +1363,24 @@ class FamilyStore {
     }
   });
 
+  /// Whether this phone asked the server to let it leave [syncId] and has not
+  /// finished here. A later «revoked» is then the answer to its own request.
+  Future<bool> departurePending(String syncId) => _inGeneration(
+    () async =>
+        await _secrets.read(_pendingAutomaticRetirementKey) ==
+        '$syncId:$_departureMark',
+  );
+
+  /// Written before the request. It shares the key of the automatic
+  /// retirement: the two never wait at the same time, and both are cleared
+  /// with [savePendingAutomaticRetirement].
+  Future<void> markDeparturePending(String syncId) => _inGeneration(
+    () => _secrets.write(
+      _pendingAutomaticRetirementKey,
+      '$syncId:$_departureMark',
+    ),
+  );
+
   Future<bool> recoveryRemovalPending() => _inGeneration(
     () async => await _secrets.read('family.recoveryRemovalPending') == 'true',
   );
@@ -1590,7 +1664,7 @@ class FamilyStore {
   /// Si hay una familia guardada en la generación activa. Solo lee: no
   /// termina cambios pendientes ni reanuda nada (a diferencia de [load]).
   Future<bool> hasFamily() =>
-      _inGeneration(() async => await _secrets.read(_identityKey) != null);
+      _inGeneration(() async => await _readIdentity() != null);
 
   /// La persona de «Yo» guardada, o null (también sin familia).
   /// Las personas anteriores de la identidad guardada
@@ -1843,6 +1917,40 @@ class FamilyStore {
       return SyncIdentityV2.fromJson(jsonDecode(raw));
     } on FormatException {
       throw const FamilyStoreException('identidad v2 dañada');
+    }
+  });
+
+  /// Reads the v2 identity and the keys of this phone again when they seemed
+  /// not to be there, before anything new takes their place. Throws
+  /// [FamilyStoreUnavailable] if the key store holds them and does not answer,
+  /// or cannot say it.
+  Future<void> confirmMissingV2() =>
+      _confirmMissing(const [_syncV2Key, kDeviceKeysSecret]);
+
+  /// The same for all that decides what a phone keeps when it starts a
+  /// generation of its own: each of these has a meaning when it is missing, and
+  /// a silent key store must not be taken for it.
+  Future<void> confirmGenerationReadable() => _confirmMissing(const [
+    _syncV2Key,
+    kDeviceKeysSecret,
+    _syncV2StateKey,
+    _commonFormatFloorKey,
+    _commonKeyModeKey,
+    _pendingAutomaticRetirementKey,
+    'family.recoveryConfigured',
+    'family.recoveryActivation',
+    'family.recoverySetup',
+  ]);
+
+  Future<void> _confirmMissing(List<String> names) => _inGeneration(() async {
+    final missing = [
+      for (final name in names)
+        if (await _secrets.read(name) == null) name,
+    ];
+    if (missing.isEmpty) return;
+    final keys = await _listedKeys();
+    for (final name in missing) {
+      await _readListed(name, keys);
     }
   });
 
@@ -2227,6 +2335,7 @@ class FamilyStore {
         'instala la identidad en otra generación',
       );
     }
+    await requireNoUnreadSelector(selector.root);
     final id = SyncIdentityV2.newSyncId();
     final prefix = 'generation.$id.';
     final secrets = GenerationSecretStore.pinned(selector.root, prefix);
@@ -2410,8 +2519,19 @@ class FamilyStore {
     if (!scoped.recoveryStaging) throw StateError('not recovery staging');
     final prefix = await scoped.prefix();
     final directory = await GenerationDirectory.read(scoped.root);
-    if (directory == null && prefix == await legacyFamilyPrefix(scoped.root)) {
-      return;
+    if (directory == null) {
+      final legacyPrefix = await legacyFamilyPrefix(scoped.root);
+      if (prefix == legacyPrefix) return;
+      // The key store may hold a selector that it has just failed to read,
+      // and this namespace may be the installed family.
+      if (scoped.root case final ListableSecretStore root) {
+        try {
+          final keys = (await root.listKeys()).toSet();
+          if (installedGenerationUnknown(keys, directory, legacyPrefix)) return;
+        } on Object {
+          return;
+        }
+      }
     }
     if (directory != null &&
         directory.entries.keys.any(
@@ -2460,7 +2580,19 @@ class FamilyStore {
       if (existing != null) {
         return existing;
       }
-      if (await _generationManaged()) {
+      // A temporary workspace starts empty and only its own code writes it.
+      final keys = (_secrets as GenerationSecretStore).recoveryStaging
+          ? const <String>{}
+          : await _listedKeys();
+      if (keys != null) {
+        final listed = await _readListed(_localKeyKey, keys);
+        if (listed != null) return listed;
+      }
+      // Without an identity, what an interrupted first save left is nobody's.
+      if (await _generationManaged() ||
+          keys == null ||
+          await _secrets.read(_identityKey) != null ||
+          await _readListed(_identityKey, keys) != null) {
         for (final file in [
           _docFile,
           _registryFile,

@@ -10,7 +10,7 @@ import 'package:flutter/material.dart';
 /// quepa entera: nunca por debajo de [minFactor] del tamaño original ni del
 /// tamaño que el texto tiene a letra normal. Si ni así cabe, pasa a una sola
 /// línea con «…» (una palabra tampoco se parte). A letra normal no cambia
-/// nada.
+/// nada, salvo que un hueco muy estrecho pida [normalFloor].
 ///
 /// Es para etiquetas y títulos que escribe la app («Repartiment», «24 de
 /// desembre») y para el nombre de una persona en una fila o tarjeta; los
@@ -25,6 +25,7 @@ class FitText extends StatelessWidget {
     this.overflow,
     this.textAlign,
     this.minFactor = 0.55,
+    this.normalFloor = 1,
   });
 
   /// El texto.
@@ -45,6 +46,11 @@ class FitText extends StatelessWidget {
   /// La parte del tamaño original por debajo de la cual no se baja.
   final double minFactor;
 
+  /// La parte del tamaño a letra normal por debajo de la cual no se baja: con
+  /// 1 (lo habitual) a letra normal no se encoge; con menos, lo justo para que
+  /// la palabra quepa entera.
+  final double normalFloor;
+
   /// El factor (entre [minFactor] y 1) por el que hay que multiplicar el
   /// tamaño para que la palabra más larga de [text] quepa en [maxWidth], y si
   /// con él cabe de verdad.
@@ -57,6 +63,7 @@ class FitText extends StatelessWidget {
     required double maxWidth,
     Locale? locale,
     double minFactor = 0.55,
+    double normalFloor = 1,
   }) {
     if (!maxWidth.isFinite || maxWidth <= 0) {
       return (factor: 1, fits: true);
@@ -83,9 +90,10 @@ class FitText extends StatelessWidget {
     }
 
     // Suelo: el tamaño que quedaría pintado nunca baja del que tiene a letra
-    // normal (1,0). A letra 1,0 o menor no se encoge nada; a 1,4, hasta 1/1,4.
+    // normal (1,0), o de su [normalFloor]. A letra 1,0 o menor no se encoge
+    // nada; a 1,4, hasta 1/1,4.
     final scale = scaler.scale(base) / base;
-    final floor = math.max(minFactor, scale > 0 ? 1 / scale : 1.0);
+    final floor = math.max(minFactor, scale > 0 ? normalFloor / scale : 1.0);
     if (floor >= 1) {
       return (factor: 1, fits: longest(1) <= maxWidth);
     }
@@ -135,7 +143,7 @@ class FitText extends StatelessWidget {
       builder: (context, box) {
         final base = effective.fontSize ?? 14;
         // A letra normal no se toca nada.
-        final fit = scaler == TextScaler.noScaling
+        final fit = scaler == TextScaler.noScaling && normalFloor >= 1
             ? (factor: 1.0, fits: true)
             : measure(
                 text: text,
@@ -145,6 +153,7 @@ class FitText extends StatelessWidget {
                 maxWidth: box.maxWidth,
                 locale: locale,
                 minFactor: minFactor,
+                normalFloor: normalFloor,
               );
         return Text(
           text,

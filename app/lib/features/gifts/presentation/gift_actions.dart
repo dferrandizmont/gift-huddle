@@ -24,6 +24,7 @@ import '../../family/presentation/protection_texts.dart';
 import '../application/delivered_arm.dart';
 import '../application/pending_gift_status.dart';
 import '../application/person_completion.dart';
+import 'pending_gift_delete.dart';
 import 'wish_editor.dart' show showWishProblem;
 
 /// Lo que pasa al tocar la casilla de un regalo: avanza al siguiente estado y
@@ -37,6 +38,7 @@ Future<void> advanceGiftStatus(
   // en su plan (ADR 0010).
   final plan = ref.read(wishPlanOfGiftProvider(gift.id));
   if (plan != null) return advancePlanStatus(context, ref, plan);
+  if (showPendingDeleteNotice(context, gift)) return;
   // Un segundo toque parte de lo que ya se ve, no de lo aún sin guardar.
   final previous = ref.read(pendingGiftStatusProvider)[gift.id] ?? gift.status;
   final next = previous.next;
@@ -388,6 +390,7 @@ Future<void> showGiftStatusPicker(
 ) async {
   final plan = ref.read(wishPlanOfGiftProvider(gift.id));
   if (plan != null) return showPlanStatusPicker(context, ref, plan);
+  if (showPendingDeleteNotice(context, gift)) return;
   final container = ProviderScope.containerOf(context);
   final controller = ref.read(familyControllerProvider.notifier);
   final haptics = ref.read(hapticsProvider);

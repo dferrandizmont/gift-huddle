@@ -32,6 +32,8 @@ class RecoveryStatus {
     this.claimSent = false,
     this.installationTransferred = false,
     this.canDismissFailure = false,
+    this.canCancel = true,
+    this.postponed = false,
   });
   final RecoveryReadiness readiness;
   final String? cause;
@@ -43,8 +45,28 @@ class RecoveryStatus {
 
   /// A closed maintenance failure, safe to dismiss without resolving an intent.
   final bool canDismissFailure;
+
+  /// Whether cancelling would stop anything. The app brings the copy up to date
+  /// by itself, and one the family needs is not to be cancelled.
+  final bool canCancel;
+
+  /// The server takes no more copies for now, and the one it has does not open
+  /// what the family has published since its keys changed.
+  final bool postponed;
   bool get hasPendingRestore => phase != null && phase != RecoveryPhase.active;
 }
+
+/// How many of the six copies a phone may save in a day (UTC) are for ordinary
+/// changes. The others wait for a change of keys, which cannot.
+const kOrdinaryRecoveryCopiesPerDay = 3;
+
+/// From this many copies in a day on, changes of keys that come together wait
+/// [_mergedKeysWait] to share one, so that the last one still fits.
+const _mergeKeysAfter = 4;
+const _mergedKeysWait = Duration(minutes: 10);
+
+/// A wait this long is one of the server's daily limits, not a busy minute.
+const _longWait = Duration(minutes: 10);
 
 /// Caller holds the family lock. Exact ciphertext/CAS survive network failures;
 /// no operation is prepared again after an ambiguous response.
@@ -67,6 +89,56 @@ class RecoveryMaintenance {
   final DateTime Function() now;
   String get sid => auth.syncId;
 
+  int get _today => now().millisecondsSinceEpoch ~/ Duration.millisecondsPerDay;
+
+  /// Copies saved today, as far as this phone knows.
+  int _savedToday(Map<String, Object?>? material) {
+    final saved = material?['saved'];
+    return saved is Map && saved['day'] == _today ? saved['copies'] as int : 0;
+  }
+
+  /// What is left of the wait the server asked for.
+  Duration _wait(Map<String, Object?>? pending) {
+    final until = (pending?['intent'] as Map?)?['retryAt'];
+    if (until is! int) return Duration.zero;
+    final left = Duration(milliseconds: until - now().millisecondsSinceEpoch);
+    // A clock that was put back does not make the wait longer.
+    return left.isNegative || left > const Duration(days: 1)
+        ? Duration.zero
+        : left;
+  }
+
+  static bool _isUpdate(Map<String, Object?>? pending) =>
+      pending?['kind'] == RecoveryMaintenanceKind.update.name;
+
+  /// Null unless the family has keys that its copy lacks: then, the least to
+  /// wait before trying again. Until that copy is saved, the code alone may
+  /// not open the list.
+  Future<Duration?> missingKeysRetry() async {
+    final pending = await store.readMaintenance(sid);
+    if (pending != null && !_isUpdate(pending)) return null;
+    final material = await store.readMaterial(sid);
+    if (material == null ||
+        material['retired'] == true ||
+        await family.recoveryDirty() == null ||
+        await exporter.coversKeys(sid, material['keys']) != false) {
+      return null;
+    }
+    return pending == null ? _mergeWait(material) : _wait(pending);
+  }
+
+  /// See [_mergeKeysAfter].
+  Duration _mergeWait(Map<String, Object?> material) {
+    final at = material['uploadedAt'];
+    if (at is! int || _savedToday(material) < _mergeKeysAfter) {
+      return Duration.zero;
+    }
+    final since = Duration(milliseconds: now().millisecondsSinceEpoch - at);
+    return since.isNegative || since >= _mergedKeysWait
+        ? Duration.zero
+        : _mergedKeysWait - since;
+  }
+
   Future<RecoveryStatus> status() async {
     if (await store.isTransferred(sid)) {
       return const RecoveryStatus(
@@ -75,16 +147,29 @@ class RecoveryMaintenance {
       );
     }
     final pending = await store.readMaintenance(sid);
+    final material = await store.readMaterial(sid);
     if (pending != null) {
-      final intent = pending['intent'] as Map;
+      final cause = (pending['intent'] as Map)['cause'] as String?;
+      if (!_isUpdate(pending)) {
+        return RecoveryStatus(
+          cause == null
+              ? RecoveryReadiness.updatePending
+              : RecoveryReadiness.needsAttention,
+          cause: cause,
+        );
+      }
+      final ready = await _ready(material);
       return RecoveryStatus(
-        intent['cause'] == null
-            ? RecoveryReadiness.updatePending
-            : RecoveryReadiness.needsAttention,
-        cause: intent['cause'] as String?,
+        cause != null
+            ? RecoveryReadiness.needsAttention
+            : ready && material?['wordsConfirmed'] == true
+            ? RecoveryReadiness.prepared
+            : RecoveryReadiness.updatePending,
+        cause: cause,
+        canCancel: cause != null && ready,
+        postponed: !ready && _wait(pending) > _longWait,
       );
     }
-    final material = await store.readMaterial(sid);
     final failure = await store.readFailure(sid);
     if (failure != null) {
       return RecoveryStatus(
@@ -102,10 +187,24 @@ class RecoveryMaintenance {
       return const RecoveryStatus(RecoveryReadiness.confirmationPending);
     }
     return RecoveryStatus(
-      await family.recoveryDirty() != null
-          ? RecoveryReadiness.updatePending
-          : RecoveryReadiness.prepared,
+      await _ready(material)
+          ? RecoveryReadiness.prepared
+          : RecoveryReadiness.updatePending,
+      canCancel: false,
     );
+  }
+
+  /// Whether the saved copy gives back the whole list. It does when nothing has
+  /// changed, or when the changes are details that the list itself brings. A
+  /// code made for another person is about to be withdrawn, so it is not ready.
+  Future<bool> _ready(Map<String, Object?>? material) async {
+    if (await family.recoveryDirty() == null) return true;
+    final self = (await family.load())?.identity.selfRecipientId;
+    if (material?['personId'] != self ||
+        (await family.recoveryBlockers()).person) {
+      return false;
+    }
+    return await exporter.coversKeys(sid, material?['keys']) == true;
   }
 
   Future<void> create(RecoveryCode code) async {
@@ -139,9 +238,19 @@ class RecoveryMaintenance {
   }
 
   Future<void> retire() async {
-    if ((await store.readMaterial(sid))?['retired'] == true) return;
-    if ((await store.readMaintenance(sid))?['kind'] !=
-        RecoveryMaintenanceKind.retire.name) {
+    final material = await store.readMaterial(sid);
+    if (material?['retired'] == true) return;
+    final pending = await store.readMaintenance(sid);
+    if (_isUpdate(pending)) {
+      // The app started it by itself: it does not stand in the way.
+      await store.supersedeWithRetirement(sid, {
+        'phase': 'capture',
+        'source': sid,
+        'operationId': encodeBase64Url(secureRandomBytes(16)),
+        'entropy': material!['entropy'],
+        'old': material,
+      });
+    } else if (pending?['kind'] != RecoveryMaintenanceKind.retire.name) {
       await _prepare(RecoveryMaintenanceKind.retire);
     }
     await resume();
@@ -154,6 +263,16 @@ class RecoveryMaintenance {
       return;
     }
     final intent = Map<String, Object?>.from(record['intent'] as Map);
+    if (_isUpdate(record)) {
+      final material = await store.readMaterial(sid);
+      // Without this copy the code would not open the list.
+      if (material == null || !await _ready(material)) return;
+      await store.finishMaintenance(sid, {
+        ...material,
+        'postponedAt': now().millisecondsSinceEpoch,
+      });
+      return;
+    }
     if (record['kind'] == RecoveryMaintenanceKind.rotate.name &&
         intent['request'] != null) {
       // A lost commit response must not restore obsolete material and discard
@@ -269,7 +388,13 @@ class RecoveryMaintenance {
   /// With [localEditsPending] the list has edits made after the round that has
   /// just finished. A capture would find them missing from the server and
   /// record a failure that is only an upload on its way, so it waits for the
-  /// round those edits have already requested.
+  /// round those edits have already requested. A deletion that can still be
+  /// undone waits in the same way.
+  ///
+  /// A change of keys goes out at once: only the phone that made the new key
+  /// may have it, and then the code opens nothing without a new copy. The
+  /// other changes come back with the list, so they wait their turn and leave
+  /// room for the changes of keys in the server's daily limit.
   Future<void> maintain({bool localEditsPending = false}) async {
     final pending = await store.readMaintenance(sid);
     final material = await store.readMaterial(sid);
@@ -313,18 +438,35 @@ class RecoveryMaintenance {
       await resume();
       return;
     }
-    if (pending != null) return resume(localEditsPending: localEditsPending);
+    if (pending != null) {
+      if (_isUpdate(pending) && _wait(pending) > Duration.zero) return;
+      return resume(
+        localEditsPending:
+            localEditsPending || await exporter.hasPendingDeletes(sid),
+      );
+    }
     if (localEditsPending) return;
     final floor = await family.readCommonFormatFloor();
     final formatAdvanced = floor > (material['commonFormatFloor'] as int? ?? 2);
     if (formatAdvanced || await family.recoveryDirty() != null) {
-      final uploadedAt = material['uploadedAt'] as int?;
-      if (!formatAdvanced &&
-          uploadedAt != null &&
-          now().millisecondsSinceEpoch - uploadedAt <
-              minimumUpdateInterval.inMilliseconds) {
-        return;
+      final missingKeys =
+          await exporter.coversKeys(sid, material['keys']) == false;
+      if (missingKeys && _mergeWait(material) > Duration.zero) return;
+      if (!formatAdvanced && !missingKeys) {
+        final since = [
+          for (final key in ['uploadedAt', 'postponedAt'])
+            if (material[key] case final int at) at,
+        ];
+        if (since.any(
+              (at) =>
+                  now().millisecondsSinceEpoch - at <
+                  minimumUpdateInterval.inMilliseconds,
+            ) ||
+            _savedToday(material) >= kOrdinaryRecoveryCopiesPerDay) {
+          return;
+        }
       }
+      if (await exporter.hasPendingDeletes(sid)) return;
       await _prepare(RecoveryMaintenanceKind.update);
       await resume();
     }
@@ -397,10 +539,10 @@ class RecoveryMaintenance {
             );
             if (kind == RecoveryMaintenanceKind.update &&
                 old?['fingerprint'] == fingerprint) {
-              await store.finishMaintenance(
-                sid,
-                Map<String, Object?>.from(old!),
-              );
+              await store.finishMaintenance(sid, {
+                ...Map<String, Object?>.from(old!),
+                'keys': recoveryKeyIds(payload),
+              });
               await family.clearRecoveryDirty(token);
               return;
             }
@@ -446,9 +588,21 @@ class RecoveryMaintenance {
               'dirty': token,
               'personId': payload.personId,
               'commonFormatFloor': payload.commonFormatFloor,
+              'keys': recoveryKeyIds(payload),
             });
           case 'send':
             final r = await _send(RecoveryRequest.fromJson(intent['request']));
+            if (kind == RecoveryMaintenanceKind.update && r.status == 429) {
+              // Not accepted. The next try captures the keys of that moment.
+              final seconds = int.tryParse(r.headers['retry-after'] ?? '');
+              await advance({
+                'phase': 'capture',
+                'retryAt': now()
+                    .add(Duration(seconds: (seconds ?? 60).clamp(1, 86400)))
+                    .millisecondsSinceEpoch,
+              });
+              return;
+            }
             if (kind == RecoveryMaintenanceKind.retire && r.status == 412) {
               // Re-list ownership, then re-read the authenticated capsule CAS.
               final listed = await _send(
@@ -583,6 +737,11 @@ class RecoveryMaintenance {
               if (intent['commonFormatFloor'] case final int floor)
                 'commonFormatFloor': floor,
               'uploadedAt': now().millisecondsSinceEpoch,
+              'keys': ?intent['keys'],
+              'saved': {
+                'day': _today,
+                'copies': _savedToday(old == null ? null : Map.from(old)) + 1,
+              },
               if (kind == RecoveryMaintenanceKind.create ||
                   kind == RecoveryMaintenanceKind.rotate)
                 'wordsConfirmed': false,

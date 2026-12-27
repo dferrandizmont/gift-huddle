@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'family_store.dart' show FamilyStoreUnavailable;
 import 'storage.dart';
 
 /// One atomic secure-store record selects the active namespace. The original
@@ -23,6 +24,52 @@ Future<String> legacyFamilyPrefix(SecretStore secrets) async {
   if (id == null) return '';
   checkGenerationId(id);
   return 'generation.$id.';
+}
+
+/// Whether the keychain lists a selector of the installed generation that has
+/// just been read as absent. Then nobody can tell which one is installed.
+bool installedGenerationUnknown(
+  Set<String> keys,
+  GenerationDirectory? directory,
+  String legacyPrefix,
+) =>
+    directory == null &&
+    (keys.contains(generationDirectoryKey) ||
+        (legacyPrefix.isEmpty && keys.contains(legacyFamilyNamespaceKey)));
+
+/// Call before writing a selector where none was read: replacing one that is
+/// there would leave its family out for good. An inventory that fails proves
+/// nothing, so it does not block a first installation. [legacyPrefix] is the
+/// one already read, when the caller is about to write it.
+Future<void> requireNoUnreadSelector(
+  SecretStore root, {
+  String? legacyPrefix,
+}) async {
+  if (root is! ListableSecretStore) return;
+  final Set<String> keys;
+  try {
+    keys = (await root.listKeys()).toSet();
+  } on Object {
+    return;
+  }
+  legacyPrefix ??= await legacyFamilyPrefix(root);
+  if (installedGenerationUnknown(keys, null, legacyPrefix)) {
+    throw const FamilyStoreUnavailable();
+  }
+}
+
+/// [key] again after it read as missing, or null if the key store does not
+/// hold it either. Listing makes the store forget the miss.
+Future<String?> rereadSecret(SecretStore root, String key) async {
+  if (root is! ListableSecretStore) return null;
+  final List<String> keys;
+  try {
+    keys = await root.listKeys();
+  } on Object {
+    throw const FamilyStoreUnavailable();
+  }
+  if (!keys.contains(key)) return null;
+  return await root.read(key) ?? (throw const FamilyStoreUnavailable());
 }
 
 /// Only durable recovery material triggers an update. Ordinary document,
@@ -87,12 +134,13 @@ class GenerationDirectory {
       storagePrefixes[id] ?? (entries[id]!.legacy ? '' : 'generation.$id.');
 
   static Future<GenerationDirectory?> read(SecretStore secrets) async {
-    final raw = await secrets.read(generationDirectoryKey);
+    var raw = await secrets.read(generationDirectoryKey);
     if (raw == null) {
-      if (await secrets.read(renewalJournalEncryptionKey) != null) {
+      if (await secrets.read(renewalJournalEncryptionKey) == null) return null;
+      raw = await rereadSecret(secrets, generationDirectoryKey);
+      if (raw == null) {
         throw const FormatException('generation directory missing');
       }
-      return null;
     }
     try {
       final json = jsonDecode(raw) as Map;

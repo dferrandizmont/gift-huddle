@@ -14,6 +14,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../review/application/review_providers.dart';
 import 'gift_editor_screen.dart';
 
@@ -179,6 +180,8 @@ class AddGiftButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Quitado el móvil de la familia, lo que se apunte saldría ya oculto.
+    if (ref.watch(giftsHiddenByRemovalProvider)) return const SizedBox.shrink();
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     final compact = addGiftButtonCompact(context);

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 
 import '../helpers/screens.dart';
 
@@ -31,4 +32,60 @@ void main() {
       lessThan(4),
     );
   });
+
+  // QA 1.0.18: con «Quitar animaciones», `animateTo` recibía una duración cero,
+  // lanzaba un error y el aviso se quedaba arriba, fuera de la pantalla.
+  for (final reduce in const [false, true]) {
+    for (final (what, named) in const [('nada', false), ('nombre', true)]) {
+      screenTest(
+        'guardar desde abajo sin persona sube hasta el aviso, con $what '
+        'escrito${reduce ? ', sin animaciones' : ''}',
+        (tester, phone) async {
+          if (reduce) {
+            tester.platformDispatcher.accessibilityFeaturesTestValue =
+                const FakeAccessibilityFeatures(disableAnimations: true);
+            addTearDown(
+              tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+            );
+          }
+          await seedSample(tester, phone);
+          await pumpRegalos(tester, phone);
+          await tester.tap(find.byType(FloatingActionButton).hitTestable());
+          await settle(tester);
+          if (named) {
+            await tester.enterText(
+              find.widgetWithText(TextField, 'Regalo'),
+              'Puzle',
+            );
+            FocusManager.instance.primaryFocus?.unfocus();
+            await settle(tester);
+          }
+          final list = find.descendant(
+            of: find.byType(GiftEditorScreen),
+            matching: find.byType(ListView),
+          );
+          final position = tester
+              .state<ScrollableState>(
+                find
+                    .descendant(of: list, matching: find.byType(Scrollable))
+                    .first,
+              )
+              .position;
+          await tester.drag(list, const Offset(0, -900));
+          await settle(tester);
+          expect(position.pixels, greaterThan(60));
+
+          await tapText(tester, 'Guardar');
+          await settle(tester);
+          expect(tester.takeException(), isNull);
+          expect(position.pixels, 0);
+          expect(
+            find.text('Elige para quién es el regalo.').hitTestable(),
+            findsOneWidget,
+          );
+        },
+        size: const Size(915, 412),
+      );
+    }
+  }
 }

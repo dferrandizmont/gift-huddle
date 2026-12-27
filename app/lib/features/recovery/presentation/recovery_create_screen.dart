@@ -17,6 +17,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../settings/presentation/verify_owner.dart';
 import '../../sync/application/recovery_providers.dart';
+import '../../sync/presentation/surprise_notice.dart' show showSurpriseNotice;
 import 'recovery_file_save_screen.dart';
 import 'recovery_parts.dart';
 import 'recovery_problem.dart';
@@ -140,6 +141,22 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
 
   void _go(_Step step) => _step = step;
 
+  /// Hace [action] y, si antes hay que aceptar cómo se guardan las sorpresas,
+  /// lo pide aquí mismo, espera la respuesta y sigue.
+  Future<T> _afterNotice<T>(Future<T> Function() action) async {
+    try {
+      return await action();
+    } on RecoveryApplicationException catch (e) {
+      if (recoveryProblemOfException(e) != RecoveryProblem.notice ||
+          !mounted ||
+          !await showSurpriseNotice(context) ||
+          !mounted) {
+        rethrow;
+      }
+      return action();
+    }
+  }
+
   /// Reintenta lo que quedó a medias y, si ya está confirmado, recupera las
   /// palabras que se guardaron para enseñarlas una vez.
   Future<void> _resumePending() async {
@@ -152,7 +169,7 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
     });
     final notifier = ref.read(recoveryApplicationProvider.notifier);
     try {
-      await notifier.retry();
+      await _afterNotice(notifier.retry);
     } on RecoveryApplicationException catch (e) {
       if (mounted) {
         final problem = recoveryProblemOfException(e);
@@ -180,6 +197,10 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
         // Ya hay palabras: se enseñarán tras el PIN o la huella.
         _hasDisplay = true;
         _pending = false;
+      } else if (recoveryProblemOf(ref.read(recoveryStatusProvider).cause) ==
+          RecoveryProblem.tooMany) {
+        // Sigue a medias porque hoy no caben más, no porque se esté haciendo.
+        _problem = RecoveryProblem.tooMany;
       }
     });
   }
@@ -217,9 +238,9 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
         display = await notifier.takeCreatedCode();
         _hasDisplay = display != null;
       }
-      display ??= widget.rotate
-          ? await notifier.rotateCode()
-          : await notifier.createCode();
+      display ??= await _afterNotice<RecoveryCodeDisplay>(
+        widget.rotate ? notifier.rotateCode : notifier.createCode,
+      );
       if (!mounted) {
         return;
       }
@@ -665,7 +686,8 @@ class _Intro extends StatelessWidget {
               ],
             ),
           ),
-          if (pending) ...[
+          // Con el tope del día no se está preparando nada: solo el motivo.
+          if (pending && problem != RecoveryProblem.tooMany) ...[
             const SizedBox(height: 20),
             Semantics(
               liveRegion: true,

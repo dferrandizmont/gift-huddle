@@ -24,6 +24,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import 'family_texts.dart';
 import 'reparto_flight.dart';
+import 'gifts_pending.dart';
 import 'reparto_fold.dart';
 import 'reparto_outside.dart';
 import 'self_tag.dart';
@@ -50,6 +51,7 @@ class RepartoCellStats {
     this.bought = 0,
     this.cents = 0,
     this.ids = const <String>[],
+    this.settled = true,
   });
 
   /// Regalos de la celda.
@@ -64,20 +66,26 @@ class RepartoCellStats {
   /// Los ids de los regalos, por título.
   final List<String> ids;
 
+  /// Si se puede dar por completa: no, mientras falte algo por leer.
+  final bool settled;
+
   /// Vacía, o con todo comprado, o con algo por comprar.
   RepartoCellKind get kind => count == 0
       ? RepartoCellKind.nothing
-      : (bought >= count ? RepartoCellKind.allBought : RepartoCellKind.toBuy);
+      : (bought >= count && settled
+            ? RepartoCellKind.allBought
+            : RepartoCellKind.toBuy);
 
   @override
   bool operator ==(Object other) =>
       other is RepartoCellStats &&
       other.count == count &&
       other.bought == bought &&
-      other.cents == cents;
+      other.cents == cents &&
+      other.settled == settled;
 
   @override
-  int get hashCode => Object.hash(count, bought, cents);
+  int get hashCode => Object.hash(count, bought, cents, settled);
 }
 
 /// Los tres estados de una celda, que se distinguen por la forma.
@@ -617,7 +625,17 @@ class RepartoGrid extends StatefulWidget {
     this.filterKey,
     this.selfId,
     this.web = false,
+    this.noAdding = false,
+    this.unread = false,
   });
+
+  /// Si falta algo por leer: una celda sin regalos no es «nada» y los totales
+  /// no se saben, así que guardan su sitio sin pintarse.
+  final bool unread;
+
+  /// Móvil quitado de la familia: lo nuevo saldría ya oculto, así que las
+  /// celdas vacías van sin «+» y no se pulsan.
+  final bool noAdding;
 
   /// La persona dueña de este móvil («Yo»), o `null`: su nombre lleva la
   /// etiqueta «Yo».
@@ -737,8 +755,9 @@ class _RepartoGridState extends State<RepartoGrid> {
       );
       final l10n = AppLocalizations.of(context);
       final names = [for (final g in widget.givers) giverNameFor(l10n, g)];
-      var labelStyle = DefaultTextStyle.of(context).style
-          .merge(_giverLabelStyle(RegalosTokens.of(context), base.textScale));
+      var labelStyle = DefaultTextStyle.of(context).style.merge(
+        _giverLabelStyle(RegalosTokens.of(context), base.textScale),
+      );
       if (MediaQuery.boldTextOf(context)) {
         labelStyle = labelStyle.merge(
           const TextStyle(fontWeight: FontWeight.bold),
@@ -805,6 +824,8 @@ class _RepartoGridState extends State<RepartoGrid> {
                 leaving: e.leaving,
                 onGone: () => _gone(e.item.id),
                 child: _RecipientRow(
+                  noAdding: widget.noAdding,
+                  unread: widget.unread,
                   index: i,
                   introOnMount: _fresh && !e.entering,
                   filterKey: widget.filterKey,
@@ -837,6 +858,7 @@ class _RepartoGridState extends State<RepartoGrid> {
                 givers: widget.givers,
                 recipients: widget.recipients,
                 stats: widget.stats,
+                unread: widget.unread,
                 outside: widget.outside,
                 onOpenPerson: widget.onOpenPerson,
                 onInclude: widget.onInclude,
@@ -1546,6 +1568,8 @@ class _LeftCell extends StatelessWidget {
 
 class _RecipientRow extends StatelessWidget {
   const _RecipientRow({
+    required this.noAdding,
+    required this.unread,
     required this.index,
     required this.introOnMount,
     required this.filterKey,
@@ -1568,6 +1592,8 @@ class _RecipientRow extends StatelessWidget {
     required this.onOpenPerson,
   });
 
+  final bool noAdding;
+  final bool unread;
   final int index;
   final bool introOnMount;
   final String? filterKey;
@@ -1596,6 +1622,19 @@ class _RecipientRow extends StatelessWidget {
   final bool web;
   final void Function(Recipient, Giver?, Rect, Color) onOpenCell;
   final void Function(Recipient, Rect) onOpenPerson;
+
+  /// Las franjas entran con las celdas de su fila: sin esto aparecían ya
+  /// hechas antes que el resto. Solo la que se ve ([shown]) entra: el velo de
+  /// la otra taparía a su vecina.
+  Widget _stripIntro({required bool shown, required Widget child}) =>
+      RepartoCellIntro(
+        row: index,
+        column: 0,
+        trigger: null,
+        onMount: introOnMount && shown,
+        landing: false,
+        child: child,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -1703,6 +1742,10 @@ class _RecipientRow extends StatelessWidget {
                           text: l10n.familyNoGiverCount(unassignedCount),
                           color: colors.ink,
                           fontSize: 11 * layout.textScale,
+                          // Con muchas columnas, el hueco de los nombres es
+                          // tan estrecho que «unassigned» no cabe ni a letra
+                          // normal.
+                          tight: layout.compact,
                           onOpen: (from) =>
                               onOpenCell(recipient, null, from, t.surface),
                         ),
@@ -1753,6 +1796,8 @@ class _RecipientRow extends StatelessWidget {
                                   const <String>[],
                               bumps: bumps,
                               stage: stage,
+                              noAdding: noAdding,
+                              unread: unread,
                               onOpen: onOpenCell,
                             ),
                         ],
@@ -1764,10 +1809,13 @@ class _RecipientRow extends StatelessWidget {
                     top: (layout.rowHeight - layout.cellHeight) / 2,
                     width: layout.slot * givers.length - layout.gap,
                     height: layout.cellHeight,
-                    child: ExcludedStrip(
+                    child: _stripIntro(
                       shown: excluded,
-                      text: excludedText,
-                      onOpen: openPerson,
+                      child: ExcludedStrip(
+                        shown: excluded,
+                        text: excludedText,
+                        onOpen: openPerson,
+                      ),
                     ),
                   ),
                   // Regalos en secreto: el bloque fijo ocupa el sitio de las
@@ -1778,15 +1826,18 @@ class _RecipientRow extends StatelessWidget {
                       top: (layout.rowHeight - layout.cellHeight) / 2,
                       width: layout.slot * givers.length - layout.gap,
                       height: layout.cellHeight,
-                      child: SecretStrip(
-                        key: ValueKey<String>('secret-strip:${recipient.id}'),
+                      child: _stripIntro(
                         shown: !excluded,
-                        name: recipient.name,
-                        colorIndex: recipient.colorIndex,
-                        title: surprises
-                            ? AppLocalizations.of(context).surprisesTitle
-                            : null,
-                        web: web,
+                        child: SecretStrip(
+                          key: ValueKey<String>('secret-strip:${recipient.id}'),
+                          shown: !excluded,
+                          name: recipient.name,
+                          colorIndex: recipient.colorIndex,
+                          title: surprises
+                              ? AppLocalizations.of(context).surprisesTitle
+                              : null,
+                          web: web,
+                        ),
                       ),
                     ),
                 ],
@@ -2003,6 +2054,7 @@ class _UnassignedLink extends StatelessWidget {
     required this.text,
     required this.color,
     required this.fontSize,
+    required this.tight,
     required this.onOpen,
   });
 
@@ -2011,6 +2063,9 @@ class _UnassignedLink extends StatelessWidget {
   final String text;
   final Color color;
   final double fontSize;
+
+  /// Si el hueco es el estrecho de la rejilla compacta.
+  final bool tight;
   final void Function(Rect from) onOpen;
 
   @override
@@ -2036,6 +2091,7 @@ class _UnassignedLink extends StatelessWidget {
               text,
               maxLines: 3,
               overflow: TextOverflow.ellipsis,
+              normalFloor: tight ? 0.85 : 1,
               style: t.styles.caption.copyWith(
                 fontSize: fontSize,
                 height: 1.2,
@@ -2070,8 +2126,16 @@ class _RepartoCell extends StatefulWidget {
     required this.occasions,
     required this.bumps,
     required this.stage,
+    required this.noAdding,
+    required this.unread,
     required this.onOpen,
   });
+
+  /// Si una celda vacía no ofrece apuntar.
+  final bool noAdding;
+
+  /// Si falta algo por leer (ver [RepartoGrid.unread]).
+  final bool unread;
 
   /// Fila y columna de la celda, para su sitio en la onda de entrada.
   final int row;
@@ -2204,7 +2268,10 @@ class _RepartoCellState extends State<_RepartoCell> {
     final side = (layout.slot - layout.cellWidth) / 2;
     final edge = (layout.rowHeight - layout.cellHeight) / 2;
     final mark = widget.duplicate ? 5.0 : 0.0;
-    return RepartoCellIntro(
+    final blocked = widget.noAdding && widget.stats.count == 0;
+    // Sin regalos a la vista y con algo por leer, ni «+» ni marco: nada.
+    final unknown = widget.unread && widget.stats.count == 0;
+    final cell = RepartoCellIntro(
       margin: EdgeInsets.fromLTRB(
         1 - side,
         mark + 1 - edge,
@@ -2220,16 +2287,19 @@ class _RepartoCellState extends State<_RepartoCell> {
       landing: widget.stats.kind != RepartoCellKind.nothing,
       child: Semantics(
         container: true,
-        button: true,
-        label: _semantics(l10n),
+        button: !blocked,
+        label: blocked
+            ? '${giverNameFor(l10n, widget.giver)}, ${widget.recipient.name}: '
+                  '${l10n.giftsHiddenTitle}'
+            : _semantics(l10n),
         excludeSemantics: true,
-        onTap: _open,
+        onTap: blocked ? null : _open,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (_) => setState(() => _down = true),
-          onTapCancel: () => setState(() => _down = false),
-          onTapUp: (_) => setState(() => _down = false),
-          onTap: _open,
+          onTapDown: blocked ? null : (_) => setState(() => _down = true),
+          onTapCancel: blocked ? null : () => setState(() => _down = false),
+          onTapUp: blocked ? null : (_) => setState(() => _down = false),
+          onTap: blocked ? null : _open,
           child: SizedBox(
             width: layout.slot,
             height: layout.rowHeight,
@@ -2252,6 +2322,9 @@ class _RepartoCellState extends State<_RepartoCell> {
                       width: layout.cellWidth,
                       height: layout.cellHeight,
                       child: _CellFace(
+                        // Al saberse, nace ya como es, sin fundir un «+».
+                        key: ValueKey<bool>(unknown),
+                        plus: !widget.noAdding,
                         layout: layout,
                         recipient: widget.recipient,
                         stats: widget.stats,
@@ -2266,6 +2339,13 @@ class _RepartoCellState extends State<_RepartoCell> {
         ),
       ),
     );
+    return Visibility(
+      visible: !unknown,
+      maintainSize: true,
+      maintainAnimation: true,
+      maintainState: true,
+      child: cell,
+    );
   }
 }
 
@@ -2274,12 +2354,16 @@ class _RepartoCellState extends State<_RepartoCell> {
 /// y dos capas por celda no caben en un fotograma de 120 Hz.
 class _CellFace extends StatefulWidget {
   const _CellFace({
+    super.key,
+    required this.plus,
     required this.layout,
     required this.recipient,
     required this.stats,
     required this.duplicate,
   });
 
+  /// Si la celda vacía lleva el «+».
+  final bool plus;
   final RepartoLayout layout;
   final Recipient recipient;
   final RepartoCellStats stats;
@@ -2320,13 +2404,15 @@ class _CellFaceState extends State<_CellFace> {
       color: faded(t.outline),
       radius: RegalosShape.cardRadius,
       strokeWidth: 1.2,
-      child: Center(
-        child: StrokeIcon(
-          AppIcons.plus,
-          size: widget.layout.plusSize,
-          color: faded(t.ideaStroke),
-        ),
-      ),
+      child: widget.plus
+          ? Center(
+              child: StrokeIcon(
+                AppIcons.plus,
+                size: widget.layout.plusSize,
+                color: faded(t.ideaStroke),
+              ),
+            )
+          : const SizedBox.expand(),
     );
   }
 
@@ -2563,6 +2649,7 @@ class _Footer extends StatelessWidget {
     required this.givers,
     required this.recipients,
     required this.stats,
+    required this.unread,
     required this.outside,
     required this.onOpenPerson,
     required this.onInclude,
@@ -2572,6 +2659,7 @@ class _Footer extends StatelessWidget {
   final List<Giver> givers;
   final List<Recipient> recipients;
   final Map<String, RepartoCellStats> stats;
+  final bool unread;
   final List<Recipient> outside;
   final void Function(Recipient, Rect) onOpenPerson;
   final ValueChanged<Recipient> onInclude;
@@ -2625,16 +2713,19 @@ class _Footer extends StatelessWidget {
                           ),
                           // Un importe no se corta con «…»: con letra grande
                           // se encoge hasta caber.
-                          FittedBox(
-                            fit: BoxFit.scaleDown,
-                            alignment: AlignmentDirectional.centerStart,
-                            child: Text(
-                              cents > 0
-                                  ? formatCents(cents, l10n.localeName)
-                                  : l10n.familyNoPrice,
-                              maxLines: 1,
-                              style: t.styles.caption.copyWith(
-                                fontSize: 11 * layout.textScale,
+                          GiftFigure(
+                            hidden: unread,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(
+                                cents > 0
+                                    ? formatCents(cents, l10n.localeName)
+                                    : l10n.familyNoPrice,
+                                maxLines: 1,
+                                style: t.styles.caption.copyWith(
+                                  fontSize: 11 * layout.textScale,
+                                ),
                               ),
                             ),
                           ),
@@ -2645,30 +2736,33 @@ class _Footer extends StatelessWidget {
                   for (final g in givers)
                     SizedBox(
                       width: layout.slot,
-                      child: Semantics(
-                        label:
-                            '${giverNameFor(l10n, g)}: ${l10n.giftCount(perGiver[g.id]!)}',
-                        excludeSemantics: true,
-                        child: Center(
-                          child: Padding(
-                            padding: EdgeInsets.only(right: layout.gap),
-                            // Como las celdas de arriba: la cifra no pasa de
-                            // 1,2 veces y, si aun así no cabe en la columna
-                            // (320 px, seis columnas, dos cifras), se encoge.
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                '${perGiver[g.id]}',
-                                maxLines: 1,
-                                softWrap: false,
-                                textScaler: MediaQuery.textScalerOf(context)
-                                    .clamp(maxScaleFactor: 1.2),
-                                style: t.styles.metaStrong.copyWith(
-                                  fontSize: math.min(
-                                    15 * layout.textScale,
-                                    layout.numberSize,
+                      child: GiftFigure(
+                        hidden: unread,
+                        child: Semantics(
+                          label:
+                              '${giverNameFor(l10n, g)}: ${l10n.giftCount(perGiver[g.id]!)}',
+                          excludeSemantics: true,
+                          child: Center(
+                            child: Padding(
+                              padding: EdgeInsets.only(right: layout.gap),
+                              // Como las celdas de arriba: la cifra no pasa de
+                              // 1,2 veces y, si aun así no cabe en la columna
+                              // (320 px, seis columnas, dos cifras), se encoge.
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  '${perGiver[g.id]}',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  textScaler: MediaQuery.textScalerOf(context)
+                                      .clamp(maxScaleFactor: 1.2),
+                                  style: t.styles.metaStrong.copyWith(
+                                    fontSize: math.min(
+                                      15 * layout.textScale,
+                                      layout.numberSize,
+                                    ),
+                                    fontWeight: FontWeight.w700,
                                   ),
-                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ),

@@ -1236,9 +1236,9 @@ void main() {
       await origin
           .read(syncControllerProvider.notifier)
           .acceptSurpriseMigrationNotice();
-      // Accepting no longer waits for the sync that publishes the code.
-      await origin.read(syncControllerProvider.notifier).waitForCurrentSync();
-      final display = (await recovery.takeCreatedCode())!;
+      // Nothing was left half done: the code starts once it is accepted.
+      expect(await recovery.hasCodeDisplay(), isFalse);
+      final display = await recovery.createCode();
       expect(display.words, hasLength(24));
       final identity = (await store.readSyncV2())!;
       expect(w.worker.minCommonFormatOf(identity.syncId), 4);
@@ -1339,9 +1339,7 @@ void main() {
     await origin
         .read(syncControllerProvider.notifier)
         .acceptSurpriseMigrationNotice();
-    // Accepting no longer waits for the sync that publishes the code.
-    await origin.read(syncControllerProvider.notifier).waitForCurrentSync();
-    final code = (await recovery.takeCreatedCode())!;
+    final code = await recovery.createCode();
     final words = code.words.join(' ');
     final file = sealOpenRecoveryFile(RecoveryCode.fromQrText(code.qrText));
     for (final viaFile in [false, true]) {
@@ -2481,6 +2479,73 @@ void main() {
       },
     );
   }
+
+  test(
+    'restoring keeps a surprise that was only in the slot of a removed phone',
+    () async {
+      final phones = await family(w);
+      final [owner, leo, nora, ...] = phones;
+      await protect(leo, 'nora');
+      await leo.sync(w);
+      await owner.sync(w);
+      final code = RecoveryCode.generate();
+      await (await owner.maintenance(w)).create(code);
+      await leo.gift('nora', 'only-in-slot', 'Patinete', secret: true);
+      // Slots are sealed again with a change of the common.
+      await leo.gift('aritz', 'other', 'Publish');
+      await leo.sync(w);
+      // What a round that stopped while it prepared the cut leaves: the slot is
+      // saved, and nothing else has a copy.
+      final mine = await owner.local();
+      final view = await (await mine.registry()).viewFor(
+        me: mine.node,
+        mySigningKey: mine.keys.publicKeys.signing,
+        livePeople: livePeopleOf(await mine.common()),
+      );
+      final (slots, _) = await (await mine.slots()).merge(
+        (await leo.family.readSlots()).all,
+        view: view,
+      );
+      final opened = await openScope(
+        personId: 'nora',
+        slots: slots,
+        keyring: await mine.readKeyring(),
+        view: view,
+      );
+      expect(
+        opened!.doc.record(Collections.gifts, 'only-in-slot')?['title'],
+        'Patinete',
+      );
+      await owner.family.saveSlots(slots);
+      expect(
+        (await owner.family.readScope('nora'))
+            ?.record(Collections.gifts, 'only-in-slot'),
+        isNull,
+      );
+      await nora.sync(w);
+      final local = await nora.local();
+      final registry = await local.registry();
+      final revoked = await revokeDevice(
+        registry: registry,
+        view: await registry.viewFor(
+          me: local.node,
+          mySigningKey: local.keys.publicKeys.signing,
+          livePeople: livePeopleOf(await local.common()),
+        ),
+        myKeys: local.keys,
+        deviceId: 'leo-phone',
+      );
+      await nora.family.saveRegistry(revoked.registry);
+      await nora.gift('aritz', 'trigger', 'Publish');
+      await nora.sync(w);
+      expect((await owner.restorer(w).start(code)).phase, RecoveryPhase.active);
+      expect(
+        (await owner.family.readScope('nora'))
+            ?.record(Collections.gifts, 'only-in-slot')?['title'],
+        'Patinete',
+      );
+    },
+  );
 
   test(
     'missing packages remain incomplete, preserve existing family, no PUT',
