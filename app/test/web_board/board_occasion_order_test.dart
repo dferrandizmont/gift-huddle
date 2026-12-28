@@ -161,6 +161,75 @@ void main() {
       overrides: _web(),
     );
 
+    // QA 1.1.0 F3: la de una ocasión única ya pasada decía «· días».
+    screenTest(
+      'la tarjeta de una ocasión pasada dice «Ya pasó» donde irían los días',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await tester.runAsync(
+          () => familyOf(phone).upsertOccasion(
+            _occasion(
+              'custom-past',
+              'Pasada',
+              1,
+              5,
+              recurring: false,
+              year: 2026,
+            ),
+          ),
+        );
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: phone.container,
+            child: const RegalosApp(webSession: true),
+          ),
+        );
+        await settle(tester);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BoardSidebar),
+            matching: find.text('Ocasiones'),
+          ),
+        );
+        await settle(tester);
+        Finder card(String id) =>
+            find.byKey(ValueKey<String>('board-occasion-$id'));
+        final past = card('custom-past');
+        await tester.ensureVisible(past);
+        await settle(tester);
+        Finder inPast(Finder matching) =>
+            find.descendant(of: past, matching: matching);
+        expect(inPast(find.text('Ya pasó')), findsOneWidget);
+        expect(inPast(find.text('·')), findsNothing);
+        expect(inPast(find.text('días')), findsNothing);
+        expect(inPast(find.textContaining('5 ene · ')), findsOneWidget);
+        expect(inPast(find.textContaining('Ya pasó · ')), findsNothing);
+        // El nombre sigue a la misma altura que en las demás.
+        double nameTop(String id, String name) =>
+            tester
+                .getTopLeft(
+                  find.descendant(of: card(id), matching: find.text(name)),
+                )
+                .dy -
+            tester.getTopLeft(card(id)).dy;
+        final kings = tester
+            .widget<Text>(
+              find.descendant(
+                of: card('seed-kings'),
+                matching: find.textContaining('Reyes'),
+              ),
+            )
+            .data!;
+        expect(
+          nameTop('custom-past', 'Pasada'),
+          moreOrLessEquals(nameTop('seed-kings', kings)),
+        );
+        expect(tester.takeException(), isNull);
+      },
+      size: const Size(1440, 900),
+      overrides: _web(),
+    );
+
     screenTest(
       'la tira que se desplaza se desvanece con una máscara, sin franja opaca',
       (tester, phone) async {

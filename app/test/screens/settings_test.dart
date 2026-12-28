@@ -151,7 +151,7 @@ void main() {
     await pumpRegalos(tester, phone);
     await openSettings(tester);
     // Los grupos, de arriba abajo.
-    final groups = ['Familia', 'Este móvil', 'Compartir y copia', 'Acerca de'];
+    final groups = ['Grupo', 'Este móvil', 'Compartir y copia', 'Acerca de'];
     final tops = [for (final g in groups) tester.getTopLeft(find.text(g)).dy];
     expect(tops, [...tops]..sort());
     // Lo de antes ya no está.
@@ -178,7 +178,7 @@ void main() {
     row('Bloqueo. PIN');
     row('Idioma. Sistema');
     row('Apariencia. Lavanda · Sistema');
-    row('Móviles de la familia. Solo este');
+    row('Móviles del grupo. Solo este');
     row('Copia de seguridad');
     row('Acerca de Gift Huddle. $kAppVersion');
 
@@ -189,7 +189,7 @@ void main() {
     expect(y('Bloqueo'), inExclusiveRange(tops[1], tops[2]));
     expect(y('Idioma'), inExclusiveRange(tops[1], tops[2]));
     expect(y('Apariencia'), inExclusiveRange(tops[1], tops[2]));
-    expect(y('Móviles de la familia'), inExclusiveRange(tops[2], tops[3]));
+    expect(y('Móviles del grupo'), inExclusiveRange(tops[2], tops[3]));
     expect(y('Copia de seguridad'), inExclusiveRange(tops[2], tops[3]));
     expect(find.textContaining('Ko-fi'), findsNothing);
 

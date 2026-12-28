@@ -22,9 +22,11 @@ import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/presentation/pending_gifts_sheet.dart';
 import '../../settings/presentation/settings_column.dart';
+import '../../family/data/family_index.dart' show FamilyRemoteExit;
 import '../../sync/application/family_device_review.dart';
 import '../../sync/application/family_device_rows.dart';
 import '../../sync/application/family_devices.dart' show FamilyDeviceRow;
@@ -199,20 +201,28 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
   /// «Conectar la web»: escanear el QR del navegador y elegir de quién es.
   void _connectWeb() => _open(const ConnectWebScreen());
 
+  /// Volver a conectar este grupo, y no otro: en su misma raíz.
+  void _reconnect() => unawaited(context.push('/join?reconnect=1'));
+
   Future<void> _more(SyncStatus status, {required bool canStopSync}) async {
     final choice = await showMoreOptionsSheet(
       context,
       canStopSync: canStopSync,
       showPrivacy: status.phase != SyncPhase.notConfigured,
+      canReconnect:
+          status.phase == SyncPhase.removed ||
+          status.phase == SyncPhase.disabled,
     );
     if (choice == null || !mounted) {
       return;
     }
     switch (choice) {
-      case MoreChoice.scanQr:
-        unawaited(context.push('/join'));
-      case MoreChoice.pasteLink:
-        _open(const JoinInviteScreen());
+      case MoreChoice.join:
+        await joinGroup(context, ref);
+      case MoreChoice.reconnectQr:
+        _reconnect();
+      case MoreChoice.reconnectLink:
+        _open(const JoinInviteScreen(reconnect: true));
       case MoreChoice.stopSync:
         await _stop();
     }
@@ -221,9 +231,15 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
   Future<void> _stop() async {
     final l10n = AppLocalizations.of(context);
     try {
-      await ref.read(syncControllerProvider.notifier).stopSyncing();
+      final exit = await ref
+          .read(syncControllerProvider.notifier)
+          .stopSyncing();
       if (mounted) {
-        _say(l10n.syncStopDone);
+        _say(
+          exit == FamilyRemoteExit.pending
+              ? l10n.syncStopError
+              : l10n.syncStopDone,
+        );
       }
     } on SyncTransportException {
       if (mounted) {
@@ -379,12 +395,15 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
           child: ListView(
             padding: settingsColumnPadding(context),
             children: [
-              ScreenHeader(
-                eyebrow: l10n.navSettings,
-                title: l10n.settingsShare,
-                backLabel: l10n.backTo(l10n.navSettings),
-                onBack: () =>
-                    context.canPop() ? context.pop() : context.go('/settings'),
+              WithGroupName(
+                child: ScreenHeader(
+                  eyebrow: l10n.navSettings,
+                  title: l10n.settingsShare,
+                  backLabel: l10n.backTo(l10n.navSettings),
+                  onBack: () => context.canPop()
+                      ? context.pop()
+                      : context.go('/settings'),
+                ),
               ),
               StaggerItem(
                 index: 0,
@@ -441,7 +460,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                           formatNoticeHidden: toReview > 0 || reconnect,
                           onReadNotice: () =>
                               unawaited(showSurpriseNotice(context)),
-                          onReconnect: () => unawaited(context.push('/join')),
+                          onReconnect: _reconnect,
                           onReview: () => _review(people),
                           onReviewPhone: (id) =>
                               _reviewPhone(id, entries, people, myName),

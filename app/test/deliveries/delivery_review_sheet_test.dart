@@ -71,7 +71,15 @@ void main() {
     phone,
   ) async {
     await openSheet(tester, phone);
-    expect(find.text('Tió · 24 de diciembre de 2025'), findsOneWidget);
+    // Dentro de la hoja: la tarjeta de Personas, que queda detrás, lo dice
+    // también.
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('delivery-list')),
+        matching: find.text('Tió · 24 de diciembre de 2025'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Marcar 2 como entregados'), findsOneWidget);
     // A la vista, corto; el lector de pantalla dice qué se cuenta.
     expect(

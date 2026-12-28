@@ -21,6 +21,7 @@ import 'dart:math' show max, min;
 import 'dart:typed_data';
 
 import '../../../core/sync/envelope.dart';
+import 'http_sync_clock.dart';
 import 'sync_endpoint.dart';
 import 'sync_routes.dart';
 import 'sync_transport.dart';
@@ -130,6 +131,7 @@ abstract class BaseSyncTransport implements SyncTransport {
     this.endpoint, {
     this.timeout = const Duration(seconds: 20),
     SyncRoutes? routes,
+    this.serverClock,
   }) : routes = routes ?? SyncRoutes.shared(endpoint.routes);
   final SyncEndpoint endpoint;
   final Duration timeout;
@@ -150,6 +152,8 @@ abstract class BaseSyncTransport implements SyncTransport {
   });
   void close();
 
+  final HttpSyncClock? serverClock;
+
   /// Abre un WebSocket de la API v2 (ver `SyncV2Client.watch`). Solo en los
   /// móviles: la web no tiene credencial de móvil (ADR 0004, 27).
   Stream<SyncEvent> socketV2(Uri uri, List<String> protocols) => Stream.error(
@@ -159,6 +163,7 @@ abstract class BaseSyncTransport implements SyncTransport {
   /// El cliente de la API v2 sobre este mismo transporte.
   late final SyncV2Client v2 = SyncV2Client(
     base: endpoint.base,
+    serverClock: serverClock,
     sendRequest: (method, uri, {body, headers = const {}}) =>
         send(method, uri, body: body, headers: headers),
     openSocket: socketV2,
@@ -286,17 +291,11 @@ abstract class BaseSyncTransport implements SyncTransport {
 
   @override
   Future<void> deleteList(SyncCredentials auth) async {
-    final r = await send('DELETE', uri(listPath(auth)), auth: auth);
-    // El Worker confirma el borrado con 204; otro 2xx (un intermediario que
-    // no entregó la petición) no cuenta como borrado.
-    if (r.status == 204) {
-      return;
-    }
-    if (r.status == 404 || r.status == 410) {
-      _checkListMissing(r);
-      return;
-    }
-    _fail(r);
+    // The server deleted every v1 list when it retired that format (migration
+    // `v4-delete-v1`, before 1.0.0), and nothing can create one again. There
+    // is nothing to ask: the edge answers `/v1/*` with its own 403 page, which
+    // would read as a server out of reach and hold the phone in a group that
+    // never left it.
   }
 
   // --------------------------------------------------------- invitaciones

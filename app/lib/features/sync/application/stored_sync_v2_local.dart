@@ -17,6 +17,7 @@ import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/wish.dart';
 import '../../../core/sync/wish_boundary.dart';
 import '../../family/data/device_keys_store.dart';
+import '../../family/data/family_session.dart';
 import '../../family/data/family_store.dart';
 import 'common_v2.dart';
 import '../data/sync_transport_v2.dart';
@@ -41,6 +42,9 @@ class StoredSyncV2Local
     this.recoverySource,
     this.recoveryOpenedSlots = const [],
   });
+  /// A pinned generation, apart from the open family: it shares nothing.
+  @override
+  final FamilySession session = FamilySession();
   final FamilyStore store;
   final DeviceKeysStore deviceKeys;
   final FamilyStore? recoverySource;

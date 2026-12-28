@@ -47,6 +47,7 @@ import 'gift_editor_screen.dart'
 import 'gift_link_actions.dart';
 import 'revoked_notice.dart';
 import 'wish_claim_problem.dart';
+import '../../../core/widgets/close_route.dart';
 
 const _editorAutofillHints = kIsWeb ? null : <String>[];
 
@@ -776,7 +777,7 @@ class WishDetail extends ConsumerWidget {
         ? FilledButton(
             onPressed: () async {
               final ok = await claimWishFlow(context, ref, wish);
-              if (ok && context.mounted) Navigator.of(context).pop();
+              if (ok && context.mounted) closeOwnRoute(context);
             },
             child: Text(l10n.wishClaim),
           )
@@ -1144,9 +1145,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
       // El primero que falla, de arriba abajo.
       final (key, focus) = _bad(_planned)
           ? (_plannedKey, _plannedFocus)
-          : (_bad(_actual)
-                ? (_actualKey, _actualFocus)
-                : (_urlKey, _urlFocus));
+          : (_bad(_actual) ? (_actualKey, _actualFocus) : (_urlKey, _urlFocus));
       unawaited(_errorReveal.show(key, focus: focus));
       return true;
     }

@@ -29,6 +29,8 @@ import '../../../core/sync/wish_plan.dart';
 import '../../../core/sync/pairing_v2.dart'
     show SyncIdentityV2, keepProtocolV2, kSyncProtocolV2, syncProtocolOf;
 import '../../review/application/review_providers.dart';
+import '../../settings/application/installation_erase.dart'
+    show ConfirmedEraseIncomplete;
 import '../data/family_store.dart';
 import '../data/device_keys_store.dart';
 import '../data/gift_delete_store.dart';
@@ -86,9 +88,11 @@ class GiftDeletionPendingException implements Exception {
 }
 
 /// Los errores de datos locales se resuelven al cambiar el guardado, las
-/// claves o el registro. Los proveedores vuelven a leer al invalidarse.
+/// claves o el registro. Los proveedores vuelven a leer al invalidarse. Un
+/// «Borrar todo» sin terminar espera a que alguien pida reintentar.
 Duration? familyRetry(int retryCount, Object error) {
   if (error is FamilyStoreException ||
+      error is ConfirmedEraseIncomplete ||
       error is RegistryException ||
       error is DeviceKeysStoreException ||
       retryCount >= 3) {
@@ -343,6 +347,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   HlcClock? _clock;
   FamilyKey? _key;
   Future<void> _tail = Future<void>.value();
+  final _localWrites = <Object, Future<void>>{};
   bool _generationReloadPending = false;
   bool _recipientPurgePending = false;
 
@@ -497,10 +502,24 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<T> _trackLocalWrite<T>(Future<T> Function() action) async {
     final work = ref.read(webPendingWorkProvider);
     final token = work.beginWrite();
+    final done = Completer<void>();
+    _localWrites[done] = done.future;
     try {
       return await action();
     } finally {
       work.endWrite(token);
+      _localWrites.remove(done);
+      done.complete();
+    }
+  }
+
+  /// Completes when every edit already asked for has reached the disk, also the
+  /// ones that wait for the family lock. Before closing the family.
+  Future<void> settleWrites() async {
+    while (true) {
+      final tail = _tail;
+      await Future.wait([tail, ..._localWrites.values]);
+      if (identical(tail, _tail) && _localWrites.isEmpty) return;
     }
   }
 
@@ -568,7 +587,10 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     _key = stored.key;
     final max = _store.latestStoredStamp(stored.doc);
-    if (_clock == null || current.identity?.node != stored.identity.node) {
+    if (_store.rebuildClockFromStoredStamp) {
+      _clock = HlcClock(node: stored.identity.node, last: max);
+    } else if (_clock == null ||
+        current.identity?.node != stored.identity.node) {
       _clock = HlcClock(node: stored.identity.node);
     }
     if (max != null && max > _clock!.last) _clock!.receive(max);
@@ -692,19 +714,21 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     );
   }
 
-  /// Une este móvil a la familia de un QR ya interpretado.
+  /// Une este móvil a la familia de un QR de la versión 1 ya interpretado.
+  /// La app ya no entra así (ADR 0012); lo usan las pruebas para preparar
+  /// las familias v1 que todavía hay que saber migrar.
   ///
-  /// Si hay otra familia con datos y no se pide [replace], lanza
+  /// Nunca sustituye: si hay otra familia con datos, lanza
   /// [FamilyConflictException]; lo mismo si la lista es la misma pero la clave
   /// del QR es otra. Si lista y clave coinciden, solo se marca emparejado.
   ///
   /// Un móvil que ya está en v2 no entra nunca por un QR o una invitación de
-  /// v1, ni sustituyendo: lanza [V1PairingOnV2Exception] sin tocar nada
+  /// v1: lanza [V1PairingOnV2Exception] sin tocar nada
   /// (revisión de la fase 2b, hallazgo 13).
+  @visibleForTesting
   Future<JoinResult> joinFamily({
     required PairingPayload payload,
     String deviceName = '',
-    bool replace = false,
   }) => _changeFamily(() async {
     final current = await _current();
     final existing = current.identity;
@@ -714,7 +738,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       throw const V1PairingOnV2Exception();
     }
     // Misma lista y misma clave: es el mismo grupo, solo se marca emparejado.
-    // Misma lista con otra clave se trata como otra familia (pide `replace`).
+    // Misma lista con otra clave se trata como otra familia.
     if (existing != null &&
         existing.listId == payload.listId &&
         _key == payload.key) {
@@ -729,8 +753,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       state = AsyncData(current.copyWith(identity: identity));
       return JoinResult(peerName: payload.deviceName, replacedFamily: false);
     }
-    final replaces = existing != null && current.hasData;
-    if (replaces && !replace) {
+    if (existing != null && current.hasData) {
       throw FamilyConflictException(existingListId: existing.listId);
     }
     final identity = FamilyIdentity(
@@ -748,7 +771,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     _dropPending();
     _adopt(identity, payload.key, doc);
     state = AsyncData(FamilyState(doc: doc, identity: identity));
-    return JoinResult(peerName: payload.deviceName, replacedFamily: replaces);
+    return JoinResult(peerName: payload.deviceName, replacedFamily: false);
   });
 
   /// Completa la instalación pendiente en un solo turno, desde la captura
@@ -1589,6 +1612,17 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       await _giftDeleteStore.clear(identity);
     }
   }, recoverGeneration: false);
+
+  /// «Borrar todo» quitó sus datos pero no pudo terminar: suelta lo que queda
+  /// en memoria, sin tocar el guardado.
+  void forgetErasedFamily() {
+    _dropPending();
+    _clock = null;
+    _key = null;
+    _generationReloadPending = false;
+    _recipientPurgePending = false;
+    state = AsyncData(FamilyState.noFamily());
+  }
 
   /// Mezcla un documento recibido de otro móvil y guarda el resultado.
   ///
@@ -2645,6 +2679,25 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   bool _commonV4ForDeleteNotices = false;
   PersonViewCache _personViews = PersonViewCache();
 
+  /// Local work still held by the delete journal.
+  bool get hasPendingGiftDeleteWork =>
+      _pending.isNotEmpty || _pendingDeletesDirty || _pendingDeletesUnavailable;
+
+  void _tellGiftDeleteWork() {
+    if (!ref.mounted) return;
+    ref
+        .read(pendingGiftDeleteWorkProvider.notifier)
+        .set(hasPendingGiftDeleteWork);
+  }
+
+  /// Journal work that can be attempted without shortening Undo.
+  bool get needsGiftDeleteFlush {
+    final now = clock.now();
+    return _pendingDeletesDirty ||
+        _pendingDeletesUnavailable ||
+        _pending.values.any((intent) => !now.isBefore(intent.expiresAt));
+  }
+
   GiftDeleteStore get _giftDeleteStore => ref.read(giftDeleteStoreProvider);
 
   /// Confirma la intención de borrar un regalo. En móvil el regalo sigue
@@ -2948,6 +3001,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       saved = await _giftDeleteStore.read(identity);
     } on GiftDeleteJournalUnavailable {
       _pendingDeletesUnavailable = true;
+      _tellGiftDeleteWork();
       if (ref.mounted) _observeLifecycle();
       return;
     }
@@ -2974,6 +3028,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       _scheduleDelete(id, intent);
     }
     if (reopened) _reopenedDeletes.addAll(saved.keys);
+    _tellGiftDeleteWork();
     if (needsSave) {
       _pendingDeletesDirty = true;
       try {
@@ -2987,6 +3042,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   void _scheduleDelete(String id, GiftDeleteIntent intent) {
     _pending[id] = intent;
+    _tellGiftDeleteWork();
     ref.invalidate(pendingGiftDeleteCheckProvider);
     late final Timer timer;
     timer = Timer(intent.expiresAt.difference(clock.now()), () {
@@ -3199,6 +3255,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     _cancellingDeletes.clear();
     _pendingDeletesDirty = false;
+    _tellGiftDeleteWork();
   }
 
   void _forgetPendingDelete(String id) {
@@ -3561,9 +3618,7 @@ class _RetryDeletesOnResume with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed &&
-        (_controller._pending.isNotEmpty ||
-            _controller._pendingDeletesDirty ||
-            _controller._pendingDeletesUnavailable)) {
+        _controller.hasPendingGiftDeleteWork) {
       _controller
           ._reportDeleteFailure(
             () => _controller.flushPendingDeletes(expiredOnly: true),
@@ -3643,10 +3698,28 @@ Occasion _birthdayOccasion(String recipientId, int month, int day) => Occasion(
 final familyControllerProvider =
     AsyncNotifierProvider<FamilyController, FamilyState>(FamilyController.new);
 
+/// Whether the local delete journal still needs work, without gift details.
+/// The family controller writes it, so it cannot depend on that controller.
+final pendingGiftDeleteWorkProvider =
+    NotifierProvider<PendingGiftDeleteWork, bool>(PendingGiftDeleteWork.new);
+
+class PendingGiftDeleteWork extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void set(bool pending) => state = pending;
+}
+
 /// Whether a visible gift is still awaiting its deletion.
+///
+/// The controller invalidates it, so it cannot depend on that controller: it
+/// asks for it when the question is made. With a dependency, deleting a gift
+/// while a list of celebrations was alive failed Riverpod's cycle check.
 final pendingGiftDeleteCheckProvider = Provider<bool Function(String)>((ref) {
-  final controller = ref.watch(familyControllerProvider.notifier);
-  return (giftId) =>
-      controller._pendingDeleteId(giftId) != null ||
-      controller._deleteIntents.containsKey(giftId);
+  final container = ref.container;
+  return (giftId) {
+    final controller = container.read(familyControllerProvider.notifier);
+    return controller._pendingDeleteId(giftId) != null ||
+        controller._deleteIntents.containsKey(giftId);
+  };
 });

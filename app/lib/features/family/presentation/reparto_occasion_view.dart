@@ -43,6 +43,7 @@ import '../application/wish_service.dart';
 import '../../gifts/presentation/wish_editor.dart' show wishProblemText;
 import '../application/self_recipient_provider.dart';
 import '../domain/next_occasion.dart';
+import '../domain/occasion_edition.dart';
 import 'family_texts.dart';
 import 'gifts_pending.dart';
 import 'giver_person_flow.dart';
@@ -464,6 +465,30 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
     for (final g in gifts) {
       byRecipient.putIfAbsent(g.recipientId, () => <Gift>[]).add(g);
     }
+    // Los días que faltan son para la celebración que viene: el rótulo y
+    // «cuántos abre cada uno» solo cuentan sus regalos. Los de otro año
+    // siguen en las tarjetas, con su año.
+    final nextYear = nextDateOf(occasion, clock.now())?.year;
+    int? otherYear(Gift gift) {
+      final year = editionOf(gift, occasion)?.year;
+      return nextYear == null || year == null || year == nextYear
+          ? null
+          : year;
+    }
+
+    final coming = <Gift>[];
+    final earlier = <int>[];
+    for (final g in gifts) {
+      if (otherYear(g) case final year?) {
+        earlier.add(year);
+      } else {
+        coming.add(g);
+      }
+    }
+    final comingBy = <String, int>{};
+    for (final g in coming) {
+      comingBy[g.recipientId] = (comingBy[g.recipientId] ?? 0) + 1;
+    }
     // Las tarjetas: quien sale del reparto (o vuelve) las pliega (o las
     // despliega) como a las filas de la rejilla. Sin regalos no hay tarjetas.
     if (gifts.isEmpty) {
@@ -511,7 +536,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
         index: 4 + i,
         recipient: cards[i].item.recipient,
         isSelf: cards[i].item.recipient.id == selfId,
-        canAdd: !hidden,
+        canAdd: !ref.watch(giftAddingBlockedProvider),
         // Sin regalos a la vista y con algo por leer.
         unreadText: reading.pending && cards[i].item.gifts.isEmpty
             ? giftsSlotText(
@@ -523,6 +548,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
         occasion: occasion,
         occasionTitle: title,
         gifts: cards[i].item.gifts,
+        otherYear: otherYear,
         view: view,
         stage: widget.stage,
         openId: _openId,
@@ -555,9 +581,8 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                         o,
                         personName: full.recipientsById[o.recipientId]?.name,
                       ),
-                      dot: OccasionTheme.forOccasion(
-                        o,
-                      ).mark(dark: RegalosTokens.of(context).isDark),
+                      dot: OccasionTheme.forOccasion(o)
+                          .mark(dark: RegalosTokens.of(context).isDark),
                     ),
                 ],
                 selectedKey: occasion.id,
@@ -595,7 +620,8 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                   child: _Band(
                     occasion: occasion,
                     theme: theme,
-                    gifts: gifts,
+                    gifts: coming,
+                    earlier: earlier,
                     unread: reading.pending,
                   ),
                 ),
@@ -649,10 +675,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                       recipients: people,
                       locked: locked,
                       unread: reading.pending,
-                      counts: {
-                        for (final e in byRecipient.entries)
-                          e.key: e.value.length,
-                      },
+                      counts: comingBy,
                       itemWidth: wide ? _packetWidth : null,
                     ),
                   ),
@@ -742,6 +765,7 @@ class _Band extends StatelessWidget {
     required this.occasion,
     required this.theme,
     required this.gifts,
+    required this.earlier,
     required this.unread,
   });
 
@@ -751,6 +775,9 @@ class _Band extends StatelessWidget {
   final Occasion occasion;
   final OccasionTheme theme;
   final List<Gift> gifts;
+
+  /// El año de cada regalo de otra celebración que sigue en las tarjetas.
+  final List<int> earlier;
 
   @override
   Widget build(BuildContext context) {
@@ -767,31 +794,46 @@ class _Band extends StatelessWidget {
     // Con letra grande no queda ancho para la fecha y las cuentas lado a
     // lado: las cuentas bajan debajo de la fecha, sin partir ninguna palabra.
     final large = isLargeText(context);
-    final counts = gifts.isEmpty
+    final earlierText = earlier.isEmpty
+        ? null
+        : earlier.toSet().length == 1
+        ? l10n.repartoOccasionFromYear(earlier.length, '${earlier.first}')
+        : l10n.repartoOccasionFromEarlier(earlier.length);
+    final counts = gifts.isEmpty && earlierText == null
         ? null
         : Column(
             crossAxisAlignment: large
                 ? CrossAxisAlignment.start
                 : CrossAxisAlignment.end,
             children: [
-              FitText(
-                l10n.giftCount(gifts.length),
-                style: base.copyWith(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  color: colors.ink,
+              if (gifts.isNotEmpty) ...[
+                FitText(
+                  l10n.giftCount(gifts.length),
+                  style: base.copyWith(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: colors.ink,
+                  ),
                 ),
-              ),
-              GiftFigure(
-                hidden: unread && toBuy == 0,
-                child: FitText(
-                  l10n.repartoOccasionToBuy(toBuy),
+                GiftFigure(
+                  hidden: unread && toBuy == 0,
+                  child: FitText(
+                    l10n.repartoOccasionToBuy(toBuy),
+                    style: base.copyWith(
+                      fontSize: 13,
+                      color: colors.ink.withValues(alpha: 0.85),
+                    ),
+                  ),
+                ),
+              ],
+              if (earlierText != null)
+                FitText(
+                  earlierText,
                   style: base.copyWith(
                     fontSize: 13,
                     color: colors.ink.withValues(alpha: 0.85),
                   ),
                 ),
-              ),
             ],
           );
     final top = Row(
@@ -834,9 +876,11 @@ class _Band extends StatelessWidget {
       label: [
         dateText,
         ?daysText,
-        if (gifts.isNotEmpty || !unread) l10n.giftCount(gifts.length),
+        if (gifts.isNotEmpty || (!unread && earlierText == null))
+          l10n.giftCount(gifts.length),
         if (gifts.isNotEmpty && !(unread && toBuy == 0))
           l10n.repartoOccasionToBuy(toBuy),
+        ?earlierText,
       ].join(', '),
       excludeSemantics: true,
       child: Container(
@@ -1150,6 +1194,7 @@ class _RecipientCard extends StatelessWidget {
     required this.occasion,
     required this.occasionTitle,
     required this.gifts,
+    required this.otherYear,
     required this.view,
     required this.stage,
     required this.openId,
@@ -1175,6 +1220,9 @@ class _RecipientCard extends StatelessWidget {
   final Occasion occasion;
   final String occasionTitle;
   final List<Gift> gifts;
+
+  /// El año de un regalo de otra celebración, o `null`.
+  final int? Function(Gift gift) otherYear;
   final FamilyView view;
   final RepartoStage stage;
   final String? openId;
@@ -1352,6 +1400,7 @@ class _RecipientCard extends StatelessWidget {
             _GiftRow(
               key: ValueKey<String>(g.id),
               gift: g,
+              year: otherYear(g),
               view: view,
               stage: stage,
               open: openId == g.id,
@@ -1520,6 +1569,7 @@ class _GiftRow extends ConsumerWidget {
   const _GiftRow({
     super.key,
     required this.gift,
+    required this.year,
     required this.view,
     required this.stage,
     required this.open,
@@ -1530,6 +1580,9 @@ class _GiftRow extends ConsumerWidget {
   });
 
   final Gift gift;
+
+  /// Su año, si no es de la celebración que viene.
+  final int? year;
   final FamilyView view;
   final RepartoStage stage;
   final bool open;
@@ -1576,7 +1629,7 @@ class _GiftRow extends ConsumerWidget {
                     indent: 32,
                     info: Semantics(
                       button: true,
-                      label: gift.title,
+                      label: year == null ? gift.title : '${gift.title}, $year',
                       excludeSemantics: true,
                       onTap: () => openGiftEditor(context, gift: gift),
                       child: GestureDetector(
@@ -1610,7 +1663,8 @@ class _GiftRow extends ConsumerWidget {
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      '$price · ${gift.status.visualStatus.label(l10n)}',
+                                      '$price · ${gift.status.visualStatus.label(l10n)}'
+                                      '${year == null ? '' : ' · $year'}',
                                       maxLines: isLargeText(context) ? 3 : 2,
                                       overflow: TextOverflow.ellipsis,
                                       style: t.styles.caption,

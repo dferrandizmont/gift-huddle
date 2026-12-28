@@ -27,7 +27,7 @@ import 'package:regalos/features/family/application/protection_providers.dart';
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/generation_storage.dart'
-    show generationDirectoryKey;
+    show confirmedEraseFile, generationDirectoryKey;
 import 'package:regalos/features/family/data/generation_store.dart';
 import 'package:regalos/features/family/data/recovery_store.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
@@ -566,6 +566,12 @@ void main() {
         final erasing = b.container.read(eraseAllProvider).erase();
         if (timeout) {
           await snapshotRequested.future.timeout(const Duration(seconds: 5));
+          // If the app closed right now, reopening would mention the web.
+          final marker = await b.container
+              .read(installationEraseProvider)
+              .files
+              .read(confirmedEraseFile);
+          expect(utf8.decode(marker!), contains('"left":"web"'));
         }
         final result = await erasing;
         release.complete();

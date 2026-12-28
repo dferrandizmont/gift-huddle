@@ -36,6 +36,7 @@ import '../../gifts/presentation/gift_editor_screen.dart';
 import '../../gifts/presentation/person_list_screen.dart';
 import '../../occasions/application/occasion_add_action.dart';
 import '../../occasions/application/occasion_rows.dart';
+import '../../occasions/application/occasion_year_request.dart';
 import '../../occasions/presentation/budget_parts.dart';
 import '../../occasions/presentation/budget_sheet.dart';
 import '../../occasions/presentation/occasion_garland.dart';
@@ -116,7 +117,10 @@ class BoardHomeScreen extends ConsumerWidget {
           const _BoardPending(),
           BoardOccasionStrip(
             occasions: shown,
-            onOpen: (o) => context.go('/occasions/${o.id}'),
+            onOpen: (o) {
+              askNextEdition(ref, o);
+              context.go('/occasions/${o.id}');
+            },
             endAction: total > shown.length
                 ? _SeeAllButton(
                     key: const ValueKey<String>('board-see-all'),
@@ -242,6 +246,18 @@ class _BoardOccasionsScreenState extends ConsumerState<BoardOccasionsScreen>
     super.initState();
     _yearFade = ContentFade(this);
     _addAction = ref.read(occasionAddActionProvider);
+    _serve(ref.read(occasionYearRequestProvider));
+  }
+
+  /// Enseña el año que pide [request]: el que cuenta la tarjeta tocada.
+  void _serve(OccasionYearRequest? request) {
+    if (request == null) return;
+    _years[request.occasionId] = _asked[request.occasionId] = request.year;
+    final requests = ref.read(occasionYearRequestProvider.notifier);
+    // Un proveedor no se toca mientras se monta o se avisa.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => requests.served(request),
+    );
   }
 
   @override
@@ -253,6 +269,9 @@ class _BoardOccasionsScreenState extends ConsumerState<BoardOccasionsScreen>
 
   // El año que se mira de cada ocasión; sin él, el que toca ahora.
   final Map<String, int> _years = {};
+
+  // El que pidió la tarjeta: sale aunque aún no tenga regalos.
+  final Map<String, int> _asked = {};
 
   String? get selected => widget.selected;
 
@@ -272,6 +291,12 @@ class _BoardOccasionsScreenState extends ConsumerState<BoardOccasionsScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(occasionYearRequestProvider, (_, request) {
+      if (request == null) return;
+      final shown = _years[request.occasionId];
+      if (shown != null && shown != request.year) _yearFade.run(context);
+      setState(() => _serve(request));
+    });
     if (selected == kBudgetRowId) {
       return const BoardBudgetScreen();
     }
@@ -293,7 +318,11 @@ class _BoardOccasionsScreenState extends ConsumerState<BoardOccasionsScreen>
             .where((o) => o.id == selected)
             .firstOrNull ??
         byId[chosenId];
-    void open(String id) => context.go('/occasions/$id');
+    void open(String id) {
+      final tapped = byId[id];
+      if (tapped != null) askNextEdition(ref, tapped);
+      context.go('/occasions/$id');
+    }
 
     Future<void> addOccasion() async {
       final result = await showOccasionSheet(context);
@@ -313,6 +342,7 @@ class _BoardOccasionsScreenState extends ConsumerState<BoardOccasionsScreen>
       current = currentEditionYear(occasion, now) ?? occasion.year ?? now.year;
       years = {
         current,
+        ?_asked[occasion.id],
         ...ref.watch(occasionYearsProvider(occasion.id)),
       }.toList()..sort((a, b) => b.compareTo(a));
       final chosen = _years[occasion.id];

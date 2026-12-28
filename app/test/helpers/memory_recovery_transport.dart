@@ -24,6 +24,9 @@ class MemoryRecoveryTransport implements RecoveryTransport {
   final _devices = <String, Map<String, _Principal>>{};
   final _rows = <String, _Row>{};
   final _retiredIds = <String>{};
+
+  /// The codes that still open something.
+  Set<String> get liveIds => _rows.keys.toSet();
   final _retiredCredentials = <String>{};
   final _creates = <String, _Receipt>{};
   final _deletes = <String, (String, String, int)>{};

@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_index.dart'
+    show FamilyRemoteExit;
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
@@ -116,6 +118,13 @@ void main() {
     }
   }
 
+  Future<String> listOnServer() async {
+    final store = phone.container.read(familyStoreProvider);
+    final syncId = (await store.readSyncV2())!.syncId;
+    expect(worker.worker.hasList(syncId), isTrue);
+    return syncId;
+  }
+
   PairingV2HostState hostState() => phone.container.read(pairingV2HostProvider);
   Future<void> invite() => phone.container
       .read(pairingV2HostProvider.notifier)
@@ -156,6 +165,35 @@ void main() {
         await invite();
         expect(hostState().phase, PairingV2HostPhase.waiting);
         expect(await keys(), before);
+      });
+
+      test('Delete everything: missing once still leaves the server', () async {
+        await invite();
+        final syncId = await listOnServer();
+        await silence(1);
+        expect(
+          await phone.container
+              .read(syncControllerProvider.notifier)
+              .stopSyncingForErase(),
+          EraseRemoteDeparture.complete,
+        );
+        expect(worker.worker.hasList(syncId), isFalse);
+      });
+
+      test('an identity lost for good is not taken for a list that never '
+          'left the phone', () async {
+        await invite();
+        final syncId = await listOnServer();
+        for (final name in await physical(['family.syncV2'])) {
+          secrets.values.remove(name);
+        }
+        final sync = phone.container.read(syncControllerProvider.notifier);
+        expect(await sync.stopSyncing(), FamilyRemoteExit.pending);
+        expect(
+          await sync.stopSyncingForErase(),
+          EraseRemoteDeparture.unconfirmed,
+        );
+        expect(worker.worker.hasList(syncId), isTrue);
       });
 
       test('Invite without inventory changes nothing', () async {

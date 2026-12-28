@@ -30,6 +30,7 @@ class ScreenHeader extends StatelessWidget {
     this.subtitleWidget,
     this.footer,
     this.eyebrow,
+    this.eyebrowSemanticsLabel,
     this.onBack,
     this.backLabel,
     this.leading,
@@ -49,6 +50,10 @@ class ScreenHeader extends StatelessWidget {
   /// Una línea más debajo del subtítulo (el progreso de «persona completa»).
   final Widget? footer;
   final String? eyebrow;
+
+  /// Cómo se lee [eyebrow] cuando no es el nombre de la pantalla anterior sino
+  /// otra cosa (el grupo abierto). Con él, [eyebrow] no pasa de una línea.
+  final String? eyebrowSemanticsLabel;
   final VoidCallback? onBack;
 
   /// Etiqueta accesible del botón de volver («Volver a Ajustes»).
@@ -187,13 +192,21 @@ class ScreenHeader extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     if (eyebrow != null)
-                      _foldable(Text(eyebrow, style: t.styles.caption)),
+                      _foldable(
+                        Text(
+                          eyebrow,
+                          style: t.styles.caption,
+                          semanticsLabel: eyebrowSemanticsLabel,
+                          maxLines: eyebrowSemanticsLabel == null ? null : 1,
+                          overflow: eyebrowSemanticsLabel == null
+                              ? null
+                              : TextOverflow.ellipsis,
+                        ),
+                      ),
                     // Con la letra muy grande el título llena su hueco: que
                     // no llegue a tocar los botones.
                     Padding(
-                      padding: EdgeInsets.only(
-                        right: actions.isEmpty ? 0 : 8,
-                      ),
+                      padding: EdgeInsets.only(right: actions.isEmpty ? 0 : 8),
                       child: Semantics(
                         header: true,
                         child: FitText(

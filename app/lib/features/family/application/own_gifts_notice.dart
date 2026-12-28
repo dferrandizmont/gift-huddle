@@ -1,6 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../../core/prefs/family_preferences.dart';
 import 'common_v4_notices.dart' show isCommonV4AnyProvider;
 import 'family_controller.dart';
 import 'family_providers.dart' show familyViewProvider;
@@ -110,7 +110,7 @@ final ownGiftsSituationProvider = Provider<OwnGiftsSituation?>((ref) {
 /// - Ya no ocultos, con el registro leído, y lo estaban:
 ///   [OwnGiftsNoticeKind.alone] (en RG 4, nada: se apunta que ya no lo están).
 OwnGiftsNotice? nextOwnGiftsNotice(
-  SharedPreferences prefs,
+  FamilyPreferences prefs,
   OwnGiftsSituation? situation,
 ) {
   if (situation == null || situation.name.isEmpty) return null;
@@ -134,7 +134,7 @@ OwnGiftsNotice? nextOwnGiftsNotice(
 
 /// El móvil que acaba de entrar a una familia ya sabe, por su hoja final, que
 /// no verá los regalos de su persona: el aviso de una vez no se repite.
-void markOwnGiftsHiddenSeen(SharedPreferences prefs) {
+void markOwnGiftsHiddenSeen(FamilyPreferences prefs) {
   prefs.setBool(kOwnGiftsHiddenSeenKey, true);
   prefs.setBool(kOwnGiftsWasHiddenKey, true);
 }

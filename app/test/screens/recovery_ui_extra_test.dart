@@ -2,8 +2,6 @@
 // lista traspasada, la recuperación a medias en la bienvenida, el PIN antes de
 // enseñar, sustituir o quitar, cancelar según la fase y el bloqueo de capturas.
 
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -27,8 +25,7 @@ import 'recovery_ui_test.dart'
         openRecoveryRow,
         pasteAll,
         recoveryTest,
-        spin,
-        submit;
+        spin;
 import 'settings_test.dart' show openSettings;
 
 const _pendingNotClaimed = RecoveryStatus(
@@ -168,31 +165,6 @@ void main() {
   );
 
   group('lista traspasada: salidas', () {
-    recoveryTest(
-      '«Recuperar con mi código» abre las palabras por encima de la puerta',
-      (tester, phone) async {
-        await seedSample(tester, phone);
-        await pumpRegalos(tester, phone);
-        await tester.tap(find.text('Recuperar con mi código'));
-        await tester.pump();
-        await spin(tester, 6);
-        expect(find.text('Recuperar la lista'), findsNWidgets(2));
-        expect(_words, findsNWidgets(24));
-        // Atrás vuelve a la pantalla de solo lectura.
-        await tester.tap(find.bySemanticsLabel('Atrás'));
-        await settle(tester);
-        expect(_words, findsNothing);
-        expect(
-          find.descendant(
-            of: find.byType(TransferredScreen),
-            matching: find.text('Esta lista se ha traspasado'),
-          ),
-          findsOneWidget,
-        );
-      },
-      initial: const RecoveryStatus(RecoveryReadiness.transferred),
-    );
-
     recoveryTest('«Borrar todo de este móvil» pide confirmación', (
       tester,
       phone,
@@ -359,42 +331,6 @@ void main() {
       expect(find.text('Tus 24 palabras'), findsOneWidget);
     });
 
-    recoveryTest('sustituir la lista de este móvil pide el PIN', (
-      tester,
-      phone,
-    ) async {
-      await seedSample(tester, phone, pin: true);
-      await pumpRegalos(tester, phone);
-      phone.container.read(routerProvider).go(AppRoutes.recover);
-      await settle(tester);
-      await pasteAll(tester, display.words.join(' '));
-      fake.restoreFinal = const RecoveryStatus(
-        RecoveryReadiness.needsAttention,
-        phase: RecoveryPhase.needsAttention,
-        cause: 'different_family',
-      );
-      await tester.tap(submit);
-      await spin(tester, 10);
-      expect(find.text('¿Sustituir la lista de este móvil?'), findsOneWidget);
-      expect(
-        find.textContaining('seguirá guardada aquí, pero ya no la verás'),
-        findsOneWidget,
-      );
-      fake.restoreFinal = const RecoveryStatus(RecoveryReadiness.prepared);
-      await tester.tap(find.text('Sustituir').last);
-      await real(tester);
-      expect(
-        find.text('Escribe tu PIN para sustituir la lista de este móvil.'),
-        findsOneWidget,
-      );
-      expect(fake.calls, ['words']);
-      await typePin(tester, '1234');
-      await tester.tap(find.text('Continuar'));
-      await real(tester);
-      await spin(tester, 10);
-      expect(fake.calls, ['words', 'words+replace']);
-    });
-
     recoveryTest('quitar el código pide el PIN después de confirmar', (
       tester,
       phone,
@@ -527,98 +463,40 @@ void main() {
     });
   });
 
-  group('puerta: recuperar desde la lista traspasada', () {
+  group('puerta: atrás en la lista traspasada', () {
     const transferred = RecoveryStatus(
       RecoveryReadiness.transferred,
       installationTransferred: true,
     );
 
-    recoveryTest(
-      'la puerta sigue con el progreso y los errores, y se quita al acabar',
-      (tester, phone) async {
-        await seedSample(tester, phone);
-        await pumpRegalos(tester, phone);
-        await tester.tap(find.text('Recuperar con mi código'));
-        await settle(tester);
-        await pasteAll(tester, display.words.join(' '));
-        fake.holdRestore = Completer<void>();
-        fake.restoreFinal = const RecoveryStatus(
-          RecoveryReadiness.needsAttention,
-          phase: RecoveryPhase.needsAttention,
-          cause: 'not_found',
-          installationTransferred: true,
-        );
-        await tester.tap(submit);
-        await spin(tester, 10);
-        // Las fases ponen «actualización pendiente»: la puerta no se retira.
-        expect(find.text('Recuperando la lista'), findsOneWidget);
-        // Un error terminal mantiene la puerta y se ve en su pantalla.
-        fake.holdRestore!.complete();
-        await spin(tester, 10);
-        expect(find.text('Ese código no abre ninguna lista'), findsOneWidget);
-        // Otro intento con éxito quita la puerta y deja ver la app.
-        fake.restoreFinal = const RecoveryStatus(RecoveryReadiness.prepared);
-        fake.holdRestore = null;
-        await tester.tap(find.text('Escribir otro código'));
-        await spin(tester, 8);
-        await pasteAll(tester, display.words.join(' '));
-        await tester.tap(submit);
-        await spin(tester, 14);
-        expect(find.byType(TransferredScreen), findsNothing);
-        expect(find.byType(FloatingActionButton).hitTestable(), findsWidgets);
-      },
-      initial: transferred,
-    );
-
-    recoveryTest('otra familia desde la puerta pregunta dentro de la puerta', (
+    recoveryTest('el botón atrás del sistema cierra el aviso y luego sale', (
       tester,
       phone,
     ) async {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
-      await tester.tap(find.text('Recuperar con mi código'));
-      await settle(tester);
-      await pasteAll(tester, display.words.join(' '));
-      fake.restoreFinal = const RecoveryStatus(
-        RecoveryReadiness.needsAttention,
-        phase: RecoveryPhase.needsAttention,
-        cause: 'different_family',
-        installationTransferred: true,
+      final exits = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'SystemNavigator.pop') {
+            exits.add(call.method);
+          }
+          return null;
+        },
       );
-      await tester.tap(submit);
-      await spin(tester, 12);
-      expect(find.text('¿Sustituir la lista de este móvil?'), findsOneWidget);
+      await tester.tap(find.text('Borrar los datos de esta app'));
+      await settle(tester);
+      expect(find.text('Cancelar'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(find.text('Cancelar'), findsNothing);
+      expect(exits, isEmpty);
+      // Ya en la pantalla de solo lectura, atrás sale de la app.
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(exits, ['SystemNavigator.pop']);
     }, initial: transferred);
-
-    recoveryTest(
-      'el botón atrás del sistema vuelve a la lista traspasada y luego sale',
-      (tester, phone) async {
-        await seedSample(tester, phone);
-        await pumpRegalos(tester, phone);
-        final exits = <String>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'SystemNavigator.pop') {
-              exits.add(call.method);
-            }
-            return null;
-          },
-        );
-        await tester.tap(find.text('Recuperar con mi código'));
-        await settle(tester);
-        expect(_words, findsNWidgets(24));
-        await tester.binding.handlePopRoute();
-        await settle(tester);
-        expect(_words, findsNothing);
-        expect(exits, isEmpty);
-        // Ya en la pantalla de solo lectura, atrás sale de la app.
-        await tester.binding.handlePopRoute();
-        await settle(tester);
-        expect(exits, ['SystemNavigator.pop']);
-      },
-      initial: transferred,
-    );
   });
 
   group('atrás con una ruta apilada bajo la puerta', () {
@@ -658,13 +536,13 @@ void main() {
         fake.push(const RecoveryStatus(RecoveryReadiness.transferred));
         await settle(tester);
         expect(find.byType(TransferredScreen), findsOneWidget);
-        await tester.tap(find.text('Recuperar con mi código'));
+        await tester.tap(find.text('Borrar los datos de esta app'));
         await settle(tester);
-        expect(find.byType(TextField), findsNWidgets(24));
-        // Atrás cierra las palabras...
+        expect(find.text('Cancelar'), findsOneWidget);
+        // Atrás cierra el aviso...
         await tester.binding.handlePopRoute();
         await settle(tester);
-        expect(find.byType(TextField), findsNothing);
+        expect(find.text('Cancelar'), findsNothing);
         expect(find.byType(TransferredScreen), findsOneWidget);
         expect(exits, isEmpty);
         // ...y no ha tocado la ruta de debajo.

@@ -11,7 +11,7 @@ import 'package:regalos/features/lock/presentation/pin_setup_screen.dart';
 
 import '../helpers/memory_stores.dart';
 import '../helpers/unread_secret_store.dart';
-import 'lock_gate_test.dart' show pumpGate, settleUntil;
+import 'lock_gate_test.dart' show pumpGate, settleUntil, typePin;
 
 const _pin = 'lock.pin';
 const _config = 'lock.config';
@@ -78,13 +78,15 @@ void main() {
       });
     }
 
-    testWidgets('only the family reads as missing: Retry asks for the PIN', (
-      tester,
-    ) async {
+    testWidgets('only the family reads as missing: the PIN is asked for before '
+        'saying it, and by Retry', (tester) async {
       await tester.runAsync(withPin);
       secrets.unread['family.identity'] = kAlways;
       phone.restart();
       await pumpGate(tester, phone);
+      // The PIN belongs to the phone, whatever happens with the family.
+      await settleUntil(tester, find.byType(LockScreen));
+      await typePin(tester, '4821');
       await settleUntil(
         tester,
         find.text('No se ha podido leer la lista de este móvil'),
@@ -255,6 +257,43 @@ void main() {
     stuck.writes = false;
     expect(await lock.unlock('4821'), isA<PinOk>());
     expect(stuck.values[_throttle], noted);
+  });
+
+  test('wrong PINs that cannot be written count all the same', () async {
+    var now = DateTime(2026, 12, 23, 10);
+    await withClock(Clock(() => now), () async {
+      final stuck = _NoWrites();
+      final old = FakePhone(secrets: stuck);
+      addTearDown(old.dispose);
+      final lock = old.container.read(lockControllerProvider.notifier);
+      await lock.setPin('4821');
+      await lock.lockNow();
+      stuck.writes = false;
+      for (var i = 1; i <= kPinFreeAttempts; i++) {
+        final check = await lock.unlock('0000');
+        expect(check, isA<PinWrong>().having((c) => c.failures, 'failures', i));
+      }
+      expect(await lock.unlock('4821'), isA<PinLockedOut>());
+      final state = await old.container.read(lockControllerProvider.future);
+      expect(state.waitUntil, isNotNull);
+      expect(state.locked, isTrue);
+
+      // Reading the lock again does not forgive them.
+      old.container.invalidate(lockControllerProvider);
+      expect(
+        (await old.container.read(lockControllerProvider.future)).waitUntil,
+        isNotNull,
+      );
+      expect(await lock.unlock('4821'), isA<PinLockedOut>());
+
+      now = now.add(kPinFirstWait + const Duration(seconds: 1));
+      expect(await lock.unlock('4821'), isA<PinOk>());
+      await lock.lockNow();
+      expect(
+        await lock.unlock('0000'),
+        isA<PinWrong>().having((c) => c.failures, 'failures', 1),
+      );
+    });
   });
 
   testWidgets('Retry also reads again a family that failed for good', (

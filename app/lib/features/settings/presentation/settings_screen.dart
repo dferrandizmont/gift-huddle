@@ -44,6 +44,9 @@ import 'language_row.dart';
 import 'self_recipient_row.dart';
 import 'settings_column.dart';
 import 'settings_sections.dart';
+import '../../groups/presentation/group_flows.dart';
+import '../../groups/presentation/group_selector.dart';
+import '../../groups/presentation/group_settings_rows.dart';
 
 /// Lo que se ve en la pestaña Ajustes, según la ventana.
 ///
@@ -166,6 +169,8 @@ class SettingsScreen extends ConsumerWidget {
     // seguridad, ni protecciones del móvil, ni cambiar «Yo» (ADR 0003, §8): se
     // ve lo de la familia, el idioma, la apariencia y «Este ordenador».
     final isWeb = ref.watch(webAppProvider);
+    // Sin nada de esto en la web ni en una pantalla suelta (null).
+    final groups = isWeb ? null : watchGroups(context, ref);
     final paired = ref.watch(familyStateProvider)?.paired ?? false;
     final sync = ref.watch(syncControllerProvider);
     // Con «Móviles de la familia» abierto al lado, el «Sincronizando…» lo dice
@@ -284,6 +289,16 @@ class SettingsScreen extends ConsumerWidget {
             padding: settingsColumnPadding(context),
             children: [
               ScreenHeader(title: l10n.navSettings),
+              if (groups != null && groups.hasSeveral)
+                GroupSettingsOpenRow(
+                  data: groups,
+                  onSwitch: (anchor) async {
+                    final choice = await showGroupSelector(anchor, groups);
+                    if (choice != null && context.mounted) {
+                      await runGroupChoice(context, ref, choice);
+                    }
+                  },
+                ),
               // El recuadro del apartado elegido viaja por detrás de las filas.
               SelectionScope(
                 selectedId: panes ? selectedId : null,
@@ -369,6 +384,17 @@ class SettingsScreen extends ConsumerWidget {
                         ),
                         const LanguageRow(),
                         appearanceRow,
+                        if (groups != null) ...[
+                          GroupSettingsAddRow(
+                            data: groups,
+                            onAdd: () => unawaited(addGroup(context, ref)),
+                          ),
+                          GroupSettingsManageRow(
+                            data: groups,
+                            onManage: () =>
+                                unawaited(openGroupsManage(context)),
+                          ),
+                        ],
                       ]),
                       group(l10n.settingsSectionShare, [
                         section(
@@ -412,9 +438,8 @@ class SettingsScreen extends ConsumerWidget {
                       SettingsRow(
                         icon: SettingsIcons.cloudOff,
                         title: l10n.connectionHelpTitle,
-                        onTap: () => unawaited(
-                          showConnectionHelp(context, web: isWeb),
-                        ),
+                        onTap: () =>
+                            unawaited(showConnectionHelp(context, web: isWeb)),
                       ),
                       section(
                         'about',
@@ -443,7 +468,9 @@ class SettingsScreen extends ConsumerWidget {
                               child: SettingsRow(
                                 icon: SettingsIcons.trash,
                                 title: l10n.eraseAllTitle,
-                                hint: l10n.eraseAllHint,
+                                hint: groups != null && groups.hasSeveral
+                                    ? l10n.eraseAllHintGroups
+                                    : l10n.eraseAllHint,
                                 danger: true,
                                 chevron: false,
                                 onTap: () => runEraseAll(context, ref),

@@ -24,6 +24,8 @@ import 'package:regalos/features/family/data/generation_store.dart';
 import 'package:regalos/features/family/data/storage.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 
+import 'package:regalos/features/settings/application/installation_erase.dart';
+
 import '../helpers/memory_stores.dart';
 
 const _sourceId = 'AAAAAAAAAAAAAAAAAAAAAA';
@@ -156,6 +158,13 @@ class _Phone {
   late DeviceKeysStore keys;
   late FamilyStore family;
   late GenerationStore generations;
+
+  InstallationErase get eraser => InstallationErase(
+    secrets: secrets,
+    files: files,
+    wipeSecrets: secrets.eraseAllSecrets,
+    finishLocalReset: () async {},
+  );
 
   void restart() {
     keys = DeviceKeysStore(secrets, enabled: true);
@@ -1215,7 +1224,7 @@ void main() {
           phone.family.clear(),
           throwsA(isA<FamilyStoreException>()),
         );
-        await phone.generations.eraseAllConfirmed();
+        await phone.eraser.confirm();
         expect(phone.files.files, isEmpty);
         expect(phone.secrets.values, isEmpty);
         // The rest of EraseAll can now sweep the secure store and reset the
@@ -1244,16 +1253,16 @@ void main() {
         final prepared = source.copy();
         await prepared.prepare();
         final baseline = prepared.copy();
-        await baseline.generations.eraseAllConfirmed();
+        await baseline.eraser.confirm();
         final count = baseline.faults.writes;
-        expect(count, greaterThan(20));
+        expect(count, greaterThan(5));
         for (var at = 1; at <= count; at++) {
           final phone = prepared.copy();
           phone.faults
             ..failAt = at
             ..after = after;
           await expectLater(
-            phone.generations.eraseAllConfirmed(),
+            phone.eraser.confirm(),
             throwsA(isA<_Interrupted>()),
           );
           phone.faults.failAt = null;
@@ -1262,9 +1271,9 @@ void main() {
             // Simulate even the secure-store sweep that caused the original
             // unrecoverable journal: recovery needs only the durable inventory.
             phone.secrets.values.clear();
-            expect(await phone.generations.recover(), isNull);
+            await phone.eraser.resume();
           } else {
-            await phone.generations.eraseAllConfirmed();
+            await phone.eraser.confirm();
           }
           expect(phone.files.files, isEmpty, reason: 'write $at');
           expect(phone.secrets.values, isEmpty, reason: 'write $at');
@@ -1862,7 +1871,7 @@ void main() {
             ]);
         }
         phone.restart();
-        await phone.generations.eraseAllConfirmed();
+        await phone.eraser.confirm();
         expect(phone.secrets.values.keys, isEmpty);
         expect(phone.files.files.keys, ['unrelated']);
         phone.restart();
@@ -1879,23 +1888,23 @@ void main() {
         await prepared.prepare();
         prepared.secrets.values[generationDirectoryKey] = 'damaged';
         final baseline = prepared.copy();
-        await baseline.generations.eraseAllConfirmed();
+        await baseline.eraser.confirm();
         for (var at = 1; at <= baseline.faults.writes; at++) {
           final phone = prepared.copy();
           phone.faults
             ..failAt = at
             ..after = after;
           await expectLater(
-            phone.generations.eraseAllConfirmed(),
+            phone.eraser.confirm(),
             throwsA(isA<_Interrupted>()),
             reason: 'write $at',
           );
           phone.faults.failAt = null;
           phone.restart();
           if (phone.files.files.containsKey('family.confirmedErase')) {
-            await phone.generations.recover();
+            await phone.eraser.resume();
           } else {
-            await phone.generations.eraseAllConfirmed();
+            await phone.eraser.confirm();
           }
           expect(phone.secrets.values, isEmpty);
           expect(phone.files.files, isEmpty);

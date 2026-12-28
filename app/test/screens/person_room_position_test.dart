@@ -3,12 +3,14 @@
 // abajo, o ni eso. Y al pasar de una forma a la otra (girar, cambiar la letra)
 // no se pierde el sitio por el que se iba.
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/gift_row.dart';
 import 'package:regalos/features/gifts/presentation/person_list_screen.dart';
 
+import '../groups/group_test_support.dart' show severalGroups;
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
@@ -81,6 +83,13 @@ Future<void> _resize(WidgetTester tester, Size size, double scale) async {
 void main() {
   setUpAll(loadInter);
 
+  _cases(several: false);
+  group('con varios grupos', () => _cases(several: true));
+}
+
+void _cases({required bool several}) {
+  final overrides = several ? severalGroups : <Override>[];
+
   for (final scale in const [2.35, 2.76, 3.12]) {
     screenTest(
       'XR en vertical, letra $scale, 4 regalos: arrastrando desde el centro se '
@@ -98,57 +107,64 @@ void main() {
       },
       size: const Size(414, 896),
       textScale: scale,
+      overrides: overrides,
     );
   }
 
-  screenTest('girar y volver deja a la vista el mismo regalo', (
-    tester,
-    phone,
-  ) async {
-    await _open(tester, phone, 20);
-    final position = _position(tester);
-    position.jumpTo(420);
-    await settle(tester);
-    final seen = _first(tester);
-    expect(seen, isNotNull);
-    final before = _position(tester).pixels;
+  screenTest(
+    'girar y volver deja a la vista el mismo regalo',
+    (tester, phone) async {
+      await _open(tester, phone, 20);
+      final position = _position(tester);
+      position.jumpTo(420);
+      await settle(tester);
+      final seen = _first(tester);
+      expect(seen, isNotNull);
+      final before = _position(tester).pixels;
 
-    await _resize(tester, const Size(800, 414), 1);
-    expect(tester.takeException(), isNull);
-    expect(_first(tester), seen);
+      await _resize(tester, const Size(800, 414), 1);
+      expect(tester.takeException(), isNull);
+      expect(_first(tester), seen);
 
-    await _resize(tester, const Size(414, 896), 1);
-    expect(tester.takeException(), isNull);
-    expect(_first(tester), seen);
-    expect((_position(tester).pixels - before).abs(), lessThan(80));
-  }, size: const Size(414, 896));
+      await _resize(tester, const Size(414, 896), 1);
+      expect(tester.takeException(), isNull);
+      expect(_first(tester), seen);
+      expect((_position(tester).pixels - before).abs(), lessThan(80));
+    },
+    size: const Size(414, 896),
+    overrides: overrides,
+  );
 
-  screenTest('desde el principio, girar se queda en el principio', (
-    tester,
-    phone,
-  ) async {
-    await _open(tester, phone, 20);
-    await _resize(tester, const Size(800, 414), 1);
-    expect(_position(tester).pixels, 0);
-    await _resize(tester, const Size(414, 896), 1);
-    expect(_position(tester).pixels, 0);
-  }, size: const Size(414, 896));
+  screenTest(
+    'desde el principio, girar se queda en el principio',
+    (tester, phone) async {
+      await _open(tester, phone, 20);
+      await _resize(tester, const Size(800, 414), 1);
+      expect(_position(tester).pixels, 0);
+      await _resize(tester, const Size(414, 896), 1);
+      expect(_position(tester).pixels, 0);
+    },
+    size: const Size(414, 896),
+    overrides: overrides,
+  );
 
-  screenTest('agrandar la letra y volver no pierde el sitio ni da vueltas', (
-    tester,
-    phone,
-  ) async {
-    await _open(tester, phone, 20);
-    _position(tester).jumpTo(420);
-    await settle(tester);
+  screenTest(
+    'agrandar la letra y volver no pierde el sitio ni da vueltas',
+    (tester, phone) async {
+      await _open(tester, phone, 20);
+      _position(tester).jumpTo(420);
+      await settle(tester);
 
-    await _resize(tester, const Size(414, 896), 2.35);
-    expect(tester.takeException(), isNull);
-    expect(_position(tester).pixels, greaterThan(420));
+      await _resize(tester, const Size(414, 896), 2.35);
+      expect(tester.takeException(), isNull);
+      expect(_position(tester).pixels, greaterThan(420));
 
-    await _resize(tester, const Size(414, 896), 1);
-    expect(tester.takeException(), isNull);
-    expect(_position(tester).pixels, closeTo(420, 80));
-    expect(tester.binding.hasScheduledFrame, isFalse);
-  }, size: const Size(414, 896));
+      await _resize(tester, const Size(414, 896), 1);
+      expect(tester.takeException(), isNull);
+      expect(_position(tester).pixels, closeTo(420, 80));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+    },
+    size: const Size(414, 896),
+    overrides: overrides,
+  );
 }

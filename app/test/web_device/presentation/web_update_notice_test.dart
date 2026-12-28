@@ -103,16 +103,20 @@ void main() {
     tester,
   ) async {
     final rig = _Rig();
+    final navigation = RootNavigation();
     await tester.pumpWidget(
       MaterialApp(
-        navigatorKey: rootNavigatorKey,
-        navigatorObservers: [rootNavigatorObserver],
+        navigatorKey: navigation.key,
+        navigatorObservers: [navigation.observer],
         theme: buildTheme(AccentId.lavender.palette, Brightness.light),
         locale: const Locale('es'),
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        builder: (context, child) =>
-            WebUpdateNoticeLayer(check: rig.check, child: child!),
+        builder: (context, child) => WebUpdateNoticeLayer(
+          check: rig.check,
+          routes: navigation.observer,
+          child: child!,
+        ),
         home: const Scaffold(),
       ),
     );
@@ -121,13 +125,13 @@ void main() {
     expect(find.text(_text), findsOneWidget);
 
     showModalBottomSheet<void>(
-      context: rootNavigatorKey.currentContext!,
+      context: navigation.key.currentContext!,
       builder: (_) => const SizedBox(height: 300),
     );
     await tester.pumpAndSettle();
     expect(find.text(_text), findsNothing);
 
-    rootNavigatorKey.currentState!.pop();
+    navigation.key.currentState!.pop();
     await tester.pumpAndSettle();
     expect(find.text(_text), findsOneWidget);
     await _unmount(tester, rig);
@@ -235,31 +239,32 @@ void main() {
     await _unmount(tester, rig);
   });
 
-  testWidgets('"Actualizar" prepares, readies the new version, checks, reloads', (
-    tester,
-  ) async {
-    late _Rig rig;
-    rig = await _mount(
-      tester,
-      prepare: () async => rig.platform.order.add('prepare'),
-      blocked: () {
-        rig.platform.order.add('blocked?');
-        return false;
-      },
-    );
-    await rig.publishNewVersion(tester);
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.tap(find.text(_update));
-    await tester.pump();
-    expect(rig.platform.order, [
-      'prepare',
-      'prepare-update',
-      'prepare-update-done',
-      'blocked?',
-      'reload',
-    ]);
-    await _unmount(tester, rig);
-  });
+  testWidgets(
+    '"Actualizar" prepares, readies the new version, checks, reloads',
+    (tester) async {
+      late _Rig rig;
+      rig = await _mount(
+        tester,
+        prepare: () async => rig.platform.order.add('prepare'),
+        blocked: () {
+          rig.platform.order.add('blocked?');
+          return false;
+        },
+      );
+      await rig.publishNewVersion(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text(_update));
+      await tester.pump();
+      expect(rig.platform.order, [
+        'prepare',
+        'prepare-update',
+        'prepare-update-done',
+        'blocked?',
+        'reload',
+      ]);
+      await _unmount(tester, rig);
+    },
+  );
 
   testWidgets('blocked: the notice says why, nothing reloads, buttons return', (
     tester,

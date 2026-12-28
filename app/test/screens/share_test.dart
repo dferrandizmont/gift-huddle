@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -6,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart' show Provider;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:regalos/app/router.dart';
-import 'package:regalos/core/motion/success_mark.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/model.dart';
@@ -23,6 +23,7 @@ import 'package:regalos/features/sharing/application/pairing_service.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
 import 'package:regalos/core/widgets/regalos_switch.dart';
 import 'package:regalos/core/widgets/sheet_parts.dart';
+import 'package:regalos/features/sharing/presentation/more_options_sheet.dart';
 import 'package:regalos/features/sharing/presentation/pairing_qr_view.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/application/v2_health_provider.dart';
@@ -37,8 +38,10 @@ import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart';
+
 import 'package:regalos/features/family/application/own_gifts_notice.dart'
     show kOwnGiftsHiddenSeenKey;
+
 import '../helpers/other_phone.dart';
 import '../helpers/screens.dart';
 import '../sync/sync_harness.dart' show kFastTiming, kTestHost;
@@ -77,7 +80,7 @@ void main() {
   Future<void> openDevices(WidgetTester tester) async {
     await tester.tap(find.text('Ajustes').last);
     await settle(tester);
-    await tapText(tester, 'Móviles de la familia');
+    await tapText(tester, 'Móviles del grupo');
   }
 
   screenTest(
@@ -294,9 +297,7 @@ void main() {
     );
     expect(find.textContaining('No hagas captura'), findsOneWidget);
     expect(
-      find.textContaining(
-        'toca «Unirme a una familia», luego «Escanear el QR»',
-      ),
+      find.textContaining('toca «Unirme a un grupo», luego «Escanear el QR»'),
       findsOneWidget,
     );
 
@@ -330,10 +331,7 @@ void main() {
     await tapText(tester, 'Está lejos');
     expect(find.byType(BottomSheet), findsNothing);
     expect(find.text('Invitar a alguien'), findsOneWidget);
-    expect(
-      find.bySemanticsLabel('Volver a Móviles de la familia'),
-      findsOneWidget,
-    );
+    expect(find.bySemanticsLabel('Volver a Móviles del grupo'), findsOneWidget);
   }, size: tall);
 
   screenTest('el paso de una hoja entra 44 px desde la derecha; con '
@@ -341,7 +339,16 @@ void main() {
     await seedSample(tester, phone);
     await pumpRegalos(tester, phone);
     await openDevices(tester);
-    await tapText(tester, 'Más opciones');
+    void more() => unawaited(
+      showMoreOptionsSheet(
+        tester.element(find.text('Más opciones').last),
+        canStopSync: false,
+        showPrivacy: false,
+        canReconnect: true,
+      ),
+    );
+    more();
+    await settle(tester);
     Finder step() => find.descendant(
       of: find.byType(SheetSteps),
       matching: find.byType(Transform),
@@ -349,7 +356,7 @@ void main() {
     double dx() =>
         tester.widget<Transform>(step().first).transform.getTranslation().x;
     expect(dx(), 0);
-    await tester.tap(find.text('Unir este móvil a otra familia').last);
+    await tester.tap(find.text('Volver a conectar este grupo').last);
     await tester.pump();
     expect(dx(), SheetSteps.travel);
     await tester.pump(const Duration(milliseconds: 120));
@@ -368,8 +375,9 @@ void main() {
     tester.platformDispatcher.accessibilityFeaturesTestValue =
         const FakeAccessibilityFeatures(disableAnimations: true);
     await tester.pump();
-    await tapText(tester, 'Más opciones');
-    await tester.tap(find.text('Unir este móvil a otra familia').last);
+    more();
+    await settle(tester);
+    await tester.tap(find.text('Volver a conectar este grupo').last);
     await tester.pump();
     expect(step(), findsNothing);
     expect(
@@ -406,7 +414,7 @@ void main() {
   }, size: tall);
 
   screenTest(
-    '«Más opciones» lleva a unirse a otra familia con su aviso',
+    '«Más opciones» lleva a unirse a otro grupo, que se añade aparte',
     (tester, phone) async {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
@@ -415,9 +423,13 @@ void main() {
       // Sin servidor no hay nada que dejar de sincronizar ni nota del servidor.
       expect(find.text('Dejar de sincronizar'), findsNothing);
       expect(find.text('Cómo se protege la lista'), findsNothing);
-      await tester.tap(find.text('Unir este móvil a otra familia').last);
+      expect(find.text('Volver a conectar este grupo'), findsNothing);
+      await tester.tap(find.text('Unirme a otro grupo').last);
       await settle(tester);
-      expect(find.textContaining('su lista sustituirá a la de este móvil'), findsOneWidget);
+      expect(
+        find.text('Se añade aparte. Los que ya tienes no cambian.'),
+        findsOneWidget,
+      );
       expect(find.text('Pegar un enlace de invitación'), findsOneWidget);
       await tapText(tester, 'Escanear su QR');
       expect(find.byType(BottomSheet), findsNothing);
@@ -474,92 +486,42 @@ void main() {
   );
 
   String qr = '';
-  screenTest(
-    '«Escanear el QR» lee el código, empareja y vuelve a Personas',
-    (tester, phone) async {
-      final owner = await sampleOwner(tester);
-      qr = (await tester.runAsync(
-        () => owner.container.read(pairingServiceProvider).qrTextForPairing(),
-      ))!;
-      await pumpRegalos(tester, phone);
-      await tapWelcomeChoice(tester, 'Escanear el QR');
-      await tester.enterText(
-        find.widgetWithText(TextField, 'Nombre de este móvil'),
-        'Móvil de Eva',
-      );
-      // El visor tiene sus cuatro esquinas en reposo, en blanco.
-      expect(find.byType(ScanViewfinder), findsOneWidget);
-      expect(
-        tester.state<ScanViewfinderState>(find.byType(ScanViewfinder)).locked,
-        isFalse,
-      );
-      await scan(tester);
-      // Con familia nueva y sin PIN, la app pide crearlo antes de seguir.
-      expect(find.text('Crea un PIN'), findsOneWidget);
-      await tapText(tester, 'Ahora no');
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('Móviles conectados'), findsOneWidget);
-      expect(find.textContaining('familia de Móvil de prueba'), findsOneWidget);
-      // Es una hoja con el sello de éxito, ya no un diálogo.
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(find.byType(BottomSheet), findsOneWidget);
-      expect(find.byType(SuccessMark), findsOneWidget);
-      await tester.tap(find.text('Hecho'));
-      await settle(tester);
-
-      final state = await familyState(tester, phone);
-      expect(state.paired, isTrue);
-      expect(state.identity!.peerName, 'Móvil de prueba');
-      expect(state.identity!.deviceName, 'Móvil de Eva');
-      expect(state.listId, (await familyState(tester, owner)).listId);
-      // Ya en Personas (todavía sin datos: el otro móvil los envía).
-      expect(find.text('Aún no hay personas'), findsOneWidget);
-    },
-    scanner: (context, onCode) => TextButton(
-      onPressed: () => onCode(qr),
-      child: const Text('Leer código'),
-    ),
-  );
-
-  screenTest(
-    'unirse teniendo datos pide confirmar antes de sustituir la lista',
-    (tester, phone) async {
-      final owner = await sampleOwner(tester);
-      qr = (await tester.runAsync(
-        () => owner.container.read(pairingServiceProvider).qrTextForPairing(),
-      ))!;
-      await seedSample(tester, phone);
-      await pumpRegalos(tester, phone);
-      final before = (await familyState(tester, phone)).listId;
-      phone.container.read(routerProvider).push('/join');
-      await settle(tester);
-
-      await scan(tester);
-      expect(find.text('Este móvil ya tiene una lista'), findsOneWidget);
-      // Cancelar no toca nada.
-      await tester.tap(find.text('Cancelar'));
-      await settle(tester);
-      expect((await familyState(tester, phone)).listId, before);
-
-      await scan(tester);
-      await tester.tap(find.text('Sustituir y unirme'));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 400)),
-      );
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('Móviles conectados'), findsOneWidget);
-      await tester.tap(find.text('Hecho'));
-      await settle(tester);
-      final after = await familyState(tester, phone);
-      expect(after.listId, isNot(before));
-      expect(after.listId, (await familyState(tester, owner)).listId);
-    },
-    scanner: (context, onCode) => TextButton(
-      onPressed: () => onCode(qr),
-      child: const Text('Leer código'),
-    ),
-  );
+  for (final withList in [false, true]) {
+    screenTest(
+      'un QR antiguo avisa de actualizar y no cambia nada '
+      '(${withList ? 'con' : 'sin'} lista)',
+      (tester, phone) async {
+        final owner = await sampleOwner(tester);
+        qr = (await tester.runAsync(
+          () => owner.container.read(pairingServiceProvider).qrTextForPairing(),
+        ))!;
+        if (withList) await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        final before = (await familyState(tester, phone)).identity?.listId;
+        expect(before != null, withList);
+        phone.container.read(routerProvider).push('/join');
+        await settle(tester);
+        // El visor tiene sus cuatro esquinas en reposo, en blanco.
+        expect(find.byType(ScanViewfinder), findsOneWidget);
+        expect(
+          tester.state<ScanViewfinderState>(find.byType(ScanViewfinder)).locked,
+          isFalse,
+        );
+        await scan(tester);
+        expect(
+          find.textContaining('tienen que tener la última versión'),
+          findsOneWidget,
+        );
+        // Tampoco ofrece sustituir la que hay.
+        expect(find.text('¿Volver a conectar este grupo?'), findsNothing);
+        expect((await familyState(tester, phone)).identity?.listId, before);
+      },
+      scanner: (context, onCode) => TextButton(
+        onPressed: () => onCode(qr),
+        child: const Text('Leer código'),
+      ),
+    );
+  }
 
   screenTest(
     'un código que no es de la app avisa sin emparejar',
@@ -680,7 +642,7 @@ void main() {
       ),
     );
     await waitReal(tester);
-    expect(find.textContaining('es de otra familia'), findsOneWidget);
+    expect(find.textContaining('es de otro grupo'), findsOneWidget);
   });
 
   screenTest('no hay interruptor de sincronización en ninguna parte', (
@@ -716,15 +678,15 @@ void main() {
     await pairWithOwner(tester, phone);
     await tester.tap(find.text('Ajustes').last);
     await settle(tester);
-    expect(find.bySemanticsLabel('Móviles de la familia. 2'), findsOneWidget);
-    await tapText(tester, 'Móviles de la familia');
+    expect(find.bySemanticsLabel('Móviles del grupo. 2'), findsOneWidget);
+    await tapText(tester, 'Móviles del grupo');
     for (final text in [
       'Conectados por fichero o QR',
       'Sin sincronización automática: envía la lista cuando cambie.',
       'Móvil de Eva',
       'Este móvil',
       'Móvil de prueba',
-      'Conectado a esta familia',
+      'Conectado a este grupo',
       'Enviar la lista ahora',
     ]) {
       expect(find.text(text), findsOneWidget, reason: text);

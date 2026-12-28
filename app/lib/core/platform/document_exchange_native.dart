@@ -27,11 +27,19 @@ class NativeDocumentExchange implements DocumentExchange {
   /// Margen tras volver de la hoja de compartir antes de borrar el fichero de
   /// recuperación temporal (la otra app puede seguir leyéndolo un momento).
   final Duration recoveryShareRetention;
+
+  static const _exportFolder = 'gift-huddle-exports';
+
   @override
   Future<XFile> exportBytes(Uint8List bytes, String name) async {
+    final checked = _checkName(name);
     final dir = await directory();
-    if (!await dir.exists()) await dir.create(recursive: true);
-    final file = File('${dir.path}${Platform.pathSeparator}$name');
+    final root = Directory(
+      '${dir.path}${Platform.pathSeparator}$_exportFolder',
+    );
+    await root.create(recursive: true);
+    final folder = await root.createTemp('export-');
+    final file = File('${folder.path}${Platform.pathSeparator}$checked');
     await file.writeAsBytes(bytes, flush: true);
     return XFile(file.path, mimeType: kExchangeMimeType);
   }
@@ -73,6 +81,14 @@ class NativeDocumentExchange implements DocumentExchange {
   Future<void> clearExports() async {
     try {
       final dir = await directory();
+      final own = Directory(
+        '${dir.path}${Platform.pathSeparator}$_exportFolder',
+      );
+      try {
+        if (await own.exists()) await own.delete(recursive: true);
+      } on FileSystemException {
+        // Continue cleaning the legacy exports and share sheet copies.
+      }
       // La carpeta temporal y, dentro, la copia que `share_plus` deja al
       // compartir. Sin recorrer más: la carpeta es del sistema.
       final folders = [

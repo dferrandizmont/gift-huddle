@@ -25,6 +25,10 @@ import '../../family/application/family_controller.dart';
 import '../../family/application/self_person_gate.dart';
 import '../../family/application/self_recipient_provider.dart'
     show selfRecipientProvider;
+import '../../groups/application/groups_view_provider.dart'
+    show hasSeveralGroupsProvider;
+import '../../groups/presentation/group_flows.dart' show WithGroupName;
+import '../../groups/presentation/group_plate.dart';
 import '../../sharing/presentation/join_qr_screen.dart'
     show scannerBuilderProvider;
 import '../../sharing/presentation/qr_camera_scanner.dart';
@@ -51,8 +55,9 @@ final pasteWebQrAllowedProvider = Provider<bool>((ref) => !kStoreBuild);
 /// ordenador?». Solo si este móvil no es de nadie se pregunta antes «¿Quién
 /// eres?».
 ///
-/// Los pasos son tres, y cada uno entra con el mismo cambio de paso que las
-/// hojas:
+/// Los pasos entran con el mismo cambio de paso que las hojas. Con varios
+/// grupos (ADR 0012), antes de abrir la cámara se dice cuál verá la web y el
+/// botón lo repite. Después:
 ///
 /// 1. **Escanear.** El QR solo vale si lo valida `WebPairingQr.parse`
 ///    (origen exacto, `/w` y dos campos canónicos); si no, avisa sin salir.
@@ -70,14 +75,16 @@ class ConnectWebScreen extends ConsumerStatefulWidget {
   ConsumerState<ConnectWebScreen> createState() => _ConnectWebScreenState();
 }
 
-enum _Step { scan, whoAreYou, pairing }
+enum _Step { group, scan, whoAreYou, pairing }
 
 class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
   late final PairingV2HostController _controller;
   final GlobalKey<ScanViewfinderState> _finder =
       GlobalKey<ScanViewfinderState>();
 
-  _Step _step = _Step.scan;
+  late _Step _step = ref.read(hasSeveralGroupsProvider)
+      ? _Step.group
+      : _Step.scan;
   bool _back = false;
 
   // El QR leído y validado, y la persona elegida.
@@ -256,6 +263,7 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
       }
     });
     final Widget body = switch (_step) {
+      _Step.group => _GroupStep(onScan: () => _go(_Step.scan)),
       _Step.scan => _ScanStep(
         finder: _finder,
         invalid: _invalid,
@@ -278,12 +286,14 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            ScreenHeader(
-              title: l10n.connectWebTitle,
-              backLabel: l10n.actionBack,
-              onBack: _step == _Step.whoAreYou
-                  ? _scanAgain
-                  : () => Navigator.of(context).maybePop(),
+            WithGroupName(
+              child: ScreenHeader(
+                title: l10n.connectWebTitle,
+                backLabel: l10n.actionBack,
+                onBack: _step == _Step.whoAreYou
+                    ? _scanAgain
+                    : () => Navigator.of(context).maybePop(),
+              ),
             ),
             Expanded(
               child: ContentWidth(
@@ -293,6 +303,48 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------------- grupo
+
+/// Con varios grupos: cuál verá el navegador, antes de escanear.
+class _GroupStep extends ConsumerWidget {
+  const _GroupStep({required this.onScan});
+
+  final VoidCallback onScan;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    final group = watchSharedGroupName(context, ref);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GroupPlate(verb: l10n.groupsAccessWeb, change: true),
+          Text(l10n.connectWebIntro, style: t.styles.body),
+          const SizedBox(height: 8),
+          Text(
+            l10n.groupsWebOneGroup,
+            style: t.styles.meta.copyWith(color: t.textSecondary),
+          ),
+          const SizedBox(height: 20),
+          FilledButton.icon(
+            onPressed: onScan,
+            icon: StrokeIcon(SettingsIcons.qr, color: t.onFill, size: 20),
+            label: Text(
+              group == null
+                  ? l10n.shareJoinTitle
+                  : l10n.groupsScanConnect(group),
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -456,6 +508,7 @@ class _PairingStep extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final state = ref.watch(pairingV2HostProvider);
     final controller = ref.read(pairingV2HostProvider.notifier);
+    final group = watchSharedGroupName(context, ref);
     final Widget body;
     final Object step;
     if (startFailed && needsReconnect) {
@@ -493,6 +546,7 @@ class _PairingStep extends ConsumerWidget {
               self.isNotEmpty;
           body = _Compare(
             code: state.code ?? '',
+            group: group,
             notice: inherits
                 ? l10n.identityWebConnectNotice(self)
                 : l10n.webApproveSecretsNotice,
@@ -543,7 +597,16 @@ class _PairingStep extends ConsumerWidget {
     }
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-      child: SheetSteps(step: step, child: body),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (step == 'compare')
+            GroupPlate(verb: l10n.groupsAccessMatch)
+          else if (step == 'preparing' || step == 'waiting')
+            GroupPlate(verb: l10n.groupsAccessWeb),
+          SheetSteps(step: step, child: body),
+        ],
+      ),
     );
   }
 }
@@ -589,8 +652,11 @@ class _Compare extends StatelessWidget {
     required this.notice,
     required this.onMatch,
     required this.onNoMatch,
+    this.group,
   });
 
+  /// El nombre del grupo, con varios: el botón lo repite.
+  final String? group;
   final String code;
   final String notice;
   final VoidCallback onMatch;
@@ -620,7 +686,13 @@ class _Compare extends StatelessWidget {
         const SizedBox(height: 12),
         SoftNote(icon: SettingsIcons.lock, text: notice),
         const SizedBox(height: 20),
-        FilledButton(onPressed: onMatch, child: Text(l10n.pairingV2Match)),
+        FilledButton(
+          onPressed: onMatch,
+          child: Text(
+            group == null ? l10n.pairingV2Match : l10n.groupsMatchGive(group!),
+            textAlign: TextAlign.center,
+          ),
+        ),
         const SizedBox(height: 8),
         OutlinedButton(
           onPressed: onNoMatch,

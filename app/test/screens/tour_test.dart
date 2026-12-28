@@ -37,7 +37,7 @@ const List<String> _titles = [
   'Apunta cada regalo',
   'Márcalo como comprado',
   'Personas y ocasiones',
-  'La familia comparte la lista',
+  'El grupo comparte la lista',
   'Sorpresas a salvo',
   'También en el ordenador',
 ];

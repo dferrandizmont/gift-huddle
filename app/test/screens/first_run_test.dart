@@ -365,7 +365,7 @@ void main() {
   });
 
   group('los dos botones de la bienvenida', () {
-    final join = find.widgetWithText(OutlinedButton, 'Unirme a una familia');
+    final join = find.widgetWithText(OutlinedButton, 'Unirme a un grupo');
     final restore = find.widgetWithText(OutlinedButton, 'Recuperar una copia');
 
     screenTest('van lado a lado, de medio ancho y de 48 de alto como mínimo', (
@@ -442,7 +442,7 @@ void main() {
       await tester.tapAt(const Offset(195, 40));
       await settle(tester);
       expect(find.text('Unirme con un enlace'), findsNothing);
-      expect(find.text('Unirme a una familia'), findsOneWidget);
+      expect(find.text('Unirme a un grupo'), findsOneWidget);
     });
 
     screenTest('«Recuperar una copia» ofrece el código y el fichero', (

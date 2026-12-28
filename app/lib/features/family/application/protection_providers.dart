@@ -30,6 +30,7 @@ import '../data/device_keys_store.dart';
 import '../data/family_store.dart';
 import 'authorized_projection_task.dart';
 import 'family_controller.dart';
+import 'hidden_gifts.dart';
 import 'person_view_provider.dart';
 import 'self_recipient_provider.dart' show selfPersonSelectionProvider;
 
@@ -810,7 +811,12 @@ final giftsReadStateProvider = Provider<GiftsReadState>((ref) {
   }
   final painted = ref.watch(_paintedReadProvider);
   if (painted.withheld) return GiftsReadState.updating;
-  if (painted.projection != null) return GiftsReadState.ready;
+  if (painted.projection != null) {
+    // Sin saber aún si han quitado este móvil, «ningún regalo» no vale.
+    return ref.watch(giftsRemovalUnknownProvider)
+        ? GiftsReadState.updating
+        : GiftsReadState.ready;
+  }
   final registry = ref.watch(localRegistryReadProvider);
   if (ref.watch(_v4ReadProvider).mode == _ReadMode.unknown &&
       registry.value?.hasV2Identity != true &&

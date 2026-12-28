@@ -173,20 +173,23 @@ void main() {
     });
   });
 
-  group('rootNavigatorHasPopup (real navigator)', () {
+  group('RootNavigation.hasPopup (real navigator)', () {
+    late RootNavigation navigation;
+    setUp(() => navigation = RootNavigation());
+
     Future<NavigatorState> mountRoot(WidgetTester tester) async {
-      await tester.pumpWidget(_app());
-      return rootNavigatorKey.currentState!;
+      await tester.pumpWidget(_app(navigation));
+      return navigation.key.currentState!;
     }
 
     testWidgets('no navigator mounted: false', (tester) async {
       await tester.pumpWidget(const SizedBox.shrink());
-      expect(rootNavigatorHasPopup(), isFalse);
+      expect(navigation.hasPopup, isFalse);
     });
 
     testWidgets('only the base route: false', (tester) async {
       await mountRoot(tester);
-      expect(rootNavigatorHasPopup(), isFalse);
+      expect(navigation.hasPopup, isFalse);
       expect(find.text('base'), findsOneWidget, reason: 'nothing was popped');
     });
 
@@ -196,7 +199,7 @@ void main() {
         nav.push(MaterialPageRoute<void>(builder: (_) => const Text('page'))),
       );
       await tester.pumpAndSettle();
-      expect(rootNavigatorHasPopup(), isFalse);
+      expect(navigation.hasPopup, isFalse);
       expect(find.text('page'), findsOneWidget);
     });
 
@@ -204,25 +207,25 @@ void main() {
       await mountRoot(tester);
       unawaited(
         showModalBottomSheet<void>(
-          context: rootNavigatorKey.currentContext!,
+          context: navigation.key.currentContext!,
           builder: (_) => const SizedBox(height: 100, child: Text('sheet')),
         ),
       );
       await tester.pumpAndSettle();
-      expect(rootNavigatorHasPopup(), isTrue);
+      expect(navigation.hasPopup, isTrue);
       expect(find.text('base'), findsOneWidget, reason: 'nothing was popped');
       Navigator.of(tester.element(find.text('sheet'))).pop();
       await tester.pumpAndSettle();
-      expect(rootNavigatorHasPopup(), isFalse);
+      expect(navigation.hasPopup, isFalse);
     });
 
     testWidgets('the app confirmation dialog is, and closing it clears it', (
       tester,
     ) async {
-      await tester.pumpWidget(_app());
+      await tester.pumpWidget(_app(navigation));
       unawaited(
         showRegalosConfirm(
-          rootNavigatorKey.currentContext!,
+          navigation.key.currentContext!,
           title: 'Título',
           body: 'Cuerpo',
           confirmLabel: 'Sí',
@@ -230,16 +233,16 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(rootNavigatorHasPopup(), isTrue);
+      expect(navigation.hasPopup, isTrue);
       await tester.tap(find.text('No'));
       await tester.pumpAndSettle();
-      expect(rootNavigatorHasPopup(), isFalse);
+      expect(navigation.hasPopup, isFalse);
     });
   });
 }
 
-Widget _app() => MaterialApp(
-  navigatorKey: rootNavigatorKey,
+Widget _app(RootNavigation navigation) => MaterialApp(
+  navigatorKey: navigation.key,
   localizationsDelegates: const [
     AppLocalizations.delegate,
     GlobalMaterialLocalizations.delegate,

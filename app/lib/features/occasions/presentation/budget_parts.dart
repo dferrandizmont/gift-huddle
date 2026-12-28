@@ -135,8 +135,9 @@ String budgetSubtitleText(AppLocalizations l10n, Budget budget) =>
 
 /// La línea «Además, la casa ha gastado 45 € fuera de las ocasiones con presupuesto.» bajo la tarjeta de arriba:
 /// lo que paga la casa en ocasiones sin presupuesto y en regalos sin ocasión,
-/// que las tres cifras no cuentan. No sale si no hay ocasión con presupuesto o
-/// si fuera no se ha gastado nada.
+/// que las tres cifras no cuentan. Lo gastado en una ocasión con presupuesto
+/// pero para otra celebración se dice aparte, por su nombre. No sale si no hay
+/// ocasión con presupuesto o si fuera no se ha gastado nada.
 class BudgetOutsideLine extends StatelessWidget {
   /// Crea la línea.
   const BudgetOutsideLine({
@@ -153,13 +154,18 @@ class BudgetOutsideLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final outside = budget.spentOutsideBudgetCents;
-    if (!budget.hasBudgeted || outside <= 0) {
+    final all = budget.spentOutsideBudgetCents;
+    if (!budget.hasBudgeted || all <= 0) {
       return const SizedBox.shrink();
     }
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final text = l10n.budgetSpentOutside(money(outside));
+    final otherYears = budget.spentOnOtherYearsCents;
+    final outside = all - otherYears;
+    final text = [
+      if (outside > 0) l10n.budgetSpentOutside(money(outside)),
+      if (otherYears > 0) l10n.budgetSpentOtherYears(money(otherYears)),
+    ].join('\n');
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Semantics(

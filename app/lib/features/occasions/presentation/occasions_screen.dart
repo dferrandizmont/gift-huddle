@@ -36,6 +36,7 @@ import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
 import '../../deliveries/presentation/pending_deliveries_card.dart';
 import '../../family/application/deliveries.dart';
 import '../../family/application/family_controller.dart';
@@ -57,6 +58,7 @@ import '../../web_board/presentation/web_budget_card.dart';
 import '../../web_device/application/web_app_provider.dart';
 import '../application/occasion_add_action.dart';
 import '../application/occasion_rows.dart';
+import '../application/occasion_year_request.dart';
 import 'budget_screen.dart';
 import 'occasion_detail_screen.dart';
 import 'occasion_garland.dart';
@@ -125,6 +127,11 @@ class OccasionsWorkspace extends ConsumerWidget {
       if (next == current) {
         return;
       }
+      final stepped = ref
+          .read(occasionsProvider)
+          .where((o) => o.id == ids[next])
+          .firstOrNull;
+      if (stepped != null) askNextEdition(ref, stepped);
       selection.choose(PaneTab.occasions, ids[next]);
       context.go('${PaneTab.occasions.root}/${ids[next]}');
     }
@@ -366,9 +373,20 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
     // Apuntar un regalo sin ir antes a la persona. Con dos paneles, el botón
     // es el del detalle (para esa ocasión).
     final hasFab = occasions.isNotEmpty && !panes;
+    // Desde la lista de fechas, un regalo sin ocasión no saldría en ninguna
+    // fila: se propone la que antes viene de las que son de todos.
+    final suggested = occasionsByDaysLeft(
+      occasions,
+      now,
+    ).where((o) => o.kind != OccasionKind.birthday).firstOrNull?.id;
     final page = AddGiftFabScope(
       child: Scaffold(
-        floatingActionButton: hasFab ? const AddGiftButton() : null,
+        floatingActionButtonLocation: const ContentFabLocation(
+          RegalosLayout.listColumn,
+        ),
+        floatingActionButton: hasFab
+            ? AddGiftButton(suggestedOccasionId: suggested)
+            : null,
         // Los bloques están sobre el fondo de pantalla: entran sin capas
         // fuera de pantalla.
         body: StaggerScope(
@@ -382,9 +400,11 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                 children: [
                   ContentWidth(
                     maxWidth: RegalosLayout.listColumn,
-                    child: ScreenHeader(
-                      title: l10n.navOccasions,
-                      actions: [addButton],
+                    child: WithGroupName(
+                      child: ScreenHeader(
+                        title: l10n.navOccasions,
+                        actions: [addButton],
+                      ),
                     ),
                   ),
                   Expanded(
@@ -601,6 +621,8 @@ class _OccasionRow extends ConsumerWidget {
     ].join(' · ');
     final motif = GarlandMotif.forTheme(theme);
     void open() {
+      // La fila cuenta la celebración que viene: su página se abre en ella.
+      askNextEdition(ref, occasion);
       if (panes) {
         ref.read(paneSelectionProvider).choose(PaneTab.occasions, occasion.id);
       }

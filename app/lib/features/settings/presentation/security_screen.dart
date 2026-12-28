@@ -69,7 +69,7 @@ class SecurityScreen extends ConsumerWidget {
             closeRoute(ModalRoute.of(pinContext), true);
           }
         },
-        onSkip: () => Navigator.of(pinContext).pop(false),
+        onSkip: () => closeOwnRoute(pinContext, false),
       ),
     );
     return chosen ?? false;

@@ -46,6 +46,7 @@ import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
+import '../helpers/confirmed_replace.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_recovery_transport.dart';
 import '../helpers/memory_stores.dart';
@@ -1093,15 +1094,7 @@ void main() {
         recoveryApplicationProvider.notifier,
       );
       if (hasLocal) {
-        await application.restoreWords(
-          code
-              .toWords(
-                RecoveryWordlist.parse(
-                  File(kRecoveryWordlistAsset).readAsStringSync(),
-                ),
-              )
-              .join(' '),
-        );
+        await resumeConfirmedReplace(target.container, code);
       } else {
         final file = sealOpenRecoveryFile(code);
         await application.restoreCode(
@@ -3060,7 +3053,7 @@ void main() {
   });
 
   test(
-    'application drains its old socket before restoring over its own family',
+    'a code never goes over the family of the phone, nor stops its sync',
     () async {
       final phone = await appPhone();
       addTearDown(phone.dispose);
@@ -3076,18 +3069,27 @@ void main() {
           .read(familyStoreProvider)
           .readSyncV2())!;
       await eventually(() => w.worker.watchers(identity.syncId) == 1);
-      await phone.container
-          .read(recoveryApplicationProvider.notifier)
-          .restoreQr(display.qrText);
+      await expectLater(
+        phone.container
+            .read(recoveryApplicationProvider.notifier)
+            .restoreQr(display.qrText),
+        throwsA(
+          isA<RecoveryApplicationException>().having(
+            (e) => e.code,
+            'code',
+            'has_family',
+          ),
+        ),
+      );
       expect(
         await phone.container.read(familyStoreProvider).isTransferred(),
         isFalse,
       );
       expect(
-        (await phone.container.read(recoveryStoreProvider).readRestore())!
-            .phase,
-        RecoveryPhase.active,
+        await phone.container.read(recoveryStoreProvider).readRestore(),
+        isNull,
       );
+      await eventually(() => w.worker.watchers(identity.syncId) == 1);
     },
   );
 

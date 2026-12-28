@@ -805,7 +805,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.textContaining('Reanúdala o cancélala antes de crear una familia'),
+        find.textContaining('Reanúdala o cancélala antes de crear un grupo'),
         findsOneWidget,
       );
       expect(
@@ -919,14 +919,14 @@ void main() {
       );
       // Mientras la familia carga, la frase de siempre.
       expect(
-        find.text('Ya estás en la familia. La lista llegará en unos segundos.'),
+        find.text('Ya estás en el grupo. La lista llegará en unos segundos.'),
         findsOneWidget,
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(
         find.text(
-          'Ya estás en la familia. Entras como Nora: en este móvil no verás los '
+          'Ya estás en el grupo. Entras como Nora: en este móvil no verás los '
           'regalos para Nora.',
         ),
         findsOneWidget,

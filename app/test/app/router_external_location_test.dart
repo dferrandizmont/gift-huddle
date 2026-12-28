@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/app/router.dart';
 
 import '../helpers/screens.dart';
@@ -106,6 +107,7 @@ void main() {
     overrides: [
       routerProvider.overrideWith((ref) {
         final router = buildRouter(
+          navigation: ref.watch(rootNavigationProvider),
           redirect: (context, state) {
             if (state.uri.path == AppRoutes.settings) {
               throw GoException('routing failure');

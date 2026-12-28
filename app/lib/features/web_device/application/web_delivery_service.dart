@@ -134,14 +134,19 @@ extension WebDeliveryWrites on WebSyncEngine {
         }
 
         final today = now();
+        final stampClock = Clock.fixed(_uploadNow());
         final entries = <PendingEntry>[];
-        final after = batch.apply(
-          before,
-          auth.deviceId,
-          common,
-          today: today,
-          registry: registry,
-          commonV4: commonV4,
+        final scopes = <String, FamilyDoc>{};
+        final after = withClock(
+          stampClock,
+          () => batch.apply(
+            before,
+            auth.deviceId,
+            common,
+            today: today,
+            registry: registry,
+            commonV4: commonV4,
+          ),
         );
         // One entry per gift, all stored at once: a gift that somebody deletes
         // before this is sent must not hold back the others.
@@ -168,16 +173,20 @@ extension WebDeliveryWrites on WebSyncEngine {
             in private.entries) {
           final scope = scopeDocFor(person);
           if (scope == null) continue;
-          final after = batch.apply(
-            scope,
-            auth.deviceId,
-            targets.where(
-              (t) => scope.record(t.collection, t.id)?.isDeleted == false,
+          scopes[person] = scope;
+          final after = withClock(
+            stampClock,
+            () => batch.apply(
+              scope,
+              auth.deviceId,
+              targets.where(
+                (t) => scope.record(t.collection, t.id)?.isDeleted == false,
+              ),
+              today: today,
+              registry: registry,
+              privateScope: true,
+              common: displayed,
             ),
-            today: today,
-            registry: registry,
-            privateScope: true,
-            common: displayed,
           );
           for (final (collection, id, delta) in _oneByOne(scope, after)) {
             entries.add(
@@ -197,13 +206,11 @@ extension WebDeliveryWrites on WebSyncEngine {
         await _storeLocalChange(
           entries.expand(
             (entry) => _localWriteTargets(
-              entry.inboxPerson == null
-                  ? before
-                  : scopeDocFor(entry.inboxPerson!)!,
+              entry.inboxPerson == null ? before : scopes[entry.inboxPerson]!,
               entry.delta,
             ),
           ),
-          () => queue.addBatch(entries),
+          () => _addLocalEntries(entries, before, scopes: scopes),
         );
         _check(g);
         await _candidate(g);

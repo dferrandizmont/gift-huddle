@@ -883,7 +883,6 @@ void main() {
       const giftId = 'lento-qa';
       const planId = 'plan-nora';
       const policy = PolicyState(hideOwnGifts: true, rev: 1);
-      setUp(clearPendingSlotDownloadsForTesting);
 
       FamilyDoc secret({
         String title = 'Lento QA',
@@ -963,7 +962,6 @@ void main() {
       }
 
       Future<void> reopenLeo() async {
-        clearPendingSlotDownloadsForTesting();
         leo = await leo.reopen();
       }
 
@@ -1595,7 +1593,6 @@ void main() {
     test(
       'a stale upload keeps the deletion when another writer edits the gift',
       () async {
-        clearPendingSlotDownloadsForTesting();
         const id = 'gift-to-delete';
         final initial = FamilyDoc.empty(kV2List)
             .set(aritz.clock, Collections.gifts, id, {
@@ -2045,8 +2042,6 @@ void main() {
 
     test('1.0.6: un slot de otro recurso no se queda guardado para la vuelta '
         'siguiente; cuando el servidor lo arregla, entra', () async {
-      clearPendingSlotDownloadsForTesting();
-      addTearDown(clearPendingSlotDownloadsForTesting);
       await aritz.engine(client).sync();
       leo.addGift('g1', 'leo', 'Patinete');
       await leo.engine(client).sync();
@@ -2148,8 +2143,6 @@ void main() {
 
     test('1.0.6: la descarga en frío de 128 slots sigue tras un 429 a mitad '
         'sin volver a pedir lo ya bajado', () async {
-      clearPendingSlotDownloadsForTesting();
-      addTearDown(clearPendingSlotDownloadsForTesting);
       await aritz.engine(client).sync();
       await leo.engine(client).sync();
       await nora.engine(client).sync();
@@ -2187,6 +2180,41 @@ void main() {
       await leo.engine(client).sync();
       expect(slotGets, kMaxSlotsPerList + 1);
       expect(leo.slotSet.slotOf('nora', 'aritz-phone'), isNotNull);
+    });
+
+    test('lo bajado a medias es de la familia abierta: con los mismos ids, '
+        'otra sesión lo vuelve a pedir', () async {
+      await aritz.engine(client).sync();
+      await leo.engine(client).sync();
+      await nora.engine(client).sync();
+      worker.plantSlotsForTesting(kV2Sync, 6);
+      var limited = false;
+      final served = <String>[];
+      worker.tamper = (method, uri, r) {
+        if (method != 'GET' || !uri.path.contains('/slots/')) return r;
+        if (!limited && served.length == 3) {
+          limited = true;
+          return SyncResponse(429, {'retry-after': '60'}, Uint8List(0));
+        }
+        served.add(uri.path);
+        return r;
+      };
+      leo.slotSet = SlotSet.empty;
+      final other = await leo.reopen();
+      await expectLater(
+        leo.engine(client).sync(),
+        throwsA(isA<SyncTransportException>()),
+      );
+      expect(leo.session.pendingSlotDownloads, hasLength(3));
+      expect(other.session.pendingSlotDownloads, isEmpty);
+      final half = served.toList();
+      served.clear();
+      await other.engine(client).sync();
+      expect(served, containsAll(half));
+      expect(leo.session.pendingSlotDownloads, hasLength(3));
+      // Al cerrar la familia se olvida.
+      await leo.session.close();
+      expect(leo.session.pendingSlotDownloads, isEmpty);
     });
 
     test('M2: con la lista llena, un alta propia no se sube, el común sí, y '

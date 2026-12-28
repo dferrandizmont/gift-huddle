@@ -9,12 +9,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart'
+    show confirmedEraseFile;
+import 'package:regalos/features/family/data/storage_providers.dart';
 import 'package:regalos/features/family/data/storage.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/lock/presentation/lock_gate.dart';
 import 'package:regalos/features/lock/presentation/lock_screen.dart';
 import 'package:regalos/features/lock/presentation/pin_pad.dart';
 import 'package:regalos/features/lock/presentation/pin_setup_screen.dart';
+import 'package:regalos/features/settings/application/erase_all.dart';
+import 'package:regalos/features/settings/application/installation_erase.dart';
 import 'package:regalos/l10n/app_localizations.dart';
 
 import '../helpers/memory_stores.dart';
@@ -105,6 +110,54 @@ void main() {
   late FakePhone phone;
   setUp(() => phone = FakePhone());
   tearDown(() => phone.dispose());
+
+  testWidgets('con un «Borrar todo» sin terminar tapa la app y «Reintentar» lo '
+      'termina', (tester) async {
+    final secrets = MemorySecretStore();
+    var broken = true;
+    final stuck = FakePhone(
+      secrets: secrets,
+      extraOverrides: [
+        installationEraseProvider.overrideWith(
+          (ref) => InstallationErase(
+            secrets: secrets,
+            files: ref.watch(fileStoreProvider),
+            wipeSecrets: () async {
+              if (broken) throw StateError('keystore');
+              secrets.values.clear();
+            },
+            finishLocalReset: () async {},
+          ),
+        ),
+      ],
+    );
+    addTearDown(stuck.dispose);
+    secrets.values['family.key'] = 'vieja';
+    stuck.files.files[confirmedEraseFile] = Uint8List(0);
+    await pumpGate(tester, stuck);
+    // Los reintentos automáticos se agotan sin dejar entrar.
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(seconds: 1));
+      await settle(tester);
+      expect(find.text('LA APP'), findsNothing);
+    }
+    expect(find.text('Reintentar'), findsOneWidget);
+    expect(find.byType(PinSetupScreen), findsNothing);
+
+    broken = false;
+    expect(
+      find.text('No se ha podido terminar de borrar todo. Inténtalo otra vez.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Reintentar'));
+    await tester.pump();
+    await settle(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('LA APP'), findsOneWidget);
+    expect(find.text('Reintentar'), findsNothing);
+    expect(stuck.files.files, isNot(contains(confirmedEraseFile)));
+    expect(secrets.values, isEmpty);
+  });
 
   testWidgets('si falla la lectura del bloqueo, falla cerrado y reintenta', (
     tester,
@@ -432,6 +485,7 @@ void main() {
 
       // Si sale bien, entra sin teclear.
       phone.biometrics.succeeds = true;
+      await tester.pumpWidget(const SizedBox());
       phone.restart();
       await pumpGate(tester, phone);
       await settle(tester);
@@ -641,16 +695,24 @@ void main() {
         await tester.pump();
         // Mientras dura la espera de 80 ms el fundido no ha arrancado.
         expect(find.byType(LockScreen), findsOneWidget);
-        final opacityWhileWaiting = tester.widget<Opacity>(
-          find.ancestor(
-            of: find.text('LA APP'),
-            matching: find.byType(Opacity),
-          ).first,
-        ).opacity;
+        final opacityWhileWaiting = tester
+            .widget<Opacity>(
+              find
+                  .ancestor(
+                    of: find.text('LA APP'),
+                    matching: find.byType(Opacity),
+                  )
+                  .first,
+            )
+            .opacity;
         expect(opacityWhileWaiting, 0.4);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
         await tester.pump();
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         await tester.pump();
         await tester.pumpAndSettle();
         expect(find.text('LA APP'), findsOneWidget);
@@ -673,22 +735,30 @@ void main() {
         await tester.pump();
         // Comprobación de la espera del PIN antes de arrancar el ticker.
         expect(find.byType(LockScreen), findsOneWidget);
-        final opacityWhileWaiting = tester.widget<Opacity>(
-          find.ancestor(
-            of: find.text('LA APP'),
-            matching: find.byType(Opacity),
-          ).first,
-        ).opacity;
+        final opacityWhileWaiting = tester
+            .widget<Opacity>(
+              find
+                  .ancestor(
+                    of: find.text('LA APP'),
+                    matching: find.byType(Opacity),
+                  )
+                  .first,
+            )
+            .opacity;
         expect(opacityWhileWaiting, 0.4);
         // Arrancar el ticker y avanzar otro intervalo: fundido a mitad.
         await tester.pump(const Duration(milliseconds: 80));
         await tester.pump(const Duration(milliseconds: 40));
-        final opacityMid = tester.widget<Opacity>(
-          find.ancestor(
-            of: find.text('LA APP'),
-            matching: find.byType(Opacity),
-          ).first,
-        ).opacity;
+        final opacityMid = tester
+            .widget<Opacity>(
+              find
+                  .ancestor(
+                    of: find.text('LA APP'),
+                    matching: find.byType(Opacity),
+                  )
+                  .first,
+            )
+            .opacity;
         expect(opacityMid, greaterThan(0.4));
         expect(opacityMid, lessThan(1.0));
         expect(find.byType(LockScreen), findsOneWidget);
@@ -697,7 +767,9 @@ void main() {
         // La app queda cubierta durante más de un segundo.
         await tester.pump(const Duration(seconds: 1, milliseconds: 100));
         expect(find.text('LA APP'), findsNothing);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         await tester.pump();
         await tester.pumpAndSettle();
         expect(find.text('LA APP'), findsOneWidget);
@@ -819,20 +891,19 @@ void main() {
       },
     );
 
-    testWidgets(
-      'desmontar con temporizadores pendientes no lanza excepción',
-      (tester) async {
-        await pumpGate(tester, phone);
-        await typePin(tester, '4821');
-        await tester.pump();
-        await tester.pump();
-        // Temporizadores pendientes (80 ms y red de seguridad).
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pump();
-        // Si llega aquí, no hubo excepción.
-        expect(true, isTrue);
-      },
-    );
+    testWidgets('desmontar con temporizadores pendientes no lanza excepción', (
+      tester,
+    ) async {
+      await pumpGate(tester, phone);
+      await typePin(tester, '4821');
+      await tester.pump();
+      await tester.pump();
+      // Temporizadores pendientes (80 ms y red de seguridad).
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      // Si llega aquí, no hubo excepción.
+      expect(true, isTrue);
+    });
   });
 
   group('con un PIN antiguo sin longitud guardada', () {

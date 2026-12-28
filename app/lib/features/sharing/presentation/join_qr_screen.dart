@@ -4,9 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../app/root_navigator.dart';
-import '../../../core/platform/secure_screen.dart' show kStoreBuild;
-import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/device/device_name.dart';
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/window_class.dart';
@@ -14,17 +11,18 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../l10n/app_localizations.dart';
-import '../../family/application/family_controller.dart';
-import '../../family/domain/family_errors.dart';
+import '../../family/application/family_providers.dart'
+    show familyStateProvider;
+import '../../groups/application/group_join.dart' show groupJoinActionsProvider;
+import '../../groups/application/groups_view_provider.dart'
+    show hasSeveralGroupsProvider;
+import '../../groups/presentation/group_plate.dart';
 import '../../sync/application/pairing_v2_controller.dart';
 import '../../sync/data/sync_config.dart';
 import '../../sync/invites/invite_link.dart';
 import '../../sync/presentation/join_invite_screen.dart';
-import '../application/pairing_service.dart';
-import 'paired_sheet.dart';
 import 'qr_camera_scanner.dart';
 import 'scan_viewfinder.dart';
-import 'share_error_text.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 
 /// Construye el lector de códigos. Recibe lo que lee en [onCode]. Las pruebas
@@ -45,7 +43,10 @@ final scannerBuilderProvider = Provider<ScannerBuilder?>((ref) => null);
 /// debajo; en horizontal, a la izquierda del texto en una columna de 720.
 class JoinQrScreen extends ConsumerStatefulWidget {
   /// Crea la pantalla.
-  const JoinQrScreen({super.key, this.deviceName = ''});
+  const JoinQrScreen({super.key, this.deviceName = '', this.reconnect = false});
+
+  /// Para volver a conectar el grupo abierto, no para entrar en otro.
+  final bool reconnect;
 
   /// Nombre confirmado en la bienvenida, si se pasó por su campo editable.
   final String deviceName;
@@ -63,11 +64,6 @@ class JoinQrScreen extends ConsumerStatefulWidget {
   @override
   ConsumerState<JoinQrScreen> createState() => _JoinQrScreenState();
 }
-
-/// Si este móvil acepta el QR antiguo con la clave de la familia (v1) al
-/// unirse desde la bienvenida. En la versión de tienda, no (1.0.6): ese
-/// camino entra sin persona.
-final legacyQrJoinAllowedProvider = Provider<bool>((ref) => !kStoreBuild);
 
 class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
   late final TextEditingController _name = TextEditingController(
@@ -117,12 +113,14 @@ class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
     }
     await Navigator.of(context, rootNavigator: true).push<void>(
       MaterialPageRoute<void>(
-        // Solo se llega aquí desde la bienvenida (1.0.6: título y «volver»
-        // de ese camino, no los de Compartir).
+        // Sin ningún grupo se llega desde la bienvenida (1.0.6: título y
+        // «volver» de ese camino). Con uno, el de la invitación se añade
+        // aparte o, con `reconnect`, es el mismo que vuelve.
         builder: (_) => JoinInviteScreen(
           initialInvite: inviteId,
-          fromWelcome: true,
+          fromWelcome: ref.read(familyStateProvider)?.hasFamily != true,
           fromQr: true,
+          reconnect: widget.reconnect,
           deviceName: deviceNameToSend(ref, _name.text),
         ),
       ),
@@ -150,84 +148,17 @@ class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
       }
     }
     final l10n = AppLocalizations.of(context);
-    // 1.0.6: en la versión de tienda, una instalación nueva no entra con el
-    // QR antiguo que lleva la clave (entraría sin persona): el otro móvil
-    // tiene que actualizarse.
-    // kStoreBuild delante: el compilador quita el camino antiguo de la tienda.
-    if (kStoreBuild || !ref.read(legacyQrJoinAllowedProvider)) {
-      showRegalosSnackBar(
-        context,
-        SnackBar(content: Text(l10n.pairingV2VersionMismatch)),
-      );
-      return;
-    }
-    setState(() => _busy = true);
-    final router = GoRouter.of(context);
-    final service = ref.read(pairingServiceProvider);
-    final deviceName = deviceNameToSend(ref, _name.text);
-    // Las esquinas viajan al código y la unión corre a la vez; la hoja de
-    // éxito sube al 70 % del muelle de las esquinas.
-    final reduce = RegalosMotion.of(context).reduce;
-    final sinceRead = Stopwatch()..start();
-    _finder.currentState?.lock(codeRect);
-    try {
-      JoinResult result;
-      try {
-        result = await service.joinFromQr(text, deviceName: deviceName);
-      } on FamilyConflictException {
-        if (!mounted) {
-          return;
-        }
-        final replace = await showRegalosConfirm(
-          context,
-          title: l10n.joinConflictTitle,
-          body: l10n.joinConflictBody,
-          confirmLabel: l10n.joinReplace,
-          cancelLabel: l10n.actionCancel,
-        );
-        if (!replace) {
-          if (mounted) {
-            _finder.currentState?.reset();
-            setState(() => _busy = false);
-          }
-          return;
-        }
-        result = await service.joinFromQr(
-          text,
-          replace: true,
-          deviceName: deviceName,
-        );
-      }
-      // Las esquinas ya han recorrido el 70 % de su muelle.
-      final wait = ScanViewfinder.followUp(reduce: reduce) - sinceRead.elapsed;
-      if (wait > Duration.zero) {
-        await Future<void>.delayed(wait);
-      }
-      // Al unirse hay familia: se sale a Personas y allí se avisa del
-      // emparejado, aunque esta pantalla ya no esté.
-      router.go('/people');
-      await WidgetsBinding.instance.endOfFrame;
-      final sheetContext = rootNavigatorKey.currentContext;
-      if (sheetContext != null && sheetContext.mounted) {
-        await showPairedSheet(
-          sheetContext,
-          title: l10n.joinDoneTitle,
-          body: l10n.joinDoneBody(result.peerName),
-        );
-      }
-    } on Object catch (error) {
-      if (!mounted) {
-        return;
-      }
-      _finder.currentState?.reset();
-      setState(() => _busy = false);
-      // Un móvil ya en v2 no usa un QR de v1 con la clave (hallazgo 13): el
-      // otro móvil tiene que actualizarse.
-      final message = error is V1PairingOnV2Exception
-          ? l10n.pairingV2VersionMismatch
-          : shareErrorMessage(l10n, error);
-      showRegalosSnackBar(context, SnackBar(content: Text(message)));
-    }
+    // El QR antiguo lleva la clave de la familia y entraría sin persona: el
+    // otro móvil tiene que actualizarse y enseñar una invitación (ADR 0012).
+    final ours = text.contains(RegExp('regalos|gifthuddle'));
+    showRegalosSnackBar(
+      context,
+      SnackBar(
+        content: Text(
+          ours ? l10n.pairingV2VersionMismatch : l10n.pairErrorInvalidCode,
+        ),
+      ),
+    );
   }
 
   @override
@@ -253,8 +184,20 @@ class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
         );
     final window = WindowClass.of(context);
     final compact = window == WindowClass.compact;
+    // Con un grupo ya en el móvil: el que llega se añade aparte, y se dice.
+    final hasFamily = ref.watch(
+      familyStateProvider.select((state) => state?.hasFamily ?? false),
+    );
+    final beside =
+        hasFamily &&
+            !widget.reconnect &&
+            ref.watch(groupJoinActionsProvider) != null
+        ? (ref.watch(hasSeveralGroupsProvider)
+              ? l10n.groupJoinSheetHint
+              : l10n.groupJoinInvitedBody)
+        : null;
     final header = ScreenHeader(
-      title: l10n.shareJoinTitle,
+      title: widget.reconnect ? l10n.groupReconnectTitle : l10n.shareJoinTitle,
       // En tablet la frase acompaña a la cámara, con el campo del nombre.
       subtitle: compact ? l10n.joinIntro : null,
       backLabel: l10n.actionBack,
@@ -264,6 +207,22 @@ class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
       key: _nameKey,
       child: DeviceNameField(controller: _name),
     );
+    final about = <Widget>[
+      if (widget.reconnect)
+        GroupPlate(
+          verb: l10n.groupReconnectPlate,
+          details: false,
+          padding: const EdgeInsets.only(bottom: 12),
+        ),
+      if (beside != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Text(
+            beside,
+            style: t.styles.meta.copyWith(color: t.textSecondary),
+          ),
+        ),
+    ];
     final camera = KeyedSubtree(
       key: _cameraKey,
       child: Container(
@@ -294,17 +253,38 @@ class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
     if (compact) {
       return Scaffold(
         body: SafeArea(
-          child: Column(
-            children: [
-              header,
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                child: name,
+          // La cámara ocupa lo que queda bajo el texto y el campo. Si con la
+          // letra grande no queda sitio, se desplaza todo en vez de cortarse.
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    header,
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [...about, name],
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  child: camera,
+              SliverLayoutBuilder(
+                builder: (context, constraints) => SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: math.max(
+                      JoinQrScreen.cameraMinSide + 16,
+                      constraints.viewportMainAxisExtent -
+                          constraints.precedingScrollExtent,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      child: camera,
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -320,6 +300,7 @@ class _JoinQrScreenState extends ConsumerState<JoinQrScreen> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        ...about,
         Text(l10n.joinIntro, style: t.styles.body),
         const SizedBox(height: 12),
         name,

@@ -26,12 +26,13 @@ import '../../family/application/person_view_provider.dart';
 import '../../family/application/protection_providers.dart'
     show ownHiddenOfDeviceProvider, pendingProtectedGiftsProvider;
 import '../../family/data/device_keys_store.dart';
+import '../../family/data/family_session.dart';
+import '../../family/data/family_session_provider.dart';
 import '../../family/data/family_store.dart';
 import 'common_v2.dart';
 import '../data/sync_transport_v2.dart';
 import 'family_snapshot.dart';
-import 'pairing_v2_flow.dart'
-    show pairingConfirmInProgress, revokeUnapprovedGuest;
+import 'pairing_v2_flow.dart' show revokeUnapprovedGuest;
 import 'sync_controller.dart' show noteSyncProjectionRevoked;
 import 'sync_v2_engine.dart';
 import 'v2_family_lock.dart';
@@ -58,7 +59,7 @@ class AppSyncV2Local
     this.node,
     this.familyKey, [
     this._onProjectionChange,
-  ]);
+  ]) : session = _ref.read(familySessionProvider);
 
   /// Lo local de la familia v2 de este móvil, o null si no hay familia, sigue
   /// en v1 o le faltan las claves del móvil.
@@ -83,7 +84,7 @@ class AppSyncV2Local
     // 1.0.6: un emparejamiento que se cortó antes de aprobar no deja al
     // invitado avalado en este registro: antes de que nadie lo lea.
     final pending = await store.readPairingPendingGuest();
-    if (pending != null && !pairingConfirmInProgress(pending)) {
+    if (pending != null && !local.session.confirmingGuests.contains(pending)) {
       await revokeUnapprovedGuest(local, pending);
       await store.savePairingPendingGuest(null);
     }
@@ -114,6 +115,10 @@ class AppSyncV2Local
   }
 
   final Ref _ref;
+
+  @override
+  final FamilySession session;
+
   final void Function(ProjectionChange change)? _onProjectionChange;
 
   /// Notify the controller before writing inputs used by the projection.

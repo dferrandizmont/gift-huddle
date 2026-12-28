@@ -161,7 +161,7 @@ void main() {
           'Archivo',
           'Bloqueo',
           'Apariencia',
-          'Móviles de la familia',
+          'Móviles del grupo',
           'Copia de seguridad',
           'Acerca de Gift Huddle',
         ]) {
@@ -217,7 +217,7 @@ void main() {
       await _seed(tester, phone);
       await pumpRegalos(tester, phone);
       await openSettingsTab(tester);
-      await tester.tap(_row('Móviles de la familia'));
+      await tester.tap(_row('Móviles del grupo'));
       await settle(tester);
       expect(find.byType(ShareScreen), findsOneWidget);
       Finder inDetail(Finder f) =>
@@ -242,7 +242,7 @@ void main() {
       );
       expect(invite.width, 560);
       expect(invite.center.dx, closeTo(640, 0.01));
-      await tapLabel(tester, 'Volver a Móviles de la familia');
+      await tapLabel(tester, 'Volver a Móviles del grupo');
       expect(find.byType(InviteScreen), findsNothing);
       expect(find.byType(ShareScreen), findsOneWidget);
       expect(_path(phone), '/settings/share');

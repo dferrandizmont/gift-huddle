@@ -2,13 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../l10n/app_localizations.dart';
-import '../../../app/root_navigator.dart' show rootNavigatorObserver;
+import '../../../app/root_navigator.dart'
+    show rootNavigationProvider, transferredNavigationProvider;
 import '../../family/application/family_controller.dart';
 import '../../family/domain/family_errors.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../groups/application/groups_view_provider.dart'
+    show hasSeveralGroupsProvider;
+import '../../groups/presentation/group_flows.dart' show importIntoGroup;
 import '../../sync/presentation/invite_link_listener.dart';
 import '../application/incoming_share.dart';
 import 'share_error_text.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Avisa de lo que trajo un envío: «3 regalos nuevos, 2 cambiados».
 Future<void> showImportSummaryDialog(
@@ -23,7 +28,7 @@ Future<void> showImportSummaryDialog(
       content: Text(importSummaryText(l10n, summary)),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(),
+          onPressed: () => closeOwnRoute(dialogContext),
           child: Text(l10n.actionDone),
         ),
       ],
@@ -41,7 +46,7 @@ Future<void> showImportErrorDialog(BuildContext context, Object error) {
       content: Text(shareErrorMessage(l10n, error)),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(),
+          onPressed: () => closeOwnRoute(dialogContext),
           child: Text(l10n.actionClose),
         ),
       ],
@@ -76,17 +81,21 @@ class IncomingShareListener extends ConsumerStatefulWidget {
 class _IncomingShareListenerState extends ConsumerState<IncomingShareListener> {
   bool _showing = false;
   bool _scheduled = false;
+  late final _navigatorObserver = ref.read(rootNavigationProvider).observer;
+  late final _transferred = ref.read(transferredNavigationProvider);
 
   @override
   void initState() {
     super.initState();
-    rootNavigatorObserver.addListener(_retryWhenReady);
+    _navigatorObserver.addListener(_retryWhenReady);
+    _transferred.observer.addListener(_retryWhenReady);
     _retryWhenReady();
   }
 
   @override
   void dispose() {
-    rootNavigatorObserver.removeListener(_retryWhenReady);
+    _navigatorObserver.removeListener(_retryWhenReady);
+    _transferred.observer.removeListener(_retryWhenReady);
     super.dispose();
   }
 
@@ -109,8 +118,21 @@ class _IncomingShareListenerState extends ConsumerState<IncomingShareListener> {
     }
     // No consumir el aviso hasta que termine la redirección de bienvenida.
     if (ref.read(familyControllerProvider).isLoading) return;
-    final dialogContext = widget.navigatorKey.currentContext;
+    // Con varios grupos y este pasado a otro móvil, su pantalla tapa la app:
+    // lo que llegue se dice encima de ella, no debajo.
+    final navigator =
+        _transferred.key.currentContext != null &&
+            ref.read(hasSeveralGroupsProvider)
+        ? _transferred.key
+        : widget.navigatorKey;
+    final dialogContext = navigator.currentContext;
     if (dialogContext == null) {
+      return;
+    }
+    // Puede acabar cambiando de grupo: no mientras haya algo abierto encima
+    // (un regalo a medio escribir, una hoja). Espera a que se cierre.
+    if (event is IncomingNeedsGroup &&
+        (navigator.currentState?.canPop() ?? true)) {
       return;
     }
     _showing = true;
@@ -121,9 +143,13 @@ class _IncomingShareListenerState extends ConsumerState<IncomingShareListener> {
           await showImportSummaryDialog(dialogContext, summary);
         case IncomingFailed(:final error):
           await showImportErrorDialog(dialogContext, error);
+        case IncomingNeedsGroup(:final copy, :final listId):
+          await importIntoGroup(dialogContext, ref, copy, listId);
       }
     } finally {
       _showing = false;
+      // Another one may have been waiting for this to be closed.
+      if (mounted) _retryWhenReady();
     }
   }
 

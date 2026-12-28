@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/router.dart' show AppRoutes, routerProvider;
-import '../../../app/root_navigator.dart' show rootNavigatorObserver;
+import '../../../app/root_navigator.dart' show rootNavigationProvider;
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../l10n/app_localizations.dart';
@@ -14,6 +14,7 @@ import '../../sync/application/recovery_file_flow.dart';
 import 'recovery_file_parts.dart'
     show recoveryFileRestoringProvider, recoveryFileScreenOpenProvider;
 import 'recovery_file_problem.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Escucha los ficheros de recuperación que llegan de fuera (Archivos, otra
 /// app, la hoja de compartir; ADR 0008). No generan avisos de importación: se
@@ -50,18 +51,19 @@ class _RecoveryFileListenerState extends ConsumerState<RecoveryFileListener> {
   bool _asking = false;
   bool _retryScheduled = false;
   bool _storageErrorShown = false;
+  late final _navigatorObserver = ref.read(rootNavigationProvider).observer;
 
   @override
   void initState() {
     super.initState();
-    rootNavigatorObserver.addListener(_retryWhenReady);
+    _navigatorObserver.addListener(_retryWhenReady);
     // Un fichero que llegó antes de montar la interfaz (arranque en frío).
     _retryWhenReady();
   }
 
   @override
   void dispose() {
-    rootNavigatorObserver.removeListener(_retryWhenReady);
+    _navigatorObserver.removeListener(_retryWhenReady);
     super.dispose();
   }
 
@@ -207,7 +209,7 @@ class _RecoveryFileListenerState extends ConsumerState<RecoveryFileListener> {
                 const SizedBox(height: 20),
                 OutlinedButton(
                   style: regalosDialogCancelStyle(t),
-                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  onPressed: () => closeOwnRoute(dialogContext),
                   child: Text(l10n.actionClose),
                 ),
               ],

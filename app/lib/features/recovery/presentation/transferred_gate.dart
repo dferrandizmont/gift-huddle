@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../app/root_navigator.dart' show transferredNavigationProvider;
 import '../../../app/router.dart' show routerProvider;
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/window_class.dart';
@@ -11,8 +12,10 @@ import '../../../core/motion/stagger.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/danger_button.dart';
 import '../../../core/widgets/person_avatar.dart';
+import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/tag_label.dart';
 import '../../../l10n/app_localizations.dart';
@@ -20,10 +23,12 @@ import '../../family/application/family_providers.dart';
 import '../../family/application/gifts_notice.dart';
 import '../../family/presentation/gifts_pending.dart';
 import '../../family/application/hidden_gifts.dart';
+import '../../family/data/family_removal.dart';
+import '../../groups/presentation/group_flows.dart';
 import '../../sync/application/recovery_providers.dart';
 import '../../settings/presentation/erase_all_dialog.dart';
+import '../../settings/presentation/verify_owner.dart';
 import 'recovery_parts.dart';
-import 'recovery_restore_screen.dart';
 
 /// Tapa la app con la pantalla de solo lectura cuando la lista se ha pasado a
 /// otro móvil o a otra app (`transferred`). La app queda montada debajo, sin
@@ -40,20 +45,17 @@ class TransferredGate extends ConsumerStatefulWidget {
 }
 
 class _TransferredGateState extends ConsumerState<TransferredGate> {
-  final GlobalKey<NavigatorState> _navigator = GlobalKey<NavigatorState>(
-    debugLabel: 'transferred-gate',
-  );
+  late final _navigation = ref.read(transferredNavigationProvider);
 
-  /// Dentro de «Recuperar con mi código», atrás vuelve a la pantalla de solo
-  /// lectura (o pregunta, si la recuperación está a medias); en la pantalla de
-  /// solo lectura, sale de la app.
+  /// Con un aviso abierto, atrás lo cierra; en la pantalla de solo lectura,
+  /// sale de la app.
   ///
   /// Lo recibe un [_BackPriority] que envuelve el navegador de la puerta: toma
   /// la prioridad del despachador del router, así que atrás es de la puerta
   /// mientras esté puesta, con cualquier ruta apilada debajo y sea cual sea el
   /// orden en que se registraron los observadores del binding.
   Future<bool> _onBack() async {
-    final navigator = _navigator.currentState;
+    final navigator = _navigation.key.currentState;
     if (navigator == null) {
       return false;
     }
@@ -68,8 +70,9 @@ class _TransferredGateState extends ConsumerState<TransferredGate> {
   @override
   Widget build(BuildContext context) {
     // La instalación pasada a otro móvil se mantiene durante las fases y los
-    // errores de una recuperación que se lanza desde aquí: la puerta no se
-    // retira a mitad. Se quita al activar la recuperada o al borrar todo.
+    // errores de una recuperación confirmada antes de actualizar: la puerta no
+    // se retira a mitad. Se quita al activar la recuperada, al quitar la copia
+    // o al borrar todo.
     final transferred = ref.watch(
       recoveryStatusProvider.select(
         (status) =>
@@ -102,14 +105,15 @@ class _TransferredGateState extends ConsumerState<TransferredGate> {
             // dentro ocupa todo el sitio.
             layoutBuilder: (current, previous) =>
                 Stack(fit: StackFit.expand, children: [...previous, ?current]),
-            // Un navegador propio: la app (y su router) quedan debajo, tapados, y
-            // desde aquí se puede abrir «Recuperar con mi código».
+            // Un navegador propio para los avisos: la app (y su router) quedan
+            // debajo, tapados.
             child: transferred
                 ? _BackPriority(
                     dispatcher: ref.read(routerProvider).backButtonDispatcher,
                     onBackButtonPressed: _onBack,
                     child: Navigator(
-                      key: _navigator,
+                      key: _navigation.key,
+                      observers: [_navigation.observer],
                       onGenerateRoute: (_) => MaterialPageRoute<void>(
                         builder: (_) => const TransferredScreen(),
                       ),
@@ -174,13 +178,61 @@ class _BackPriorityState extends State<_BackPriority> {
 
 /// Esta app ya no se usa para la lista: se dice con calma y se deja ver lo que
 /// había, sin ninguna acción.
-class TransferredScreen extends ConsumerWidget {
+class TransferredScreen extends ConsumerStatefulWidget {
   /// Crea la pantalla.
   const TransferredScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<TransferredScreen> createState() => _TransferredScreenState();
+}
+
+class _TransferredScreenState extends ConsumerState<TransferredScreen> {
+  bool _busy = false;
+
+  /// Quita solo esta copia: el PIN y los ajustes del móvil se quedan. Su lista
+  /// vive en otro sitio, así que no hay nada que pedir al servidor.
+  Future<void> _remove(Future<void> Function({bool onlyHere}) remove) async {
+    if (_busy) return;
     final l10n = AppLocalizations.of(context);
+    void failed() {
+      if (!mounted) return;
+      showRegalosSnackBar(
+        context,
+        SnackBar(content: Text(l10n.transferredRemoveFailed)),
+      );
+    }
+
+    setState(() => _busy = true);
+    try {
+      final ok = await showRegalosConfirm(
+        context,
+        title: l10n.transferredRemoveTitle,
+        body: l10n.transferredRemoveBody,
+        confirmLabel: l10n.transferredRemoveConfirm,
+        cancelLabel: l10n.actionCancel,
+      );
+      if (!ok || !mounted) return;
+      final owner = await verifyOwner(
+        context,
+        ref,
+        title: l10n.transferredRemove,
+        message: l10n.transferredRemovePin,
+        biometricReason: l10n.transferredRemoveBiometric,
+      );
+      if (!owner) return;
+      await remove();
+    } on Object {
+      failed();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final remove = ref.watch(familyRemovalProvider);
+    final l10n = AppLocalizations.of(context);
+    final groups = watchGroups(context, ref);
     final view = ref.watch(familyViewProvider);
     // Lo que no se enseña no es que no exista: a quien le toca no se le dice
     // que no tiene regalos.
@@ -223,20 +275,33 @@ class TransferredScreen extends ConsumerWidget {
                         ),
                       ),
                       const SizedBox(height: 24),
-                      FilledButton(
-                        onPressed: () => Navigator.of(context).push<void>(
-                          MaterialPageRoute<void>(
-                            builder: (_) =>
-                                const RecoveryRestoreScreen(embedded: true),
-                          ),
+                      // Los demás grupos de este móvil siguen como siempre.
+                      if (groups != null)
+                        for (final group in groups.groups)
+                          if (group.id != groups.openId) ...[
+                            FilledButton(
+                              onPressed: _busy
+                                  ? null
+                                  : () => unawaited(
+                                      switchGroup(context, ref, group.id),
+                                    ),
+                              child: Text(
+                                l10n.groupsOpenNamed(group.name),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                      if (remove != null)
+                        DangerButton(
+                          label: l10n.transferredRemove,
+                          onPressed: () => unawaited(_remove(remove)),
+                        )
+                      else
+                        DangerButton(
+                          label: l10n.transferredErase,
+                          onPressed: () => runEraseAll(context, ref),
                         ),
-                        child: Text(l10n.transferredRecover),
-                      ),
-                      const SizedBox(height: 12),
-                      DangerButton(
-                        label: l10n.transferredErase,
-                        onPressed: () => runEraseAll(context, ref),
-                      ),
                       const SizedBox(height: 24),
                       StaggerItem(
                         index: 2,

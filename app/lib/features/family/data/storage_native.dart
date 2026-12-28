@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../../core/platform/task_runner_native.dart' show isTaskWorker;
+import 'family_scoped_storage.dart' show isFlatStorageName;
 import 'storage.dart';
 
 /// Opciones del almacén seguro.
@@ -25,7 +26,7 @@ const FlutterSecureStorage kSecureStorage = FlutterSecureStorage(
 );
 
 /// [SecretStore] sobre `flutter_secure_storage`.
-class FlutterSecretStore implements ErasableSecretStore {
+class FlutterSecretStore implements ErasableSecretStore, CachedSecretStore {
   /// Crea el almacén con [storage] (por defecto, [kSecureStorage]).
   FlutterSecretStore([FlutterSecureStorage? storage])
     : _storage = storage ?? kSecureStorage;
@@ -63,7 +64,7 @@ class FlutterSecretStore implements ErasableSecretStore {
     final all = await _storage.readAll();
     // It was remembered as absent and it is there: next time it is read again.
     _reads.removeWhere((key, value) => value == null && all.containsKey(key));
-    return all.keys.toList();
+    return all.keys.where(isFlatStorageName).toList();
   });
 
   @override
@@ -71,6 +72,9 @@ class FlutterSecretStore implements ErasableSecretStore {
     _reads.clear();
     return _storage.deleteAll();
   });
+
+  @override
+  Future<void> forgetReads() => _serial(() async => _reads.clear());
 
   @override
   Future<String?> read(String key) => _serial(() async {
@@ -81,7 +85,9 @@ class FlutterSecretStore implements ErasableSecretStore {
         identical(_storage, kSecureStorage) &&
         (key.startsWith('family.') ||
             key.startsWith('device.') ||
-            key.startsWith('generation.'));
+            key.startsWith('generation.') ||
+            key.startsWith('recovery.read.') ||
+            key.startsWith('families.'));
     if (cache && _reads.containsKey(key)) return _reads[key];
     final value = await _storage.read(key: key);
     if (cache) {
@@ -135,11 +141,10 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
   }) : _exclude = excludeFromBackupHook;
 
   /// Directorio de soporte de la app.
-  factory DirectoryFileStore.appSupport() =>
-      DirectoryFileStore(
-        getApplicationSupportDirectory,
-        excludeDirectory: Platform.isIOS,
-      );
+  factory DirectoryFileStore.appSupport() => DirectoryFileStore(
+    getApplicationSupportDirectory,
+    excludeDirectory: Platform.isIOS,
+  );
 
   /// Quién da el directorio.
   final Future<Directory> Function() directory;
@@ -165,6 +170,8 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
   final Map<String, Future<void>> _pending = {};
 
   Future<T> _serial<T>(String name, Future<T> Function() task) {
+    // Windows resolves differently cased basenames to the same file.
+    if (Platform.isWindows) name = name.toLowerCase();
     final result = (_pending[name] ?? Future<void>.value()).then((_) => task());
     final tail = result.then<void>((_) {}, onError: (Object _) {});
     _pending[name] = tail;
@@ -186,10 +193,18 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
     );
   }
 
+  Future<bool> _hasCaseAlias(File file) async {
+    if (!Platform.isWindows || !await file.exists()) return false;
+    final name = file.uri.pathSegments.last;
+    return !await file.parent
+        .list(followLinks: false)
+        .any((entry) => entry.uri.pathSegments.last == name);
+  }
+
   @override
   Future<Uint8List?> read(String name) => _serial(name, () async {
     final file = await _file(name);
-    if (!await file.exists()) {
+    if (!await file.exists() || await _hasCaseAlias(file)) {
       return null;
     }
     await _excludeCommitted(file.path);
@@ -200,6 +215,7 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
   Future<Object?> readRevision(String name, {required int headerLength}) =>
       _serial(name, () async {
         final file = await _file(name);
+        if (await _hasCaseAlias(file)) return null;
         final stat = await file.stat();
         if (stat.type == FileSystemEntityType.notFound) return null;
         await _excludeCommitted(file.path);
@@ -242,6 +258,13 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
   Future<void> writeAtomic(String name, Uint8List bytes) =>
       _serial(name, () async {
         final target = await _file(name);
+        final temp = await _file(name, temp: true);
+        if (await _hasCaseAlias(target) || await _hasCaseAlias(temp)) {
+          throw FileSystemException(
+            'storage name differs only in case',
+            target.path,
+          );
+        }
         await _excludeCommitted(target.path);
         final parent = target.parent.path;
         if (_excludeDirectory && !_excludedDirectories.contains(parent)) {
@@ -254,7 +277,6 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
             // be excluded before it can replace the destination.
           }
         }
-        final temp = await _file(name, temp: true);
         await temp.writeAsBytes(bytes, flush: true);
         await _exclude(temp.path);
         await temp.rename(target.path);
@@ -265,7 +287,7 @@ class DirectoryFileStore implements ListableFileStore, FileRevisionStore {
   @override
   Future<void> delete(String name) => _serial(name, () async {
     for (final file in [await _file(name), await _file(name, temp: true)]) {
-      if (await file.exists()) {
+      if (await file.exists() && !await _hasCaseAlias(file)) {
         await file.delete();
       }
       _pendingExclusions.remove(file.path);

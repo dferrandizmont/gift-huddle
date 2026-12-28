@@ -303,10 +303,20 @@ class WebSessionController {
   /// goes back to "open in another tab" and no lock is kept.
   void cancelTakeover() => _stopTakeover?.call(false);
 
+  /// Whether the lock running right now was set off by a press or a key, which
+  /// Flutter may still be turning into a tap on the screen being closed.
+  bool get lockingOnInput => _lockingOnInput;
+  bool _lockingOnInput = false;
+
   void activity() {
     if (state != WebSessionState.abierta || _hidden) return;
     if (_expired()) {
-      lock();
+      _lockingOnInput = true;
+      try {
+        lock();
+      } finally {
+        _lockingOnInput = false;
+      }
       return;
     }
     _lastUse = clock.now();

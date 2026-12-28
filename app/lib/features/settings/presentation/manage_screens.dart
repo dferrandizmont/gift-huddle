@@ -16,6 +16,7 @@ import '../../../core/sync/wish_plan.dart' show WishPlanError;
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/person_avatar.dart';
@@ -910,14 +911,14 @@ class _ImpactDialog extends StatelessWidget {
                 confirmLabel: l10n.actionEliminate,
                 cancel: OutlinedButton(
                   style: regalosDialogCancelStyle(t),
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () => closeOwnRoute(context),
                   child: Text(l10n.actionCancel),
                 ),
                 confirm: FilledButton(
                   style: regalosDialogDangerStyle(t),
                   onPressed: impact == null
                       ? null
-                      : () => Navigator.of(context).pop(impact),
+                      : () => closeOwnRoute(context, impact),
                   child: Text(l10n.actionEliminate),
                 ),
               ),

@@ -17,9 +17,9 @@ class SyncUploadClockException implements Exception {
   /// [seenStamp]): the others are at least there. Only what is more than
   /// [kMaxHlcDrift] past both waits, so a clock running behind here, which
   /// only followed theirs, holds nothing back.
-  static void check(Hlc? stamp, {Hlc? seen}) {
+  static void check(Hlc? stamp, {Hlc? seen, DateTime? now}) {
     final reference = max(
-      clock.now().millisecondsSinceEpoch,
+      (now ?? clock.now()).millisecondsSinceEpoch,
       seen?.millis ?? 0,
     );
     if (stamp != null && reference < stamp.eligibleAtMillis) {

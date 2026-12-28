@@ -34,6 +34,7 @@ import '../../family/application/gift_logic.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../occasions/application/occasion_year_request.dart';
 import '../../occasions/presentation/occasion_detail_screen.dart';
 import '../../occasions/presentation/occasion_expand_route.dart';
 import '../../occasions/presentation/occasion_garland.dart';
@@ -686,7 +687,12 @@ class UpcomingOccasionRow extends ConsumerWidget {
         date: texts.shortDate,
         meta: texts.shortMeta,
         occasion: themed ? OccasionTheme.forOccasion(next.occasion) : null,
-        onTap: () => context.push('/occasions/${next.occasion.id}?from=people'),
+        onTap: () {
+          ref
+              .read(occasionYearRequestProvider.notifier)
+              .ask(next.occasion.id, next.date.year);
+          context.push('/occasions/${next.occasion.id}?from=people');
+        },
       ),
     );
   }
@@ -948,6 +954,10 @@ class _OccasionCard extends ConsumerWidget {
     // raíz, porque el detalle vive en otra rama y un `Hero` no volaría. El
     // atrás vuelve a Personas, no a Ocasiones.
     void open() {
+      // La tarjeta cuenta la celebración que viene: su página se abre en ella.
+      ref
+          .read(occasionYearRequestProvider.notifier)
+          .ask(occasion.id, next.date.year);
       final navigator = Navigator.of(context, rootNavigator: true);
       final root = navigator.context.findRenderObject();
       var tokens = RegalosTokens.of(context);

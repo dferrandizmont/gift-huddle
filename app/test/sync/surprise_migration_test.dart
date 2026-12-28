@@ -998,7 +998,6 @@ void main() {
         FamilyStore store() => phone.container.read(familyStoreProvider);
         var engine = appEngine(phone, local);
         Future<void> restart() async {
-          clearPendingSlotDownloadsForTesting();
           phone.restart();
           local = (await phone.container.read(
             FutureProvider(AppSyncV2Local.load).future,

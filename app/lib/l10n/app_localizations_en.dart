@@ -214,18 +214,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get shareErrorWrongList =>
-      'This file is from another family. Connect the phones with the QR code.';
+      'This file is from another group. Connect the phones with the QR code.';
 
   @override
   String get shareErrorAuth =>
-      'This file cannot be opened. It may be damaged or from another family.';
+      'This file cannot be opened. It may be damaged or from another group.';
 
   @override
   String get shareErrorTooLarge => 'This file is too large.';
 
   @override
   String get shareErrorNoFamily =>
-      'First create your family or join one with the QR code.';
+      'First create your group or join one with the QR code.';
 
   @override
   String get shareErrorClockDrift =>
@@ -237,7 +237,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get shareErrorNotReady =>
-      'This phone is not yet up to date with the family. Sync and try again.';
+      'This phone is not yet up to date with the group. Sync and try again.';
 
   @override
   String get shareErrorGeneration =>
@@ -245,7 +245,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get shareErrorRevokedWriter =>
-      'This file was saved by a phone that is no longer in the family. Nothing was added.';
+      'This file was saved by a phone that is no longer in the group. Nothing was added.';
 
   @override
   String get shareErrorMissingKey =>
@@ -257,7 +257,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get shareErrorNotAllowed =>
-      'This phone cannot save copies yet. Another phone in the family has to approve it first.';
+      'This phone cannot save copies yet. Another phone in the group has to approve it first.';
 
   @override
   String get pairErrorInvalidCode => 'This QR code is not from Gift Huddle.';
@@ -673,7 +673,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get giftsHiddenBody =>
-      'This phone is no longer in the family. To see them, reconnect it to another phone in the family in person.';
+      'This phone is no longer in the group. To see them, reconnect it to another phone in the group in person.';
 
   @override
   String get giftsUpdatingList => 'Updating the list…';
@@ -865,7 +865,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get confirmDeleteBody =>
-      'This will also delete the gift from your family\'s other phones.';
+      'This will also delete the gift from your group\'s other phones.';
 
   @override
   String personCompletionProgress(String occasion, int done, int total) {
@@ -1097,6 +1097,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String budgetSpentOtherYears(String amount) {
+    return 'Spent on another year\'s celebrations: $amount.';
+  }
+
+  @override
   String budgetSpentOutside(String amount) {
     return 'The household spent another $amount outside budgeted occasions.';
   }
@@ -1130,7 +1135,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsSecurity => 'Lock';
 
   @override
-  String get settingsShare => 'Family phones';
+  String get settingsShare => 'Group phones';
 
   @override
   String get settingsAbout => 'About';
@@ -1236,7 +1241,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get showQrIntro =>
-      'On the other phone open Gift Huddle, tap \"Join a family\", then \"Scan the QR code\" and point the camera at this code.';
+      'On the other phone open Gift Huddle, tap \"Join a group\", then \"Scan the QR code\" and point the camera at this code.';
 
   @override
   String get showQrWarning =>
@@ -1280,21 +1285,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get scannerOpenSettings => 'Open settings';
 
   @override
-  String get joinConflictTitle => 'This phone already has a list';
+  String get joinConflictTitle => 'Reconnect this group?';
 
   @override
   String get joinConflictBody =>
-      'If you join the other phone\'s list, you will lose the list on this phone and all the gifts in it.';
+      'This phone will receive the list as it is on the other one. Anything you have added or changed here that is not on the other phone will be lost.';
 
   @override
-  String get joinReplace => 'Replace and join';
+  String get joinReplace => 'Reconnect';
 
   @override
   String get joinDoneTitle => 'Phones connected';
 
   @override
   String joinDoneBody(String name) {
-    return 'You are now in $name\'s family. Ask them to send you the changes to see the list.';
+    return 'You are now in $name\'s group. Ask them to send you the changes to see the list.';
   }
 
   @override
@@ -1356,7 +1361,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get syncStopConfirmBody =>
-      'This phone will stop sending and receiving changes. The other phones will keep syncing with each other. If no other phone or web app has access to the list, the app will delete the encrypted sync copy. Each phone will keep its data. To sync again, reconnect this phone to another phone in the family.';
+      'This phone will stop sending and receiving changes. The other phones will keep syncing with each other. If no other phone or web app has access to the group, the app will delete the encrypted sync copy. Each phone will keep its data. To sync again, reconnect this phone to another phone in the group.';
 
   @override
   String get syncStopDone => 'Sync turned off.';
@@ -1367,14 +1372,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get syncPrivacyNote =>
-      'The list is encrypted with a key held only by your family\'s devices. The server can\'t see names, gifts or prices. It can see when each device connects and its IP address.';
+      'The list is encrypted with a key held only by your group\'s devices. The server can\'t see names, gifts or prices. It can see when each device connects and its IP address.';
 
   @override
   String get syncStatusNotConfigured =>
       'Sync is not available in this version.';
 
   @override
-  String get syncStatusNoFamily => 'Create your family or join one to sync.';
+  String get syncStatusNoFamily => 'Create your group or join one to sync.';
 
   @override
   String get syncStatusDisabled => 'Off';
@@ -1426,11 +1431,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get syncStatusError => 'Could not sync';
 
   @override
-  String get syncIssueAuth => 'The server does not accept this family\'s key.';
+  String get syncIssueAuth => 'The server does not accept this group\'s key.';
 
   @override
   String get syncIssueClockDrift =>
       'The clock on another phone is ahead. Check the date and time on that phone.';
+
+  @override
+  String get syncUploadClockAhead =>
+      'Check your date and time to send changes.';
 
   @override
   String get syncIssueTooLarge => 'The list is too large to sync.';
@@ -1451,7 +1460,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get syncIssueUnreadable =>
-      'The data on the server cannot be opened with this family\'s key.';
+      'The data on the server cannot be opened with this group\'s key.';
 
   @override
   String get syncIssueUnknown =>
@@ -1465,7 +1474,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get inviteIntro =>
-      'Create a link so another person can join your family from their own phone, without being with you.';
+      'Create a link so another person can join your group from their own phone, without being with you.';
 
   @override
   String get inviteHowItWorks =>
@@ -1604,18 +1613,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get joinInviteConfirmBody =>
-      'Ask the person who invited you which code they see on their phone. It must be the same as this one. When they confirm on their phone, you will join the family.';
+      'Ask the person who invited you which code they see on their phone. It must be the same as this one. When they confirm on their phone, you will join the group.';
 
   @override
   String get joinInviteMismatch => 'It does not match, cancel';
 
   @override
   String get joinInviteMismatchBody =>
-      'You cancelled and have not joined the family. Ask the person who invited you for a new link.';
+      'You cancelled and have not joined the group. Ask the person who invited you for a new link.';
 
   @override
   String joinInviteDoneBody(String name) {
-    return 'You are now in $name\'s family. The list will arrive in a few seconds.';
+    return 'You are now in $name\'s group. The list will arrive in a few seconds.';
   }
 
   @override
@@ -1877,6 +1886,38 @@ class AppLocalizationsEn extends AppLocalizations {
   String get repartoOccasionPackets => 'Gifts per person';
 
   @override
+  String repartoOccasionFromYear(int count, String year) {
+    return '$count from $year';
+  }
+
+  @override
+  String repartoOccasionFromEarlier(int count) {
+    return '$count from earlier years';
+  }
+
+  @override
+  String personOldIdeasCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count ideas from last year',
+      one: '$count idea from last year',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String personAllBoughtIdeas(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'all bought · $count ideas',
+      one: 'all bought · $count idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String repartoOccasionToBuy(int count) {
     return '$count to buy';
   }
@@ -1947,6 +1988,9 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get familyNoBirthdayStrip => 'No birthday added';
+
+  @override
   String familySkipsLabel(String occasions) {
     return 'Without $occasions';
   }
@@ -1972,7 +2016,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get manageLockedOtherDevice =>
-      'This person has another device connected to the family.';
+      'This person has another device connected to the group.';
 
   @override
   String deletePersonTitle(String name) {
@@ -2041,7 +2085,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deleteIrreversible =>
-      'This cannot be undone. It is also deleted on your family\'s phones.';
+      'This cannot be undone. It is also deleted on your group\'s phones.';
 
   @override
   String get deleteRequestedByToo =>
@@ -2056,7 +2100,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deleteDevicesNeedUpdate =>
-      'To delete this, every phone in the family needs the latest version.';
+      'To delete this, every phone in the group needs the latest version.';
 
   @override
   String get giftNotSaved =>
@@ -2076,7 +2120,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get giftUndoUnavailable => 'This deletion can no longer be undone.';
 
   @override
-  String get settingsSectionFamily => 'Family';
+  String get settingsSectionFamily => 'Group';
 
   @override
   String get settingsSectionDevice => 'This phone';
@@ -2117,14 +2161,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllHint =>
-      'The list, the PIN and the settings on this phone.';
+      'The group, the PIN and the settings on this phone.';
+
+  @override
+  String get eraseAllHintGroups =>
+      'The groups, the PIN and the settings on this phone.';
 
   @override
   String get eraseAllConfirmTitle => 'Delete everything?';
 
   @override
   String get eraseAllConfirmBody =>
-      'The whole list, the PIN and the settings are deleted from this phone, and the app starts from scratch. This cannot be undone. Your family\'s other phones keep their copy.';
+      'The whole group, the PIN and the settings are deleted from this phone, and the app starts from scratch. This cannot be undone. Your group\'s other phones keep their copy.';
 
   @override
   String get eraseAllConfirmRecovery =>
@@ -2132,7 +2180,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllConfirmServer =>
-      'First, this phone leaves the family\'s sync. If no other phone or web app is connected, the encrypted sync copy is deleted too.';
+      'First, this phone disconnects the web browsers you connected with it and leaves the group\'s sync. If nobody else is connected, the encrypted copy is deleted too.';
 
   @override
   String get eraseAllContinue => 'Continue';
@@ -2153,6 +2201,22 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllWorking => 'Deleting…';
+
+  @override
+  String get eraseAllLeavingGroups =>
+      'Leaving your groups before erasing. This can take a few seconds.';
+
+  @override
+  String get eraseAllStillListedGroups =>
+      'This phone may still appear under “Group phones” in one of your groups. You can remove it from another phone in that group.';
+
+  @override
+  String get eraseAllWebStillOpenGroups =>
+      'A web browser you connected with this phone may still be able to see the list of one of your groups.\n\nOn another phone in that group, remove this phone under “Group phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
+
+  @override
+  String get eraseAllConfirmRecoveryGroups =>
+      'The recovery codes created on this phone will stop working and can no longer be used to recover the lists.';
 
   @override
   String get eraseAllFailed => 'Not everything could be deleted. Try again.';
@@ -2224,7 +2288,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get devicesSoloBody =>
-      'Connect another one to see the same list on both.';
+      'Connect another one to see the same group on both.';
 
   @override
   String get devicesPendingTitle => 'Connecting another phone';
@@ -2363,7 +2427,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesOtherPhone => 'Another phone';
 
   @override
-  String get devicesPeerHint => 'Connected to this family';
+  String get devicesPeerHint => 'Connected to this group';
 
   @override
   String get devicesPeerNoPerson => 'No person yet: it cannot see surprises';
@@ -2400,17 +2464,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesMore => 'More options';
 
   @override
-  String get devicesMoreHint => 'Join another family, stop syncing';
+  String get devicesMoreHint => 'Join another group, stop syncing';
 
   @override
-  String get devicesJoinOther => 'Join another family';
+  String get devicesJoinOther => 'Join another group';
 
   @override
-  String get devicesJoinOtherHint => 'Replaces the list on this phone.';
-
-  @override
-  String get devicesJoinOtherWarning =>
-      'If you join another family, their list will replace the one on this phone. You will lose the gifts from your current list on this phone.';
+  String get devicesJoinOtherHint => 'Added alongside the ones you have.';
 
   @override
   String get devicesScanTitle => 'Scan their QR code';
@@ -2464,7 +2524,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get backupNote =>
-      'The copy is encrypted with the family key. You can only open it on a phone that is already part of the family.';
+      'The copy is encrypted with the group key. You can only open it on a phone that is already part of the group.';
 
   @override
   String get pairingV2Preparing => 'Getting the connection ready…';
@@ -2561,11 +2621,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pairingV2GuestDoneBody =>
-      'You are now in the family. The list will arrive in a few seconds.';
+      'You are now in the group. The list will arrive in a few seconds.';
 
   @override
   String get pairingV2GuestCancelled =>
-      'You did not join the family. Ask whoever invited you to start again.';
+      'You did not join the group. Ask whoever invited you to start again.';
 
   @override
   String get pairingV2ReconnectTitle =>
@@ -2597,18 +2657,17 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pairingV2MigrateBody =>
-      'If you continue, this family switches to the new, safer sync. This cannot be undone. The phones that were already connected stop receiving this phone\'s changes until you connect them again, one by one, with \"Connect another phone\". Nothing is lost.';
+      'If you continue, this group switches to the new, safer sync. This cannot be undone. The phones that were already connected stop receiving this phone\'s changes until you connect them again, one by one, with \"Connect another phone\". Nothing is lost.';
 
   @override
   String get pairingV2MigrateContinue => 'Continue';
 
   @override
-  String get joinReplacePinPrompt =>
-      'Enter your PIN to replace the list on this phone.';
+  String get joinReplacePinPrompt => 'Enter your PIN to reconnect this group.';
 
   @override
   String get joinReplaceBiometricReason =>
-      'Confirm that you want to replace the list on this phone';
+      'Confirm that you want to reconnect this group';
 
   @override
   String get devicesPeerPending => 'Waiting for approval';
@@ -2704,7 +2763,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceRemoveWaitBody =>
-      'Only the phone you are removing approved the change of person on your phone. If you remove it, you will not see surprises on your phone until another phone in the family approves the change.';
+      'Only the phone you are removing approved the change of person on your phone. If you remove it, you will not see surprises on your phone until another phone in the group approves the change.';
 
   @override
   String get deviceRemoveWaitAction => 'Remove anyway';
@@ -2737,11 +2796,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceApproveNewcomer =>
-      'Check in person before approving it: an approved phone receives the family\'s list.';
+      'Check in person before approving it: an approved phone receives the group\'s list.';
 
   @override
   String get deviceApprovePersonChanged =>
-      'The person assigned to this phone has changed. If you approve it, it will be able to approve other phones in the family.';
+      'The person assigned to this phone has changed. If you approve it, it will be able to approve other phones in the group.';
 
   @override
   String get deviceApproveOrphan =>
@@ -2749,7 +2808,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceApproveDetached =>
-      'This phone is no longer connected to the family, but it confirmed your phone earlier. Approve it only if you recognise it.';
+      'This phone is no longer connected to the group, but it confirmed your phone earlier. Approve it only if you recognise it.';
 
   @override
   String get deviceApproveFrozen =>
@@ -2772,7 +2831,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deviceApproveCanVouch =>
-      'The person assigned to it has changed: if you approve it, it will be able to approve other phones in the family.';
+      'The person assigned to it has changed: if you approve it, it will be able to approve other phones in the group.';
 
   @override
   String get webGateConnectTitle => 'Connect this computer';
@@ -2786,7 +2845,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateConnectStep2 =>
-      'Go to Settings › Family phones and tap \"Connect the web\".';
+      'Go to Settings › Group phones and tap \"Connect the web\".';
 
   @override
   String get webGateConnectStep3 => 'Scan this code.';
@@ -2922,7 +2981,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateSuspendedStep2 =>
-      'Go to Settings › Family phones and tap \"Web\".';
+      'Go to Settings › Group phones and tap \"Web\".';
 
   @override
   String get webGateSuspendedStep3 => 'Tap \"Allow more PIN attempts\".';
@@ -2947,7 +3006,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateDisconnectedBody =>
-      'Someone used a phone to remove this computer from the family, or the list no longer exists.';
+      'Someone used a phone to remove this computer from the group, or the list no longer exists.';
 
   @override
   String webGateDisconnectedUnsent(int count) {
@@ -2989,7 +3048,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateDamagedPhoneHint =>
-      'On your phone, go to Settings › Family phones and remove the old web app.';
+      'On your phone, go to Settings › Group phones and remove the old web app.';
 
   @override
   String get webGateOtherTabTitle => 'Gift Huddle is open in another tab';
@@ -3070,14 +3129,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webSettingsForgetHint =>
-      'Removes this computer from the family and deletes the Gift Huddle data stored on it.';
+      'Removes this computer from the group and deletes the Gift Huddle data stored on it.';
 
   @override
   String get webSettingsForgetTitle => 'Forget this computer?';
 
   @override
   String get webSettingsForgetBody =>
-      'This computer will leave the family. Gift Huddle will delete its data on this computer, including changes that have not been uploaded. Nothing changes on your phones. To use Gift Huddle here again, you will have to reconnect this computer.';
+      'This computer will leave the group. Gift Huddle will delete its data on this computer, including changes that have not been uploaded. Nothing changes on your phones. To use Gift Huddle here again, you will have to reconnect this computer.';
 
   @override
   String get webSettingsForgetConfirm => 'Forget';
@@ -3139,7 +3198,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesWebTitle => 'Web';
 
   @override
-  String get devicesWebHint => 'Computer connected to this family';
+  String get devicesWebHint => 'Computer connected to this group';
 
   @override
   String get devicesWebUnconfirmedHint =>
@@ -3289,7 +3348,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get selfChangeEffectWait =>
-      'You will not see anyone\'s surprises on this phone until the change is approved from another family phone.';
+      'You will not see anyone\'s surprises on this phone until the change is approved from another phone in the group.';
 
   @override
   String get selfChangeEffectReconfirm =>
@@ -3304,12 +3363,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String selfChangePendingBody(String name) {
-    return 'This phone now belongs to $name. Another phone in the family has to approve it; until then, you will not see anyone\'s surprises.';
+    return 'This phone now belongs to $name. Another phone in the group has to approve it; until then, you will not see anyone\'s surprises.';
   }
 
   @override
   String get selfChangePendingBodyNobody =>
-      'This phone no longer has a person assigned and is waiting for approval from another family phone. Even after approval, it cannot show surprises until someone is assigned to it.';
+      'This phone no longer has a person assigned and is waiting for approval from another phone in the group. Even after approval, it cannot show surprises until someone is assigned to it.';
 
   @override
   String get selfChangePendingOrphans =>
@@ -3321,17 +3380,17 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get selfChangeExhaustedBody =>
-      'You have reached the limit for changing who this phone belongs to. To choose someone else, connect it to the family again as a new phone. You will need another family phone with you.';
+      'You have reached the limit for changing who this phone belongs to. To choose someone else, connect it to the group again as a new phone. You will need another phone in the group with you.';
 
   @override
   String get selfWaitingHint => 'Waiting for approval from another phone';
 
   @override
-  String get healthRevokedTitle => 'This phone was removed from the family';
+  String get healthRevokedTitle => 'This phone was removed from the group';
 
   @override
   String get healthRevokedBody =>
-      'Gifts are hidden on this phone. Your data is still on it, and changes that weren\'t uploaded are only here. To see them and sync again, reconnect it to another phone in the family in person.';
+      'Gifts are hidden on this phone. Your data is still on it, and changes that weren\'t uploaded are only here. To see them and sync again, reconnect it to another phone in the group in person.';
 
   @override
   String get healthRevokedAction => 'Connect again';
@@ -3346,19 +3405,19 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get healthFrozenBody =>
-      'Nothing has been lost. To see surprises, this phone needs a family member assigned to it and approval from another family phone.';
+      'Nothing has been lost. To see surprises, this phone needs a group member assigned to it and approval from another phone in the group.';
 
   @override
   String get healthPausedTitle => 'Sync paused';
 
   @override
   String healthPausedBody(String current, String requested) {
-    return 'Syncing the family list is paused. $current\'s phone is asking to switch to $requested. Review the request to resume it.';
+    return 'Syncing the group list is paused. $current\'s phone is asking to switch to $requested. Review the request to resume it.';
   }
 
   @override
   String get healthPausedBodyGeneric =>
-      'Syncing the family list is paused. A phone is waiting for your approval. Review the request to resume it.';
+      'Syncing the group list is paused. A phone is waiting for your approval. Review the request to resume it.';
 
   @override
   String get healthPausedUnshared =>
@@ -3387,7 +3446,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get healthUnbackedBody =>
-      'A phone has access to the server but is not in the family\'s phone list. If you do not recognise it, remove its access.';
+      'A phone has access to the server but is not in the group\'s phone list. If you do not recognise it, remove its access.';
 
   @override
   String healthUnbackedRef(String ref) {
@@ -3402,7 +3461,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get healthUnbackedConfirmBody =>
-      'That phone loses its access to the family server. If it was one of yours, you will have to connect it again in person. This cannot be undone.';
+      'That phone loses its access to the group\'s server. If it was one of yours, you will have to connect it again in person. This cannot be undone.';
 
   @override
   String get healthUnbackedDone => 'Access removed';
@@ -3438,7 +3497,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get settingsSelfSheetHintV2 =>
-      'The person you choose determines which gifts and surprises you can see on this phone. The change is shared with the other family phones.';
+      'The person you choose determines which gifts and surprises you can see on this phone. The change is shared with the other phones in the group.';
 
   @override
   String get protectionRowTitle => 'Secret gifts';
@@ -3469,7 +3528,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get protectionEffectOthers =>
-      'Other family phones with permission can still see and edit them.';
+      'Other phones in the group with permission can still see and edit them.';
 
   @override
   String protectionEffectKept(String name) {
@@ -3530,7 +3589,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get protectionOnlyOthersChange =>
-      'Only another person in the family can change this, from their own phone.';
+      'Only another person in the group can change this, from their own phone.';
 
   @override
   String get protectionWaitForGiftDeletion =>
@@ -3542,22 +3601,22 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionNeedConfirmer(String name) {
-    return 'To protect the gifts for $name, the family needs a phone that belongs to someone else. In Settings, choose whose phone this is under \"This phone belongs to\". Then approve the change from another phone, or connect another phone to the family. If you have already done that, sync.';
+    return 'To protect the gifts for $name, the group needs a phone that belongs to someone else. In Settings, choose whose phone this is under \"This phone belongs to\". Then approve the change from another phone, or connect another phone to the group. If you have already done that, sync.';
   }
 
   @override
   String protectionNeedConfirmerOwn(String name) {
-    return 'Protection for $name\'s gifts cannot be turned on from this phone. Ask someone else in the family to do it from theirs.';
+    return 'Protection for $name\'s gifts cannot be turned on from this phone. Ask someone else in the group to do it from theirs.';
   }
 
   @override
   String protectionRequesterPending(String name) {
-    return 'Someone in the family still has to approve the change to \"This phone belongs to\" from another phone. Until then, you cannot request protection for $name\'s gifts.';
+    return 'Someone in the group still has to approve the change to \"This phone belongs to\" from another phone. Until then, you cannot request protection for $name\'s gifts.';
   }
 
   @override
   String protectionRequesterRevoked(String name) {
-    return 'This phone is no longer part of the family, so it cannot request protection for the gifts for $name.';
+    return 'This phone is no longer part of the group, so it cannot request protection for the gifts for $name.';
   }
 
   @override
@@ -3572,7 +3631,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get protectionRegistryUnavailable =>
-      'This phone is not yet up to date with the family. Sync and try again.';
+      'This phone is not yet up to date with the group. Sync and try again.';
 
   @override
   String secretBlockTitle(String name) {
@@ -3589,7 +3648,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionReason_noEntitlement(String name) {
-    return 'This phone cannot access the secret gifts for $name. Ask for help from someone in the family whose phone has permission.';
+    return 'This phone cannot access the secret gifts for $name. Ask for help from someone in the group whose phone has permission.';
   }
 
   @override
@@ -3629,12 +3688,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String protectionReason_slotsFull(String name) {
-    return 'No more secret gifts can be added to the family\'s list right now.';
+    return 'No more secret gifts can be added to the group\'s list right now.';
   }
 
   @override
   String protectionReason_requiresV2(String name) {
-    return 'Secret gifts need this phone to be connected to the family with the new version.';
+    return 'Secret gifts need this phone to be connected to the group with the new version.';
   }
 
   @override
@@ -3649,14 +3708,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get giftOwnRequestRestricted =>
-      'While protection is on, you cannot add or view gifts for yourself on this phone. Ask someone else in the family to add the gift.';
+      'While protection is on, you cannot add or view gifts for yourself on this phone. Ask someone else in the group to add the gift.';
 
   @override
   String get pendingGiftsTitle => 'Pending gifts';
 
   @override
   String get pendingGiftsIntro =>
-      'These gifts are encrypted and saved only on this phone. They are not on the shared family list yet. If you lose the phone before they are added to the list, you will lose these gifts too.';
+      'These gifts are encrypted and saved only on this phone. They are not on the shared group list yet. If you lose the phone before they are added to the list, you will lose these gifts too.';
 
   @override
   String get pendingGiftsRetry => 'Try again';
@@ -3694,8 +3753,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pendingGiftsDoneBody => 'No gifts are pending any more.';
 
   @override
-  String get pendingGiftsRemovedTitle =>
-      'This phone is no longer in the family';
+  String get pendingGiftsRemovedTitle => 'This phone is no longer in the group';
 
   @override
   String get pendingGiftsRemovedBody =>
@@ -3880,7 +3938,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'Each person\'s list groups gifts by occasion, such as Christmas, Three Kings Day or birthdays. \"Who gives what\" shows who pays for each gift.';
 
   @override
-  String get tour4Title => 'The family shares the list';
+  String get tour4Title => 'The group shares the list';
 
   @override
   String get tour4Body =>
@@ -4196,18 +4254,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryProblemRemovedTitle =>
-      'This phone is no longer in the family';
+      'This phone is no longer in the group';
 
   @override
   String get recoveryProblemRemovedBody =>
-      'This code is from a phone that was removed from the family. It can no longer be used to recover the list.';
+      'This code is from a phone that was removed from the group. It can no longer be used to recover the list.';
 
   @override
   String get recoveryProblemIncompleteTitle => 'The recovery stopped halfway';
 
   @override
   String get recoveryProblemIncompleteBody =>
-      'Part of the list is missing. The downloaded data is kept. Try again with an internet connection or, if you have another phone connected to this family, briefly open the app on it.';
+      'Part of the list is missing. The downloaded data is kept. Try again with an internet connection or, if you have another phone connected to this group, briefly open the app on it.';
 
   @override
   String get recoveryProblemNoticeTitle => 'The notice needs your OK';
@@ -4235,6 +4293,44 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get recoveryProblemUnavailableBody =>
       'Recovery is not available on this phone.';
+
+  @override
+  String get recoveryProblemLostTitle => 'This phone no longer knows your code';
+
+  @override
+  String get recoveryProblemLostBody =>
+      'Create a new one. The old one will stop working.';
+
+  @override
+  String get eraseIncomplete => 'Not everything could be erased. Try again.';
+
+  @override
+  String get repairTitle => 'Your group could not be opened';
+
+  @override
+  String get repairBody =>
+      'Nothing was erased. Your data is still on this phone.';
+
+  @override
+  String get repairOtherPhone =>
+      'If you have your recovery code, you can also recover your group on another phone.';
+
+  @override
+  String get repairRebuild => 'Repair';
+
+  @override
+  String get repairRebuildFailed =>
+      'It could not be repaired. Your data is still saved.';
+
+  @override
+  String get repairRecoveryTitle => 'The recovery was not finished';
+
+  @override
+  String get repairRecoveryBody =>
+      'It cannot continue, but you can start again with your code.';
+
+  @override
+  String get repairStartAgain => 'Start again';
 
   @override
   String get recoveryProblemOtherTitle => 'Something went wrong';
@@ -4353,15 +4449,36 @@ class AppLocalizationsEn extends AppLocalizations {
       'Your list is now on another phone or in another app. You can still view it here, but you can no longer edit it. Nothing has been deleted.';
 
   @override
+  String get transferredRemove => 'Remove this group from this phone';
+
+  @override
+  String get transferredRemoveTitle => 'Remove this group from this phone?';
+
+  @override
+  String get transferredRemoveBody =>
+      'Only the copy on this phone will be erased. Then you can start again or recover your group with your code.';
+
+  @override
+  String get transferredRemoveConfirm => 'Remove';
+
+  @override
+  String get transferredRemoveFailed => 'It could not be removed. Try again.';
+
+  @override
+  String get transferredRemovePin => 'Enter your PIN to remove this group.';
+
+  @override
+  String get transferredRemoveBiometric => 'Remove this group from this phone';
+
+  @override
   String get transferredReadOnly => 'Read only';
 
   @override
-  String get recoveryProblemFamilyTitle =>
-      'This code belongs to another family';
+  String get recoveryProblemFamilyTitle => 'This phone already has a group';
 
   @override
   String get recoveryProblemFamilyBody =>
-      'It would replace the list on this phone. If that is not what you want, cancel the recovery.';
+      'A recovery code only works on an empty phone. Nothing was changed.';
 
   @override
   String get recoveryProblemNotReadyTitle => 'The copy is not ready yet';
@@ -4369,16 +4486,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get recoveryProblemNotReadyBody =>
       'The 24 words are not available yet. Check your connection and try again.';
-
-  @override
-  String get recoverReplaceTitle => 'Replace the list on this phone?';
-
-  @override
-  String get recoverReplaceBody =>
-      'This code belongs to another family. If you continue, you will see their list on this phone. Your current list will stay on the phone, but you will no longer see it.';
-
-  @override
-  String get recoverReplaceConfirm => 'Replace';
 
   @override
   String get recoverAbandon => 'Cancel the recovery';
@@ -4420,7 +4527,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoverPendingBody =>
-      'You have an unfinished recovery on this phone. Resume or cancel it before creating a family or joining another.';
+      'You have an unfinished recovery on this phone. Resume or cancel it before creating a group or joining another.';
 
   @override
   String get recoverResume => 'Resume';
@@ -4430,7 +4537,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryProblemPendingBody =>
-      'Resume or cancel it before creating a family or joining another.';
+      'Resume or cancel it before creating a group or joining another.';
 
   @override
   String get recoveryMaintCancel => 'Cancel the preparation';
@@ -4451,9 +4558,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get recoveryRemoveBiometric =>
       'Confirm you want to delete the recovery code';
-
-  @override
-  String get transferredRecover => 'Recover with my code';
 
   @override
   String get transferredErase => 'Delete this app\'s data';
@@ -4730,7 +4834,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'Camera access is restricted on this phone. If you use Screen Time, check Settings > Screen Time > Content & Privacy Restrictions.';
 
   @override
-  String get obJoinFamily => 'Join a family';
+  String get obJoinFamily => 'Join a group';
 
   @override
   String get obJoinFamilyHint =>
@@ -4772,7 +4876,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String giverPersonAddBody(String name) {
-    return 'This gift is a surprise. First, add $name to the list of givers. Everyone in the family will see their name on that list, with no mention of the gift. Then you can choose $name here.';
+    return 'This gift is a surprise. First, add $name to the list of givers. Everyone in the group will see their name on that list, with no mention of the gift. Then you can choose $name here.';
   }
 
   @override
@@ -4841,7 +4945,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String devicePersonBlockedOtherBody(String name) {
-    return '$name has a device connected to the family, so they can\'t be deleted or archived from here.';
+    return '$name has a device connected to the group, so they can\'t be deleted or archived from here.';
   }
 
   @override
@@ -4969,12 +5073,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String pairingV2GuestDoneFor(String name) {
-    return 'You are in the family. You joined as $name: gifts for $name are not shown on this phone.';
+    return 'You are in the group. You joined as $name: gifts for $name are not shown on this phone.';
   }
 
   @override
   String ownGiftsHiddenBody(String name) {
-    return 'This phone does not show gifts for $name. Only another person in the family can change that, from their own phone.';
+    return 'This phone does not show gifts for $name. Only another person in the group can change that, from their own phone.';
   }
 
   @override
@@ -5071,7 +5175,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webForgetPendingSecrets =>
-      'Your changes haven\'t been confirmed in the family list yet. If you forget this computer, you could lose them.';
+      'Your changes haven\'t been confirmed in the group list yet. If you forget this computer, you could lose them.';
 
   @override
   String webSecretsDropped(int count) {
@@ -5119,12 +5223,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String ownGiftsHiddenBodyWeb(String name) {
-    return 'This computer does not show gifts for $name. Only another person in the family can change that, from their own phone.';
+    return 'This computer does not show gifts for $name. Only another person in the group can change that, from their own phone.';
   }
 
   @override
   String ownGiftsAloneNoticeWeb(String name) {
-    return 'This computer is no longer connected to a family phone. The app still hides surprises for $name.';
+    return 'This computer is no longer connected to any phone in the group. The app still hides surprises for $name.';
   }
 
   @override
@@ -5158,11 +5262,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get giftOwnRequestRestrictedWeb =>
-      'While protection is on, you cannot add or view gifts for yourself on this computer. Ask someone else in the family to add the gift.';
+      'While protection is on, you cannot add or view gifts for yourself on this computer. Ask someone else in the group to add the gift.';
 
   @override
   String get aboutPrivacyWeb =>
-      'No accounts or ads. Your list only leaves this computer to sync with your family\'s phones, and it is always encrypted.';
+      'No accounts or ads. Your list only leaves this computer to sync with your group\'s phones, and it is always encrypted.';
 
   @override
   String get wishTag => 'Wish';
@@ -5198,11 +5302,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String get wishFieldDescription => 'Description';
 
   @override
+  String get wishHiddenTitle => 'Hidden wishes';
+
+  @override
   String get wishEmptyTitle => 'No wishes yet';
 
   @override
   String get wishEmptyMessage =>
-      'Note down what you\'d like to get. Your family will see it, but you won\'t know who gives it.';
+      'Note down what you\'d like to get. Your group will see it, but you won\'t know who gives it.';
 
   @override
   String get wishDelete => 'Remove from my list';
@@ -5214,7 +5321,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wishDeleteBody =>
-      'It disappears from your list and from what your family sees. This cannot be undone.';
+      'It disappears from your list and from what your group sees. This cannot be undone.';
 
   @override
   String get wishDeleteConfirm => 'Remove';
@@ -5233,7 +5340,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wishClaimNeedsFamily =>
-      'To take wishes, this phone has to be connected to the family with the new version.';
+      'To take wishes, this phone has to be connected to the group with the new version.';
 
   @override
   String get wishClaimHowToConnect => 'How to connect it';
@@ -5376,7 +5483,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wishProblemApproval =>
-      'This device is waiting for your family\'s approval. Once it has it, you can add wishes.';
+      'This device is waiting for your group\'s approval. Once it has it, you can add wishes.';
 
   @override
   String get wishProblemNotAllowed =>
@@ -5384,7 +5491,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String wishProblemNoDevice(String name) {
-    return '$name has no phone in the family, so they can\'t see wishes.';
+    return '$name has no phone in the group, so they can\'t see wishes.';
   }
 
   @override
@@ -5402,7 +5509,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wishProblemDevicesNeedUpdate =>
-      'To take wishes, every phone in the family needs the latest version.';
+      'To take wishes, every phone in the group needs the latest version.';
 
   @override
   String webPlansHeld(int count) {
@@ -5410,8 +5517,8 @@ class AppLocalizationsEn extends AppLocalizations {
       count,
       locale: localeName,
       other:
-          '$count changes to taken wishes are waiting until the other phones in the family are updated.',
-      one: 'One change to a taken wish is waiting until the other phones in the family are updated.',
+          '$count changes to taken wishes are waiting until the other phones in the group are updated.',
+      one: 'One change to a taken wish is waiting until the other phones in the group are updated.',
     );
     return '$_temp0';
   }
@@ -5421,7 +5528,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get surprisesV4NoticeBody =>
-      'Your family\'s devices will receive the whole list, encrypted with the family key. On your phone and in the web app, Gift Huddle will hide your surprises and the purchase plans for your wishes. Someone who modifies the app or reads its internal data on a family device could see them. The server can\'t read the list.';
+      'Your group\'s devices will receive the whole list, encrypted with the group key. On your phone and in the web app, Gift Huddle will hide your surprises and the purchase plans for your wishes. Someone who modifies the app or reads its internal data on a device in the group could see them. The server can\'t read the list.';
 
   @override
   String get surprisesV4NoticeAccept => 'Accept and continue';
@@ -5437,7 +5544,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get surprisesV4NoticePoint1Body =>
-      'Your family\'s devices receive the whole list, encrypted with the family key.';
+      'Your group\'s devices receive the whole list, encrypted with the group key.';
 
   @override
   String get surprisesV4NoticePoint2Title => 'Gift Huddle hides your surprises';
@@ -5451,7 +5558,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get surprisesV4NoticePoint3Body =>
-      'Someone who modifies the app or reads its internal data on a family device could see your surprises and your purchase plans.';
+      'Someone who modifies the app or reads its internal data on a device in the group could see your surprises and your purchase plans.';
 
   @override
   String get surprisesV4NoticePoint4Title => 'The server can\'t read it';
@@ -5468,11 +5575,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get surprisesV4Capacity =>
-      'The family list is full. Shorten pending notes or free up space.';
+      'The group list is full. Shorten pending notes or free up space.';
 
   @override
   String get surprisesV4ChangesUnconfirmed =>
-      'Your changes haven\'t been confirmed in the family list yet.';
+      'Your changes haven\'t been confirmed in the group list yet.';
 
   @override
   String get webUpdateAvailable => 'A new version of Gift Huddle is available.';
@@ -5522,7 +5629,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get identitySelfFixedHint =>
-      'To change it, leave the family and join again.';
+      'To change it, leave the group and join again.';
 
   @override
   String get identityWebChecking => 'Checking this computer\'s access…';
@@ -5545,7 +5652,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get identityWebRevokedBody =>
-      'This computer or the phone that paired it is no longer in the family. Anything not uploaded stays saved and encrypted here.';
+      'This computer or the phone that paired it is no longer in the group. Anything not uploaded stays saved and encrypted here.';
 
   @override
   String get identityWebRePairTitle => 'Pair this computer again';
@@ -5556,7 +5663,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get identityWebInactiveHint =>
-      'The phone for this computer is no longer in the family. Remove it if you do not recognise it.';
+      'The phone for this computer is no longer in the group. Remove it if you do not recognise it.';
 
   @override
   String identityWebConnectNotice(String name) {
@@ -5591,7 +5698,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get devicesFormatPendingBodyUnlisted =>
-      'Open or update Gift Huddle on the family\'s other devices.';
+      'Open or update Gift Huddle on the group\'s other devices.';
 
   @override
   String get devicesFormatPendingWebNote =>
@@ -5610,7 +5717,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webFormatPendingPhone =>
-      'Open Gift Huddle on your phone to share these changes with your family.';
+      'Open Gift Huddle on your phone to share these changes with your group.';
 
   @override
   String occasionBuyer(String name) {
@@ -5655,7 +5762,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryDepartureNotice =>
-      'Your previous recovery code stopped working when the last phone left the family. Those 24 words no longer recover the list.';
+      'Your previous recovery code stopped working when the last phone left the group. Those 24 words no longer recover the list.';
 
   @override
   String get recoveryValueDeparted => 'No longer works';
@@ -5665,7 +5772,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllLeaving =>
-      'Leaving the family before erasing. This can take a few seconds.';
+      'Leaving the group before erasing. This can take a few seconds.';
 
   @override
   String get eraseAllStillListedTitle =>
@@ -5673,14 +5780,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllStillListedBody =>
-      'This phone may still appear under “Family phones”. You can remove it from another phone in the family.';
+      'This phone may still appear under “Group phones”. You can remove it from another phone in the group.';
 
   @override
   String get giftsReconnectTitle => 'Connect this phone again';
 
   @override
   String get giftsReconnectBody =>
-      'The list is still saved. To see it, connect this phone in person with another phone in the family.';
+      'The list is still saved. To see it, connect this phone in person with another phone in the group.';
 
   @override
   String get giftsReconnectAction => 'Connect this phone';
@@ -5690,7 +5797,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get connectWebReconnectFirst =>
-      'Before connecting the web, connect this phone again with another one in the family.';
+      'Before connecting the web, connect this phone again with another one in the group.';
 
   @override
   String pairingV2GuestPaused(String time) {
@@ -5730,12 +5837,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String pairingV2FormerSelf(String name) {
-    return 'This phone was previously set up for $name. Use another phone in the family to invite $name.';
+    return 'This phone was previously set up for $name. Use another phone in the group to invite $name.';
   }
 
   @override
   String get eraseAllWebStillOpenBody =>
-      'A web browser you connected with this phone may still be able to see the list.\n\nOn another phone in the family, remove this phone under “Family phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
+      'A web browser you connected with this phone may still be able to see the list.\n\nOn another phone in the group, remove this phone under “Group phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
 
   @override
   String get recoveryProblemRotationCancelledTitle =>
@@ -5934,6 +6041,694 @@ class AppLocalizationsEn extends AppLocalizations {
       locale: localeName,
       other: '$count gifts are still pending',
       one: '$count gift is still pending',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get groupsSheetTitle => 'Your groups';
+
+  @override
+  String get groupsSheetHint =>
+      'Only the open one updates. Names are only visible on this phone.';
+
+  @override
+  String groupsButtonLabel(String name) {
+    return 'Open group: $name. Switch group';
+  }
+
+  @override
+  String groupsButtonPendingLabel(String name) {
+    return 'Open group: $name, with unsent changes. Switch group';
+  }
+
+  @override
+  String groupsNameLabelSemantics(String name) {
+    return 'Group: $name';
+  }
+
+  @override
+  String get groupsStatusUpToDate => 'Up to date';
+
+  @override
+  String get groupsStatusPending => 'Unsent changes';
+
+  @override
+  String get groupsStatusLocal => 'Only on this phone';
+
+  @override
+  String get groupsStatusStopped => 'Not syncing';
+
+  @override
+  String get groupsStatusBroken => 'Can\'t be opened';
+
+  @override
+  String get groupsStatusRemoving => 'Removal not finished';
+
+  @override
+  String get groupsStatusTransferred => 'Moved to another phone. Read only';
+
+  @override
+  String get groupsCodeReady => 'Code ready';
+
+  @override
+  String get groupsCodeMissing => 'No recovery code';
+
+  @override
+  String get groupsCodeUnchecked => 'Code not checked';
+
+  @override
+  String get groupsCodeAttention => 'Check the recovery code';
+
+  @override
+  String groupsOpenStatus(String status) {
+    return 'Open · $status';
+  }
+
+  @override
+  String groupsSettingsOpenGroup(String status) {
+    return 'Open group · $status';
+  }
+
+  @override
+  String get groupsSettingsSwitch => 'Switch';
+
+  @override
+  String get groupsSettingsAddHint =>
+      'Separate from this one: other people and gifts.';
+
+  @override
+  String get groupsCreate => 'Create a group';
+
+  @override
+  String get groupsJoin => 'Join a group';
+
+  @override
+  String get groupsManage => 'Manage groups';
+
+  @override
+  String groupsLimitHint(int max) {
+    return 'Up to $max groups on this phone. Remove one to add another.';
+  }
+
+  @override
+  String groupsLimitTitle(int max) {
+    return 'You already have $max groups';
+  }
+
+  @override
+  String get groupsAddTitle => 'Add another group';
+
+  @override
+  String get groupsAddHint =>
+      'Kept apart from the one you have: no shared people, wishes or purchases.';
+
+  @override
+  String get groupsCreateEmpty => 'Create an empty group';
+
+  @override
+  String get groupsCreateEmptyHint =>
+      'To start from scratch, for example for the cousins.';
+
+  @override
+  String get groupsJoinHint =>
+      'With the QR code or link from someone already in it.';
+
+  @override
+  String get groupsNameBothTitle => 'Name them';
+
+  @override
+  String get groupsNameBothHint =>
+      'Only visible on this phone. You can change them any time.';
+
+  @override
+  String get groupsNameOneTitle => 'Name it';
+
+  @override
+  String get groupsNameOneHint =>
+      'Only visible on this phone. You can change it any time.';
+
+  @override
+  String get groupsJoinedTitle => 'You\'re in';
+
+  @override
+  String get groupsJoinedHint =>
+      'What do you want to call this group? Only visible on this phone.';
+
+  @override
+  String get groupsCurrentNameField => 'The one you have';
+
+  @override
+  String get groupsNewNameField => 'The new one';
+
+  @override
+  String get groupsNameField => 'Group name';
+
+  @override
+  String get groupsDefaultName => 'Home';
+
+  @override
+  String get groupsSuggestionCousins => 'Cousins';
+
+  @override
+  String get groupsSuggestionFriends => 'Friends';
+
+  @override
+  String get groupsSuggestionWork => 'Work';
+
+  @override
+  String get groupsNameTaken => 'You already have a group with that name.';
+
+  @override
+  String groupsCreateNamed(String name) {
+    return 'Create \"$name\"';
+  }
+
+  @override
+  String get groupsCreateButton => 'Create group';
+
+  @override
+  String get groupsSaveAndOpen => 'Save and open';
+
+  @override
+  String get groupsRenameTitle => 'Rename';
+
+  @override
+  String get groupsRenameHint =>
+      'Only visible on this phone. Nothing changes for others.';
+
+  @override
+  String groupsAddedNotice(String name) {
+    return 'Group \"$name\" added.';
+  }
+
+  @override
+  String groupsPendingNotice(String name) {
+    return 'Changes in \"$name\" will be sent when you go back to that group.';
+  }
+
+  @override
+  String groupsRemovedNotice(String name) {
+    return '\"$name\" was removed from this phone.';
+  }
+
+  @override
+  String get groupsPendingNoteTitle => 'Unsent changes.';
+
+  @override
+  String get groupsPendingNoteBody =>
+      'They\'ll be sent when the connection is back.';
+
+  @override
+  String get groupsManageTitle => 'Groups on this phone';
+
+  @override
+  String get groupsManageHint => 'Names are only visible on this phone.';
+
+  @override
+  String get groupsOpenThis => 'Open this group';
+
+  @override
+  String get groupsThisPhoneSection => 'On this phone';
+
+  @override
+  String get groupsStopSync => 'Stop syncing';
+
+  @override
+  String get groupsStopSyncHint =>
+      'You keep a copy here. It won\'t send or receive changes.';
+
+  @override
+  String get groupsRemoveRow => 'Remove this group from this phone';
+
+  @override
+  String groupsRemoveRowHint(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'The other groups stay as they are.',
+      one: 'The other group stays as it is.',
+    );
+    return 'Its data is deleted from this phone. $_temp0';
+  }
+
+  @override
+  String groupsRemoveTitle(String name) {
+    return 'Remove \"$name\" from this phone?';
+  }
+
+  @override
+  String groupsRemoveDataOneOther(String other) {
+    return 'Its people and gifts are deleted from this phone. \"$other\" and the PIN don\'t change.';
+  }
+
+  @override
+  String get groupsRemoveData =>
+      'Its people and gifts are deleted from this phone. Your other groups and the PIN don\'t change.';
+
+  @override
+  String get groupsRemoveAccess =>
+      'This phone and its browsers lose access. Other phones keep their copy.';
+
+  @override
+  String get groupsRemoveOnlyHere =>
+      'This group is only on this phone: there is no other copy and this cannot be undone.';
+
+  @override
+  String get groupsRemoveCodeStops => 'Its recovery code will stop working.';
+
+  @override
+  String get groupsRemovePending =>
+      'There are unsent changes. The app will try to send them before leaving.';
+
+  @override
+  String get groupsRemoveNoCodeOthers =>
+      'This group has no recovery code. To have it here again, someone will need to invite you from another phone.';
+
+  @override
+  String get groupsRemoveNoCodeUnknown =>
+      'This group has no recovery code. If it isn\'t on any other phone, its people and gifts are lost for good.';
+
+  @override
+  String get groupsRemoveNoCodeOnly =>
+      'There is no recovery code and no other copy: its people and gifts are lost for good.';
+
+  @override
+  String get groupsRemoveBroken =>
+      'It can\'t be opened, so it is only removed from this phone.';
+
+  @override
+  String get groupsRemoveTransferred =>
+      'This group moved to another phone. Only the read-only copy here is deleted.';
+
+  @override
+  String groupsRemoveConfirm(String name) {
+    return 'Remove \"$name\"';
+  }
+
+  @override
+  String get groupsOfflineTitle => 'Couldn\'t reach the server';
+
+  @override
+  String groupsOfflineBody(String name) {
+    return '\"$name\" is still on this phone. Try again later or remove it from this phone only.';
+  }
+
+  @override
+  String get groupsOfflineLater => 'Try again later';
+
+  @override
+  String get groupsOfflineLocal => 'Remove from this phone only';
+
+  @override
+  String get groupsLocalOnlyTitle => 'Remove from this phone only?';
+
+  @override
+  String groupsLocalOnlyPending(String name) {
+    return 'Unsent changes in \"$name\" will be lost.';
+  }
+
+  @override
+  String get groupsLocalOnlyAccess =>
+      'This phone, its browsers and the recovery code may still give access until someone removes them from another phone.';
+
+  @override
+  String get groupsLocalOnlyAccessNoCode =>
+      'This phone and its browsers may still give access until someone removes them from another phone.';
+
+  @override
+  String get groupsLocalOnlyConfirm => 'Remove here only';
+
+  @override
+  String get groupsImportTitle => 'Add the copy';
+
+  @override
+  String get groupsImportHint =>
+      'Check which group it goes to. Groups aren\'t mixed.';
+
+  @override
+  String get groupsImportWrongGroup => 'This copy isn\'t from this group';
+
+  @override
+  String groupsImportNotOpen(String name) {
+    return 'Note: \"$name\" isn\'t the group you have open.';
+  }
+
+  @override
+  String groupsImportConfirm(String name) {
+    return 'Add to \"$name\"';
+  }
+
+  @override
+  String get groupsImportChoose => 'Choose a group';
+
+  @override
+  String get groupsImportNoneTitle =>
+      'This copy doesn\'t belong to any group on this phone';
+
+  @override
+  String get groupsImportNoneBody => 'Nothing was added.';
+
+  @override
+  String groupsSwitchingTitle(String name) {
+    return 'Opening \"$name\"';
+  }
+
+  @override
+  String groupsSwitchingSaving(String name) {
+    return 'Saving changes in \"$name\"';
+  }
+
+  @override
+  String groupsSwitchingSending(String name) {
+    return 'Sending changes in \"$name\"';
+  }
+
+  @override
+  String get groupsSwitchingWait => 'One moment';
+
+  @override
+  String get groupsUnnamed => 'Unnamed group';
+
+  @override
+  String groupsBrokenNotice(String name) {
+    return '\"$name\" couldn\'t be opened. Nothing was deleted.';
+  }
+
+  @override
+  String get groupsActionFailed => 'That didn\'t work. Nothing has changed.';
+
+  @override
+  String get groupsAddBlockedTitle => 'You can\'t add another group right now';
+
+  @override
+  String get groupsAddBlockedOperation =>
+      'Your group has an unfinished change, such as a recovery or a new code. Once you\'re online it usually finishes by itself. If it doesn\'t, check your recovery code.';
+
+  @override
+  String get groupsAddBlockedOperationAction => 'Check the code';
+
+  @override
+  String get groupsAddBlockedOther =>
+      'This phone holds data the app doesn\'t recognise. It won\'t delete it in case it\'s yours, and while it\'s there you can\'t add another group. The one you have works as usual.';
+
+  @override
+  String get groupsAddBlockedDamaged =>
+      'Something stored for your group doesn\'t add up, so another one can\'t be added. Nothing was deleted and you can keep using it as usual.';
+
+  @override
+  String get groupsAddBlockedStorage =>
+      'The phone couldn\'t read what\'s stored. Nothing has changed: try again in a moment.';
+
+  @override
+  String groupsRemovePin(String name) {
+    return 'Enter your PIN to remove \"$name\" from this phone.';
+  }
+
+  @override
+  String get groupsRemoveBiometric => 'Confirm it\'s you to remove the group';
+
+  @override
+  String groupsRemoving(String name) {
+    return 'Removing \"$name\"';
+  }
+
+  @override
+  String groupsRemoveFailed(String name) {
+    return '\"$name\" couldn\'t be removed. It\'s still on this phone.';
+  }
+
+  @override
+  String repairGroupTitle(String name) {
+    return '\"$name\" couldn\'t be opened';
+  }
+
+  @override
+  String get repairOtherGroups => 'Your other groups are still here.';
+
+  @override
+  String groupsOpenNamed(String name) {
+    return 'Open \"$name\"';
+  }
+
+  @override
+  String eraseAllConfirmGroups(String names) {
+    return 'All your groups ($names), the PIN and the settings are deleted from this phone, and the app starts from scratch. This can\'t be undone. The other phones in each group keep their copy.';
+  }
+
+  @override
+  String get eraseAllConfirmGroupsServer =>
+      'First, this phone disconnects the web browsers you connected with it and leaves the sync of each group. If nobody else is connected to one of them, its encrypted copy is deleted too.';
+
+  @override
+  String get groupsSeeProblem => 'See what\'s wrong';
+
+  @override
+  String groupsBrokenTitle(String name) {
+    return '“$name” can\'t be opened';
+  }
+
+  @override
+  String get groupsBrokenBody =>
+      'Its data can\'t be read on this phone. Nothing was deleted and the other groups work.';
+
+  @override
+  String get groupsBrokenRecover => 'Recover with my code';
+
+  @override
+  String get groupsSearchAgain => 'Search for groups again';
+
+  @override
+  String get groupsOpenAnother => 'Open another group';
+
+  @override
+  String get groupsSearched => 'Groups checked. Nothing was deleted.';
+
+  @override
+  String get groupsStillBroken =>
+      'It still can\'t be opened. Nothing was deleted.';
+
+  @override
+  String groupsOpensAgain(String name) {
+    return '“$name” opens again. Nothing was deleted.';
+  }
+
+  @override
+  String get groupsRecoverOnlyEmpty =>
+      'Only possible on a phone with no group.';
+
+  @override
+  String get groupsRecoverNothingReplaced =>
+      'This phone has other groups: nothing is replaced or deleted here.';
+
+  @override
+  String get groupsRecoverStep1 =>
+      'Install Gift Huddle on a phone with no group.';
+
+  @override
+  String groupsRecoverStep2(String button) {
+    return 'Choose “$button”.';
+  }
+
+  @override
+  String groupsRecoverStep3(String name) {
+    return 'Use the 24 words, the QR code or the file for “$name”.';
+  }
+
+  @override
+  String get groupJoinSheetHint =>
+      'Added separately. The ones you have don\'t change.';
+
+  @override
+  String get groupJoinInvitedTitle => 'You\'re invited to another group';
+
+  @override
+  String get groupJoinInvitedBody =>
+      'It\'s added alongside yours. Nothing changes in the one you have.';
+
+  @override
+  String get groupJoinKnown => 'This group is already on this phone.';
+
+  @override
+  String get groupJoinRetrying => 'No connection. Still trying.';
+
+  @override
+  String get groupJoinOneAtATime =>
+      'You\'re halfway through joining this one. Finish or cancel it before opening another invitation.';
+
+  @override
+  String get groupJoinHalfwayNotice =>
+      'You still have to compare a code to join a group.';
+
+  @override
+  String get groupJoinContinue => 'Continue';
+
+  @override
+  String groupJoinedNotice(String name) {
+    return '“$name” is now on this phone.';
+  }
+
+  @override
+  String get groupJoinLostNotice =>
+      'You didn\'t join the group: the invitation is no longer valid. Ask for a new one.';
+
+  @override
+  String get groupJoinDefaultName => 'New group';
+
+  @override
+  String get groupReconnectTitle => 'Reconnect this group';
+
+  @override
+  String get groupReconnectHint =>
+      'With the QR code or link from another phone in the group.';
+
+  @override
+  String get groupReconnectOther =>
+      'This invitation is for another group. To add it, choose “Join another group”.';
+
+  @override
+  String get groupsAccessGiving => 'You\'re giving access to';
+
+  @override
+  String get groupsAccessMatch => 'If it matches, they\'ll join';
+
+  @override
+  String get groupsAccessWeb => 'The web will only see the group';
+
+  @override
+  String get groupsAccessNobody => 'No one yet';
+
+  @override
+  String groupsAccessPhones(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count phones already have access',
+      one: 'Only this phone sees it now',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get groupsNotThisGroup => 'Not this group';
+
+  @override
+  String groupsNameNotSent(String name) {
+    return 'The name “$name” isn\'t sent: only you see it.';
+  }
+
+  @override
+  String groupsCreateLink(String name) {
+    return 'Create link for “$name”';
+  }
+
+  @override
+  String groupsMatchGive(String name) {
+    return 'They match: give access to “$name”';
+  }
+
+  @override
+  String groupsScanConnect(String name) {
+    return 'Scan and connect “$name”';
+  }
+
+  @override
+  String groupsCodeGivesAccess(String name) {
+    return 'This code gives access to “$name”.';
+  }
+
+  @override
+  String get groupsWebOneGroup =>
+      'Each browser sees one group. Switching group on the phone doesn\'t change the web.';
+
+  @override
+  String groupsAccessSent(String name) {
+    return 'Access to “$name” sent. The other phone needs to finish connecting.';
+  }
+
+  @override
+  String groupJoinAddedBeside(String name) {
+    return 'Added separately. “$name” doesn\'t change.';
+  }
+
+  @override
+  String get groupJoinNotNow => 'Not now';
+
+  @override
+  String get groupJoinNoChange => 'Unchanged';
+
+  @override
+  String get groupJoinAdded => 'Added';
+
+  @override
+  String get groupJoinReading => 'Reading the invitation';
+
+  @override
+  String get groupJoinWaitingTitle => 'Waiting for the other phone';
+
+  @override
+  String get groupJoinKeepOpen =>
+      'The other phone needs to stay on the invitation screen.';
+
+  @override
+  String get groupJoinApprovalTitle => 'Waiting for access';
+
+  @override
+  String get groupJoinInstallingTitle => 'You\'ve been given access';
+
+  @override
+  String get groupJoinInstallingBody =>
+      'Saving the group on this phone. One moment.';
+
+  @override
+  String get groupJoinKnownOut =>
+      'To sync it with the person inviting you, reconnect it.';
+
+  @override
+  String get groupJoinKnownOtherCopy =>
+      'This invitation is for another copy of this group. If you connect to it, this phone will leave the one it has now: anyone still in that one won\'t see what you change here.';
+
+  @override
+  String get groupJoinKnownDisconnected =>
+      'You already have this group, but this phone is no longer connected to it. If you reconnect it with this invitation, what\'s here is replaced by what\'s on the other phone, and unsent changes are lost.';
+
+  @override
+  String get groupJoinCancelledTitle => 'You haven\'t joined';
+
+  @override
+  String get groupJoinGoneTitle => 'The invitation no longer works';
+
+  @override
+  String get groupJoinGoneBody =>
+      'It expired or wasn\'t accepted. Ask the person who invited you for another one.';
+
+  @override
+  String get groupJoinUpdateTitle => 'An update is needed';
+
+  @override
+  String get groupJoinOfflineTitle => 'No connection';
+
+  @override
+  String get groupJoinFailedTitle => 'It couldn\'t be completed';
+
+  @override
+  String groupJoinLeftover(String screen) {
+    return 'The other phone may show this one as connected. If so, remove it there in “$screen”.';
+  }
+
+  @override
+  String get groupJoinNoticeOpen => 'Open';
+
+  @override
+  String get groupReconnectPlate => 'You\'re reconnecting';
+
+  @override
+  String groupJoinUntouched(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'The groups you have haven\'t changed.',
+      one: 'The group you have hasn\'t changed.',
     );
     return '$_temp0';
   }

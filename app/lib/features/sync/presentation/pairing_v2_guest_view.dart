@@ -11,8 +11,10 @@ import '../../../core/widgets/sheet_parts.dart';
 import '../../../core/widgets/soft_note.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/application/groups_view_provider.dart';
 import '../../settings/presentation/verify_owner.dart';
 import '../../sharing/presentation/connection_help.dart';
+import '../application/family_device_rows.dart';
 import '../application/pairing_v2_controller.dart';
 import 'code_card.dart';
 import 'sync_texts.dart';
@@ -82,16 +84,38 @@ class _PairingV2GuestViewState extends ConsumerState<PairingV2GuestView> {
     super.dispose();
   }
 
+  /// Whether connecting leaves a copy that other phones may stay in. The list
+  /// of phones is read first: a phone that is alone is not told that it shares.
+  Future<bool> _leavesShared() async {
+    if (!ref.read(pairingV2GuestProvider).otherCopy) return false;
+    final shared = ref.listenManual(openCopySharedProvider, (_, _) {});
+    try {
+      await ref
+          .read(familyDeviceRowsProvider.future)
+          .timeout(const Duration(seconds: 2));
+    } on Object {
+      // Not read: it cannot be ruled out.
+    }
+    if (!mounted) return false;
+    final leaves = shared.read();
+    shared.close();
+    return leaves;
+  }
+
   Future<void> _askReplace() async {
     if (_dialogOpen) {
       return;
     }
     _dialogOpen = true;
+    final leaves = await _leavesShared();
+    if (!mounted) return;
     final l10n = AppLocalizations.of(context);
     final replace = await showRegalosConfirm(
       context,
       title: l10n.joinConflictTitle,
-      body: l10n.joinConflictBody,
+      body: leaves
+          ? '${l10n.groupJoinKnownOtherCopy}\n\n${l10n.joinConflictBody}'
+          : l10n.joinConflictBody,
       confirmLabel: l10n.joinReplace,
       cancelLabel: l10n.actionCancel,
     );
@@ -144,41 +168,43 @@ class _PairingV2GuestViewState extends ConsumerState<PairingV2GuestView> {
       // 1.0.6: este móvil ya no elige persona (la eligió quien invita); un
       // controlador que aún llegara a este paso solo espera.
       case PairingV2GuestPhase.choosePerson:
-        body = const _Progress();
+        body = const PairingProgress();
       case PairingV2GuestPhase.waitingCode:
-        body = _Waiting(
+        body = PairingWaiting(
           text: l10n.pairingV2GuestWaitingCode,
           // 1.0.6: quien invita ha elegido de quién es este móvil.
           assigned: state.hostAssigned ? l10n.pairingV2GuestAssigned : null,
           onCancel: _controller.cancel,
         );
       case PairingV2GuestPhase.compare:
-        body = _Compare(
+        body = PairingCompare(
           code: state.code ?? '',
           onMatch: _controller.confirmCode,
           onNoMatch: _controller.cancel,
         );
       case PairingV2GuestPhase.waitingApproval:
-        body = _Compare(
+        body = PairingCompare(
           code: state.code ?? '',
           waiting: true,
           onMatch: _controller.confirmCode,
           onNoMatch: _controller.cancel,
         );
       case PairingV2GuestPhase.cancelled:
-        body = _Failure(
+        body = PairingFailure(
           text: l10n.pairingV2GuestCancelled,
           onExit: widget.onExit,
         );
       case PairingV2GuestPhase.gone:
-        body = _Failure(text: l10n.joinInviteGone, onExit: widget.onExit);
+        body = PairingFailure(text: l10n.joinInviteGone, onExit: widget.onExit);
       case PairingV2GuestPhase.failed:
-        body = _Failure(
+        body = PairingFailure(
           offline:
               state.notReady &&
               !state.versionMismatch &&
               state.failureCode != 'restore_pending',
-          text: state.failureCode == 'restore_pending'
+          text: state.failureCode == kPairingOtherGroup
+              ? l10n.groupReconnectOther
+              : state.failureCode == 'restore_pending'
               // Una recuperación a medias bloquea unirse: se dice cuál y qué
               // hacer, en vez de quedarse en el progreso.
               ? '${l10n.recoveryProblemPendingTitle}. '
@@ -206,8 +232,9 @@ class _PairingV2GuestViewState extends ConsumerState<PairingV2GuestView> {
   }
 }
 
-class _Progress extends StatelessWidget {
-  const _Progress();
+/// Un paso sin nada que decidir.
+class PairingProgress extends StatelessWidget {
+  const PairingProgress({super.key});
 
   @override
   Widget build(BuildContext context) => const Padding(
@@ -270,8 +297,14 @@ class _PausedState extends State<_Paused> {
   }
 }
 
-class _Waiting extends StatelessWidget {
-  const _Waiting({required this.text, required this.onCancel, this.assigned});
+/// Esperando algo del otro móvil.
+class PairingWaiting extends StatelessWidget {
+  const PairingWaiting({
+    super.key,
+    required this.text,
+    required this.onCancel,
+    this.assigned,
+  });
 
   final String text;
 
@@ -303,8 +336,10 @@ class _Waiting extends StatelessWidget {
   }
 }
 
-class _Compare extends StatelessWidget {
-  const _Compare({
+/// Las seis cifras y si coinciden; con [waiting], ya se ha dicho que sí.
+class PairingCompare extends StatelessWidget {
+  const PairingCompare({
+    super.key,
     required this.code,
     required this.onMatch,
     required this.onNoMatch,
@@ -371,8 +406,10 @@ class _Compare extends StatelessWidget {
   }
 }
 
-class _Failure extends StatelessWidget {
-  const _Failure({
+/// No se ha entrado, por qué y cómo volver a empezar.
+class PairingFailure extends StatelessWidget {
+  const PairingFailure({
+    super.key,
     required this.text,
     required this.onExit,
     this.offline = false,

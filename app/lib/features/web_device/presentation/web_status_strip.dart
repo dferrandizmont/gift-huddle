@@ -31,6 +31,9 @@ enum WebSyncIndicator {
   /// Sin conexión con el servidor.
   offline,
 
+  /// La fecha del aparato debe corregirse para enviar los cambios.
+  clockAhead,
+
   /// Ningún móvil ha confirmado este ordenador: no sube nada hasta entonces.
   awaitingConfirm,
 
@@ -53,6 +56,7 @@ WebSyncIndicator webSyncIndicatorOf(
   bool saving = false,
 }) => switch (state.status) {
   WebSyncStatus.pending when state.commonV4 => switch (state.activity) {
+    WebSyncActivity.clockAhead => WebSyncIndicator.clockAhead,
     WebSyncActivity.offline => WebSyncIndicator.offline,
     WebSyncActivity.uploading => WebSyncIndicator.saving,
     WebSyncActivity.idle =>
@@ -66,6 +70,7 @@ WebSyncIndicator webSyncIndicatorOf(
   WebSyncStatus.confirmed when state.needsVoucher =>
     WebSyncIndicator.awaitingConfirm,
   WebSyncStatus.confirmed => switch (state.activity) {
+    WebSyncActivity.clockAhead => WebSyncIndicator.clockAhead,
     WebSyncActivity.offline => WebSyncIndicator.offline,
     WebSyncActivity.uploading => WebSyncIndicator.saving,
     WebSyncActivity.idle =>
@@ -77,6 +82,7 @@ WebSyncIndicator webSyncIndicatorOf(
 /// «Sin confirmar» es una frase larga y se queda en la franja de arriba.
 bool webSyncInRail(WebSyncIndicator indicator) =>
     indicator != WebSyncIndicator.hidden &&
+    indicator != WebSyncIndicator.clockAhead &&
     indicator != WebSyncIndicator.awaitingConfirm;
 
 /// La franja de arriba del contenido de la web: el aviso de intentos fallidos
@@ -286,6 +292,7 @@ class WebSyncLine extends StatelessWidget {
       WebSyncIndicator.saving => l10n.webGateSaving,
       WebSyncIndicator.saved => l10n.webSyncSaved,
       WebSyncIndicator.offline => l10n.webSyncOffline,
+      WebSyncIndicator.clockAhead => l10n.syncUploadClockAhead,
       WebSyncIndicator.awaitingConfirm => l10n.webSyncAwaitingConfirm,
       WebSyncIndicator.hidden => '',
     };

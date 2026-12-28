@@ -16,7 +16,7 @@ import '../../../core/motion/shared_axis_switcher.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/motion/step_segments.dart';
 import '../../../core/motion/value_switcher.dart';
-import '../../../core/prefs/shared_preferences_provider.dart';
+import '../../../core/prefs/family_preferences.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/sync/envelope.dart' show newFamiliesStartInCommonV4;
 import '../../../core/sync/model.dart';
@@ -290,7 +290,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                   closeRoute(ModalRoute.of(pinContext), true);
                 }
               },
-              onSkip: () => Navigator.of(pinContext).pop(false),
+              onSkip: () => closeOwnRoute(pinContext, false),
             ),
           ),
         );
@@ -307,7 +307,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       // Quien acaba de decir quién es ya sabe que no verá sus regalos en este
       // móvil: el aviso de una vez no sale encima de la guía.
       if (_draft.selfPersonId != null || _draft.selfName.trim().isNotEmpty) {
-        markOwnGiftsHiddenSeen(ref.read(sharedPreferencesProvider));
+        markOwnGiftsHiddenSeen(ref.read(familyPreferencesProvider));
       }
       await commitOnboarding(
         family,

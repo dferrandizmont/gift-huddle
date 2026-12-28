@@ -186,7 +186,7 @@ int _visibleMarks(WidgetTester tester) => tester
     .length;
 
 const _hint = 'Conectado · Falta abrir o actualizar';
-const _plain = 'Conectado a esta familia';
+const _plain = 'Conectado a este grupo';
 const _title = 'Un dispositivo aún no ha completado el cambio';
 const _tap = 'Toca el dispositivo marcado para ver qué hacer.';
 const _webNote =
@@ -384,8 +384,8 @@ void main() {
       expect(find.text(_tap), findsNothing);
       expect(
         find.text(
-          'Abre o actualiza Gift Huddle en los demás dispositivos de la '
-          'familia.',
+          'Abre o actualiza Gift Huddle en los demás dispositivos del '
+          'grupo.',
         ),
         findsOneWidget,
       );

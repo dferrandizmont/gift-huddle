@@ -8,7 +8,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/app.dart';
-import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/picker_field.dart';
@@ -134,7 +133,7 @@ void main() {
     'ensanchar, las veces que haga falta, y se guarda entero',
     (tester, phone) async {
       await _mount(tester, phone);
-      openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+      openGiftEditor(rootContext(tester), recipientId: 'aritz');
       await settle(tester);
       expect(_inPanel, findsOneWidget);
       await tester.enterText(_fields.first, 'Cometa');
@@ -261,10 +260,7 @@ void main() {
               await pointer.addPointer(location: Offset.zero);
               addTearDown(pointer.removePointer);
             }
-            openGiftEditor(
-              rootNavigatorKey.currentContext!,
-              recipientId: 'aritz',
-            );
+            openGiftEditor(rootContext(tester), recipientId: 'aritz');
             await settle(tester);
             if (dirty) await tester.enterText(_fields.first, 'Cometa');
             await _tap(
@@ -311,7 +307,7 @@ void main() {
       await settle(tester);
       final here = router.state.uri.path;
       await settle(tester);
-      openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+      openGiftEditor(rootContext(tester), recipientId: 'aritz');
       await settle(tester);
       await tester.enterText(_fields.first, 'Cometa');
 
@@ -361,7 +357,7 @@ void main() {
       'editor vuelve al panel con lo escrito',
       (tester, phone) async {
         await _mount(tester, phone);
-        openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+        openGiftEditor(rootContext(tester), recipientId: 'aritz');
         await settle(tester);
         await tester.enterText(_fields.first, 'Cometa');
         await _resize(tester, _narrow);
@@ -455,7 +451,7 @@ void main() {
       await _mount(tester, phone);
       for (final (from, to) in [(_wide, _narrow), (_narrow, _wide)]) {
         await _resize(tester, from);
-        openWishEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+        openWishEditor(rootContext(tester), recipientId: 'aritz');
         await settle(tester);
         final title = find
             .descendant(

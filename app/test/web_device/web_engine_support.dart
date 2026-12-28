@@ -21,6 +21,7 @@ class WebHarness {
     this.webPerson = 'leo',
     this.onChanged,
     this.now,
+    this.monotonicNow,
     MemoryVaultStore? store,
   }) : store = store ?? MemoryVaultStore();
 
@@ -28,6 +29,7 @@ class WebHarness {
   /// screen tests reload the family controller from it).
   final void Function()? onChanged;
   final DateTime Function()? now;
+  final Duration Function()? monotonicNow;
 
   /// The person the phone pairs the web for (1.0.6: its own, by default in
   /// the app; the older tests use Leo).
@@ -55,6 +57,7 @@ class WebHarness {
     commonV2Ready: commonV2Ready,
     onChanged: onChanged,
     now: now,
+    monotonicNow: monotonicNow,
   );
   Future<void> setup({
     bool enroll = true,

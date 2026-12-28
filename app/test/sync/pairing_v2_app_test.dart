@@ -36,7 +36,8 @@ import 'package:regalos/features/family/application/protection_providers.dart';
 import 'package:regalos/features/family/application/person_view_provider.dart';
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
-import 'package:regalos/features/family/data/generation_storage.dart' show generationDirectoryKey;
+import 'package:regalos/features/family/data/generation_storage.dart'
+    show generationDirectoryKey;
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/storage.dart';
@@ -2286,7 +2287,10 @@ void main() {
           aritz.container.read(pairingV2HostProvider).phase,
           PairingV2HostPhase.waiting,
         );
-        expect(aritz.container.read(pairingV2HostProvider).guestPersonId, 'leo');
+        expect(
+          aritz.container.read(pairingV2HostProvider).guestPersonId,
+          'leo',
+        );
         await connectV2(aritz, leo, personId: 'leo', scanQr: scanQr);
 
         final aritzStore = aritz.container.read(familyStoreProvider);
@@ -2483,17 +2487,19 @@ void main() {
       final beforeRemoval = aritz.container.read(familyStoreProvider);
       final old = (await beforeRemoval.readSyncV2())!;
       expect(
-        await aritz.container.read(familyControllerProvider.notifier).upsertGift(
-          const Gift(
-            id: 'nora-gift',
-            recipientId: 'nora',
-            title: 'Libro',
-            status: GiftStatus.idea,
-            rawStatus: 'idea',
-            surprise: true,
-            year: 2026,
-          ),
-        ),
+        await aritz.container
+            .read(familyControllerProvider.notifier)
+            .upsertGift(
+              const Gift(
+                id: 'nora-gift',
+                recipientId: 'nora',
+                title: 'Libro',
+                status: GiftStatus.idea,
+                rawStatus: 'idea',
+                surprise: true,
+                year: 2026,
+              ),
+            ),
         isTrue,
       );
       final identity = (await beforeRemoval.load())!.identity;
@@ -3048,7 +3054,12 @@ void main() {
 
       final host = aritz.container.read(familyControllerProvider.notifier);
       await host.upsertRecipient(
-        const Recipient(id: 'aritz-other', name: 'Aritz', colorIndex: 2, archived: false),
+        const Recipient(
+          id: 'aritz-other',
+          name: 'Aritz',
+          colorIndex: 2,
+          archived: false,
+        ),
       );
       for (final (id, person) in [
         ('nora-gift', 'nora'),
@@ -3150,49 +3161,44 @@ void main() {
     },
   );
 
-  test(
-    'RG 4: una vuelta en silencio sin novedades renueva la hora de '
-    '«Sincronizado hace N min»',
-    () async {
-      final previous = newFamiliesStartInCommonV4;
-      newFamiliesStartInCommonV4 = true;
-      addTearDown(() => newFamiliesStartInCommonV4 = previous);
-      final aritz = await familyOwner();
-      final leo = await phone();
-      expect(
-        await leo.container.read(identityRulesProvider.future),
-        IdentityRules.legacy,
-      );
-      await aritz.container
-          .read(pairingV2HostProvider.notifier)
-          .start(guestPerson: 'leo');
-      await aritz.container
-          .read(syncControllerProvider.notifier)
-          .acceptSurpriseMigrationNotice();
-      await connectV2(aritz, leo, personId: 'leo');
-      expect(
-        await leo.container.read(identityRulesProvider.future),
-        IdentityRules.common4,
-      );
-      final sync = aritz.container.read(syncControllerProvider.notifier);
-      await sync.syncNow();
-      await sync.syncNow();
-      final before = aritz.container.read(syncControllerProvider);
-      expect(before.phase, SyncPhase.synced);
-      // Sin ningún cambio, pasados 16 minutos: «Sincronizar ahora» confirma
-      // con el servidor y la hora avanza (antes se quedaba en «hace 16 min»).
-      final later = Clock(
-        () => DateTime.now().add(const Duration(minutes: 16)),
-      );
-      await withClock(later, sync.syncNow);
-      final after = aritz.container.read(syncControllerProvider);
-      expect(after.phase, SyncPhase.synced);
-      expect(
-        after.lastSyncAt!.difference(before.lastSyncAt!),
-        greaterThanOrEqualTo(const Duration(minutes: 15)),
-      );
-    },
-  );
+  test('RG 4: una vuelta en silencio sin novedades renueva la hora de '
+      '«Sincronizado hace N min»', () async {
+    final previous = newFamiliesStartInCommonV4;
+    newFamiliesStartInCommonV4 = true;
+    addTearDown(() => newFamiliesStartInCommonV4 = previous);
+    final aritz = await familyOwner();
+    final leo = await phone();
+    expect(
+      await leo.container.read(identityRulesProvider.future),
+      IdentityRules.legacy,
+    );
+    await aritz.container
+        .read(pairingV2HostProvider.notifier)
+        .start(guestPerson: 'leo');
+    await aritz.container
+        .read(syncControllerProvider.notifier)
+        .acceptSurpriseMigrationNotice();
+    await connectV2(aritz, leo, personId: 'leo');
+    expect(
+      await leo.container.read(identityRulesProvider.future),
+      IdentityRules.common4,
+    );
+    final sync = aritz.container.read(syncControllerProvider.notifier);
+    await sync.syncNow();
+    await sync.syncNow();
+    final before = aritz.container.read(syncControllerProvider);
+    expect(before.phase, SyncPhase.synced);
+    // Sin ningún cambio, pasados 16 minutos: «Sincronizar ahora» confirma
+    // con el servidor y la hora avanza (antes se quedaba en «hace 16 min»).
+    final later = Clock(() => DateTime.now().add(const Duration(minutes: 16)));
+    await withClock(later, sync.syncNow);
+    final after = aritz.container.read(syncControllerProvider);
+    expect(after.phase, SyncPhase.synced);
+    expect(
+      after.lastSyncAt!.difference(before.lastSyncAt!),
+      greaterThanOrEqualTo(const Duration(minutes: 15)),
+    );
+  });
 
   test(
     'F1: Nora incorpora a Leo tras el corte y los regaladores convergen',
@@ -4457,19 +4463,15 @@ void main() {
         .identity!
         .listId;
     // Quien tenga la clave v1 (o cualquiera, con el listId) enseña un QR v1.
-    for (final replace in [false, true]) {
-      final qr = PairingPayload(
-        listId: listId,
-        key: await FamilyKey.generate(),
-        deviceName: 'Intruso',
-      ).toQrText();
-      await expectLater(
-        b.container
-            .read(pairingServiceProvider)
-            .joinFromQr(qr, replace: replace),
-        throwsA(isA<V1PairingOnV2Exception>()),
-      );
-    }
+    final qr = PairingPayload(
+      listId: listId,
+      key: await FamilyKey.generate(),
+      deviceName: 'Intruso',
+    ).toQrText();
+    await expectLater(
+      b.container.read(pairingServiceProvider).joinFromQr(qr),
+      throwsA(isA<V1PairingOnV2Exception>()),
+    );
     expect((await store.readSyncV2())!.syncId, v2Before.syncId);
     expect(
       b.container.read(familyControllerProvider.notifier).familyKey,

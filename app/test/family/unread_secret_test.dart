@@ -84,9 +84,8 @@ void main() {
         final first = await phone();
         await loaded(first);
         if (joined) {
-          await controller(
-            first,
-          ).joinFamily(payload: _invitation('lista'), deviceName: 'Leo');
+          await controller(first)
+              .joinFamily(payload: _invitation('lista'), deviceName: 'Leo');
         } else {
           await controller(first).createFamily(deviceName: 'Pixel');
         }
@@ -98,22 +97,25 @@ void main() {
         await loaded(first);
       });
 
-      test('normal use only takes the inventory of the startup sweep', () async {
-        secrets.lists = 0;
-        final p = await phone();
-        expect((await loaded(p)).hasFamily, isTrue);
-        expect(secrets.lists, 1);
-        await controller(p).upsertRecipient(
-          const Recipient(
-            id: 'nora',
-            name: 'Nora',
-            colorIndex: 1,
-            archived: false,
-          ),
-        );
-        await store(p).load();
-        expect(secrets.lists, 1);
-      });
+      test(
+        'normal use only takes the inventory of the startup sweep',
+        () async {
+          secrets.lists = 0;
+          final p = await phone();
+          expect((await loaded(p)).hasFamily, isTrue);
+          expect(secrets.lists, 1);
+          await controller(p).upsertRecipient(
+            const Recipient(
+              id: 'nora',
+              name: 'Nora',
+              colorIndex: 1,
+              archived: false,
+            ),
+          );
+          await store(p).load();
+          expect(secrets.lists, 1);
+        },
+      );
 
       for (final key in ['family.identity', 'family.localKey', 'family.key']) {
         test('$key missing once goes unnoticed', () async {
@@ -225,9 +227,8 @@ void main() {
   test('a pointer that reads as missing is not «no family»', () async {
     final first = await phone();
     await loaded(first);
-    await controller(
-      first,
-    ).joinFamily(payload: _invitation('lista'), deviceName: 'Leo');
+    await controller(first)
+        .joinFamily(payload: _invitation('lista'), deviceName: 'Leo');
     first.restart();
     await loaded(first);
     final before = contents();
@@ -247,13 +248,10 @@ void main() {
   test('an older family never opens in place of the installed one', () async {
     final first = await phone();
     await loaded(first);
+    // Without data: only then can another list take its place in v1.
     await controller(first).createFamily(deviceName: 'Pixel');
-    await controller(first).upsertRecipient(_aritz);
-    await controller(first).joinFamily(
-      payload: _invitation('lista'),
-      deviceName: 'Leo',
-      replace: true,
-    );
+    await controller(first)
+        .joinFamily(payload: _invitation('lista'), deviceName: 'Leo');
     first.restart();
     expect((await loaded(first)).identity!.listId, 'lista');
     final before = contents();
@@ -313,11 +311,22 @@ void main() {
       });
     }
 
-    test('is still discarded when its key is gone', () async {
+    test('only stops recovery when its key is gone', () async {
       secrets.values.remove(recoveryJournalKey);
+      final kept = contents();
       expect(await journal.readRestore(), isNull);
-      expect(files.files, isNot(contains(recoveryJournalFile)));
+      expect(await journal.hasUnreadableJournal(), isTrue);
+      expect(contents(), kept);
+      // Its repair, that somebody asks for, sets it aside.
+      expect(await journal.replaceUnreadable(), isTrue);
+      expect(await journal.hasUnreadableJournal(), isFalse);
       expect(secrets.values, isNot(contains('family.recoveryRestoring')));
+      expect(
+        files.files.keys.where(
+          (name) => name.startsWith(recoveryJournalKeptPrefix),
+        ),
+        hasLength(1),
+      );
     });
   });
 
@@ -338,10 +347,13 @@ void main() {
     await createWorks(p);
   });
 
-  test('a document without identity nor key does not block a new one', () async {
-    files.files['family.doc'] = Uint8List(64);
-    await createWorks(await phone());
-  });
+  test(
+    'a document without identity nor key does not block a new one',
+    () async {
+      files.files['family.doc'] = Uint8List(64);
+      await createWorks(await phone());
+    },
+  );
 
   for (final wiped in [true, false]) {
     test('iPhone: reinstalling over an old keychain starts without a family '

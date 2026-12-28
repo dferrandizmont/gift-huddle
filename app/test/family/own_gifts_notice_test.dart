@@ -6,13 +6,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/prefs/family_preferences.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:regalos/core/theme/theme.dart';
 import 'package:regalos/core/widgets/secret_block.dart';
 import 'package:regalos/features/family/application/own_gifts_notice.dart';
 import 'package:regalos/features/family/presentation/own_gifts_notice_listener.dart';
 import 'package:regalos/l10n/app_localizations.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/fonts.dart';
 import '../helpers/pump_app.dart';
@@ -51,8 +51,8 @@ void main() {
   setUpAll(loadInter);
 
   group('cuándo toca el aviso', () {
-    Future<SharedPreferences> prefs([Map<String, Object> v = const {}]) =>
-        mockPrefs(v);
+    Future<FamilyPreferences> prefs([Map<String, Object> v = const {}]) async =>
+        FamilyPreferences(await mockPrefs(v));
 
     test('oculto y sin avisar nunca: avisa una vez y lo apunta', () async {
       final p = await prefs();
@@ -106,8 +106,8 @@ void main() {
   });
 
   group('en RG 4', () {
-    Future<SharedPreferences> prefs([Map<String, Object> v = const {}]) =>
-        mockPrefs(v);
+    Future<FamilyPreferences> prefs([Map<String, Object> v = const {}]) async =>
+        FamilyPreferences(await mockPrefs(v));
 
     test('el aviso de «no se ven tus regalos» es el mismo para toda persona '
         'y no depende de lo que haya dentro', () async {
@@ -130,21 +130,23 @@ void main() {
       }
     });
 
-    test('«se ha quedado solo» no se dice, y se apunta que ya no está oculto',
-        () async {
-      final p = await prefs({
-        kOwnGiftsHiddenSeenKey: true,
-        kOwnGiftsWasHiddenKey: true,
-      });
-      expect(nextOwnGiftsNotice(p, _aloneV4), isNull);
-      expect(p.getBool(kOwnGiftsWasHiddenKey), isFalse);
-      // Con el formato anterior, sigue igual.
-      final q = await prefs({
-        kOwnGiftsHiddenSeenKey: true,
-        kOwnGiftsWasHiddenKey: true,
-      });
-      expect(nextOwnGiftsNotice(q, _alone)?.kind, OwnGiftsNoticeKind.alone);
-    });
+    test(
+      '«se ha quedado solo» no se dice, y se apunta que ya no está oculto',
+      () async {
+        final p = await prefs({
+          kOwnGiftsHiddenSeenKey: true,
+          kOwnGiftsWasHiddenKey: true,
+        });
+        expect(nextOwnGiftsNotice(p, _aloneV4), isNull);
+        expect(p.getBool(kOwnGiftsWasHiddenKey), isFalse);
+        // Con el formato anterior, sigue igual.
+        final q = await prefs({
+          kOwnGiftsHiddenSeenKey: true,
+          kOwnGiftsWasHiddenKey: true,
+        });
+        expect(nextOwnGiftsNotice(q, _alone)?.kind, OwnGiftsNoticeKind.alone);
+      },
+    );
 
     test('el formato forma parte de la situación', () {
       expect(_hidden == _hiddenV4, isFalse);
@@ -188,8 +190,10 @@ void main() {
       await tester.pump();
       await tester.pumpAndSettle();
       expect(find.byType(OwnGiftsNoticeDialog), findsOneWidget);
-      expect(find.textContaining('no se ven los regalos para Aritz'),
-          findsOneWidget);
+      expect(
+        find.textContaining('no se ven los regalos para Aritz'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('Entendido'));
       await tester.pumpAndSettle();
 
@@ -258,7 +262,7 @@ void main() {
       expect(
         find.text(
           'En este móvil no se ven los regalos para Aritz. Solo otra persona '
-          'de la familia puede cambiarlo, desde su móvil.',
+          'del grupo puede cambiarlo, desde su móvil.',
         ),
         findsOneWidget,
       );

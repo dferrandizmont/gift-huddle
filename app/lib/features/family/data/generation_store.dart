@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,7 +22,6 @@ import 'recovery_store.dart';
 import 'storage.dart';
 import 'storage_providers.dart';
 
-const _confirmedEraseFile = 'family.confirmedErase';
 const _recoveryWorkspaceMaxAge = Duration(days: 30);
 final _recoveryWorkspacePrefix = RegExp(
   r'^(generation|recovery\.read)\.([A-Za-z0-9_-]{22})\.',
@@ -108,20 +106,31 @@ class PreparedGeneration {
   }
 }
 
-/// Two (or more preserved branches of) complete local contexts. No generation
-/// is pruned automatically; only [eraseAllConfirmed] deletes them. Use root
-/// app stores. Public mutating operations
+/// Two (or more preserved branches of) complete local contexts. Pruning keeps
+/// every registered generation. Use stable family stores. Public mutating operations
 /// are serialized; the application must hold its family queue across network
 /// work and invalidate/reload in-memory family state after activate/recover.
 class GenerationStore {
-  GenerationStore({required SecretStore secrets, required FileStore files})
-    : _secrets = secrets,
-      _files = files,
-      journal = RenewalJournalStore(secrets: secrets, files: files),
-      _queue = GenerationStorageQueue.on(secrets, 'generations');
+  GenerationStore({
+    required SecretStore secrets,
+    required FileStore files,
+    this._beforeListChange,
+    this._isInstalledList,
+  }) : _secrets = secrets,
+       _files = files,
+       journal = RenewalJournalStore(secrets: secrets, files: files),
+       _queue = GenerationStorageQueue.on(
+         secrets,
+         generationDirectoryQueueName,
+       );
 
   final SecretStore _secrets;
   final FileStore _files;
+  final Future<void> Function()? _beforeListChange;
+
+  /// Whether the index of the phone agrees that this list is the installed
+  /// one. Null where there is no index.
+  final bool Function(String listId)? _isInstalledList;
   final GenerationStorageQueue _queue;
   final RenewalJournalStore journal;
   final Map<String, GenerationContext> _contexts = {};
@@ -139,15 +148,12 @@ class GenerationStore {
             recoveryStaging: staging,
           );
     final keys = DeviceKeysStore(secrets);
+    final files = GenerationFileStore(_files, secrets);
     return GenerationContext._(
       syncId: syncId,
       deviceKeys: keys,
-      giftDeletes: GiftDeleteStore(secrets, _files),
-      family: FamilyStore(
-        secrets: secrets,
-        files: GenerationFileStore(_files, secrets),
-        deviceKeys: keys,
-      ),
+      giftDeletes: GiftDeleteStore(secrets, files),
+      family: FamilyStore(secrets: secrets, files: files, deviceKeys: keys),
     );
   });
 
@@ -280,112 +286,177 @@ class GenerationStore {
     return _context(syncId, prefix: 'recovery.read.$syncId.', staging: true);
   }
 
-  /// Sweep temporary namespaces at startup. Legacy workspaces without a
-  /// timestamp start aging when first seen. A live restore keeps its buffers.
+  /// Sweep owned temporary workspaces. Legacy readers may have a credential
+  /// but no timestamp yet. Untagged generation files have uncertain ownership.
+  ///
+  /// A family recovered with a code lives in what was one of them, so nothing
+  /// is erased unless it is proven which family is installed: with a selector
+  /// that does not answer, without a family, or if the index of the phone does
+  /// not agree, everything stays for another start.
+  ///
   /// Throws [FamilyStoreUnavailable] if the inventory shows a selector that
   /// cannot be read: loading now could open an older family in its place.
-  Future<void> pruneRecoveryWorkspaces(RecoveryJournal? restore) => _queue.run(
-    () async {
-      final files = _files;
-      final secrets = _secrets;
-      if (restore?.phase == RecoveryPhase.active) restore = null;
-      final payload = restore?.data['payload'];
-      final identity = payload is Map ? payload['identity'] : null;
-      final readerId = identity is Map ? identity['sid'] : null;
-      final now = clock.now().millisecondsSinceEpoch;
-      var unread = false;
-      try {
-        final directory = await GenerationDirectory.read(_secrets);
-        Set<String>? keys;
-        if (secrets is ListableSecretStore) {
-          try {
-            keys = (await secrets.listKeys()).toSet();
-          } on Object {
-            // Still sweep workspaces found in the files if enumeration fails.
-          }
+  Future<void> pruneRecoveryWorkspaces(
+    RecoveryJournal? restore, {
+    Future<void> Function()? clearGate,
+  }) => _queue.run(() async {
+    final files = _files;
+    final secrets = _secrets;
+    // The one that became the family. Its journal outlives the directory.
+    final activated = restore?.phase == RecoveryPhase.active
+        ? restore!.operationId
+        : null;
+    if (activated != null) restore = null;
+    final payload = restore?.data['payload'];
+    final identity = payload is Map ? payload['identity'] : null;
+    final readerId = identity is Map ? identity['sid'] : null;
+    final now = clock.now().millisecondsSinceEpoch;
+    var unread = false;
+    try {
+      final directory = await GenerationDirectory.read(secrets);
+      // Every start comes through here: what the inventory already answers is
+      // not read again.
+      Set<String>? keys;
+      if (secrets is ListableSecretStore) {
+        try {
+          keys = (await secrets.listKeys()).toSet();
+        } on Object {
+          // Without it nothing is swept, but the gate is still looked at.
         }
-        // Read once: every check below must talk about the same namespace.
-        final legacyPrefix = directory == null
-            ? await legacyFamilyPrefix(_secrets)
-            : '';
-        if (keys != null &&
-            installedGenerationUnknown(keys, directory, legacyPrefix)) {
-          // Listing makes the store forget the miss: ask once more.
-          unread = installedGenerationUnknown(
-            keys,
-            await GenerationDirectory.read(_secrets),
-            await legacyFamilyPrefix(_secrets),
-          );
-          if (unread) throw const FamilyStoreUnavailable();
-          return;
-        }
-        // Without a directory the installed family can only be the original
-        // one or a v1 join. If the key store does not show it, a workspace may
-        // be the family itself: leave them all for another startup.
-        if (directory == null &&
-            (keys == null ||
-                !keys.contains('${legacyPrefix}family.identity'))) {
-          return;
-        }
-        // Without a directory, a v1 join lives in its own namespace: it is the
-        // installed family, not a temporary workspace.
-        final installed = {
-          if (directory == null)
-            legacyPrefix
-          else
-            for (final entry in directory.entries.entries)
-              directory.storagePrefixes[entry.key] ??
-                  (entry.value.legacy ? '' : 'generation.${entry.key}.'),
-        };
-        final names = {
-          if (files is ListableFileStore) ...await files.listNames(),
-          ...?keys,
-        };
-        final workspaces = {
-          for (final name in names)
-            if (_recoveryWorkspacePrefix.firstMatch(name) case final match?)
-              match[0]!: (isReader: match[1] == 'recovery.read', id: match[2]!),
-        };
-        for (final entry in workspaces.entries) {
-          final prefix = entry.key;
-          final (isReader: isReader, id: id) = entry.value;
-          if (installed.contains(prefix) &&
-              names.contains('$prefix$recoveryWorkspaceAgeFile')) {
-            // Installed by a version that left it marked as temporary.
-            await files.delete('$prefix$recoveryWorkspaceAgeFile');
-          }
-          if (installed.contains(prefix) ||
-              (isReader &&
-                  restore != null &&
-                  (readerId == null || readerId == id)) ||
-              (!isReader && id == restore?.operationId)) {
-            continue;
-          }
-          final workspace = isReader ? recoveryReader(id) : recoveryStaging(id);
-          final ageBytes = await files.read('$prefix$recoveryWorkspaceAgeFile');
-          final age = ageBytes == null
-              ? null
-              : int.tryParse(utf8.decode(ageBytes, allowMalformed: true));
-          if (age == null || age > now) {
-            await workspace.family.touchRecoveryWorkspace();
-          } else if (now - age >= _recoveryWorkspaceMaxAge.inMilliseconds) {
-            await workspace.family.clearRecoveryWorkspace();
-          }
-        }
-      } on Object {
-        // Startup can continue if temporary storage could not be swept.
-        if (unread) rethrow;
       }
-    },
-  );
+      // Read once: every check below must talk about the same namespace.
+      final legacyPrefix = keys?.contains(legacyFamilyNamespaceKey) ?? true
+          ? await legacyFamilyPrefix(secrets)
+          : '';
+      if (keys != null &&
+          installedGenerationUnknown(keys, directory, legacyPrefix)) {
+        // Listing makes the store forget the miss: ask once more.
+        unread = installedGenerationUnknown(
+          keys,
+          await GenerationDirectory.read(secrets),
+          await legacyFamilyPrefix(secrets),
+        );
+        if (unread) throw const FamilyStoreUnavailable();
+        return;
+      }
+      if (restore == null &&
+          (keys?.contains(recoveryRestoringKey) ??
+              await secrets.read(recoveryRestoringKey) != null)) {
+        if (clearGate == null) return;
+        await clearGate();
+      }
+      if (keys == null && secrets is ListableSecretStore) return;
+      // Without a directory the family can only be the original one. If it is
+      // not there, a workspace may be the family itself.
+      if (keys != null &&
+          directory == null &&
+          !keys.contains('${legacyPrefix}family.identity')) {
+        return;
+      }
+      final installed = {
+        legacyPrefix,
+        if (directory != null)
+          for (final id in directory.entries.keys) ...[
+            directory.prefixFor(id),
+            'recovery.read.$id.',
+          ],
+      };
+      final names = {
+        if (files is ListableFileStore) ...await files.listNames(),
+        ...?keys,
+      };
+      // Installed ones stopped being temporary, and 1.0.16 left their age.
+      for (final prefix in installed) {
+        if (prefix.startsWith('generation.') &&
+            names.contains('$prefix$recoveryWorkspaceAgeFile')) {
+          await files.delete('$prefix$recoveryWorkspaceAgeFile');
+        }
+      }
+      bool? proven;
+      final workspaces = {
+        for (final name in names)
+          if (_recoveryWorkspacePrefix.firstMatch(name) case final match?)
+            match[0]!: (isReader: match[1] == 'recovery.read', id: match[2]!),
+      };
+      for (final entry in workspaces.entries) {
+        final prefix = entry.key;
+        final (isReader: isReader, id: id) = entry.value;
+        if (installed.contains(prefix) ||
+            (isReader &&
+                restore != null &&
+                (readerId == null || readerId == id)) ||
+            (!isReader && id == (restore?.operationId ?? activated))) {
+          continue;
+        }
+        final ageName = '$prefix$recoveryWorkspaceAgeFile';
+        final ageBytes = names.contains(ageName)
+            ? await files.read(ageName)
+            : null;
+        final age = ageBytes == null
+            ? null
+            : int.tryParse(utf8.decode(ageBytes, allowMalformed: true));
+        if (ageBytes != null && (age == null || age < 0 || age > now)) continue;
+        if (age == null &&
+            (!isReader ||
+                await secrets.read('$prefix$kDeviceKeysSecret') == null)) {
+          continue;
+        }
+        final workspace = isReader ? recoveryReader(id) : recoveryStaging(id);
+        if (age == null) {
+          await workspace.family.touchRecoveryWorkspace();
+        } else if (now - age >= _recoveryWorkspaceMaxAge.inMilliseconds) {
+          // Read only when there is something to erase.
+          proven ??= await _familyProven(directory, legacyPrefix, names);
+          if (!proven) return;
+          await workspace.family.clearRecoveryWorkspace();
+        }
+      }
+    } on Object {
+      // Leave the remaining workspaces for a later startup if inventory or
+      // ownership could not be established.
+      if (unread) rethrow;
+    }
+  });
 
-  /// An installed family is not a temporary workspace. Startup removes the
-  /// mark if this is interrupted.
-  Future<void> _forgetRecoveryWorkspaceAge(String prefix) async {
+  /// The same check for a start that must not sweep: throws
+  /// [FamilyStoreUnavailable] while nobody can tell which generation is the
+  /// installed one.
+  Future<void> requireKnownGeneration() => _queue.run(() async {
+    if (await GenerationDirectory.read(_secrets) != null) return;
+    try {
+      await requireNoUnreadSelector(_secrets);
+    } on FamilyStoreUnavailable {
+      // Listing makes the store forget the miss: ask once more.
+      if (await GenerationDirectory.read(_secrets) == null) rethrow;
+    }
+  });
+
+  /// Whether the installed family is there and everybody says the same of it.
+  Future<bool> _familyProven(
+    GenerationDirectory? directory,
+    String legacyPrefix,
+    Set<String> names,
+  ) async {
+    final prefix = directory?.prefixFor(directory.active) ?? legacyPrefix;
+    if (_files is ListableFileStore && !names.contains('${prefix}family.doc')) {
+      return false;
+    }
+    final raw = await _secrets.read('${prefix}family.identity');
+    if (raw == null) return false;
+    final listId = (jsonDecode(raw) as Map)['listId'];
+    return listId is String &&
+        (directory == null ||
+            directory.entries[directory.active]!.listId == listId) &&
+        (_isInstalledList?.call(listId) ?? true);
+  }
+
+  /// An installed workspace is not temporary any more. If this fails, the next
+  /// start does it.
+  Future<void> _keepWorkspace(String prefix) async {
     try {
       await _files.delete('$prefix$recoveryWorkspaceAgeFile');
     } on Object {
-      // The activation is already durable.
+      // The family is already active.
     }
   }
 
@@ -449,7 +520,7 @@ class GenerationStore {
     final directory = await GenerationDirectory.read(_secrets);
     if (directory?.active == syncId &&
         directory?.storagePrefixes[syncId] == prefix) {
-      await _forgetRecoveryWorkspaceAge(prefix);
+      await _keepWorkspace(prefix);
       return;
     }
     if (directory?.active != source['active'] ||
@@ -497,8 +568,12 @@ class GenerationStore {
       prefixes[operationId] =
           prefixes[syncId] ?? (previous.legacy ? '' : 'generation.$syncId.');
     }
+    final previousActive = directory?.active;
+    final previousList =
+        directory?.entries[previousActive]?.listId ?? source['v1ListId'];
     entries[syncId] = (listId: identity.listId, legacy: false);
     prefixes[syncId] = prefix;
+    if (previousList != identity.listId) await _beforeListChange?.call();
     await GenerationDirectory(
       active: syncId,
       entries: entries,
@@ -507,7 +582,7 @@ class GenerationStore {
       recoveryRetained: retained,
       activation: (directory?.activation ?? 0) + 1,
     ).save(_secrets);
-    await _forgetRecoveryWorkspaceAge(prefix);
+    await _keepWorkspace(prefix);
   });
 
   /// Local reset after confirmed server retirement. Uses the same durable
@@ -1122,153 +1197,10 @@ class GenerationStore {
     ).save(_secrets);
   }
 
-  /// Only for the user's confirmed Erase All action, never for Gone/reset.
-  /// The caller must stop edits/sync and hold the family queue. Call this
-  /// before resetting the family controller or sweeping secure storage.
-  ///
-  /// Save a deletion inventory (filenames/secret names, no key material)
-  /// before deleting data. Keep it until all generations, journal and keys
-  /// are gone. Retrying, including after a secure-store sweep, is idempotent.
-  Future<void> eraseAllConfirmed() => _queue.run(
-    () => GenerationStorageQueue.on(
-      _secrets,
-      'renewalJournal',
-    ).run(_eraseAllConfirmed),
-  );
-
-  Future<void> _eraseAllConfirmed() async {
-    try {
-      final marker = await _files.read(_confirmedEraseFile);
-      if (marker != null &&
-          (jsonDecode(utf8.decode(marker)) as Map)['v'] == 2) {
-        await _eraseByListing();
-        return;
-      }
-      await _eraseInventoried();
-    } on FormatException {
-      await _eraseByListing();
-    } on FamilyStoreException {
-      await _eraseByListing();
-    } on TypeError {
-      await _eraseByListing();
-    }
-  }
-
-  Future<void> _eraseByListing() async {
-    // Consent survives both a secure-store sweep and a process interruption.
-    await _files.writeAtomic(
-      _confirmedEraseFile,
-      Uint8List.fromList(utf8.encode('{"v":2}')),
-    );
-    if (_secrets is! ErasableSecretStore || _files is! ListableFileStore) {
-      throw StateError(
-        'confirmed erase requires secret wipe and directory listing',
-      );
-    }
-    await _secrets.eraseAllSecrets();
-    for (final name in await _files.listNames()) {
-      if (name != _confirmedEraseFile &&
-          (name.startsWith('generation.') ||
-              name.startsWith('family.') ||
-              name.startsWith('recovery.read.') ||
-              name.startsWith('device.'))) {
-        await _files.delete(name);
-      }
-    }
-    _contexts.clear();
-    await _files.delete(_confirmedEraseFile);
-  }
-
-  Future<void> _eraseInventoried() async {
-    var inventory = await _files.read(_confirmedEraseFile);
-    if (inventory == null) {
-      final directory = await GenerationDirectory.read(_secrets);
-      final secrets = <String>{renewalJournalEncryptionKey, recoveryJournalKey};
-      final files = <String>{renewalJournalFile, recoveryJournalFile};
-      final families = [
-        // Also covers installations that have not adopted a generation yet.
-        FamilyStore(
-          secrets: _secrets,
-          files: _files,
-          deviceKeys: DeviceKeysStore(_secrets),
-        ),
-        for (final id in directory?.entries.keys ?? <String>[])
-          _context(id).family,
-      ];
-      for (final family in families) {
-        final entries = await family.confirmedEraseInventory();
-        secrets.addAll(entries.secrets);
-        files.addAll(entries.files);
-      }
-      if (_files is ListableFileStore) {
-        files.addAll(
-          (await _files.listNames()).where(
-            (name) =>
-                name != _confirmedEraseFile &&
-                (name.startsWith('generation.') ||
-                    name.startsWith('family.') ||
-                    name.startsWith('recovery.read.') ||
-                    name.startsWith('device.')),
-          ),
-        );
-      }
-      inventory = Uint8List.fromList(
-        utf8.encode(
-          jsonEncode({
-            'v': 1,
-            'secrets': secrets.toList()..sort(),
-            'files': files.toList()..sort(),
-          }),
-        ),
-      );
-      await _files.writeAtomic(_confirmedEraseFile, inventory);
-    }
-    final json = jsonDecode(utf8.decode(inventory)) as Map;
-    if (json['v'] != 1) {
-      throw const FormatException('confirmed erase inventory damaged');
-    }
-    final files = (json['files'] as List).cast<String>();
-    final secrets = (json['secrets'] as List).cast<String>();
-    final namePattern = RegExp(
-      r'^((generation|recovery\.read)\.[A-Za-z0-9_-]{22}\.)?(family|device)\.[A-Za-z0-9_.-]+$',
-    );
-    if ([...files, ...secrets].any((name) => !namePattern.hasMatch(name)) ||
-        files.contains(_confirmedEraseFile) ||
-        secrets.contains(generationDirectoryKey)) {
-      throw const FormatException('confirmed erase inventory damaged');
-    }
-    // A valid directory can still omit a generation. Its file names may be
-    // discoverable while its secret names are absent from this inventory.
-    // The durable intent authorizes wiping the entire application secret store.
-    if (_secrets is! ErasableSecretStore) {
-      throw StateError('confirmed erase requires secret wipe');
-    }
-    await _secrets.eraseAllSecrets();
-    for (final file in files) {
-      await _files.delete(file);
-    }
-    for (final secret in secrets) {
-      await _secrets.delete(secret);
-    }
-    // Keep the directory until no generation data needs locating any more.
-    await _secrets.delete(generationDirectoryKey);
-    _contexts.clear();
-    await _files.delete(_confirmedEraseFile);
-  }
-
   /// Call before Gone/reset handling and before exposing an editable family.
   /// Replays preparation or a committed activation intent using the same keys.
   /// Other phases are returned untouched for the renewal engine to resume.
   Future<RenewalJournal?> recover() => _queue.run(() async {
-    // A durable inventory is already the user's consent. Finish it before
-    // opening any partially erased context or attempting journal recovery.
-    if (await _files.read(_confirmedEraseFile) != null) {
-      await GenerationStorageQueue.on(
-        _secrets,
-        'renewalJournal',
-      ).run(_eraseAllConfirmed);
-      return null;
-    }
     final pending = await journal.read();
     if (pending == null) {
       await _restoreConfirmedDeparture();
@@ -1372,7 +1304,9 @@ class GenerationStore {
 
 final generationStoreProvider = Provider<GenerationStore>(
   (ref) => GenerationStore(
-    secrets: ref.watch(secretStoreProvider),
-    files: ref.watch(fileStoreProvider),
+    secrets: ref.watch(familyRootSecretStoreProvider),
+    files: ref.watch(familyRootFileStoreProvider),
+    beforeListChange: ref.watch(beforeFamilyListChangeProvider),
+    isInstalledList: ref.watch(installedListProvider),
   ),
 );

@@ -6,6 +6,7 @@ import 'package:regalos/core/widgets/choice_grid.dart';
 import 'package:regalos/core/widgets/danger_button.dart';
 
 import '../helpers/fonts.dart';
+import '../helpers/pump_app.dart';
 import '../helpers/screens.dart';
 
 /// Un móvil estrecho y alto: todo cabe sin desplazar.
@@ -85,6 +86,25 @@ void main() {
     expect(find.text('¿Eliminar «Patinete»?'), findsNothing);
     expect(find.byType(DangerButton), findsOneWidget);
   }, size: _narrow);
+
+  testWidgets('el botón rojo centra su texto cuando ocupa dos líneas', (
+    tester,
+  ) async {
+    const label = 'Quitar este grupo del móvil';
+    await pumpThemed(
+      tester,
+      Center(
+        child: SizedBox(
+          width: 220,
+          child: DangerButton(label: label, onPressed: () {}),
+        ),
+      ),
+    );
+    final text = tester.widget<Text>(find.text(label));
+    expect(tester.getSize(find.text(label)).height, greaterThan(30));
+    expect(text.textAlign, TextAlign.center);
+    expect(tester.takeException(), isNull);
+  });
 
   screenTest('editor de regalo: los seis estados van en tres columnas '
       'iguales', (tester, phone) async {

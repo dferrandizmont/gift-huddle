@@ -40,7 +40,8 @@ import '../sync/fixtures/protected_envelope_v106.dart' as v106;
 import '../sync/v2_harness.dart';
 import 'web_engine_support.dart';
 import 'web_gift_move_support.dart';
-import 'web_secrets_review_test.dart' show aritzTablet;
+import 'web_secrets_review_test.dart'
+    show aritzTablet, plantLegacyFutureInbox, webSet;
 import 'web_secrets_test.dart' show protectNora;
 
 /// El móvil de Nora, en la familia y avalando también la web (ella es la
@@ -416,8 +417,8 @@ void main() {
   test(
     'retirar el buzón de una persona borrada respeta el plazo del rechazo',
     () async {
-      var now = DateTime.now();
-      final h = WebHarness(webPerson: 'aritz', now: () => now);
+      var elapsed = Duration.zero;
+      final h = WebHarness(webPerson: 'aritz', monotonicNow: () => elapsed);
       addTearDown(h.close);
       await h.setup();
       await protectNora(h);
@@ -445,11 +446,11 @@ void main() {
       expect(h.engine.heldInboxPeople, {'nora'});
 
       h.worker.refuseWebSlot = null;
-      now = now.add(kWebInboxHold - const Duration(seconds: 1));
+      elapsed += kWebInboxHold - const Duration(seconds: 1);
       await h.engine.sync();
       expect(h.worker.calls['PUT slot'], before + 1);
       expect(h.worker.slotVersions(kV2Sync), contains(slot));
-      now = now.add(const Duration(seconds: 1));
+      elapsed += const Duration(seconds: 1);
       await h.engine.sync();
       expect(h.worker.calls['PUT slot'], before + 2);
       expect(h.worker.slotVersions(kV2Sync), isNot(contains(slot)));
@@ -1689,21 +1690,10 @@ void main() {
     final web = h.engine.auth.deviceId;
     await protectNora(h);
     await h.engine.sync();
-    // Una edición con un sello a un mes vista: el móvil rechaza el buzón
-    // entero (marcas del futuro).
-    final before = h.engine.candidate!;
-    final far = DateTime.now().millisecondsSinceEpoch + 40 * 86400000;
-    await h.engine.save(
-      before,
-      before.set(
-        HlcClock(node: web, last: Hlc(millis: far, counter: 0, node: web)),
-        Collections.gifts,
-        's1',
-        {'status': 'bought'},
-      ),
-    );
+    await webSet(h, Collections.gifts, 's1', {'status': 'bought'});
     await h.engine.sync();
     expect(h.worker.slotVersions(kV2Sync).keys, contains('nora/$web'));
+    await plantLegacyFutureInbox(h);
     await h.phone.engine(h.client).sync();
     expect(
       h.phone.scopes['nora']!.record(Collections.gifts, 's1')!['status'],

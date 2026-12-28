@@ -1,22 +1,17 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/widgets.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'core/platform/link_source.dart';
-import 'core/platform/mobile_cryptography.dart';
-import 'app/app.dart';
-import 'app/fresh_install.dart';
+import 'app/installation_container.dart';
 import 'app/licenses.dart';
+import 'app/phone.dart';
+import 'app/phone_app.dart';
 import 'app/web_bootstrap.dart';
+import 'core/platform/mobile_cryptography.dart';
 import 'core/prefs/shared_preferences_provider.dart';
-import 'features/family/application/family_controller.dart';
-import 'features/family/data/secure_wipe.dart';
-import 'features/family/data/storage_providers.dart';
-import 'features/sharing/application/incoming_share.dart';
-import 'features/sync/application/sync_controller.dart';
-import 'features/sync/data/sync_routes.dart';
-import 'features/sync/invites/incoming_invite.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -27,29 +22,25 @@ Future<void> main() async {
     return;
   }
   final prefs = await SharedPreferences.getInstance();
-  // El host de reserva que funcionó se recuerda 30 minutos entre arranques.
-  SyncRoutes.useStore(PrefsSyncRouteStore(prefs));
-  final container = ProviderContainer(
-    retry: familyRetry,
-    overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
+  final phone = startPhone(
+    InstallationContainer(
+      overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
+    ),
   );
-  // iPhone, primer arranque tras instalar: el llavero sobrevive a
-  // desinstalar la app y se vacía aquí, antes de que nada lea una clave.
-  await clearKeychainOnFreshInstall(
-    prefs: prefs,
-    files: container.read(fileStoreProvider),
-    wipeSecureStorage: container.read(secureStorageWipeProvider),
-  );
-  container.read(linkSourceProvider);
-  // Empieza a escuchar los ficheros .regalos y enlaces que abren la app.
-  container.read(incomingShareProvider);
-  // Empieza a escuchar los enlaces de invitación a distancia.
-  container.read(incomingInviteProvider);
-  // Arranca la sincronización (si hay servidor configurado y familia).
-  container.read(syncControllerProvider);
-  runApp(
-    UncontrolledProviderScope(container: container, child: const RegalosApp()),
-  );
+  runApp(PhoneApp(phone: phone));
+}
+
+/// Pone en marcha el móvil sin esperarlo: el primer fotograma sale enseguida,
+/// tapado, y lo demás (el bloqueo, el índice y la familia) se lee a la vez.
+/// Las sustituciones de [familyOverrides] son para las pruebas.
+@visibleForTesting
+PhoneController startPhone(
+  InstallationContainer installation, {
+  List<Override> familyOverrides = const [],
+}) {
+  final phone = PhoneController(installation, familyOverrides: familyOverrides);
+  unawaited(phone.start());
+  return phone;
 }
 
 void runWebApp() => runApp(const WebBootstrap());

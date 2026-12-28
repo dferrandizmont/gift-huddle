@@ -26,6 +26,7 @@ import '../application/pending_gift_status.dart';
 import '../application/person_completion.dart';
 import 'pending_gift_delete.dart';
 import 'wish_editor.dart' show showWishProblem;
+import '../../../core/widgets/close_route.dart';
 
 /// Lo que pasa al tocar la casilla de un regalo: avanza al siguiente estado y
 /// avisa con un «Deshacer». Si ya está entregado, abre el selector.
@@ -257,7 +258,7 @@ Future<GiftStatus?> _pickStatus(
                       l10n,
                       status,
                       selected: status == current,
-                      onTap: () => Navigator.of(sheetContext).pop(status),
+                      onTap: () => closeOwnRoute(sheetContext, status),
                     ),
                 ],
               ),

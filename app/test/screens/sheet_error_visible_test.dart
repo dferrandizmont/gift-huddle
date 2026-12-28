@@ -4,7 +4,6 @@
 // vista va hasta él.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/features/family/presentation/giver_sheet.dart';
 import 'package:regalos/features/family/presentation/occasion_sheet.dart';
 import 'package:regalos/features/family/presentation/person_sheet.dart';
@@ -81,7 +80,7 @@ void main() {
           }
           await seedSample(tester, phone);
           await pumpRegalos(tester, phone);
-          open(rootNavigatorKey.currentContext!);
+          open(rootContext(tester));
           await settle(tester);
           FocusManager.instance.primaryFocus?.unfocus();
           await settle(tester);

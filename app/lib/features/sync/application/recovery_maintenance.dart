@@ -466,11 +466,22 @@ class RecoveryMaintenance {
   /// other changes come back with the list, so they wait their turn and leave
   /// room for the changes of keys in the server's daily limit.
   Future<void> maintain({bool localEditsPending = false}) async {
-    var pending = await store.readMaintenance(sid);
-    var material = await store.readMaterial(sid);
+    Map<String, Object?>? pending;
+    Map<String, Object?>? material;
+    try {
+      pending = await store.readMaintenance(sid);
+      material = await store.readMaterial(sid);
+    } on RecoveryJournalUnreadable {
+      // Only what cannot wait repairs it on its own: until the old code is
+      // gone nothing may be sent (another «Yo») or a removal is pending.
+      if (!await _mustRetire()) rethrow;
+      await store.replaceUnreadable(sid: sid);
+    }
     if (material == null || material['retired'] == true) {
       if (pending != null) {
         await resume(localEditsPending: localEditsPending);
+      } else if (await _mustRetire()) {
+        await retireLostCodes();
       }
       return;
     }
@@ -579,6 +590,39 @@ class RecoveryMaintenance {
       if (await exporter.hasPendingDeletes(sid)) return;
       await _prepare(RecoveryMaintenanceKind.update);
       await resume();
+    }
+  }
+
+  Future<bool> _mustRetire() async =>
+      await family.recoveryPersonInvalidationPending() ||
+      await family.recoveryRemovalPending();
+
+  /// Retires the codes that this phone has on the server when it no longer
+  /// knows them, because its journal was lost. The entropy is not needed: the
+  /// list names them and the credential of the device removes them. The
+  /// pending marks are only cleared once the server has confirmed.
+  Future<void> retireLostCodes() async {
+    await _removeOwnCodes();
+    await store.finishMaintenance(sid, {'retired': true});
+    await family.finishRecoveryPersonInvalidation();
+  }
+
+  Future<void> _removeOwnCodes() async {
+    for (var attempt = 0; ; attempt++) {
+      var stale = false;
+      for (final row in await _listRecoveries()) {
+        if (row.deviceId != auth.deviceId) continue;
+        final removed = await _send(
+          RecoveryRequest(
+            'DELETE',
+            '/v2/lists/$sid/recoveries/${row.recoveryId}',
+            headers: recoveryAuthHeaders(auth, row.revision),
+          ),
+        );
+        stale |= removed.status == 412;
+        _expect(removed, {204, 404, if (attempt < 2) 412});
+      }
+      if (!stale) return;
     }
   }
 
@@ -710,6 +754,17 @@ class RecoveryMaintenance {
             });
           case 'send':
             final r = await _send(RecoveryRequest.fromJson(intent['request']));
+            if (kind == RecoveryMaintenanceKind.create &&
+                r.status == 409 &&
+                r.error == 'recovery_exists' &&
+                intent['clearedLost'] != true) {
+              // This phone knows of no code of its own, so what is there
+              // belongs to a journal it lost. One per device: the new one
+              // takes its place.
+              await _removeOwnCodes();
+              await advance({'clearedLost': true});
+              continue;
+            }
             if (kind != RecoveryMaintenanceKind.retire && r.status == 429) {
               await advance({
                 if (kind == RecoveryMaintenanceKind.update) 'phase': 'capture',

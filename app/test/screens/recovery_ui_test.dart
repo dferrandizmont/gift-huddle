@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:regalos/core/widgets/danger_button.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/motion/haptics.dart';
 import 'package:regalos/core/widgets/settings_row.dart';
@@ -970,7 +971,7 @@ void main() {
             phase: RecoveryPhase.needsAttention,
             cause: 'revoked',
           ),
-          'Este móvil ya no está en la familia',
+          'Este móvil ya no está en el grupo',
           true,
           false,
         ),
@@ -1044,37 +1045,19 @@ void main() {
         });
       }
 
-      recoveryTest('un código de otra familia pide confirmar y repite con '
-          'sustitución', (tester, phone) async {
+      recoveryTest('con una familia en el móvil lo dice y no la sustituye', (
+        tester,
+        phone,
+      ) async {
         await pumpRegalos(tester, phone);
         await openRecover(tester);
         await pasteAll(tester, display.words.join(' '));
-        fake.restoreFinal = const RecoveryStatus(
-          RecoveryReadiness.needsAttention,
-          phase: RecoveryPhase.needsAttention,
-          cause: 'different_family',
-        );
+        fake.restoreError = const RecoveryApplicationException('has_family');
         await tester.tap(submit);
         await spin(tester, 10);
-        expect(find.text('¿Sustituir la lista de este móvil?'), findsOneWidget);
-        expect(
-          find.textContaining('verás su lista en este móvil'),
-          findsOneWidget,
-        );
-        // Cancelar deja el aviso, sin sustituir nada.
-        await tester.tap(find.text('Cancelar'));
-        await spin(tester, 6);
-        expect(find.text('Este código es de otra familia'), findsOneWidget);
+        expect(find.text('Este móvil ya tiene un grupo'), findsOneWidget);
+        expect(find.text('Sustituir'), findsNothing);
         expect(fake.calls, ['words']);
-        // Confirmar repite la misma petición con la sustitución.
-        fake.restoreFinal = const RecoveryStatus(RecoveryReadiness.prepared);
-        await tester.tap(find.widgetWithText(FilledButton, 'Sustituir'));
-        await spin(tester, 6);
-        await tester.tap(find.text('Sustituir').last);
-        await spin(tester, 10);
-        expect(fake.calls, ['words', 'words+replace']);
-        expect(fake.lastWords, display.words.join(' '));
-        expect(find.text('Lista recuperada'), findsOneWidget);
       });
 
       recoveryTest('cancelar la recuperación pide confirmar y vuelve a las '
@@ -1187,7 +1170,7 @@ void main() {
       (tester, phone) async {
         await pumpRegalos(tester, phone);
         final join = tester.widget<OutlinedButton>(
-          find.widgetWithText(OutlinedButton, 'Unirme a una familia'),
+          find.widgetWithText(OutlinedButton, 'Unirme a un grupo'),
         );
         final restore = tester.widget<OutlinedButton>(
           find.widgetWithText(OutlinedButton, 'Recuperar una copia'),
@@ -1255,15 +1238,20 @@ void main() {
         expect(inside('Leo'), findsOneWidget);
         expect(inside('Estación de bomberos de bloques'), findsOneWidget);
         // Ni botones ni campos: nada que editar.
-        // Solo hay dos salidas: recuperar con el código o borrar todo.
+        // Solo hay una salida: quitarla de aquí (o borrar todo).
         expect(
           find.descendant(
             of: find.byType(TransferredScreen),
-            matching: find.byType(FilledButton),
+            matching: find.byType(DangerButton),
           ),
           findsOneWidget,
         );
-        for (final type in [TextButton, TextField, FloatingActionButton]) {
+        for (final type in [
+          FilledButton,
+          TextButton,
+          TextField,
+          FloatingActionButton,
+        ]) {
           expect(
             find.descendant(
               of: find.byType(TransferredScreen),

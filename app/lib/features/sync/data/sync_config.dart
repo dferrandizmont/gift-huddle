@@ -48,8 +48,13 @@ class SyncTiming {
     this.peerPoll = const Duration(seconds: 12),
     this.peerPollFor = const Duration(minutes: 10),
     this.peerWait = const Duration(days: 3),
+    this.removalFlush = const Duration(seconds: 20),
     this.delayMigration = Future<void>.delayed,
   });
+
+  /// How long the last changes of a group may take to go out before it is
+  /// removed: what a request is given. Past it nothing is deleted.
+  final Duration removalFlush;
 
   /// Espera tras un cambio local para agrupar varios en una sola subida.
   final Duration debounce;

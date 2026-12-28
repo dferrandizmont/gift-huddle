@@ -53,6 +53,7 @@ import 'giver_person_flow.dart';
 import 'giver_picker.dart';
 import 'reparto_grid.dart';
 import 'reparto_person_sheet.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Clave de la hoja de una celda (para las pruebas).
 const Key kRepartoSheetKey = ValueKey<String>('repartoSheet');
@@ -384,6 +385,21 @@ class _RepartoSheetState extends State<_RepartoSheet>
     open();
   }
 
+  /// Abre el editor del regalo [gift] (o uno nuevo, con [open]). Si va en el
+  /// panel del tablero, que no es una ruta, la hoja se va antes: si no, lo
+  /// taparía.
+  void _openEditor(
+    Future<String?> Function(BuildContext context) open, {
+    Gift? gift,
+  }) {
+    if (!giftEditorOpensInPanel(context, gift: gift)) {
+      unawaited(open(context));
+      return;
+    }
+    final navigator = Navigator.of(context);
+    unawaited(_closeAndOpen(() => unawaited(open(navigator.context))));
+  }
+
   void _drag(double dy) {
     if (_closing || RegalosMotion.of(context).reduce) {
       return;
@@ -468,6 +484,7 @@ class _RepartoSheetState extends State<_RepartoSheet>
                 onOpenList: () {
                   widget.onOpenList();
                 },
+                onOpenEditor: _openEditor,
                 onDrag: _drag,
                 onDragEnd: _dragEnd,
               ),
@@ -1072,6 +1089,7 @@ class _SheetContent extends ConsumerStatefulWidget {
     required this.outerMessenger,
     required this.besideRail,
     required this.onOpenList,
+    required this.onOpenEditor,
     required this.onDrag,
     required this.onDragEnd,
   });
@@ -1092,6 +1110,13 @@ class _SheetContent extends ConsumerStatefulWidget {
   /// Si el mensajero de detrás lleva el raíl a un lado (hoja en un panel).
   final bool besideRail;
   final VoidCallback onOpenList;
+
+  /// Abre el editor de regalos (cerrando antes la hoja si lo taparía).
+  final void Function(
+    Future<String?> Function(BuildContext context) open, {
+    Gift? gift,
+  })
+  onOpenEditor;
   final ValueChanged<double> onDrag;
   final ValueChanged<double> onDragEnd;
 
@@ -1472,11 +1497,13 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
       const SizedBox(height: 12),
       _SheetButton(
         label: newGiftLabel,
-        onTap: () => openGiftEditor(
-          context,
-          recipientId: person.id,
-          giverId: giver?.id,
-          occasionId: widget.occasionId,
+        onTap: () => widget.onOpenEditor(
+          (context) => openGiftEditor(
+            context,
+            recipientId: person.id,
+            giverId: giver?.id,
+            occasionId: widget.occasionId,
+          ),
         ),
       ),
       Align(
@@ -1488,10 +1515,12 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
             ),
           ),
           onPressed: () async {
+            final route = ModalRoute.of(context);
             await widget.onClose(pop: false);
-            if (context.mounted) {
-              Navigator.of(context).pop();
-            }
+            // Una segunda activación llega con la hoja ya cerrada: ni cierra
+            // lo de debajo ni abre la lista dos veces.
+            if (route != null && !route.isActive) return;
+            closeRoute(route);
             widget.onOpenList();
           },
           child: Text(
@@ -1552,7 +1581,10 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
                       onToggle: () => _toggle(gifts[i].id),
                       onPick: (id) => _pick(gifts[i], id),
                       onPickPerson: (c) => _pickPerson(gifts[i], c),
-                      onOpenGift: () => openGiftEditor(context, gift: gifts[i]),
+                      onOpenGift: () => widget.onOpenEditor(
+                        (context) => openGiftEditor(context, gift: gifts[i]),
+                        gift: gifts[i],
+                      ),
                     ),
                   // Con letra grande los botones no caben fijos debajo sin
                   // dejar la lista sin sitio: se desplazan con ella.

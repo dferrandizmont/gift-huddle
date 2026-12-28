@@ -21,6 +21,7 @@ import '../../../l10n/app_localizations.dart';
 import '../../settings/presentation/appearance_screen.dart';
 import '../application/gift_logic.dart';
 import 'protection_sheet.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Abre la hoja para dar de alta o cambiar una persona.
 ///
@@ -116,7 +117,8 @@ class _PersonSheetState extends State<_PersonSheet> {
       return;
     }
     final relation = _relation.text.trim();
-    Navigator.of(context).pop(
+    closeOwnRoute(
+      context,
       Recipient(
         id: widget.initial?.id ?? newId(),
         name: name,

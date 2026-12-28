@@ -302,7 +302,7 @@ class RenewalJournalStore {
 
 final renewalJournalStoreProvider = Provider<RenewalJournalStore>(
   (ref) => RenewalJournalStore(
-    secrets: ref.watch(secretStoreProvider),
-    files: ref.watch(fileStoreProvider),
+    secrets: ref.watch(familyRootSecretStoreProvider),
+    files: ref.watch(familyRootFileStoreProvider),
   ),
 );

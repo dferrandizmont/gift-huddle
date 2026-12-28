@@ -294,7 +294,8 @@ abstract interface class SyncTransport {
     required Uint8List envelope,
   });
 
-  /// `DELETE /v1/lists/{listId}`.
+  /// Deletes the v1 list. It has not existed on the server since v1 was
+  /// retired, so the real transports do not go to the network.
   Future<void> deleteList(SyncCredentials auth);
 
   /// `GET /v1/lists/{listId}/ws`. El flujo se conecta al escucharlo y acaba

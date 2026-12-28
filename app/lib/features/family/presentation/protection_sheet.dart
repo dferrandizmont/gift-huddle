@@ -28,6 +28,7 @@ import '../data/family_store.dart' show familyStoreProvider;
 import '../domain/family_errors.dart' show DevicePersonOwner;
 import 'protection_actions.dart';
 import 'protection_texts.dart';
+import '../../../core/widgets/close_route.dart';
 
 // Regalos en secreto de una persona (fase 3, lote 6): la hoja que explica qué
 // significa, en qué estado está (sin proteger, pedida o activa) y deja pedirla,
@@ -526,7 +527,7 @@ class _ProtectionSheetState extends ConsumerState<ProtectionSheet> {
                       side: BorderSide(color: t.controlBorder),
                       shape: _buttonShape,
                     ),
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () => closeOwnRoute(context),
                     child: Text(l10n.actionClose),
                   ),
                 ],

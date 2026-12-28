@@ -174,7 +174,7 @@ void main() {
         common4: true,
       );
       await tester.pumpAndSettle();
-      expect(find.text('Han quitado este móvil de la familia'), findsOneWidget);
+      expect(find.text('Han quitado este móvil del grupo'), findsOneWidget);
     });
   });
 

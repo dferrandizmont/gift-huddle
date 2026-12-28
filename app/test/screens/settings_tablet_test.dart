@@ -29,7 +29,7 @@ const _sections = <(String, String)>[
   ('Archivo', 'Archivo'),
   ('Bloqueo', 'Bloqueo'),
   ('Apariencia', 'Apariencia'),
-  ('Móviles de la familia', 'Móviles de la familia'),
+  ('Móviles del grupo', 'Móviles del grupo'),
   ('Copia de seguridad', 'Copia de seguridad'),
   ('Código de recuperación', 'Código de recuperación'),
   ('Acerca de Gift Huddle', 'Acerca de'),
@@ -245,7 +245,7 @@ void main() {
               expectInsideColumn(tester, find.byType(CountdownCard));
               expectInsideColumn(tester, find.text('Lavanda'));
               expectInsideColumn(tester, find.text('Mantequilla'));
-            case 'Móviles de la familia':
+            case 'Móviles del grupo':
               expectFillsColumn(tester, find.byType(SettingsRow));
               expectFillsColumn(tester, find.byType(SectionHeader));
               expectFillsColumn(

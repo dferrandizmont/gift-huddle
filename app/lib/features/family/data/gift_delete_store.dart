@@ -44,8 +44,8 @@ class GiftDeleteJournalUnavailable implements Exception {
 
 final giftDeleteStoreProvider = Provider<GiftDeleteStore>(
   (ref) => GiftDeleteStore(
-    ref.watch(secretStoreProvider),
-    ref.watch(fileStoreProvider),
+    ref.watch(activeGenerationSecretsProvider),
+    ref.watch(activeGenerationFilesProvider),
   ),
 );
 

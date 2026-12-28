@@ -22,6 +22,7 @@ import 'recovery_file_save_screen.dart';
 import 'recovery_parts.dart';
 import 'recovery_problem.dart';
 import 'recovery_words_view.dart';
+import '../../../core/widgets/close_route.dart';
 
 enum _Step { intro, words, check, done }
 
@@ -599,14 +600,14 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
               )
             else if (prepared)
               FilledButton(
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () => closeOwnRoute(context),
                 child: Text(l10n.recoveryDoneButton),
               )
             else
               const SizedBox.shrink(),
             if (!prepared && !_cancelled)
               TextButton(
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () => closeOwnRoute(context),
                 child: Text(l10n.recoveryCloseLater),
               ),
           ],

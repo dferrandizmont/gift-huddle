@@ -12,6 +12,15 @@ import 'storage_providers.dart';
 
 const recoveryJournalFile = 'family.recoveryJournal';
 const recoveryJournalKey = 'family.recoveryJournalKey';
+
+/// Copies of a journal that could not be read and of its key, followed by the
+/// hash of its bytes. Nobody reads them back: they exist so that the repair
+/// never destroys the only trace of a restore or a code.
+const recoveryJournalKeptPrefix = 'family.recoveryJournalKept.';
+const recoveryJournalKeptKeyPrefix = 'family.recoveryJournalKeptKey.';
+
+/// Cause of the status after [RecoveryStore.replaceUnreadable].
+const recoveryJournalReplaced = 'recovery_journal_replaced';
 final _aad = utf8.encode('gift-huddle-recovery-journal-v1');
 
 enum RecoveryPhase {
@@ -89,7 +98,13 @@ class RecoveryJournal {
 Map<String, Object?> _copy(Object? value) =>
     Map<String, Object?>.from(jsonDecode(jsonEncode(value)) as Map);
 
-/// Root storage, independent of the active family and generation. One atomic
+/// The journal exists but its key is lost or its bytes are damaged. It is kept
+/// with its key and mark for a later repair; only recovery stops.
+class RecoveryJournalUnreadable implements Exception {
+  const RecoveryJournalUnreadable();
+}
+
+/// Stable family storage, independent of the active generation. One atomic
 /// encrypted write contains each intention, its exact body/CAS and receipt.
 /// The secure-store encryption key is created before the first file write.
 class RecoveryStore {
@@ -110,6 +125,7 @@ class RecoveryStore {
   Future<Map<String, Object?>> _read() async {
     final bytes = await _files.read(recoveryJournalFile);
     if (bytes == null) {
+      noteRecoveryJournal(_secrets, readable: true);
       return {
         'v': 1,
         'restore': null,
@@ -118,46 +134,129 @@ class RecoveryStore {
         'transferred': {},
       };
     }
-    String? key;
-    var missing = false;
     try {
-      key = await _secrets.read(recoveryJournalKey);
-      missing = key == null;
-    } on Object {
-      // Handled below like any other unreadable journal.
+      final journal = await _decode(bytes);
+      noteRecoveryJournal(_secrets, readable: true);
+      return journal;
+    } on RecoveryJournalUnreadable {
+      noteRecoveryJournal(_secrets, readable: false);
+      rethrow;
     }
-    // Erasing it forgets the code: only if its key is really gone.
-    if (missing) key = await rereadSecret(_secrets, recoveryJournalKey);
+  }
+
+  /// Whether there is a journal that [readRestore] cannot answer for.
+  Future<bool> hasUnreadableJournal() async => (await inspect()).unreadable;
+
+  /// Repairs an unreadable journal: keeps a copy of its bytes and key and
+  /// starts an empty one. False if there was nothing to repair.
+  ///
+  /// Every step can be cut and repeated: until the last write the journal is
+  /// still the unreadable one, and its copies already carry its own hash. The
+  /// workspaces of a half restore stay; the code can be used again from the
+  /// start. [sid] marks the installed family, whose code this phone no longer
+  /// knows, so that its status says so.
+  Future<bool> replaceUnreadable({String? sid}) => _queue.run(() async {
     try {
-      if (key == null || bytes.length < 29 || bytes[0] != 1) {
-        throw const FormatException();
-      }
-      final plain = await _aes.decrypt(
-        SecretBox(
-          bytes.sublist(13, bytes.length - 16),
-          nonce: bytes.sublist(1, 13),
-          mac: Mac(bytes.sublist(bytes.length - 16)),
-        ),
-        secretKey: SecretKey(decodeBase64Url(key)),
-        aad: _aad,
+      await _read();
+      return false;
+    } on RecoveryJournalUnreadable {
+      // Repaired below.
+    }
+    final bytes = (await _files.read(recoveryJournalFile))!;
+    // The good key could be there and the keychain have answered nothing: a
+    // new one over it would lose the journal and the copy kept of it.
+    final key =
+        await _secrets.read(recoveryJournalKey) ??
+        await rereadSecret(_secrets, recoveryJournalKey);
+    final hash = [
+      for (final byte in (await Sha256().hash(bytes)).bytes)
+        byte.toRadixString(16).padLeft(2, '0'),
+    ].join();
+    final keptKey = '$recoveryJournalKeptKeyPrefix$hash';
+    if (key != null && await _secrets.read(keptKey) == null) {
+      await _secrets.write(keptKey, key);
+    }
+    if (await _files.read('$recoveryJournalKeptPrefix$hash') == null) {
+      await _files.writeAtomic('$recoveryJournalKeptPrefix$hash', bytes);
+    }
+    // The gate of a claim that nobody can finish any more.
+    await _secrets.delete('family.recoveryRestoring');
+    if (!_validKey(key)) {
+      await _secrets.write(
+        recoveryJournalKey,
+        encodeBase64Url(secureRandomBytes(32)),
       );
-      final j = _copy(jsonDecode(utf8.decode(plain)));
-      if (j['v'] != 1 ||
-          j['maintenance'] is! Map ||
-          j['material'] is! Map ||
-          j['transferred'] is! Map) {
-        throw const FormatException();
-      }
-      if (j['restore'] != null) RecoveryJournal.fromJson(j['restore']);
-      return j;
-    } on Object {
-      // Lost local encryption material must not brick startup. Discard the
-      // unreadable intention before releasing its gate; remote codes survive.
-      await _files.delete(recoveryJournalFile);
-      await _secrets.delete(recoveryJournalKey);
-      await _secrets.delete('family.recoveryRestoring');
-      return _read();
     }
+    await _write({
+      'v': 1,
+      'restore': null,
+      'maintenance': {},
+      'material': {},
+      'transferred': {},
+      if (sid != null) 'failures': {sid: recoveryJournalReplaced},
+    });
+    noteRecoveryJournal(_secrets, readable: true);
+    return true;
+  });
+
+  static bool _validKey(String? key) {
+    try {
+      return key != null && decodeBase64Url(key).length == 32;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Whether a restore is half done. An unreadable journal cannot go on with
+  /// it: its repair starts another.
+  Future<bool> isRestoring() async {
+    final bytes = await _files.read(recoveryJournalFile);
+    if (bytes == null) return false;
+    try {
+      final restore = (await _decode(bytes))['restore'];
+      return restore != null &&
+          RecoveryJournal.fromJson(restore).phase != RecoveryPhase.active;
+    } on RecoveryJournalUnreadable {
+      return false;
+    }
+  }
+
+  Future<Map<String, Object?>> _decode(Uint8List bytes) async {
+    // A store that fails is not a damaged journal: its error goes through. Nor
+    // is one that says «nothing» of a key that it lists: that would open the
+    // gate of a restore that is still on its way.
+    final key =
+        await _secrets.read(recoveryJournalKey) ??
+        await rereadSecret(_secrets, recoveryJournalKey);
+    try {
+      return await _open(bytes, key);
+    } on Object {
+      throw const RecoveryJournalUnreadable();
+    }
+  }
+
+  Future<Map<String, Object?>> _open(Uint8List bytes, String? key) async {
+    if (key == null || bytes.length < 29 || bytes[0] != 1) {
+      throw const FormatException();
+    }
+    final plain = await _aes.decrypt(
+      SecretBox(
+        bytes.sublist(13, bytes.length - 16),
+        nonce: bytes.sublist(1, 13),
+        mac: Mac(bytes.sublist(bytes.length - 16)),
+      ),
+      secretKey: SecretKey(decodeBase64Url(key)),
+      aad: _aad,
+    );
+    final j = _copy(jsonDecode(utf8.decode(plain)));
+    if (j['v'] != 1 ||
+        j['maintenance'] is! Map ||
+        j['material'] is! Map ||
+        j['transferred'] is! Map) {
+      throw const FormatException();
+    }
+    if (j['restore'] != null) RecoveryJournal.fromJson(j['restore']);
+    return j;
   }
 
   Future<void> _write(Map<String, Object?> value) async {
@@ -182,10 +281,23 @@ class RecoveryStore {
     );
   }
 
-  Future<RecoveryJournal?> readRestore() => _queue.run(() async {
-    final j = (await _read())['restore'];
-    return j == null ? null : RecoveryJournal.fromJson(j);
-  });
+  /// The restore in progress, or null. An unreadable journal names none, so
+  /// the family goes on; every other operation here throws and changes nothing.
+  Future<RecoveryJournal?> readRestore() async => (await inspect()).restore;
+
+  /// [readRestore] and [hasUnreadableJournal] with a single read.
+  Future<({RecoveryJournal? restore, bool unreadable})> inspect() =>
+      _queue.run(() async {
+        try {
+          final j = (await _read())['restore'];
+          return (
+            restore: j == null ? null : RecoveryJournal.fromJson(j),
+            unreadable: false,
+          );
+        } on RecoveryJournalUnreadable {
+          return (restore: null, unreadable: true);
+        }
+      });
 
   Future<void> saveRestore(RecoveryJournal journal) => _queue.run(() async {
     final j = await _read();
@@ -429,8 +541,11 @@ class RecoveryStore {
 
   Future<void> clearCompletedRestoreGate() => _queue.run(() async {
     final raw = (await _read())['restore'];
-    if (raw != null &&
-        RecoveryJournal.fromJson(raw).phase == RecoveryPhase.active) {
+    // Without a restore, the gate is what was left of one that was cut while
+    // being abandoned: it would refuse every edit for ever.
+    if ((raw == null ||
+            RecoveryJournal.fromJson(raw).phase == RecoveryPhase.active) &&
+        await _secrets.read('family.recoveryRestoring') != null) {
       await _secrets.delete('family.recoveryRestoring');
     }
   });
@@ -553,7 +668,7 @@ class RecoveryStore {
 
 final recoveryStoreProvider = Provider<RecoveryStore>(
   (ref) => RecoveryStore(
-    secrets: ref.watch(secretStoreProvider),
-    files: ref.watch(fileStoreProvider),
+    secrets: ref.watch(familyRootSecretStoreProvider),
+    files: ref.watch(familyRootFileStoreProvider),
   ),
 );

@@ -70,10 +70,10 @@ void main() {
     expect(find.text('Nora · 1'), findsOneWidget);
     expect(find.text('Nora · 2'), findsOneWidget);
     expect(
-      find.text('OnePlus NE2215 · Conectado a esta familia'),
+      find.text('OnePlus NE2215 · Conectado a este grupo'),
       findsOneWidget,
     );
-    expect(find.text('Emulador · Conectado a esta familia'), findsOneWidget);
+    expect(find.text('Emulador · Conectado a este grupo'), findsOneWidget);
 
     await tester.tap(find.text('Nora · 2'));
     await tester.pumpAndSettle();

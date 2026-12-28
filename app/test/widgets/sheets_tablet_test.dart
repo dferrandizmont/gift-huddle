@@ -485,8 +485,11 @@ void main() {
         } else {
           expect(bar.width, 480);
           expect(bar.center.dx, _area(tester).center.dx);
-          expect(bar.bottom, lessThan(size.height));
-          expect(bar.bottom, greaterThan(size.height - 40));
+          // Abajo, pero por encima del «+» de la página.
+          final add = tester.getRect(find.byType(FloatingActionButton).last);
+          expect(bar.overlaps(add), isFalse);
+          expect(bar.bottom, lessThan(size.height - 40));
+          expect(bar.bottom, greaterThan(size.height - 120));
         }
         // «Deshacer» sigue dentro de lo que se pinta y se puede pulsar.
         final undo = tester.getRect(find.text('Deshacer'));

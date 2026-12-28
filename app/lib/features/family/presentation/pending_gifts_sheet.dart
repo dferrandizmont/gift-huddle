@@ -18,6 +18,7 @@ import '../../sync/application/sync_controller.dart'
 import '../application/family_providers.dart';
 import 'protection_actions.dart';
 import 'protection_texts.dart';
+import '../../../core/widgets/close_route.dart';
 
 // Regalos pendientes de guardar o compartir (fase 3, lote 6): los que un móvil
 // con derecho tiene cifrados solo en sí mismo porque no han cabido en el
@@ -339,7 +340,7 @@ class _PendingGiftsSheetState extends ConsumerState<PendingGiftsSheet> {
                   side: BorderSide(color: t.controlBorder),
                   shape: _buttonShape,
                 ),
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () => closeOwnRoute(context),
                 child: Text(l10n.actionClose),
               ),
             ),

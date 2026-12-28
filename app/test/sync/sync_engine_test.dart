@@ -1139,6 +1139,7 @@ void main() {
           expect(server.calls['put'], writes);
           expect(a.status.uploadEligibleAt, eligibleAt);
           expect(a.c.read(changesUnconfirmedProvider), isTrue);
+          expect(a.c.read(unsentChangesProvider), isTrue);
           expect(
             (await a.doc()).record(Collections.gifts, 'saved')!.fields,
             saved.fields,
@@ -1163,6 +1164,7 @@ void main() {
           expect(a.status.phase, SyncPhase.synced);
           expect(a.status.uploadEligibleAt, isNull);
           expect(a.c.read(changesUnconfirmedProvider), isFalse);
+          expect(a.c.read(unsentChangesProvider), isFalse);
           expect(server.calls['put'], writes! + 1);
           expect(
             (await a.doc()).record(Collections.gifts, 'saved')!.fields,

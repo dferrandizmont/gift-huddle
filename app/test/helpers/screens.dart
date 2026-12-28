@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/app/root_navigator.dart' show rootNavigationProvider;
 import 'package:regalos/app/app.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/more_details.dart';
@@ -23,6 +24,13 @@ import 'package:regalos/features/tour/application/tour_state.dart';
 
 import 'memory_stores.dart';
 import 'pump_app.dart';
+
+/// The context of the root navigator of the family on screen.
+BuildContext rootContext(WidgetTester tester) =>
+    ProviderScope.containerOf(tester.element(find.byType(Navigator).first))
+        .read(rootNavigationProvider)
+        .key
+        .currentContext!;
 
 /// Hoy en las pruebas de pantallas: faltan 58 días para Reyes.
 final DateTime kToday = DateTime(2026, 11, 9, 10);
@@ -157,9 +165,14 @@ Future<void> waitForGiftStatus(
   GiftStatus status,
 ) async {
   final painted = Completer<void>();
-  final subscription = phone.container.listen(familyFullViewProvider, (_, view) {
+  final subscription = phone.container.listen(familyFullViewProvider, (
+    _,
+    view,
+  ) {
     if (!painted.isCompleted &&
-        view.allGifts.any((gift) => gift.title == title && gift.status == status)) {
+        view.allGifts.any(
+          (gift) => gift.title == title && gift.status == status,
+        )) {
       painted.complete();
     }
   }, fireImmediately: true);
@@ -544,9 +557,7 @@ Future<void> tapWelcomeChoice(WidgetTester tester, String choice) async {
 Future<void> openWelcomeSheet(WidgetTester tester, String choice) async {
   final opener = find.widgetWithText(
     OutlinedButton,
-    _joinChoices.contains(choice)
-        ? 'Unirme a una familia'
-        : 'Recuperar una copia',
+    _joinChoices.contains(choice) ? 'Unirme a un grupo' : 'Recuperar una copia',
   );
   await tester.ensureVisible(opener);
   await tester.pump();

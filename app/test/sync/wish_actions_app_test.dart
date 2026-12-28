@@ -337,15 +337,8 @@ void main() {
         addTearDown(fake.dispose);
         var c = fake.container;
         var controller = c.read(familyControllerProvider.notifier);
+        // An empty family: with data this entrance never replaces it.
         await controller.createFamily(deviceName: 'Nora');
-        await controller.upsertRecipient(
-          const Recipient(
-            id: 'nora',
-            name: 'Nora',
-            colorIndex: 0,
-            archived: false,
-          ),
-        );
         final old = (await c.read(familyControllerProvider.future)).identity!;
         final store = c.read(familyStoreProvider);
         expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
@@ -355,18 +348,16 @@ void main() {
             key: familyKey,
             deviceName: 'Leo',
           ),
-          replace: true,
         );
         storage.unwritableKey = legacyFamilyNamespaceKey;
         await expectLater(join(), throwsStateError);
         final source = (await store.load())!;
         expect(source.identity.listId, old.listId);
-        expect(source.doc.record(Collections.recipients, 'nora'), isNotNull);
         expect(await store.readCommonFormatFloor(), kCommonEnvelopeV4Version);
 
         storage.unwritableKey = null;
         final joined = await join();
-        expect(joined.replacedFamily, isTrue);
+        expect(joined.replacedFamily, isFalse);
         fake.restart();
         c = fake.container;
         final reloaded = await c.read(familyControllerProvider.future);

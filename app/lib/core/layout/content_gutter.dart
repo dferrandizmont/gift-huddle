@@ -1,4 +1,6 @@
-import 'package:flutter/widgets.dart';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
 
 import '../theme/regalos_motion.dart';
 import 'content_width.dart';
@@ -9,7 +11,7 @@ import 'content_width.dart';
 ///
 /// Es para lo que no se puede envolver en `ContentWidth`: una lista que debe
 /// seguir desplazándose al arrastrar por los márgenes (el margen va como
-/// `padding`) o el «+» de un `Scaffold`, que se alinea con la columna.
+/// `padding`).
 ///
 /// Mide con las restricciones de la maquetación, no con
 /// `PaneScope.widthOf`: una pantalla que sigue montada debajo de otra (la
@@ -135,9 +137,60 @@ class ContentSliverView extends StatelessWidget {
   );
 }
 
-/// El «+» de un `Scaffold` (u otro botón flotante), a su distancia de siempre
-/// del borde de una columna de [maxWidth] centrada, y no del borde del panel.
-/// Por debajo de [maxWidth] no hace nada.
+/// Dónde va el «+» de un `Scaffold` con una columna de [maxWidth] centrada en
+/// su cuerpo (dentro de la zona segura): a su distancia de siempre del borde
+/// de la columna, y no del borde del panel. Sin margen, donde lo pone el
+/// `Scaffold`.
+///
+/// Con poco alto (un móvil tumbado) el «+» tapaba el texto de las tarjetas:
+/// si cabe entero en el margen de al lado, con un poco de aire a cada lado,
+/// sale de la columna. Hace falta una posición propia porque ahí puede quedar
+/// a menos de los 16 que el `Scaffold` deja hasta el borde.
+class ContentFabLocation extends StandardFabLocation with FabFloatOffsetY {
+  const ContentFabLocation(this.maxWidth);
+
+  /// Ancho máximo de la columna. Las medidas están en `RegalosLayout`.
+  final double maxWidth;
+
+  /// Por debajo de este alto del `Scaffold`, el botón sale de la columna.
+  static const double _shortHeight = 500;
+
+  /// El aire mínimo a cada lado del botón para que salga.
+  static const double _minAir = 4;
+
+  @override
+  double getOffsetX(ScaffoldPrelayoutGeometry geometry, double adjustment) {
+    final safeLeft = geometry.minInsets.left;
+    final safeRight = geometry.scaffoldSize.width - geometry.minInsets.right;
+    final gutter = ContentWidth.gutter(safeRight - safeLeft, maxWidth);
+    final width = geometry.floatingActionButtonSize.width;
+    final beside =
+        geometry.scaffoldSize.height < _shortHeight &&
+        gutter >= width + 2 * _minAir;
+    // Del borde de la columna al botón: hacia dentro, el margen de siempre;
+    // hacia fuera, centrado en el margen sin pasar de ese mismo aire.
+    final inset = beside
+        ? -width - math.min(kFloatingActionButtonMargin, (gutter - width) / 2)
+        : kFloatingActionButtonMargin;
+    return switch (geometry.textDirection) {
+      TextDirection.ltr => safeRight - gutter - width - inset,
+      TextDirection.rtl => safeLeft + gutter + inset,
+    };
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ContentFabLocation && other.maxWidth == maxWidth;
+
+  @override
+  int get hashCode => Object.hash(ContentFabLocation, maxWidth);
+
+  @override
+  String toString() => 'ContentFabLocation($maxWidth)';
+}
+
+/// El «+» de un `Scaffold` (u otro botón flotante). Dónde va lo decide
+/// [ContentFabLocation].
 ///
 /// Con el teclado abierto (o con [hidden]: la búsqueda) se esconde: el
 /// `Scaffold` lo sube encima del teclado y taparía justo lo que se está
@@ -145,13 +198,9 @@ class ContentSliverView extends StatelessWidget {
 class ContentFloatingButton extends StatefulWidget {
   const ContentFloatingButton({
     super.key,
-    required this.maxWidth,
     required this.child,
     this.hidden = false,
   });
-
-  /// Ancho máximo de la columna. Las medidas están en `RegalosLayout`.
-  final double maxWidth;
 
   final Widget child;
 
@@ -203,26 +252,20 @@ class _ContentFloatingButtonState extends State<ContentFloatingButton>
   Widget build(BuildContext context) {
     final hide = widget.hidden || _keyboard;
     final reduce = RegalosMotion.of(context).reduce;
-    return ContentGutter(
-      maxWidth: widget.maxWidth,
-      builder: (context, gutter) => Padding(
-        padding: EdgeInsetsDirectional.only(end: gutter),
-        child: ExcludeFocus(
-          excluding: hide,
-          child: ExcludeSemantics(
-            excluding: hide,
-            child: IgnorePointer(
-              ignoring: hide,
-              child: AnimatedOpacity(
-                opacity: hide ? 0 : 1,
-                duration: RegalosMotion.fade,
-                child: AnimatedScale(
-                  scale: hide && !reduce ? 0.85 : 1,
-                  duration: RegalosCurves.foldDuration,
-                  curve: RegalosCurves.fold,
-                  child: widget.child,
-                ),
-              ),
+    return ExcludeFocus(
+      excluding: hide,
+      child: ExcludeSemantics(
+        excluding: hide,
+        child: IgnorePointer(
+          ignoring: hide,
+          child: AnimatedOpacity(
+            opacity: hide ? 0 : 1,
+            duration: RegalosMotion.fade,
+            child: AnimatedScale(
+              scale: hide && !reduce ? 0.85 : 1,
+              duration: RegalosCurves.foldDuration,
+              curve: RegalosCurves.fold,
+              child: widget.child,
             ),
           ),
         ),

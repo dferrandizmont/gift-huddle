@@ -13,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/sync/data/sync_endpoint.dart';
 import 'package:regalos/features/sync/data/sync_routes.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/sync/data/web_sync_transport.dart';
 import 'package:web/web.dart' as web;
 
@@ -118,6 +119,51 @@ void main() {
       },
     );
   }
+
+  test(
+    'a conditional browser read observes Date and ignores absent or old dates',
+    () async {
+      final t = transport();
+      addTearDown(t.close);
+      final webAuth = V2Auth(
+        syncId: auth.syncId,
+        deviceId: 'web-aritz',
+        credential: auth.authKey,
+      );
+      final validators = <String?>[];
+      String? date = 'Mon, 28 Dec 2026 12:00:00 GMT';
+      window['fetch'] = ((JSString input, web.RequestInit init) {
+        validators.add((init.headers as web.Headers).get('if-none-match'));
+        final headers = web.Headers();
+        if (date case final String value) headers.set('Date', value);
+        return Future.value(
+          web.Response(null, web.ResponseInit(status: 304, headers: headers)),
+        ).toJS;
+      }).toJS;
+
+      expect(
+        await t.v2.getList(webAuth, ifNoneMatch: 4),
+        isA<V2GetNotModified>(),
+      );
+      expect(
+        t.v2.serverNow?.difference(DateTime.utc(2026, 12, 28, 12)).inSeconds,
+        0,
+      );
+      date = 'Thu, 01 Jan 1970 00:00:00 GMT';
+      expect(
+        await t.v2.getList(webAuth, ifNoneMatch: 4),
+        isA<V2GetNotModified>(),
+      );
+      expect(t.v2.serverNow, isNull);
+      date = null;
+      expect(
+        await t.v2.getList(webAuth, ifNoneMatch: 4),
+        isA<V2GetNotModified>(),
+      );
+      expect(t.v2.serverNow, isNull);
+      expect(validators, ['"4"', '"4"', '"4"']);
+    },
+  );
 
   test('fetch rechazado en el principal: sale por la reserva y se '
       'recuerda', () async {

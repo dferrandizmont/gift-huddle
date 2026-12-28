@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../features/family/data/family_index.dart' show familyIndexTraces;
 import '../features/family/data/storage.dart';
 
 /// Marca de que esta instalación ya ha arrancado alguna vez: un fichero vacío
@@ -42,10 +43,8 @@ const String kFamilyDocFileName = 'family.doc';
 ///   ([kLegacyInstallMarkerKey]), es una actualización: no se toca nada, se
 ///   crea el fichero y se quita la preferencia, para que no viaje en las
 ///   copias que se hagan desde ahora.
-/// - Si falta la marca pero ya hay un documento guardado, no es una
-///   instalación nueva sino una actualización desde una versión anterior a la
-///   marca: no se toca nada y solo se pone la marca. Sin esto, actualizar
-///   borraría la lista.
+/// - Si falta la marca pero ya hay huellas locales de la familia, se conserva
+///   el llavero y se pone la marca para proteger los datos existentes.
 /// - Nunca impide arrancar: si algo falla no se pone la marca y se reintenta
 ///   en el siguiente arranque.
 ///
@@ -75,7 +74,7 @@ Future<bool> clearKeychainOnFreshInstall({
     final ios =
         isIOS ?? (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS);
     var wiped = false;
-    if (ios && await files.read(kFamilyDocFileName) == null) {
+    if (ios && !await _hasFamilyFiles(files)) {
       await wipeSecureStorage();
       wiped = true;
     }
@@ -84,4 +83,27 @@ Future<bool> clearKeychainOnFreshInstall({
   } on Object {
     return false;
   }
+}
+
+// On upgrade from a namespaced legacy layout the root document can be absent.
+Future<bool> _hasFamilyFiles(FileStore files) async {
+  if (await files.read(kFamilyDocFileName) != null) return true;
+  // Without a listing nobody can say that there is nothing: the keys stay.
+  if (files is! ListableFileStore) return true;
+  return (await files.listNames()).any(
+    (name) =>
+        name == 'family.doc.tmp' ||
+        familyIndexTraces.any(
+          (trace) => name == trace || name == '$trace.tmp',
+        ) ||
+        name.startsWith('families.') ||
+        name.startsWith('generation.') ||
+        name.startsWith('recovery.read.') ||
+        const [
+          'family.confirmedErase',
+          'family.recoveryJournal',
+          'family.renewalJournal',
+          'family.protection',
+        ].any((marker) => name == marker || name == '$marker.tmp'),
+  );
 }

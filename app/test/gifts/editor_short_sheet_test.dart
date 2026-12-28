@@ -2,7 +2,6 @@
 // y el campo «Regalo» quedaba medio tapado por «Guardar» (iPhone 17e).
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 import 'package:regalos/features/gifts/presentation/wish_editor.dart';
 
@@ -108,7 +107,7 @@ void main() {
       (tester, phone) async {
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
-        openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+        openGiftEditor(rootContext(tester), recipientId: 'aritz');
         await settle(tester);
         _statusBarOn(tester);
         await tester.pump();
@@ -124,7 +123,7 @@ void main() {
       (tester, phone) async {
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
-        openWishEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+        openWishEditor(rootContext(tester), recipientId: 'aritz');
         await settle(tester);
         _statusBarOn(tester);
         await tester.pump();

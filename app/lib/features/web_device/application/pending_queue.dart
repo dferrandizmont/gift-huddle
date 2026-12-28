@@ -1,5 +1,6 @@
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/hlc.dart';
 import '../../../core/sync/model.dart';
 import '../data/vault_store.dart';
 import 'vault_service.dart';
@@ -59,6 +60,8 @@ class GiftMove {
   };
 }
 
+typedef ClockField = (String collection, String record, String field);
+
 class PendingEntry {
   PendingEntry(
     this.id,
@@ -78,6 +81,8 @@ class PendingEntry {
     this.legacyInboxPerson,
     this.migrationSource,
     this.moves = const {},
+    this.clockEditMillis,
+    this.clockReplacedStamps,
   });
   final String id;
 
@@ -129,6 +134,19 @@ class PendingEntry {
   final String? undoGiftId;
   final DateTime? publishAfter;
 
+  static const clockStampInRange = -1;
+
+  /// Reliable edit time for a stamp held by the clock guard. Zero means the
+  /// stamp is unsafe and its edit time is unknown. [clockStampInRange] marks
+  /// a stamp whose time has already been checked or repaired.
+  final int? clockEditMillis;
+
+  /// Stamps of the fields visible when this edit was saved. Older entries
+  /// without this metadata use the last saved snapshot before the new read.
+  final Map<ClockField, Hlc>? clockReplacedStamps;
+
+  bool get needsClockRepair => (clockEditMillis ?? clockStampInRange) >= 0;
+
   /// Whether this entry represents a legacy private/inbox change (either
   /// [PendingKind.privateScope] or carrying a legacy [inboxPerson]).
   bool get isLegacyPrivate =>
@@ -153,6 +171,8 @@ class PendingEntry {
     String? legacyInboxPerson,
     Map<String, Object?>? migrationSource,
     Map<String, GiftMove>? moves,
+    int? clockEditMillis,
+    Map<ClockField, Hlc>? clockReplacedStamps,
   }) => PendingEntry(
     id,
     delta ?? this.delta,
@@ -172,6 +192,8 @@ class PendingEntry {
     legacyInboxPerson: legacyInboxPerson ?? this.legacyInboxPerson,
     migrationSource: migrationSource ?? this.migrationSource,
     moves: moves ?? this.moves,
+    clockEditMillis: clockEditMillis ?? this.clockEditMillis,
+    clockReplacedStamps: clockReplacedStamps ?? this.clockReplacedStamps,
   );
 }
 
@@ -282,6 +304,13 @@ class PendingQueue {
       if (entry.queueRevision != null) 'queueRev': entry.queueRevision,
       'legacyInbox': ?entry.legacyInboxPerson,
       'migrationSource': ?entry.migrationSource,
+      'clockEditMillis': ?entry.clockEditMillis,
+      if (entry.clockReplacedStamps case final stamps?)
+        'clockReplacedStamps': [
+          for (final MapEntry(key: (collection, record, field), value: stamp)
+              in stamps.entries)
+            [collection, record, field, stamp.pack()],
+        ],
       if (entry.moves.isNotEmpty)
         'moves': {
           for (final move in entry.moves.entries) move.key: move.value.toJson(),
@@ -336,6 +365,25 @@ class PendingQueue {
       legacyInboxPerson: value['legacyInbox'] as String?,
       migrationSource: (value['migrationSource'] as Map?)
           ?.cast<String, Object?>(),
+      // A legacy floor may have replaced the actual time with a future date.
+      clockEditMillis: switch (value['clockEditMillis']) {
+        final int time when time > 0 && time == value['clockFloorMillis'] => 0,
+        final int time => time,
+        _ => null,
+      },
+      clockReplacedStamps: switch (value['clockReplacedStamps']) {
+        final List<dynamic> stamps => {
+          for (final stamp in stamps)
+            if (stamp case [
+              final String collection,
+              final String record,
+              final String field,
+              final String packed,
+            ])
+              (collection, record, field): Hlc.parse(packed),
+        },
+        _ => null,
+      },
       moves: {
         for (final move in ((value['moves'] as Map?) ?? const {}).entries)
           move.key as String: ?GiftMove.fromJson(move.value),

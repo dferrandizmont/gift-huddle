@@ -146,7 +146,8 @@ class _WebBootstrapState extends State<WebBootstrap> {
   bool _reloadBlocked() => webReloadBlocked(
     sessionOpen: _gate?.view is WebGateOpen && _sessionContainer != null,
     work: _pendingWork,
-    popupOpen: rootNavigatorHasPopup,
+    popupOpen: () =>
+        _sessionContainer?.read(rootNavigationProvider).hasPopup ?? false,
     pairingPending: _gate?.enrollmentPending ?? false,
   );
 
@@ -300,17 +301,46 @@ class _WebBootstrapState extends State<WebBootstrap> {
     if (mounted) setState(() {});
   }
 
-  void _disposeContainer() {
+  /// Releases a container whose disposal is waiting for a frame.
+  VoidCallback? _releasePending;
+
+  /// The session is already covered and its vault closed when this runs, and
+  /// the container goes at once, except when a press or a key set the lock off:
+  /// that click may still reach the old widgets, and an old `onTap` reading a
+  /// disposed container leaves Flutter web deaf to clicks while accessibility
+  /// is on. Then it goes when the next frame has unmounted them, or after half
+  /// a second without one. Any later call releases it first.
+  void _disposeContainer({bool now = false}) {
+    _releasePending?.call();
     final container = _sessionContainer;
     _sessionContainer = null;
     if (container == null) return;
     // This also discards dormant web forms from editors that already closed.
     FocusManager.instance.primaryFocus?.unfocus();
     TextInput.finishAutofillContext(shouldSave: false);
-    container.dispose();
+    final binding = WidgetsBinding.instance;
+    if (now ||
+        !binding.framesEnabled ||
+        !(_gate?.session.lockingOnInput ?? false)) {
+      container.dispose();
+      return;
+    }
+    Timer? fallback;
+    late final VoidCallback release;
+    release = () {
+      if (!identical(_releasePending, release)) return;
+      _releasePending = null;
+      fallback?.cancel();
+      container.dispose();
+    };
+    _releasePending = release;
+    fallback = Timer(const Duration(milliseconds: 500), release);
+    binding.addPostFrameCallback((_) => release());
+    binding.ensureVisualUpdate();
   }
 
   void _createContainer(WebSyncEngine engine) {
+    _releasePending?.call();
     final gate = _gate!;
     final store = WebFamilyStore(
       gate.vault,
@@ -356,7 +386,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
     final gate = _gate;
     _gate = null;
     if (gate != null) unawaited(_closeGate(gate));
-    _disposeContainer();
+    _disposeContainer(now: true);
     _cancelNetwork();
     if (widget.versionCheck == null) _version?.dispose();
     super.dispose();

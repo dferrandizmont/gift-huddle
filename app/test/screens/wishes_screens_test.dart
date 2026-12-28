@@ -284,8 +284,8 @@ Future<void> _openNora(WidgetTester tester, FakePhone phone) async {
 }
 
 const _ownNote =
-    'En este móvil no se ven los regalos para Nora. Solo otra persona de la '
-    'familia puede cambiarlo, desde su móvil.';
+    'En este móvil no se ven los regalos para Nora. Solo otra persona del '
+    'grupo puede cambiarlo, desde su móvil.';
 
 /// Las filas de deseos que se pueden cambiar con la prueba en marcha (para
 /// quitar el derecho al bloque con un editor abierto).
@@ -1581,7 +1581,7 @@ void main() {
         expect(
           find.text(
             'En este ordenador no se ven los regalos para Nora. Solo otra '
-            'persona de la familia puede cambiarlo, desde su móvil.',
+            'persona del grupo puede cambiarlo, desde su móvil.',
           ),
           findsOneWidget,
         );
@@ -2199,7 +2199,7 @@ void main() {
       await settle(tester);
       expect(
         find.text(
-          'Se quita de tu lista y de la que ve tu familia. No se puede '
+          'Se quita de tu lista y de la que ve tu grupo. No se puede '
           'deshacer.',
         ),
         findsOneWidget,
@@ -2232,7 +2232,7 @@ void main() {
       devicesNeedUpdate: true,
     );
     const text =
-        'Para coger deseos, todos los móviles de la familia necesitan la '
+        'Para coger deseos, todos los móviles del grupo necesitan la '
         'última versión.';
 
     test('el error del modelo se convierte en su propio problema', () {
@@ -2294,8 +2294,8 @@ void main() {
         await settle(tester);
         expect(
           find.text(
-            'Para coger deseos, este móvil tiene que estar conectado a la '
-            'familia con la versión nueva.',
+            'Para coger deseos, este móvil tiene que estar conectado al '
+            'grupo con la versión nueva.',
           ),
           findsOneWidget,
         );
@@ -2312,7 +2312,7 @@ void main() {
         );
         await tester.tap(find.text('Cómo conectarlo'));
         await settle(tester);
-        expect(find.text('Móviles de la familia'), findsWidgets);
+        expect(find.text('Móviles del grupo'), findsWidgets);
         expect(tester.takeException(), isNull);
       },
       overrides: _overrides(

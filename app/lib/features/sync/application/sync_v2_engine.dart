@@ -12,7 +12,6 @@ import 'dart:math' show Random, max, min;
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
-import 'package:meta/meta.dart' show visibleForTesting;
 
 import '../../../core/platform/task_runner.dart';
 import '../../../core/sync/access_policy.dart';
@@ -35,6 +34,7 @@ import '../../../core/sync/model.dart' show Collections;
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
+import '../../family/data/family_session.dart';
 import '../../../core/sync/wish_boundary.dart' show FamilyDocPurpose;
 import '../../family/data/surprise_migration_journal.dart'
     show MigrationAttemptKind, MigrationAttemptResult;
@@ -640,6 +640,9 @@ abstract interface class V2RevocationObserver {
 
 /// Lo local que necesita el ciclo.
 abstract interface class SyncV2Local {
+  /// La familia abierta a la que pertenece: su estado en memoria.
+  FamilySession get session;
+
   /// Identidad v2 de este móvil.
   SyncIdentityV2 get identity;
 
@@ -1245,18 +1248,30 @@ enum UnbackedRevocation {
   knownMember,
 }
 
-/// Slots bajados en una vuelta que no terminó (por ejemplo, un `429` a mitad
-/// de una lista de 128 en frío; el Worker admite 120 peticiones por minuto y
-/// credencial): la vuelta siguiente no los vuelve a pedir. Son los bytes tal
-/// como llegaron, sin verificar, por (lista, recurso, versión del recurso),
-/// y pasan las mismas comprobaciones que uno recién bajado. Se vacía al
-/// aplicar la instantánea de esa lista. En memoria del proceso: comparte los
-/// motores que se crean y se cierran.
-final _pendingSlotDownloads = <String, Uint8List>{};
+/// The first upload of a list, already on disk and not confirmed yet.
+class _Creation {
+  _Creation(
+    this.bootstrap, {
+    required this.cycle,
+    required this.plan,
+    required this.durable,
+    required this.seen,
+    required this.stamp,
+    required this.replaceable,
+  });
 
-/// Se olvida lo bajado a medias (SOLO pruebas).
-@visibleForTesting
-void clearPendingSlotDownloadsForTesting() => _pendingSlotDownloads.clear();
+  V2SnapshotUpload bootstrap;
+  final CommonV2Cycle? cycle;
+  CommonPlan? plan;
+  final RecoveryBootstrapLocal? durable;
+
+  /// The latest date of another phone, and that of what is going up.
+  final Hlc? seen;
+  Hlc? stamp;
+
+  /// Whether a smaller one can take its place if the server rejects its size.
+  final bool replaceable;
+}
 
 class SyncV2Engine {
   /// Crea el ciclo.
@@ -1348,6 +1363,15 @@ class SyncV2Engine {
     credential: local.keys.serviceCredential,
   );
 
+  /// Slots bajados en una vuelta que no terminó (por ejemplo, un `429` a
+  /// mitad de una lista de 128 en frío; el Worker admite 120 peticiones por
+  /// minuto y credencial): la vuelta siguiente no los vuelve a pedir. Pasan
+  /// las mismas comprobaciones que uno recién bajado, y se vacía al aplicar
+  /// la instantánea de esa lista. Son de la familia abierta: los comparten
+  /// los motores que crea y se olvidan al cerrarla.
+  Map<String, Uint8List> get _pendingSlots =>
+      local.session.pendingSlotDownloads;
+
   RegistryAnchor get _anchor => RegistryAnchor(
     deviceId: local.identity.deviceId,
     signingKey: local.keys.publicKeys.signing,
@@ -1360,19 +1384,28 @@ class SyncV2Engine {
   /// nace en formato 2 con `minCommonFormat: 2` y, si el servidor la acepta,
   /// se pone la marca: es el arranque seguro que comparte la renovación
   /// (lote 4, [CommonV2Bootstrap]).
+  ///
+  /// With [withinLock] the family is only held to prepare the upload and to
+  /// write its answer: an edit does not wait for the server. The exact request
+  /// is on disk before it is sent, so what happens meanwhile finds the same as
+  /// after a lost answer.
   Future<void> ensureCreated({bool inviteCopy = false}) async {
     try {
-      await _ensureCreated(inviteCopy: inviteCopy);
+      final creation = await _runLocked(
+        () => _prepareCreation(inviteCopy: inviteCopy),
+      );
+      if (creation != null) await _create(creation);
     } on V2ForbiddenException catch (e) {
       if (e.code != 'credential_replaced') rethrow;
       if (local case final RecoverySyncLocal recovery) {
-        await recovery.markSyncTransferred();
+        await _runLocked(recovery.markSyncTransferred);
       }
       throw const V2TransferredException();
     }
   }
 
-  Future<void> _ensureCreated({required bool inviteCopy}) async {
+  /// What has to be sent for the list to exist; null if it already does.
+  Future<_Creation?> _prepareCreation({required bool inviteCopy}) async {
     if (readOnly) throw StateError('read-only recovery');
     if (local case final RecoverySyncLocal recovery) {
       await recovery.assertSyncWritable();
@@ -1383,7 +1416,7 @@ class SyncV2Engine {
         : null;
     if (state.created && state.version != null) {
       await _clearCreationIntent(durable);
-      return;
+      return null;
     }
     if (local case final ProtectionSyncLocal protection when !state.created) {
       await protection.reconcileProtectionBeforePublish();
@@ -1394,7 +1427,7 @@ class SyncV2Engine {
     final previous = state.createSent || state.created
         ? await durable?.readRecoveryBootstrap()
         : null;
-    if (state.created && previous == null) return;
+    if (state.created && previous == null) return null;
     final floor = await local.commonFormatFloor();
     if (floor > kCommonEnvelopeV4Version) throw _laterFloor;
     if (!state.commonFormatV2 && floor == kCommonFormatLatest) {
@@ -1439,48 +1472,81 @@ class SyncV2Engine {
       await local.common(),
       local.node,
     );
-    final stamp = await _creationStamp(bootstrap);
+    return _Creation(
+      bootstrap,
+      cycle: cycle,
+      plan: plan,
+      durable: durable,
+      seen: seen,
+      stamp: await _creationStamp(bootstrap),
+      // Older versions journaled the full upload before checking its size.
+      replaceable:
+          !full &&
+          previous != null &&
+          previous.createBytes(_auth.deviceId) > kV2MaxCreateBytes,
+    );
+  }
+
+  Future<void> _create(_Creation creation) async {
     try {
-      SyncUploadClockException.check(stamp, seen: seen);
+      SyncUploadClockException.check(creation.stamp, seen: creation.seen);
     } on SyncUploadClockException {
+      // Nothing dated in the future goes up, but the list may already be there.
       final got = await transport.getList(_auth);
       if (got is! V2GetOk) rethrow;
-      await local.saveState(
-        await _confirmExistingCreation(
-          state,
-          bootstrap,
-          snapshot: got.snapshot,
-        ),
-      );
-      await _clearCreationIntent(durable);
+      await _runLocked(() async {
+        if (await _alreadyCreated(creation)) return;
+        await _finishCreate(null, got, creation);
+      });
       return;
     }
     V2WriteResult result;
     try {
-      result = await transport.createList(_auth, bootstrap);
+      result = await transport.createList(_auth, creation.bootstrap);
     } on SyncTransportException catch (e) {
-      // Older versions journaled the full upload before checking its size.
       // Replace it only after the Worker definitively rejected those bytes.
-      if (full ||
-          previous == null ||
+      if (!creation.replaceable ||
           e.failure != SyncFailure.tooLarge ||
-          e.message != 'too_large' ||
-          previous.createBytes(_auth.deviceId) <= kV2MaxCreateBytes) {
+          e.message != 'too_large') {
         rethrow;
       }
-      (bootstrap, plan) = await _prepareCreate(
-        cycle,
-        inviteCopy: previous.inviteCopy,
-        empty: true,
-      );
-      await durable!.saveRecoveryBootstrap(bootstrap);
-      SyncUploadClockException.check(
-        await _creationStamp(bootstrap),
-        seen: seen,
-      );
-      result = await transport.createList(_auth, bootstrap);
+      final pending = await _runLocked(() async {
+        if (await _alreadyCreated(creation)) return false;
+        final (bootstrap, plan) = await _prepareCreate(
+          creation.cycle,
+          inviteCopy: creation.bootstrap.inviteCopy,
+          empty: true,
+        );
+        await creation.durable!.saveRecoveryBootstrap(bootstrap);
+        creation
+          ..bootstrap = bootstrap
+          ..stamp = await _creationStamp(bootstrap)
+          ..plan = plan;
+        return true;
+      });
+      if (!pending) return;
+      SyncUploadClockException.check(creation.stamp, seen: creation.seen);
+      result = await transport.createList(_auth, creation.bootstrap);
     }
-    await _finishCreate(result, state, bootstrap, cycle, plan, durable);
+    if (result is V2WriteNotFound) throw const V2ListGoneException();
+    // A 412, and a list of format 4, are confirmed with what is there.
+    final existing =
+        result is V2WriteStale ||
+            creation.bootstrap.minCommonFormat == kCommonEnvelopeV4Version
+        ? await transport.getList(_auth)
+        : null;
+    await _runLocked(() async {
+      if (await _alreadyCreated(creation)) return;
+      await _finishCreate(result, existing, creation);
+    });
+  }
+
+  /// A pairing finished the same creation while this one was on its way.
+  Future<bool> _alreadyCreated(_Creation creation) async {
+    final state = await local.readState();
+    if (!state.created || state.version == null) return false;
+    await _clearCreationIntent(creation.durable);
+    return true;
   }
 
   Future<Hlc?> _creationStamp(V2SnapshotUpload body) async {
@@ -1597,40 +1663,35 @@ class SyncV2Engine {
   }
 
   Future<void> _finishCreate(
-    V2WriteResult result,
-    V2SyncState state,
-    V2SnapshotUpload bootstrap,
-    CommonV2Cycle? cycle,
-    CommonPlan? plan,
-    RecoveryBootstrapLocal? durable,
+    V2WriteResult? result,
+    V2GetResult? existing,
+    _Creation creation,
   ) async {
-    switch (result) {
-      case V2WriteOk():
-        if (bootstrap.minCommonFormat == kCommonEnvelopeV4Version) {
-          state = await _confirmExistingCreation(state, bootstrap);
-          break;
-        }
-        if (bootstrap.minCommonFormat == kCommonFormatLatest) {
-          await cycle?.accepted(plan, bootstrap.keyPackages);
-          state = await CommonV2Bootstrap.finish(local);
-        }
-        state = state.copyWith(created: true, version: result.version);
-      case V2WriteStale():
-        state = await _confirmExistingCreation(state, bootstrap);
-      case V2WriteNotFound():
-        throw const V2ListGoneException();
+    final bootstrap = creation.bootstrap;
+    // Read again: the family was free while the request was on its way.
+    var state = await local.readState();
+    if (existing != null) {
+      state = await _confirmExistingCreation(existing, state, bootstrap);
+    } else {
+      if (bootstrap.minCommonFormat == kCommonFormatLatest) {
+        await creation.cycle?.accepted(creation.plan, bootstrap.keyPackages);
+        state = await CommonV2Bootstrap.finish(local);
+      }
+      state = state.copyWith(
+        created: true,
+        version: (result as V2WriteOk).version,
+      );
     }
     await local.saveState(state);
-    await _clearCreationIntent(durable);
+    await _clearCreationIntent(creation.durable);
   }
 
   Future<V2SyncState> _confirmExistingCreation(
+    V2GetResult got,
     V2SyncState state,
-    V2SnapshotUpload bootstrap, {
-    V2Snapshot? snapshot,
-  }) async {
-    final got = snapshot == null ? await transport.getList(_auth) : null;
-    final snap = snapshot ?? (got is V2GetOk ? got.snapshot : null);
+    V2SnapshotUpload bootstrap,
+  ) async {
+    final snap = got is V2GetOk ? got.snapshot : null;
     if (snap == null) {
       // The 412 may have come from an intermediary. Keep retrying this
       // creation even if the subsequent authenticated GET finds no list.
@@ -2420,9 +2481,7 @@ class SyncV2Engine {
         downloads,
         conserveWhileWaiting: conserveWhileWaiting,
       );
-      _pendingSlotDownloads.removeWhere(
-        (key, _) => key.startsWith('${auth.syncId}|'),
-      );
+      _pendingSlots.removeWhere((key, _) => key.startsWith('${auth.syncId}|'));
       return finish;
     });
     return finish();
@@ -2572,7 +2631,7 @@ class SyncV2Engine {
         : null;
     final cached = readOnly
         ? await cache?.readRecoverySlot(snap.version, ref)
-        : _pendingSlotDownloads[pendingKey];
+        : _pendingSlots[pendingKey];
     final slot = cached == null
         ? await transport.getSlot(
             auth,
@@ -2596,12 +2655,12 @@ class SyncV2Engine {
     try {
       parsed = await runTask(taskWith(slot.data, SealedSlot.parse));
     } on ProtectedEnvelopeException {
-      _pendingSlotDownloads.remove(pendingKey);
+      _pendingSlots.remove(pendingKey);
       return null;
     }
     if (parsed.header.personId != ref.personId ||
         parsed.header.writer != ref.deviceId) {
-      _pendingSlotDownloads.remove(pendingKey);
+      _pendingSlots.remove(pendingKey);
       throw const SyncTransportException(
         SyncFailure.protocol,
         'el slot no es del recurso pedido',
@@ -2610,10 +2669,10 @@ class SyncV2Engine {
     if (cached == null && cache != null) {
       await cache.saveRecoverySlot(snap.version, ref, slot.data);
     } else if (cached == null && !readOnly) {
-      if (_pendingSlotDownloads.length >= kMaxSlotsPerList) {
-        _pendingSlotDownloads.clear();
+      if (_pendingSlots.length >= kMaxSlotsPerList) {
+        _pendingSlots.clear();
       }
-      _pendingSlotDownloads[pendingKey] = slot.data;
+      _pendingSlots[pendingKey] = slot.data;
     }
     return parsed;
   }

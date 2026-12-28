@@ -17,6 +17,8 @@ import 'dart:math';
 
 import 'package:clock/clock.dart';
 
+import 'invite_paces.dart';
+
 /// Peticiones a una misma invitación en cualquier ventana de 60 s. Por debajo
 /// de las 30 del Worker para dejar margen a las sueltas (responder, el
 /// checkpoint).
@@ -43,10 +45,7 @@ Duration Function() monotonicElapsed() {
 
 /// A server pause shared by all mobile guest invitations on this installation.
 class InviteRetryPause {
-  InviteRetryPause({
-    required int? savedUntilMillis,
-    required this._save,
-  }) {
+  InviteRetryPause({required int? savedUntilMillis, required this._save}) {
     if (savedUntilMillis == null) return;
     final left = Duration(
       milliseconds: savedUntilMillis - clock.now().millisecondsSinceEpoch,
@@ -85,9 +84,24 @@ class InvitePollPacer {
     this.perPoll = 2,
     Random? random,
     Duration Function()? elapsed,
+    this.shared,
+    this.invite = '',
+    this.lasting = false,
   }) : spread = spread ?? base,
        _random = random ?? Random(),
-       _elapsed = elapsed ?? monotonicElapsed();
+       _elapsed = elapsed ?? monotonicElapsed() {
+    final now = _elapsed();
+    for (final age in shared?.ages(invite, window) ?? const <Duration>[]) {
+      _sent.addLast(now - age);
+    }
+  }
+
+  /// What every pairing of this phone has asked, in whichever group: its
+  /// pauses are respected here too, and what was asked for [invite] before
+  /// this pacer, also before the app was closed if it is [lasting].
+  final InvitePaces? shared;
+  final String invite;
+  final bool lasting;
 
   /// La espera mínima entre sondeos.
   final Duration base;
@@ -130,6 +144,7 @@ class InvitePollPacer {
     final now = _elapsed();
     _trim(now);
     _sent.addLast(now);
+    shared?.sent(invite, lasting: lasting);
   }
 
   /// La respuesta no fue un 429: la siguiente espera tras otro 429 vuelve a
@@ -180,6 +195,7 @@ class InvitePollPacer {
     final until = now + wait;
     final current = _retryAt;
     if (current == null || until > current) _retryAt = until;
+    shared?.pause(wait);
     return _schedule(_jitter(base, spread), now);
   }
 
@@ -187,10 +203,11 @@ class InvitePollPacer {
   Duration get retryRemaining => _retryLeft(_elapsed());
 
   Duration _retryLeft(Duration now) {
+    final everywhere = shared?.paused ?? Duration.zero;
     final at = _retryAt;
-    if (at == null) return Duration.zero;
+    if (at == null) return everywhere;
     final left = at - now;
-    return left.isNegative ? Duration.zero : left;
+    return left > everywhere ? left : everywhere;
   }
 
   Duration _jitter(Duration base, Duration spread) {
@@ -210,6 +227,8 @@ class InvitePollPacer {
   /// Alarga [wait] lo justo para que el próximo sondeo, con sus [perPoll]
   /// peticiones, no pase de [budget] en ninguna ventana de [window].
   Duration _withinBudget(Duration wait, Duration now) {
+    final all = shared?.roomFor(perPoll, window) ?? Duration.zero;
+    if (all > wait) wait = all;
     final max = budget;
     if (max == null || max <= 0) return wait;
     // Las que puede haber antes de empezar un sondeo de hasta [perPoll].

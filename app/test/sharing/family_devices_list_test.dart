@@ -167,7 +167,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 700));
       final pending = find.text('Conectando otro móvil');
       final warning = find.text(
-        'Tus cambios aún no se han confirmado en la lista familiar.',
+        'Tus cambios aún no se han confirmado en la lista del grupo.',
       );
       expect(pending, findsOneWidget);
       expect(warning, findsOneWidget);
@@ -218,7 +218,7 @@ void main() {
       expect(find.text('Aritz'), findsOneWidget);
       expect(find.text('Este móvil'), findsOneWidget);
       expect(find.text('Nora'), findsOneWidget);
-      expect(find.text('Conectado a esta familia'), findsOneWidget);
+      expect(find.text('Conectado a este grupo'), findsOneWidget);
       expect(find.text('Otro móvil'), findsNothing);
       expect(find.text('2'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
@@ -255,7 +255,7 @@ void main() {
         find.text('Sin persona: aún no ve las sorpresas'),
         findsOneWidget,
       );
-      expect(find.text('Conectado a esta familia'), findsNothing);
+      expect(find.text('Conectado a este grupo'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -292,7 +292,7 @@ void main() {
       expect(find.text('Aritz'), findsOneWidget);
       expect(find.text('Leo'), findsOneWidget);
       expect(find.text('Nora'), findsOneWidget);
-      expect(find.text('Conectado a esta familia'), findsNWidgets(2));
+      expect(find.text('Conectado a este grupo'), findsNWidgets(2));
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -584,7 +584,7 @@ void main() {
       expect(find.text('Pixel de Aritz'), findsOneWidget);
       expect(find.text('Este móvil'), findsOneWidget);
       expect(find.text('Móvil de Nora'), findsOneWidget);
-      expect(find.text('Conectado a esta familia'), findsOneWidget);
+      expect(find.text('Conectado a este grupo'), findsOneWidget);
       expect(find.text('2'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });

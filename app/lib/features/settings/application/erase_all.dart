@@ -1,14 +1,18 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../../app/fresh_install.dart';
+import '../../../app/fresh_install.dart' show kFamilyDocFileName;
 import '../../../core/platform/document_exchange.dart';
 import '../../../core/prefs/shared_preferences_provider.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/reparto_view_provider.dart';
 import '../../family/data/secure_wipe.dart';
-import '../../family/data/generation_store.dart';
+import '../../family/data/family_index.dart'
+    show FamilyRemoteExit, familyListQueueName;
 import '../../family/data/generation_storage.dart';
+import '../../family/data/generation_store.dart';
 import '../../family/data/recovery_store.dart';
 import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
@@ -17,14 +21,15 @@ import '../../sync/application/pairing_v2_controller.dart';
 import '../../sync/application/app_sync_v2_local.dart'
     show v2FamilyLockProvider;
 import '../../family/data/storage_providers.dart';
-import '../../family/data/storage.dart' show ListableFileStore;
+import '../../groups/application/group_join.dart';
+import '../../groups/application/phone_groups.dart';
 import '../../lock/application/lock_controller.dart';
 import '../../sync/application/sync_controller.dart';
 import '../../sync/data/sync_config.dart';
-import '../../sync/invites/invite_guest.dart';
-import '../../sync/invites/invite_host.dart';
+import '../../sync/data/sync_transport.dart';
 import 'appearance_provider.dart';
 import 'locale_provider.dart';
+import 'installation_erase.dart';
 
 /// Outcome of a confirmed erase after local storage has been cleared.
 enum EraseAllResult {
@@ -32,20 +37,33 @@ enum EraseAllResult {
   serverUnconfirmed,
 
   /// A web paired by this phone may still have access to the list.
-  webUnconfirmed,
+  webUnconfirmed;
+
+  /// What to say of it, or null if nothing is left to do.
+  EraseNotice? notice({required bool several}) =>
+      this == complete ? null : (web: this == webUnconfirmed, several: several);
+
+  /// What is left to say after leaving every group. [joinUnconfirmed]: a join
+  /// that was on its way may have been approved.
+  factory EraseAllResult.of(
+    Iterable<EraseRemoteDeparture> departures, {
+    required bool joinUnconfirmed,
+  }) {
+    if (departures.contains(EraseRemoteDeparture.webUnconfirmed)) {
+      return webUnconfirmed;
+    }
+    return joinUnconfirmed ||
+            departures.contains(EraseRemoteDeparture.unconfirmed)
+        ? serverUnconfirmed
+        : complete;
+  }
 }
 
 /// «Borrar todo» de Ajustes: deja este móvil como recién instalado.
 ///
-/// Son dos pasos, para que la pantalla pueda preguntar entre uno y otro si el
-/// servidor no responde:
-///
-/// 1. [eraseServerCopy]: lo mismo que «Dejar de sincronizar». En v2, con
-///    otros móviles en la familia, este sale de ella (revoca su credencial y
-///    retira sus slots) y la lista sigue para los demás; si es el último, se
-///    borra del servidor. Puede fallar sin red.
-/// 2. [eraseLocal]: borra todo lo de este móvil y la app vuelve al primer
-///    uso.
+/// [erase] saca antes el móvil de la sincronización de cada grupo, unos
+/// segundos como mucho, y borra aunque el servidor no conteste: entonces lo
+/// dice en su respuesta.
 ///
 /// Los demás móviles de la familia conservan su copia y siguen sincronizando
 /// entre ellos (en v1, el siguiente vuelve a subir la lista).
@@ -61,24 +79,68 @@ class EraseAll {
       _erasing ??= _erase().whenComplete(() => _erasing = null);
 
   Future<EraseAllResult> _erase() async {
-    var result = EraseAllResult.complete;
     final attemptRemote = hasServerCopy;
-    if (attemptRemote) {
-      try {
-        final departure = await _ref
-            .read(syncControllerProvider.notifier)
-            .stopSyncingForRemoval();
-        result = switch (departure) {
-          EraseRemoteDeparture.complete => EraseAllResult.complete,
-          EraseRemoteDeparture.unconfirmed => EraseAllResult.serverUnconfirmed,
-          EraseRemoteDeparture.webUnconfirmed => EraseAllResult.webUnconfirmed,
-        };
-      } on Object {
-        result = EraseAllResult.serverUnconfirmed;
-      }
-    }
-    await _eraseLocal(syncAlreadyPaused: attemptRemote);
+    Future<EraseAllResult> leave() => _leave(attemptRemote);
+    final erase = kIsWeb ? null : _ref.read(installationEraseProvider);
+    final several = _ref.read(phoneGroupsProvider)?.hasSeveral ?? false;
+    final web = erase != null && attemptRemote && await _knowsWeb();
+    final result = erase == null
+        ? await leave()
+        : await erase.leaveBeforeSweep(
+            leave,
+            ifCut: attemptRemote ? (web: web, several: several) : null,
+            after: (result) => result.notice(several: several),
+          );
+    await _eraseLocal(
+      syncAlreadyPaused: attemptRemote,
+      consentRecorded: !kIsWeb,
+    );
+    // Whoever called says it from the result.
+    erase?.takeNotice();
     return result;
+  }
+
+  /// For what to say if the app closes while leaving. Not knowing in time must
+  /// not hold up the erase.
+  Future<bool> _knowsWeb() async {
+    try {
+      return await _ref
+          .read(syncControllerProvider.notifier)
+          .hasKnownWebBeforeErase()
+          .timeout(const Duration(seconds: 1));
+    } on Object {
+      return false;
+    }
+  }
+
+  Future<EraseAllResult> _leave(bool attemptRemote) async {
+    // Capture the possibility of approval before stopping the pending join.
+    final join = _ref.read(groupJoinActionsProvider)?.stopForErase();
+    var departures = const <EraseRemoteDeparture>[];
+    if (attemptRemote) {
+      // Each group with its own credentials, and all of them within the same
+      // few seconds: one that does not answer does not take the others' time.
+      final several = _ref.read(phoneGroupsProvider)?.hasSeveral ?? false;
+      departures = await Future.wait([
+        _departure(
+          _ref.read(syncControllerProvider.notifier).stopSyncingForErase,
+        ),
+        if (several)
+          if (_ref.read(groupActionsProvider) case final groups?)
+            _departure(groups.leaveOthersForErase),
+      ]);
+    }
+    return EraseAllResult.of(departures, joinUnconfirmed: await join ?? false);
+  }
+
+  static Future<EraseRemoteDeparture> _departure(
+    Future<EraseRemoteDeparture> Function() leave,
+  ) async {
+    try {
+      return await leave();
+    } on Object {
+      return EraseRemoteDeparture.unconfirmed;
+    }
   }
 
   /// Si puede haber una copia de la lista en el servidor: la app tiene
@@ -88,20 +150,28 @@ class EraseAll {
   /// En v2, una respuesta de lista ausente o sin acceso basta para continuar.
   bool get hasServerCopy =>
       _ref.read(syncTransportProvider) != null &&
-      (_ref.read(familyStateProvider)?.hasFamily ?? false);
+      ((_ref.read(familyStateProvider)?.hasFamily ?? false) ||
+          (_ref.read(phoneGroupsProvider)?.hasSeveral ?? false));
 
-  /// Saca este móvil de la sincronización de la familia (y, si es el último,
+  /// Saca este móvil de la sincronización del grupo abierto (y, si es el último,
   /// borra del servidor la copia cifrada, sus identificadores y sus
   /// invitaciones) y apaga la sincronización. No hace nada si
   /// [hasServerCopy] es `false`.
   ///
   /// Lanza `SyncTransportException` si queda una operación remota por
-  /// confirmar. Los datos y las claves locales se conservan para reintentar.
+  /// confirmar, también si no se llegó a preguntar al servidor. Los datos y
+  /// las claves locales se conservan para reintentar.
   Future<void> eraseServerCopy() async {
     if (!hasServerCopy) {
       return;
     }
-    await _ref.read(syncControllerProvider.notifier).stopSyncing();
+    final exit = await _ref.read(syncControllerProvider.notifier).stopSyncing();
+    if (exit == FamilyRemoteExit.pending) {
+      throw const SyncTransportException(
+        SyncFailure.server,
+        'departure not confirmed',
+      );
+    }
   }
 
   /// Borra todo lo que hay en este móvil: la lista cifrada, la identidad y
@@ -110,13 +180,15 @@ class EraseAll {
   /// exportados. Al acabar no hay familia y la app vuelve al primer uso.
   /// El historial de peticiones de valoración se conserva en el dispositivo.
   ///
-  /// Primero la lista y sus claves, que es lo que importa. Todo se intenta
-  /// entero aunque un paso falle (el almacén seguro o el disco pueden
-  /// fallar), y al final se lanza el primer error, si lo hubo. Pase lo que
-  /// pase, el almacén seguro se barre entero y el documento cifrado se borra.
+  /// Tras registrar el consentimiento, intenta el barrido del llavero y del
+  /// disco aunque uno falle. La instalación reintenta los pasos pendientes
+  /// al arrancar.
   Future<void> eraseLocal() => _eraseLocal();
 
-  Future<void> _eraseLocal({bool syncAlreadyPaused = false}) async {
+  Future<void> _eraseLocal({
+    bool syncAlreadyPaused = false,
+    bool consentRecorded = false,
+  }) async {
     Object? failure;
     StackTrace? failureStack;
     Future<bool> step(Future<void> Function() action) async {
@@ -130,87 +202,181 @@ class EraseAll {
       }
     }
 
+    final erase = kIsWeb ? null : _ref.read(installationEraseProvider);
+    if (erase?.departing ?? false) throw const ConfirmedEraseIncomplete();
+    // Nobody else may write once the sweep starts.
+    final join = _ref.read(groupJoinActionsProvider)?..stop();
+    try {
+      await _ref.read(groupActionsProvider)?.closeOthers();
+    } on Object catch (error) {
+      if (consentRecorded) await _reportIncomplete(error);
+      join?.goOn();
+      rethrow;
+    }
     final sync = _ref.read(syncControllerProvider.notifier);
+    var interrupted = false;
+    // Whether an erase may be left halfway on disk.
+    var erasing = consentRecorded;
     if (!syncAlreadyPaused) await step(sync.suspendForRecovery);
-    final familyReset = await step(() async {
-      await _ref.read(v2FamilyLockProvider).runSoon(() async {
-        final secrets = _ref.read(secretStoreProvider);
-        final files = _ref.read(fileStoreProvider);
-        final isolatedFiles =
-            files is ListableFileStore &&
-            (await files.listNames()).any(
-              (name) =>
-                  name.startsWith('generation.') ||
-                  name.startsWith('recovery.read.'),
-            );
-        if (await secrets.read(generationDirectoryKey) != null ||
-            await files.read(recoveryJournalFile) != null ||
-            isolatedFiles ||
-            await secrets.read('family.transferred') == 'true') {
-          await _ref.read(generationStoreProvider).eraseAllConfirmed();
-          _ref.invalidate(familyStoreProvider);
-          _ref.invalidate(deviceKeysStoreProvider);
-          _ref.invalidate(recoveryStoreProvider);
-          _ref.invalidate(recoveryApplicationProvider);
-          _ref.invalidate(familyControllerProvider);
-        } else {
-          await _ref.read(familyControllerProvider.notifier).resetLocalData();
+    await step(
+      () => _ref.read(v2FamilyLockProvider).runSoon(() async {
+        if (kIsWeb) {
+          await step(
+            _ref.read(familyControllerProvider.notifier).resetLocalData,
+          );
+          await step(_ref.read(lockControllerProvider.notifier).reset);
+          await step(_ref.read(secureStorageWipeProvider));
+          await step(
+            () => _ref.read(fileStoreProvider).delete(kFamilyDocFileName),
+          );
+          await step(
+            () => _resetInstallationPreferences(
+              _ref.read(sharedPreferencesProvider),
+            ),
+          );
+          await step(_ref.read(documentExchangeProvider).clearExports);
+          return;
         }
-      });
-    });
-    final lockReset = await step(
-      () => _ref.read(lockControllerProvider.notifier).reset(),
+        final root = _ref.read(familyRootSecretStoreProvider);
+        await GenerationStorageQueue.on(root, generationDirectoryQueueName).run(
+          () => GenerationStorageQueue.on(root, familyListQueueName).run(
+            () => GenerationStorageQueue.on(root, 'family.doc').run(() async {
+              erasing = true;
+              try {
+                await erase!.confirm();
+                erasing = false;
+              } on Object {
+                erasing = interrupted = await erase!.isPending;
+                rethrow;
+              }
+            }),
+          ),
+        );
+      }),
     );
-    // Por si queda en el almacén seguro alguna clave que esta versión no
-    // conoce (de otra anterior), o las que no se pudieron borrar una a una.
-    await step(() => _ref.read(secureStorageWipeProvider)());
-    // Si el borrado de la familia se quedó a medias, el documento cifrado
-    // sigue en el disco: se borra aquí (si ya no está, no pasa nada).
-    await step(() => _ref.read(fileStoreProvider).delete(kFamilyDocFileName));
-    await step(_erasePreferences);
+    if (consentRecorded && erasing) await _reportIncomplete(failure);
+    if (!kIsWeb) {
+      // The erased family stays blocked until the sweep ends: a reload that
+      // fails would otherwise keep showing it from memory.
+      if (interrupted) {
+        _ref.read(familyControllerProvider.notifier).forgetErasedFamily();
+      }
+      _ref
+        ..invalidate(generationStoreProvider)
+        ..invalidate(familyStoreProvider)
+        ..invalidate(deviceKeysStoreProvider)
+        ..invalidate(recoveryStoreProvider)
+        ..invalidate(recoveryApplicationProvider)
+        ..invalidate(familyControllerProvider);
+      _ref.read(reloadInstallationStateProvider)();
 
-    // Lo que estaba en memoria se vuelve a leer de las preferencias, ya
-    // vacías: tema, idioma, vista de Reparto e invitaciones.
+      // Invalidating an AsyncNotifier keeps its previous value during reload.
+      // Settle both controllers before another first-use action can read it.
+      final settled = await step(() async {
+        await Future.wait([
+          _ref.read(familyControllerProvider.future),
+          _ref.read(lockControllerProvider.future),
+        ]);
+      });
+      // Loading the family finishes the erase first (resumeConfirmedErase).
+      if (interrupted && settled) failure = null;
+    }
+    sync
+      ..setV2Pairing(false)
+      ..finishRecoveryClaim();
+
+    if (kIsWeb) {
+      _ref
+        ..invalidate(appearanceProvider)
+        ..invalidate(localeProvider);
+    }
+    _rereadPreferences(_ref);
     _ref
-      ..invalidate(inviteHostProvider)
-      ..invalidate(inviteGuestProvider)
       ..invalidate(pairingV2HostProvider)
-      ..invalidate(pairingV2GuestProvider)
-      ..invalidate(appearanceProvider)
-      ..invalidate(localeProvider)
-      ..invalidate(repartoViewProvider)
-      ..invalidate(yearFilterProvider);
+      ..invalidate(pairingV2GuestProvider);
 
-    // Lo último, lo que toca el disco: los ficheros exportados.
-    await step(() => _ref.read(documentExchangeProvider).clearExports());
-
-    // Si la familia o el bloqueo no se pudieron borrar por su camino, siguen
-    // en memoria: se vuelven a leer del almacén, ya barrido, y la app queda
-    // sin familia y sin PIN.
-    if (!familyReset) {
-      _ref.invalidate(familyControllerProvider);
-    }
-    if (!lockReset) {
-      _ref.invalidate(lockControllerProvider);
-    }
-
-    sync.setV2Pairing(false);
-    sync.finishRecoveryClaim();
     final error = failure;
     if (error != null) {
+      if (!erasing) join?.goOn();
       Error.throwWithStackTrace(error, failureStack ?? StackTrace.current);
     }
+    await _ref.read(installationErasedProvider)?.call();
   }
 
-  /// Quita las preferencias. La marca de instalación vive en el fichero
-  /// [kInstallMarkerFileName] y evita que iPhone vuelva a vaciar el llavero.
-  Future<void> _erasePreferences() async {
-    final prefs = _ref.read(sharedPreferencesProvider);
-    for (final key in prefs.getKeys().toList()) {
-      await prefs.remove(key);
+  Future<Never> _reportIncomplete(Object? cause) async {
+    _ref.read(familyControllerProvider.notifier).forgetErasedFamily();
+    await _ref.read(installationEraseInterruptedProvider)?.call();
+    throw ConfirmedEraseIncomplete(cause);
+  }
+}
+
+/// Vuelve a leer lo que es de la instalación y no de la familia: el bloqueo, el
+/// tema y el idioma. En el móvil viven fuera de este contenedor.
+final reloadInstallationStateProvider = Provider<void Function()>(
+  (ref) =>
+      () => ref
+        ..invalidate(lockControllerProvider)
+        ..invalidate(appearanceProvider)
+        ..invalidate(localeProvider),
+);
+
+/// After «Erase everything»: a group with its own root has nowhere to start
+/// again, so the phone opens what a new one would. Null outside the phone.
+final installationErasedProvider = Provider<Future<void> Function()?>(
+  (ref) => null,
+);
+
+/// Shows the existing end-of-erase recovery screen on the phone.
+final installationEraseInterruptedProvider = Provider<Future<void> Function()?>(
+  (ref) => null,
+);
+
+/// Lo que estaba en memoria se vuelve a leer de las preferencias, ya vacías:
+/// la vista de Reparto.
+void _rereadPreferences(Ref ref) => ref
+  ..invalidate(repartoViewProvider)
+  ..invalidate(yearFilterProvider);
+
+/// Termina un «Borrar todo» confirmado que se cortó, antes de cargar la
+/// familia. Lanza [ConfirmedEraseIncomplete] si todavía no se puede.
+Future<void> resumeConfirmedErase(Ref ref) async {
+  if (!await ref.read(installationEraseProvider).resume() || !ref.mounted) {
+    return;
+  }
+  // El bloqueo y las preferencias pudieron leerse antes del barrido.
+  ref.read(reloadInstallationStateProvider)();
+  _rereadPreferences(ref);
+}
+
+/// Ninguna familia nueva mientras quede un borrado sin terminar: el siguiente
+/// barrido se la llevaría. Con el candado de la familia cogido.
+Future<void> requireNoConfirmedErase(Ref ref) async {
+  if (await ref.read(installationEraseProvider).isPending) {
+    throw const ConfirmedEraseIncomplete();
+  }
+}
+
+/// Quita las preferencias. Se conserva el fichero de instalación.
+Future<void> _resetInstallationPreferences(SharedPreferences prefs) async {
+  await prefs.reload();
+  for (final key in prefs.getKeys().toList()) {
+    if (!await prefs.remove(key)) {
+      throw StateError('could not reset installation preferences');
     }
   }
 }
+
+final installationEraseProvider = Provider<InstallationErase>((ref) {
+  return InstallationErase(
+    secrets: ref.watch(secretStoreProvider),
+    files: ref.watch(fileStoreProvider),
+    wipeSecrets: ref.watch(secureStorageWipeProvider),
+    finishLocalReset: () async {
+      await _resetInstallationPreferences(ref.read(sharedPreferencesProvider));
+      await ref.read(documentExchangeProvider).clearExports();
+    },
+  );
+});
 
 /// «Borrar todo». Las pruebas lo sustituyen si hace falta.
 final eraseAllProvider = Provider<EraseAll>(EraseAll.new);

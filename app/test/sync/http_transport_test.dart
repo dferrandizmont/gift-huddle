@@ -115,7 +115,7 @@ void main() {
   });
 
   for (final (status, expected) in [(404, 'not_found'), (410, 'gone')]) {
-    test('GET y DELETE v1 validan el cuerpo de un $status', () async {
+    test('GET v1 valida el cuerpo de un $status', () async {
       final serverFailure = throwsA(
         isA<SyncTransportException>().having(
           (error) => error.failure,
@@ -125,11 +125,9 @@ void main() {
       );
       handler = (r, b) => reply(r, status, {'error': 'retired'});
       await expectLater(transport.getList(auth), serverFailure);
-      await expectLater(transport.deleteList(auth), serverFailure);
 
       handler = (r, b) => reply(r, status, {'error': expected});
       expect(await transport.getList(auth), isA<SyncGetNotFound>());
-      await transport.deleteList(auth);
     });
   }
 
@@ -243,12 +241,14 @@ void main() {
     expect(await failure(), SyncFailure.network);
   });
 
-  test('DELETE', () async {
-    handler = (r, b) => reply(r, 204);
-    await transport.deleteList(auth);
-    expect(seen.single.method, 'DELETE');
-    expect(seen.single.path, '/v1/lists/${auth.syncId}');
-  });
+  test(
+    'DELETE v1 no va a la red: el servidor ya no guarda listas v1',
+    () async {
+      handler = (r, b) => reply(r, 403);
+      await transport.deleteList(auth);
+      expect(seen, isEmpty);
+    },
+  );
 
   test('invitaciones: crear, ver, ofrecer, aprobar, rechazar', () async {
     const id = 'oKGio6SlpqeoqaqrrK2urw';

@@ -13,6 +13,8 @@ import '../../family/data/family_store.dart';
 import '../../family/data/generation_store.dart';
 import '../../family/data/recovery_store.dart';
 import '../../family/data/recovery_wordlist_loader.dart';
+import '../../settings/application/erase_all.dart'
+    show requireNoConfirmedErase, resumeConfirmedErase;
 import '../../web_device/application/web_app_provider.dart';
 import '../data/recovery_transport.dart';
 import '../data/sync_config.dart';
@@ -89,11 +91,21 @@ final recoveryControllerProvider = Provider<RecoveryController?>((ref) {
 /// the isolated reader; it cannot wait on FamilyController's own future.
 Future<void> resumeRecoveryBeforeFamily(Ref ref) async {
   if (!ref.read(recoverySupportedProvider)) return;
+  await resumeConfirmedErase(ref);
   final generations = ref.read(generationStoreProvider);
   await generations.recover();
   final store = ref.read(recoveryStoreProvider);
-  final journal = await store.readRestore();
-  await generations.pruneRecoveryWorkspaces(journal);
+  final (restore: journal, :unreadable) = await store.inspect();
+  if (unreadable) {
+    // Its workspaces may still be needed by the repair. Nothing is swept, but
+    // an older family must not open in the place of the installed one either.
+    await generations.requireKnownGeneration();
+    return;
+  }
+  await generations.pruneRecoveryWorkspaces(
+    journal,
+    clearGate: journal == null ? store.clearCompletedRestoreGate : null,
+  );
   if (journal == null) return;
   if (journal.phase == RecoveryPhase.active) {
     await store.clearCompletedRestoreGate();
@@ -118,17 +130,18 @@ Future<RecoveryMaintenance?> recoveryMaintenanceWithinLock(
   final family = ref.read(familyStoreProvider);
   final identity = await family.readSyncV2();
   final keys = await ref.read(deviceKeysStoreProvider).read();
-  final store = ref.read(recoveryStoreProvider);
   var transport = ref.read(recoveryTransportProvider);
   var reader = ref.read(recoveryReaderProvider);
   if (identity == null || keys == null || transport == null || reader == null) {
     return null;
   }
+  final store = ref.read(recoveryStoreProvider);
+  // An unreadable journal does not say what was pending: the upkeep repairs it.
   if (givesWay &&
-      !const {
-        'create',
-        'rotate',
-      }.contains((await store.readMaintenance(identity.syncId))?['kind'])) {
+      (await store.hasUnreadableJournal() ||
+          !const {'create', 'rotate'}.contains(
+            (await store.readMaintenance(identity.syncId))?['kind'],
+          ))) {
     final lock = ref.read(v2FamilyLockProvider);
     transport = RecoveryGivingWay(transport, lock);
     if (reader is EngineRecoveryReader) {
@@ -165,6 +178,7 @@ class RecoveryApplicationException implements Exception {
 /// Check under the family lock before changing family or pairing credentials.
 Future<void> requireNoPendingRestore(Ref ref) async {
   if (!ref.read(recoverySupportedProvider)) return;
+  await requireNoConfirmedErase(ref);
   final journal = await ref.read(recoveryStoreProvider).readRestore();
   if (journal != null && journal.phase != RecoveryPhase.active) {
     throw const RecoveryApplicationException('restore_pending');
@@ -227,11 +241,19 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     );
   }
 
-  Future<T> _action<T>(Future<T> Function() task) async {
+  /// Only what [repairs] goes on with an unreadable journal.
+  Future<T> _action<T>(
+    Future<T> Function() task, {
+    bool repairs = false,
+  }) async {
     if (!ref.read(recoverySupportedProvider)) {
       throw const RecoveryApplicationException('not_configured');
     }
     try {
+      if (!repairs &&
+          await ref.read(recoveryStoreProvider).hasUnreadableJournal()) {
+        throw const RecoveryJournalUnreadable();
+      }
       return await task();
     } on RecoveryIncomplete catch (e) {
       _failure(RecoveryReadiness.needsAttention, e.code);
@@ -322,6 +344,15 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
   Future<RecoveryCodeDisplay> createCode() => _newCode(false);
   Future<RecoveryCodeDisplay> rotateCode() => _newCode(true);
 
+  /// An unreadable journal is set aside with its key and recovery works again.
+  /// In a family, its status then tells that the code has to be created anew.
+  Future<void> _repairJournal() async {
+    final store = ref.read(recoveryStoreProvider);
+    if (!await store.hasUnreadableJournal()) return;
+    final family = ref.read(familyStoreProvider);
+    await store.replaceUnreadable(sid: (await family.readSyncV2())?.syncId);
+  }
+
   Future<RecoveryCodeDisplay> _newCode(bool rotate) => _action(() async {
     if (ref.read(recoveryTransportProvider) == null ||
         ref.read(recoveryReaderProvider) == null) {
@@ -335,6 +366,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     final unfinished = await _finishNewCode(reopenRotation: rotate);
     if (unfinished != null) return unfinished;
     final code = RecoveryCode.generate();
+    await ref.read(syncControllerProvider.notifier).firstUploadSettled();
     final lock = ref.read(v2FamilyLockProvider);
     var queued = false;
     try {
@@ -524,8 +556,10 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
   Future<bool> hasCodeDisplay() async {
     if (!ref.read(recoverySupportedProvider)) return false;
     final identity = await ref.read(familyStoreProvider).readSyncV2();
+    final store = ref.read(recoveryStoreProvider);
     return identity != null &&
-        await ref.read(recoveryStoreProvider).hasCodeDisplay(identity.syncId);
+        !await store.hasUnreadableJournal() &&
+        await store.hasCodeDisplay(identity.syncId);
   }
 
   /// Consume only after the user has passed PIN/biometric verification.
@@ -795,7 +829,11 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       postponed: state.postponed,
       retryAt: state.retryAt,
     );
-    final journal = await ref.read(recoveryStoreProvider).readRestore();
+    final store = ref.read(recoveryStoreProvider);
+    final journal = await store.readRestore();
+    if (journal == null && await store.hasUnreadableJournal()) {
+      throw const RecoveryJournalUnreadable();
+    }
     if (!ref.mounted) return;
     if (journal != null && journal.phase != RecoveryPhase.active) {
       state = RecoveryStatus(
@@ -828,35 +866,25 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     }
   }
 
-  /// A different v2 family stops before claim with cause `different_family`.
-  /// After confirmation, repeat the same code with [replaceExisting] true.
-  /// Existing v1 data requires that flag too (`existing_v1_family`).
-  Future<void> restoreWords(String words, {bool replaceExisting = false}) =>
-      _action(
-        () async => _restore(
-          RecoveryCode.fromWords(words, await loadRecoveryWordlist()),
-          replaceExisting: replaceExisting,
-        ),
-      );
+  /// Restores on an empty phone. With a family here, whichever it is, nothing
+  /// starts (`has_family`): recovering next to it belongs to phase F of the
+  /// ADR 0012. A restore already confirmed goes on from its journal.
+  Future<void> restoreWords(String words) => _action(
+    () async =>
+        _restore(RecoveryCode.fromWords(words, await loadRecoveryWordlist())),
+    repairs: true,
+  );
 
-  /// Same replacement confirmation contract as [restoreWords].
-  Future<void> restoreQr(String text, {bool replaceExisting = false}) =>
-      _action(
-        () => _restore(
-          RecoveryCode.fromQrText(text),
-          replaceExisting: replaceExisting,
-        ),
-      );
+  /// Same requirement as [restoreWords].
+  Future<void> restoreQr(String text) =>
+      _action(() => _restore(RecoveryCode.fromQrText(text)), repairs: true);
 
   /// ADR 0008: a recovery file gives the code E; from here it is exactly the
-  /// words flow ([restoreWords]), with the same replacement contract.
-  Future<void> restoreCode(RecoveryCode code, {bool replaceExisting = false}) =>
-      _action(() => _restore(code, replaceExisting: replaceExisting));
+  /// words flow ([restoreWords]).
+  Future<void> restoreCode(RecoveryCode code) =>
+      _action(() => _restore(code), repairs: true);
 
-  Future<void> _restore(
-    RecoveryCode code, {
-    required bool replaceExisting,
-  }) async {
+  Future<void> _restore(RecoveryCode code) async {
     final controller = ref.read(recoveryControllerProvider);
     if (controller == null) {
       throw const RecoveryApplicationException('not_configured');
@@ -865,9 +893,14 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     await sync.suspendForRecovery();
     late RecoveryJournal journal;
     try {
-      journal = await ref
-          .read(v2FamilyLockProvider)
-          .run(() => controller.start(code, replaceExisting: replaceExisting));
+      journal = await ref.read(v2FamilyLockProvider).run(() async {
+        await requireNoConfirmedErase(ref);
+        if (await ref.read(familyStoreProvider).hasFamily()) {
+          throw const RecoveryApplicationException('has_family');
+        }
+        await _repairJournal();
+        return controller.start(code);
+      });
     } on Object {
       // Resume the durable restore through the normal foreground/backoff path.
       sync.finishRecoveryClaim();
@@ -928,6 +961,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
   }
 
   Future<void> retry() => _action(() async {
+    await ref.read(v2FamilyLockProvider).run(_repairJournal);
     final controller = ref.read(recoveryControllerProvider);
     final journal = await ref.read(recoveryStoreProvider).readRestore();
     if (controller != null &&
@@ -968,7 +1002,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
         );
       }
     }
-  });
+  }, repairs: true);
 
   Future<void> _afterRestore(RecoveryJournal journal) async {
     if (journal.phase == RecoveryPhase.active) {

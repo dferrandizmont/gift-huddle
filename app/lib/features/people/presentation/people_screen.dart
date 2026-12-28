@@ -41,6 +41,9 @@ import '../../../core/widgets/secret_block.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
+import '../../deliveries/presentation/pending_deliveries_card.dart';
+import '../../family/application/deliveries.dart' show personListsProvider;
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gifts_notice.dart';
@@ -424,6 +427,9 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         // Apuntar un regalo sin ir antes a la persona: con nadie a quien
         // regalar no hay nada que apuntar (queda «Añadir persona»). Con dos
         // paneles, el botón es el del detalle, para la persona elegida.
+        floatingActionButtonLocation: const ContentFabLocation(
+          RegalosLayout.listColumn,
+        ),
         floatingActionButton: people.isEmpty || panes
             ? null
             : AddGiftButton(hidden: _searchOpen),
@@ -440,12 +446,14 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                 children: [
                   ContentWidth(
                     maxWidth: RegalosLayout.listColumn,
-                    child: ScreenHeader(
-                      title: l10n.navPeople,
-                      actions: [
-                        if (hasGifts) searchButton,
-                        if (!removed) addButton,
-                      ],
+                    child: WithGroupSelector(
+                      child: ScreenHeader(
+                        title: l10n.navPeople,
+                        actions: [
+                          if (hasGifts) searchButton,
+                          if (!removed) addButton,
+                        ],
+                      ),
                     ),
                   ),
                   Expanded(
@@ -524,6 +532,19 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                       ),
                                       child: HiddenGiftsNote(),
                                     ),
+                                  // Lo ya celebrado que falta por entregar, la
+                                  // misma tarjeta de Ocasiones: antes de lo que
+                                  // está por venir. Con el buscador abierto se
+                                  // pliega y le deja el sitio. El hueco está
+                                  // siempre, para no mover el estado de lo que
+                                  // va detrás.
+                                  UnfoldSection(
+                                    show: !(_searchOpen && hasGifts),
+                                    child: const StaggerItem(
+                                      index: 0,
+                                      child: PendingDeliveriesCard(),
+                                    ),
+                                  ),
                                   if (upcoming.isNotEmpty &&
                                       widget.upcomingStyle == UpcomingStyle.row)
                                     StaggerItem(
@@ -652,9 +673,13 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         ),
       ),
     );
-    return ref.watch(reviewEnabledProvider)
-        ? ReviewPeopleList(showingList: !searching, child: pane)
-        : pane;
+    // Los avisos (el «Deshacer» de las entregas) suben sobre el «+».
+    return SnackBarClearance(
+      bottom: people.isEmpty || panes ? 0 : SnackBarClearance.overFab,
+      child: ref.watch(reviewEnabledProvider)
+          ? ReviewPeopleList(showingList: !searching, child: pane)
+          : pane,
+    );
   }
 
   /// Pone sobre [child] (la lista de personas) el buscador de regalos, que se
@@ -788,12 +813,21 @@ class _PersonRow extends ConsumerWidget {
         ? l10n.surprisesTitle
         : null;
     final (:total, :pending) = ref.watch(personGiftCountsProvider(person.id));
+    final ideas = ref.watch(personIdeaCountProvider(person.id));
+    // Sin nada a la vista, las ideas de otro año que sí salen en su ficha.
+    final oldIdeas = total == 0 && !locked
+        ? ref.watch(personListsProvider(person.id)).oldIdeas.length
+        : 0;
     // Quien solo regala (1.0.6) no recibe regalos: en vez de «0 regalos», lo
     // dice la etiqueta.
     final onlyGives = person.noGifts;
     final pendingText =
         locked || onlyGives || total == 0 || (reading.pending && pending == 0)
         ? null
+        // Las ideas no cuentan para estar completa, como en su ficha: si solo
+        // quedan ideas y lo demás está, no «falta por comprar».
+        : pending > 0 && pending == ideas && total > pending
+        ? l10n.personAllBoughtIdeas(pending)
         : (pending > 0 ? l10n.personPendingBuy(pending) : l10n.personAllBought);
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1).
     final freeWishes = ref.watch(freeWishCountsProvider).ofPerson(person.id);
@@ -816,6 +850,8 @@ class _PersonRow extends ConsumerWidget {
         // Sin regalos pero con deseos: solo «4 deseos» (QA 1.0.7, m11).
         hidden && freeWishes == 0
             ? l10n.giftsHiddenTitle
+            : oldIdeas > 0
+            ? l10n.personOldIdeasCount(oldIdeas)
             : giftsAndWishesText(l10n, total, freeWishes),
       ],
     ].where((part) => part.isNotEmpty).join(' · ');

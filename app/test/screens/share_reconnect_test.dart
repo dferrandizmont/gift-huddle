@@ -11,7 +11,7 @@ void main() {
   Future<void> openDevices(WidgetTester tester) async {
     await tester.tap(find.text('Ajustes').last);
     await settle(tester);
-    await tapText(tester, 'Móviles de la familia');
+    await tapText(tester, 'Móviles del grupo');
   }
 
   screenTest(

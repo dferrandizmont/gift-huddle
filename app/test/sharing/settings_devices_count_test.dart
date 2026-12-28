@@ -84,10 +84,10 @@ Future<void> _show(
 }
 
 Finder _row(String value) =>
-    find.bySemanticsLabel('Móviles de la familia. $value');
+    find.bySemanticsLabel('Móviles del grupo. $value');
 
-final _anyCount = RegExp(r'^Móviles de la familia\. \d');
-final _onlyThis = RegExp(r'^Móviles de la familia\. Solo');
+final _anyCount = RegExp(r'^Móviles del grupo\. \d');
+final _onlyThis = RegExp(r'^Móviles del grupo\. Solo');
 
 void main() {
   testWidgets('v2 al recargar o fallar el registro, no se afirma el número '
@@ -184,7 +184,7 @@ void main() {
     final a = await _phone(tester, v2: true, paired: true);
     await _show(tester, a, rows: (ref) async => const [_self], removed: true);
     expect(
-      find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. 1 · ')),
+      find.bySemanticsLabel(RegExp(r'^Móviles del grupo\. 1 · ')),
       findsOneWidget,
     );
     expect(_row('2'), findsNothing);
@@ -222,7 +222,7 @@ void main() {
     );
     expect(find.bySemanticsLabel(_anyCount), findsNothing);
     expect(find.bySemanticsLabel(_onlyThis), findsNothing);
-    expect(find.bySemanticsLabel('Móviles de la familia'), findsOneWidget);
+    expect(find.bySemanticsLabel('Móviles del grupo'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     handle.dispose();
   });
@@ -232,7 +232,7 @@ void main() {
     final a = await _phone(tester, v2: false, paired: true);
     await _show(tester, a);
     expect(
-      find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. 2')),
+      find.bySemanticsLabel(RegExp(r'^Móviles del grupo\. 2')),
       findsOneWidget,
     );
     await tester.pumpWidget(const SizedBox());

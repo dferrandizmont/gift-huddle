@@ -14,3 +14,9 @@ void closeRoute(ModalRoute<Object?>? route, [Object? result]) {
     navigator.removeRoute(route, result);
   }
 }
+
+/// Cierra, desde uno de sus botones, el diálogo o la hoja en la que está
+/// [context]. Con lector de pantalla un botón puede activarse dos veces
+/// seguidas: la segunda no hace nada, en vez de cerrar lo de debajo.
+void closeOwnRoute(BuildContext context, [Object? result]) =>
+    closeRoute(ModalRoute.of(context), result);

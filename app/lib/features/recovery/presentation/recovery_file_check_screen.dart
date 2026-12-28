@@ -12,6 +12,7 @@ import '../../sync/application/recovery_file_flow.dart';
 import 'recovery_file_parts.dart';
 import 'recovery_file_problem.dart';
 import 'recovery_parts.dart';
+import '../../../core/widgets/close_route.dart';
 
 enum _Stage { pick, password, working, done }
 
@@ -252,7 +253,7 @@ class _RecoveryFileCheckScreenState
           ),
         );
         footer = FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
+          onPressed: () => closeOwnRoute(context, true),
           child: Text(l10n.recoveryDoneButton),
         );
     }
@@ -260,7 +261,7 @@ class _RecoveryFileCheckScreenState
     return RecoveryFlowScaffold(
       onBack: _stage == _Stage.working && !deriving
           ? null
-          : () => Navigator.of(context).pop(_stage == _Stage.done),
+          : () => closeOwnRoute(context, _stage == _Stage.done),
       footer: footer,
       child: RecoveryFade(stateKey: _stage, child: body),
     );

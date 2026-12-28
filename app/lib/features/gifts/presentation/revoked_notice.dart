@@ -6,6 +6,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Lo que se dice cuando un editor se cierra solo porque este móvil ya no
 /// puede ver su regalo. Se prepara antes de cerrar y lo que devuelve se llama
@@ -76,7 +77,7 @@ void _showUnsavedLost(
             const SizedBox(height: 20),
             FilledButton(
               style: regalosDialogPrimaryStyle(t),
-              onPressed: () => Navigator.of(dialog).pop(),
+              onPressed: () => closeOwnRoute(dialog),
               child: Text(l10n.actionUnderstood),
             ),
           ],

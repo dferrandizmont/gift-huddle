@@ -523,7 +523,7 @@ void main() {
     await _pump(tester, phone);
     await tester.tap(find.text('Ajustes').last);
     await settle(tester);
-    await tapText(tester, 'Móviles de la familia');
+    await tapText(tester, 'Móviles del grupo');
     await _shot(tester, 'compartir');
     // La hoja «Conectar otro móvil».
     await tapText(tester, 'Conectar otro móvil');

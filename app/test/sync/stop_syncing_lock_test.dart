@@ -12,6 +12,7 @@ import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:regalos/core/sync/pairing_v2.dart'
     show kSyncProtocolV2, syncProtocolOf;
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/family_index.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/generation_store.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart'
@@ -114,7 +115,7 @@ void main() {
     final round = sync.syncNow();
     await Future<void>.delayed(const Duration(milliseconds: 50));
     release.complete();
-    await stopping;
+    expect(await stopping, FamilyRemoteExit.confirmed);
     await round;
     // Every pending generation (stopSyncing's and any a racing round
     // starts when it finds the list gone) was written inside the lock.
@@ -204,7 +205,8 @@ void main() {
     expect(newSyncId, isNot(oldSyncId));
 
     releaseRejection.complete();
-    await stopping;
+    // Nobody asked the server about the family that is open now.
+    expect(await stopping, FamilyRemoteExit.pending);
     expect(await generations.activeSyncId(), newSyncId);
     expect(
       await a.container.read(familyStoreProvider).isTransferred(),

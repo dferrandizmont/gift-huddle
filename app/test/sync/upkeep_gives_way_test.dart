@@ -492,4 +492,56 @@ void main() {
     expect(w.worker.hasList(sid), isFalse);
     expect(await written(p, 'leo'), isTrue);
   });
+
+  test('a removal of the code that was on its way when the person cancelled '
+      'it leaves no code that only the phone believes in', () async {
+    final (p, display) = await withCode();
+    w.offline = true;
+    await expectLater(
+      app(p).retireCode(),
+      throwsA(isA<RecoveryApplicationException>()),
+    );
+    await sync(p).waitForCurrentSync();
+    w.offline = false;
+    var deletes = 0;
+    w.intercept = (request) async {
+      // The server has not seen it yet.
+      if (request.method == 'DELETE') {
+        deletes++;
+        await network.future;
+      }
+      return null;
+    };
+    unawaited(sync(p).syncNow());
+    await eventually(() => deletes > 0, reason: 'the removal');
+    // One behind the other, before any other round.
+    final editing = edit(p, 'leo');
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final cancelling = app(p)
+        .cancelMaintenance()
+        .then<void>((_) {}, onError: (_, _) {});
+    await Future<void>.delayed(V2FamilyLock.patience * 2);
+    network.complete();
+    await editing;
+    await cancelling;
+    await sync(p).waitForCurrentSync();
+    // What was on its way has landed by now.
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final code = RecoveryCode.fromQrText(display.qrText);
+    final locator = await deriveRecoveryLocator(code);
+    final answer = await w.recoveries.send(
+      RecoveryRequest(
+        'GET',
+        '/v2/recoveries/${locator.recoveryId}',
+        headers: {'X-Recovery-Cap': locator.readCap},
+      ),
+    );
+    final material = await journal(p).readMaterial(await sidOf(p));
+    expect(
+      material != null && material['retired'] != true,
+      answer.status == 200,
+      reason: 'the phone and the server agree: ${answer.status}',
+    );
+    expect(await written(p, 'leo'), isTrue);
+  });
 }

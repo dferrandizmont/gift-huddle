@@ -20,10 +20,13 @@ import 'package:regalos/features/sync/presentation/who_are_you_gate.dart'
 import 'dart:io';
 
 /// Almacén seguro en memoria.
-class MemorySecretStore implements ErasableSecretStore {
+class MemorySecretStore implements ErasableSecretStore, ListableSecretStore {
   final Map<String, String> values = {};
   @override
   Future<void> eraseAllSecrets() async => values.clear();
+
+  @override
+  Future<List<String>> listKeys() async => values.keys.toList();
 
   @override
   Future<String?> read(String key) async => values[key];

@@ -33,8 +33,8 @@ import '../helpers/screens.dart';
 import '../web_device/presentation/gate_test_support.dart';
 
 const _ownWeb =
-    'En este ordenador no se ven los regalos para Aritz. Solo otra persona de '
-    'la familia puede cambiarlo, desde su móvil.';
+    'En este ordenador no se ven los regalos para Aritz. Solo otra persona '
+    'del grupo puede cambiarlo, desde su móvil.';
 
 List<Override> _web() => [
   webAppProvider.overrideWithValue(true),
@@ -110,7 +110,7 @@ void main() {
       expect(
         find.text(
           'Sin cuentas ni publicidad. La lista solo sale de este ordenador '
-          'para sincronizarse con los móviles de tu familia, y siempre va '
+          'para sincronizarse con los móviles de tu grupo, y siempre va '
           'cifrada.',
         ),
         findsOneWidget,

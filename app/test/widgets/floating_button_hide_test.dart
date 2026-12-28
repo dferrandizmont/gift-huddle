@@ -17,7 +17,6 @@ double _opacity(WidgetTester tester) => tester
     .opacity;
 
 Widget _fab({bool hidden = false}) => ContentFloatingButton(
-  maxWidth: 640,
   hidden: hidden,
   child: FloatingActionButton(onPressed: () {}, child: const Icon(Icons.add)),
 );

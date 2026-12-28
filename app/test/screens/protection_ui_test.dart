@@ -532,7 +532,7 @@ void main() {
         expect(
           find.textContaining(
             'Para proteger los regalos de Nora hace falta un móvil de otra '
-            'persona de la familia.',
+            'persona del grupo.',
           ),
           findsOneWidget,
         );
@@ -562,7 +562,7 @@ void main() {
           findsNothing,
         );
         expect(
-          find.textContaining('Pide a otra persona de la familia que lo haga'),
+          find.textContaining('Pide a otra persona del grupo que lo haga'),
           findsOneWidget,
         );
         expect(
@@ -614,7 +614,7 @@ void main() {
         await settle(tester);
         await tapText(tester, 'Pedir protección');
         expect(
-          find.textContaining('Falta que alguien de la familia apruebe'),
+          find.textContaining('Falta que alguien del grupo apruebe'),
           findsOneWidget,
         );
         expect(
@@ -662,7 +662,7 @@ void main() {
         expect(find.text('Desactivar protección'), findsNothing);
         expect(
           find.text(
-            'Solo otra persona de la familia puede cambiarlo, desde su móvil.',
+            'Solo otra persona del grupo puede cambiarlo, desde su móvil.',
           ),
           findsOneWidget,
         );
@@ -1353,7 +1353,7 @@ void main() {
           );
           final sheet = find.byType(PendingGiftsSheet);
           final giftTitle = find.text('Cocinita de madera');
-          final removed = find.text('Este móvil ya no está en la familia');
+          final removed = find.text('Este móvil ya no está en el grupo');
           final done = find.text('Todo guardado');
           expect(notice, findsOneWidget);
           await tapText(tester, 'Ver');

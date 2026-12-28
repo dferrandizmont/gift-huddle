@@ -1,9 +1,13 @@
 // 1.0.6 (ADR 0009): los casos que pidió la revisión de seguridad de la revisión
 // (M2, M3, B1, recogida transitiva, dos móviles a la vez y 412).
+import 'dart:io' show HttpDate;
+
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
+import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
-import 'package:regalos/core/sync/envelope.dart' show seal;
+import 'package:regalos/core/sync/envelope.dart' show encodeBase64Url, seal;
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/key_bundle.dart';
@@ -12,7 +16,9 @@ import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/core/sync/protected_doc.dart' show openScope;
+import 'package:regalos/features/sync/data/http_sync_clock.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/web_device/application/pending_queue.dart';
 import 'package:regalos/features/web_device/application/web_sync_engine.dart';
@@ -20,6 +26,58 @@ import 'package:regalos/features/web_device/application/web_sync_engine.dart';
 import '../sync/v2_harness.dart';
 import 'web_engine_support.dart';
 import 'web_secrets_test.dart' show noraKey, protectNora;
+
+/// Simulates an inbox accepted by the Worker from a web build before the
+/// upload guard. The revision is current, but the gift's field is dated ahead.
+Future<void> plantLegacyFutureInbox(WebHarness h, {int? revision}) async {
+  final web = h.engine.auth;
+  final snapshot = (await h.client.getList(h.phone.auth) as V2GetOk).snapshot;
+  final stored = await h.client.getSlot(
+    web,
+    version: snapshot.version,
+    personId: 'nora',
+    deviceId: web.deviceId,
+  ) as V2SlotOk;
+  final slot = SealedSlot.parse(stored.data);
+  final keys = await DeviceKeys.fromJson(
+    (h.vault.opened.data['deviceKeys'] as Map).cast<String, Object?>(),
+  );
+  final key = h.engine.secrets.keyring.keyFor(
+    'nora',
+    slot.header.epoch,
+    slot.header.kid,
+  )!;
+  final opened = await slot.open(
+    key: key,
+    signingKey: keys.publicKeys.signing,
+    expectedListId: h.engine.listId,
+  );
+  final far = DateTime.now().add(const Duration(days: 40));
+  final future = HlcClock(
+    node: web.deviceId,
+    last: Hlc(
+      millis: far.millisecondsSinceEpoch,
+      counter: 0,
+      node: web.deviceId,
+    ),
+  );
+  final legacy = await SealedSlot.seal(
+    writerKeys: keys,
+    writer: web.deviceId,
+    revision: revision ?? slot.header.revision,
+    key: key,
+    policy: slot.header.policy,
+    doc: revision == null
+        ? opened.doc.set(future, Collections.gifts, 's1', {'status': 'bought'})
+        : opened.doc,
+  );
+  h.worker.plantRawSlotForTesting(
+    kV2Sync,
+    'nora',
+    web.deviceId,
+    encodeBase64Url(legacy.bytes),
+  );
+}
 
 /// Un segundo móvil de Aritz (la tableta), en la familia y avalando también
 /// la web.
@@ -108,6 +166,439 @@ Future<void> publishLegacySlot(
 }
 
 void main() {
+  WebSyncEngine webWithDate(
+    WebHarness h,
+    DateTime Function() wall,
+    DateTime Function() server, {
+    bool Function()? loseSlotResponse,
+    Duration Function()? monotonicNow,
+  }) {
+    final client = SyncV2Client(
+      base: Uri.parse('https://sync.test'),
+      serverClock: HttpSyncClock(wallNow: wall, elapsed: () => Duration.zero),
+      sendRequest: (method, uri, {body, headers = const {}}) async {
+        final response = await h.worker.send(
+          method,
+          uri,
+          body: body,
+          headers: headers,
+        );
+        if (method == 'PUT' &&
+            uri.path.contains('/slots/') &&
+            response.status >= 200 &&
+            response.status < 300 &&
+            loseSlotResponse?.call() == true) {
+          throw const SyncTransportException(
+            SyncFailure.network,
+            'response lost',
+          );
+        }
+        return SyncResponse(response.status, {
+          ...response.headers,
+          'date': HttpDate.format(server()),
+        }, response.body);
+      },
+    );
+    final engine = WebSyncEngine(
+      transport: client,
+      vault: h.vault,
+      queue: h.queue,
+      commonV2Ready: h.commonV2Ready,
+      now: wall,
+      uploadNow: wall,
+      monotonicNow: monotonicNow,
+    );
+    addTearDown(engine.stop);
+    return engine;
+  }
+
+  for (final phoneLater in [false, true]) {
+    test(
+      'held inbox edits and own wishes merge by edit time (phone later: $phoneLater)',
+      () async {
+        final h = await ready();
+        final phone = h.phone;
+        final truth = DateTime.now().add(const Duration(seconds: 10));
+        const wishId = 'clock-wish';
+        final firstTime = phoneLater
+            ? truth.add(const Duration(minutes: 5))
+            : truth;
+        void phoneEdit(DateTime time, String title, {bool seed = false}) {
+          withClock(Clock.fixed(time), () {
+            final scope = phone.scopes['nora']!;
+            phone.scopes['nora'] = scope.set(
+              HlcClock(node: phone.identity.deviceId, last: scope.maxStamp),
+              Collections.gifts,
+              's1',
+              {'title': title, if (seed) 'status': 'idea'},
+            );
+            phone.doc = phone.doc.set(
+              HlcClock(node: phone.identity.deviceId, last: phone.doc.maxStamp),
+              Collections.wishes,
+              wishId,
+              {
+                if (seed) ...{
+                  'recipientId': 'aritz',
+                  'authorPersonId': 'aritz',
+                  'suggested': false,
+                  'year': 2026,
+                },
+                'title': title,
+              },
+            );
+          });
+        }
+
+        phoneEdit(firstTime, 'Libro', seed: true);
+        await phone.engine(h.client).sync();
+        final phoneTime = truth.add(const Duration(seconds: 15));
+        var server = truth.add(Duration(seconds: phoneLater ? 10 : 20));
+        var wall = server.add(const Duration(days: 3));
+        var elapsed = Duration.zero;
+        final engine = webWithDate(
+          h,
+          () => wall,
+          () => server,
+          monotonicNow: () => elapsed,
+        );
+        await engine.sync();
+        final before = engine.candidate!;
+        expect(before.record(Collections.gifts, 's1')?['title'], 'Libro');
+        await withClock(Clock.fixed(wall), () async {
+          await engine.save(
+            before,
+            before.set(engine.newPublicClock(), Collections.gifts, 's1', {
+              'title': 'Muñeca',
+              'status': 'bought',
+            }),
+          );
+          final wish = await engine.editOwnWish(
+            wishId,
+            const VisibleWishPatch(title: 'Muñeca', year: 2026),
+          );
+          expect(wish.ok, isTrue);
+        });
+        await engine.sync();
+        expect(engine.activity, WebSyncActivity.clockAhead);
+        expect((await h.queue.entries()).map((e) => e.inboxPerson), [
+          'nora',
+          null,
+        ]);
+
+        phoneEdit(phoneTime, 'Tren');
+        await phone.engine(h.client).sync();
+        server = truth.add(const Duration(seconds: 30));
+        wall = server;
+        elapsed += const Duration(seconds: 10);
+        await engine.sync();
+        await phone.engine(h.client).sync();
+        await engine.sync();
+
+        final winner = phoneLater ? 'Tren' : 'Muñeca';
+        final gift = phone.scopes['nora']!.record(Collections.gifts, 's1')!;
+        expect(gift['title'], winner);
+        expect(gift['status'], 'bought');
+        final remote = await h.remote();
+        expect(remote.record(Collections.wishes, wishId)?['title'], winner);
+        expect(remote.record(Collections.gifts, 's1'), isNull);
+        expect(await h.queue.entries(), isEmpty);
+      },
+    );
+  }
+
+  test(
+    'private inbox keeps the later phone title after clock correction',
+    () async {
+      final h = await ready();
+      final phone = h.phone;
+      var server = DateTime.now().add(const Duration(seconds: 10));
+      var wall = server.add(const Duration(days: 3));
+      var elapsed = Duration.zero;
+      var loseResponse = false;
+      final engine = webWithDate(
+        h,
+        () => wall,
+        () => server,
+        monotonicNow: () => elapsed,
+        loseSlotResponse: () {
+          final lose = loseResponse;
+          loseResponse = false;
+          return lose;
+        },
+      );
+      await engine.sync();
+      final before = engine.candidate!;
+      await withClock(
+        Clock.fixed(wall),
+        () => engine.save(
+          before,
+          before.set(engine.newPublicClock(), Collections.gifts, 's1', {
+            'title': 'Libro',
+            'status': 'bought',
+          }),
+        ),
+      );
+      await engine.sync();
+      expect(engine.activity, WebSyncActivity.clockAhead);
+      expect((await h.queue.entries()).single.inboxPerson, 'nora');
+
+      server = server.add(const Duration(seconds: 10));
+      phone.scopes['nora'] = withClock(
+        Clock.fixed(server),
+        () => phone.scopes['nora']!.set(phone.clock, Collections.gifts, 's1', {
+          'title': 'Tren',
+        }),
+      );
+      await phone.engine(h.client).sync();
+      server = server.add(const Duration(seconds: 10));
+      wall = server;
+      loseResponse = true;
+      await expectLater(engine.sync(), throwsA(isA<SyncTransportException>()));
+      expect(engine.activity, WebSyncActivity.offline);
+      expect(await h.queue.entries(), hasLength(1));
+      await phone.engine(h.client).sync();
+      elapsed += const Duration(seconds: 6);
+      await engine.sync();
+
+      final gift = phone.scopes['nora']!.record(Collections.gifts, 's1')!;
+      expect(gift['title'], 'Tren');
+      expect(gift['status'], 'bought');
+      expect(gift.field('status')!.stamp, lessThan(gift.field('title')!.stamp));
+      expect(
+        engine.candidate!.record(Collections.gifts, 's1')?['title'],
+        'Tren',
+      );
+      expect(await h.queue.entries(), isEmpty);
+      expect((await h.remote()).record(Collections.gifts, 's1'), isNull);
+    },
+  );
+
+  for (final (readBetween, loseResponse) in [
+    (false, false),
+    (true, false),
+    (true, true),
+  ]) {
+    test(
+      'PROBE3 slow clock with inbox already published '
+      '(phone reads between: $readBetween, response lost: $loseResponse)',
+      () async {
+        final h = await ready();
+        await h.engine.sync();
+        final truth = DateTime.now().add(const Duration(days: 5));
+        var wall = truth;
+        var server = truth;
+        var elapsed = Duration.zero;
+        var loseNextSlotResponse = loseResponse;
+        final engine = webWithDate(
+          h,
+          () => wall,
+          () => server,
+          monotonicNow: () => elapsed,
+          loseSlotResponse: () {
+            final lose = loseNextSlotResponse;
+            loseNextSlotResponse = false;
+            return lose;
+          },
+        );
+        Future<void> edit(String title) =>
+            withClock(Clock.fixed(wall), () async {
+              final before = engine.candidate!;
+              await engine.save(
+                before,
+                before.set(
+                  engine.newScopeClock('nora'),
+                  Collections.gifts,
+                  's1',
+                  {'title': title},
+                ),
+              );
+            });
+        Future<void> webSync() => withClock(Clock.fixed(wall), engine.sync);
+        Future<void> phoneSync() => withClock(
+          Clock.fixed(server),
+          () => h.phone.engine(h.client).sync(),
+        );
+
+        await webSync();
+        await edit('Bufanda');
+        final posted = (await h.queue.entries()).single;
+        if (loseResponse) {
+          await expectLater(webSync(), throwsA(isA<SyncTransportException>()));
+          expect(loseNextSlotResponse, isFalse);
+          elapsed += const Duration(minutes: 5);
+        } else {
+          await webSync();
+        }
+        final slotKey = 'nora/${engine.auth.deviceId}';
+        final firstRevision = h.worker.slotVersions(kV2Sync)[slotKey]!;
+        // The Date header only carries whole seconds.
+        server = truth.add(const Duration(seconds: 1));
+        wall = truth.subtract(const Duration(days: 4));
+        await edit('Libro');
+        await webSync();
+        final held = engine.heldInboxPeople.toSet();
+        final replacementRevision = h.worker.slotVersions(kV2Sync)[slotKey]!;
+        final afterSlowSync = await h.queue.entries();
+        if (readBetween) await phoneSync();
+        await webSync();
+
+        wall = truth.add(const Duration(minutes: 5));
+        server = wall;
+        await webSync();
+        await phoneSync();
+        await webSync();
+        await phoneSync();
+        await webSync();
+
+        final gift = h.phone.scopes['nora']!.record(Collections.gifts, 's1')!;
+        expect(gift['title'], 'Libro');
+        expect(gift.field('title')!.stamp, greaterThan(posted.delta.maxStamp!));
+        expect(held, isEmpty);
+        expect(replacementRevision, greaterThan(firstRevision));
+        expect(
+          afterSlowSync
+              .singleWhere((entry) => entry.id == posted.id)
+              .delta
+              .maxStamp,
+          posted.delta.maxStamp,
+        );
+        expect(await h.queue.entries(), isEmpty);
+        expect(engine.discardedSecretCount, 0);
+        expect(h.phone.state.webInboxRejected, isEmpty);
+      },
+    );
+  }
+
+  for (final phoneStamp in [false, true]) {
+    test(
+      'slow clock edits a confirmed private gift field (mobile stamp: $phoneStamp)',
+      () async {
+        final h = await ready();
+        await h.engine.sync();
+        if (!phoneStamp) {
+          await webSet(h, Collections.gifts, 's1', {'title': 'Bufanda'});
+          await h.engine.sync();
+          await h.phone.engine(h.client).sync();
+          await h.engine.sync();
+          expect(await h.queue.entries(), isEmpty);
+        }
+
+        final truth = DateTime.now();
+        final wall = truth.subtract(const Duration(days: 3));
+        final engine = webWithDate(h, () => wall, () => truth);
+        await withClock(Clock.fixed(wall), () async {
+          await engine.sync();
+          final confirmed = engine.secrets.opened['nora']!.doc
+              .record(Collections.gifts, 's1')!
+              .field('title')!;
+          expect(
+            confirmed.stamp.node,
+            phoneStamp ? h.phone.node : engine.auth.deviceId,
+          );
+          final before = engine.candidate!;
+          await engine.save(
+            before,
+            before.set(engine.newPublicClock(), Collections.gifts, 's1', {
+              'title': 'Libro',
+            }),
+          );
+          expect(
+            engine
+                .scopeDocFor('nora')
+                ?.record(Collections.gifts, 's1')?['title'],
+            'Libro',
+          );
+          await engine.sync();
+          expect(engine.activity, isNot(WebSyncActivity.clockAhead));
+          expect(engine.heldInboxPeople, isEmpty);
+          expect(await h.queue.entries(), hasLength(1));
+        });
+
+        await h.phone.engine(h.client).sync();
+        final field = h.phone.scopes['nora']!
+            .record(Collections.gifts, 's1')!
+            .field('title')!;
+        expect(field.value, 'Libro');
+        expect(field.stamp.node, engine.auth.deviceId);
+        await withClock(Clock.fixed(wall), engine.sync);
+        expect(await h.queue.entries(), isEmpty);
+        expect((await h.remote()).record(Collections.gifts, 's1'), isNull);
+      },
+    );
+  }
+
+  for (final cut in [false, true]) {
+    test(
+      'a future inbox revision holds only its inbox (RG ${cut ? 2 : 1})',
+      () async {
+        final h = WebHarness(webPerson: 'aritz', commonV2Ready: cut);
+        addTearDown(h.close);
+        await h.setup(cut: cut);
+        await protectNora(h);
+        await h.engine.sync();
+        await webSet(h, Collections.gifts, 's1', {'status': 'bought'});
+        await h.engine.sync();
+
+        final web = h.engine.auth;
+        final truth = DateTime.now();
+        var time = truth;
+        final revision = truth
+            .add(const Duration(days: 3))
+            .millisecondsSinceEpoch;
+        await plantLegacyFutureInbox(h, revision: revision);
+        final engine = webWithDate(h, () => time, () => time);
+        await engine.sync();
+        final before = engine.candidate!;
+        await engine.save(
+          before,
+          before.set(engine.newScopeClock('nora'), Collections.gifts, 's1', {
+            'title': 'Libro',
+          }),
+        );
+        final displayed = engine.candidate!;
+        await engine.save(
+          displayed,
+          displayed.set(
+            engine.newPublicClock(),
+            Collections.recipients,
+            'leo',
+            {'colorIndex': 5},
+          ),
+        );
+        final slotWrites = h.worker.calls['PUT slot'];
+        await engine.sync();
+        final common = await engine.savedCommon();
+        expect(common.record(Collections.recipients, 'leo')?['colorIndex'], 5);
+        expect(engine.heldInboxPeople, {'nora'});
+        expect(engine.activity, isNot(WebSyncActivity.clockAhead));
+        expect(h.worker.calls['PUT slot'], slotWrites);
+        expect(
+          (await h.queue.entries()).every(
+            (entry) => entry.inboxPerson == 'nora',
+          ),
+          isTrue,
+        );
+        expect(engine.pendingSecretGiftIds, {'s1'});
+
+        time = truth.add(const Duration(days: 3));
+        await withClock(Clock.fixed(time), engine.sync);
+        expect(engine.heldInboxPeople, isEmpty);
+        final snapshot =
+            (await h.client.getList(h.phone.auth) as V2GetOk).snapshot;
+        final inbox = await h.client.getSlot(
+          web,
+          version: snapshot.version,
+          personId: 'nora',
+          deviceId: web.deviceId,
+        ) as V2SlotOk;
+        expect(
+          SealedSlot.parse(inbox.data).header.revision,
+          greaterThan(revision),
+        );
+      },
+    );
+  }
+
   const off = PolicyState(hideOwnGifts: false, rev: 2);
 
   for (final (webPerson, otherPerson, hasWrongKey) in [
@@ -448,19 +939,9 @@ void main() {
     final tablet = await aritzTablet(h);
     final web = h.engine.auth.deviceId;
     await h.engine.sync();
-    // An edit with a stamp a month ahead: the phone rejects the inbox whole.
-    final before = h.engine.candidate!;
-    final far = DateTime.now().millisecondsSinceEpoch + 40 * 86400000;
-    await h.engine.save(
-      before,
-      before.set(
-        HlcClock(node: web, last: Hlc(millis: far, counter: 0, node: web)),
-        Collections.gifts,
-        's1',
-        {'status': 'bought'},
-      ),
-    );
+    await webSet(h, Collections.gifts, 's1', {'status': 'bought'});
     await h.engine.sync();
+    await plantLegacyFutureInbox(h);
     await h.phone.engine(h.client).sync();
     expect(h.phone.state.webInboxRejected.keys, ['nora/$web']);
     expect(tablet.state.webInboxRejected, isEmpty);

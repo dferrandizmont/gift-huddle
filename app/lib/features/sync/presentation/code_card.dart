@@ -22,7 +22,11 @@ class VerificationCodeCard extends StatelessWidget {
     required this.label,
     required this.code,
     this.confirmed = false,
+    this.size = CountdownSize.compact,
   });
+
+  /// El tamaño de las cifras: grande donde son lo único que hay que mirar.
+  final CountdownSize size;
 
   /// Texto sobre el código («Código de verificación»).
   final String label;
@@ -95,7 +99,7 @@ class VerificationCodeCard extends StatelessWidget {
               rollFromEmpty: true,
               leftToRight: true,
               delay: _rollDelay,
-              style: t.styles.countdownNumber(CountdownSize.compact, t.ink),
+              style: t.styles.countdownNumber(size, t.ink),
             ),
           ),
         ],

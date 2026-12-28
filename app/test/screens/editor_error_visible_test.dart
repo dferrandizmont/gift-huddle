@@ -3,8 +3,8 @@
 // guardado que no sale se ven el primer campo que falla y su aviso, por encima
 // del botón y del teclado.
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/protection_providers.dart'
@@ -13,6 +13,7 @@ import 'package:regalos/features/family/application/wish_providers.dart';
 import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 import 'package:regalos/features/gifts/presentation/wish_editor.dart';
 
+import '../groups/group_test_support.dart' show severalGroups;
 import '../helpers/fonts.dart';
 import '../helpers/screens.dart';
 
@@ -247,7 +248,7 @@ Future<Finder> _openGift(
   String? recipientId = 'leo',
 }) async {
   openGiftEditor(
-    rootNavigatorKey.currentContext!,
+    rootContext(tester),
     recipientId: recipientId,
     chooseRecipient: recipientId == null,
   );
@@ -291,10 +292,18 @@ void main() {
 
   for (final device in _devices) {
     for (final scale in const [1.0, 1.35, 2.0]) {
-      for (final reduce in const [false, true]) {
+      for (final (reduce, several) in [
+        (false, false),
+        (true, false),
+        // Con varios grupos el editor de regalo lleva su nombre en la
+        // cabecera.
+        if (scale != 1.35) (false, true),
+      ]) {
         final where =
             '${device.name}, letra $scale'
-            '${reduce ? ', sin animaciones' : ''}';
+            '${reduce ? ', sin animaciones' : ''}'
+            '${several ? ', con varios grupos' : ''}';
+        final groups = several ? severalGroups : <Override>[];
 
         Future<void> start(WidgetTester tester, phone) async {
           if (reduce) _still(tester);
@@ -324,6 +333,7 @@ void main() {
           },
           size: device.size,
           textScale: scale,
+          overrides: groups,
         );
 
         screenTest(
@@ -346,6 +356,7 @@ void main() {
           },
           size: device.size,
           textScale: scale,
+          overrides: groups,
         );
 
         screenTest(
@@ -361,16 +372,17 @@ void main() {
           },
           size: device.size,
           textScale: scale,
+          overrides: groups,
         );
+
+        // Los editores de deseos no dicen el grupo.
+        if (several) continue;
 
         screenTest(
           '$where: un deseo sin título, guardando desde abajo, se ve el aviso',
           (tester, phone) async {
             await start(tester, phone);
-            openWishEditor(
-              rootNavigatorKey.currentContext!,
-              recipientId: 'aritz',
-            );
+            openWishEditor(rootContext(tester), recipientId: 'aritz');
             await settle(tester);
             FocusManager.instance.primaryFocus?.unfocus();
             await settle(tester);
@@ -398,7 +410,7 @@ void main() {
           (tester, phone) async {
             await start(tester, phone);
             openWishPlanEditor(
-              rootNavigatorKey.currentContext!,
+              rootContext(tester),
               person: 'aritz',
               plan: _plan,
             );

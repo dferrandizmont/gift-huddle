@@ -625,6 +625,7 @@ class RepartoGrid extends StatefulWidget {
     this.ownHidden = const <String>{},
     this.skipLabels = const <String, String>{},
     this.excludedText = '',
+    this.stripTexts = const <String, String>{},
     this.outside = const <Recipient>[],
     this.stage,
     this.filterKey,
@@ -691,6 +692,10 @@ class RepartoGrid extends StatefulWidget {
 
   /// El texto de la franja gris («No le regaláis en Navidad»).
   final String excludedText;
+
+  /// El texto de la franja de quien la lleva por otro motivo que
+  /// [excludedText] (por ejemplo, no tener cumpleaños apuntado).
+  final Map<String, String> stripTexts;
 
   /// Las personas que no salen en Reparto, para el bloque plegable.
   final List<Recipient> outside;
@@ -760,9 +765,8 @@ class _RepartoGridState extends State<RepartoGrid> {
       );
       final l10n = AppLocalizations.of(context);
       final names = [for (final g in widget.givers) giverNameFor(l10n, g)];
-      var labelStyle = DefaultTextStyle.of(context).style.merge(
-        _giverLabelStyle(RegalosTokens.of(context), base.textScale),
-      );
+      var labelStyle = DefaultTextStyle.of(context).style
+          .merge(_giverLabelStyle(RegalosTokens.of(context), base.textScale));
       if (MediaQuery.boldTextOf(context)) {
         labelStyle = labelStyle.merge(
           const TextStyle(fontWeight: FontWeight.bold),
@@ -846,7 +850,8 @@ class _RepartoGridState extends State<RepartoGrid> {
                   excluded: widget.excluded.contains(e.item.id),
                   secret: widget.secret.contains(e.item.id),
                   surprises: widget.ownHidden.contains(e.item.id),
-                  excludedText: widget.excludedText,
+                  excludedText:
+                      widget.stripTexts[e.item.id] ?? widget.excludedText,
                   skipLabel: widget.skipLabels[e.item.id],
                   isSelf: e.item.id == widget.selfId,
                   web: widget.web,

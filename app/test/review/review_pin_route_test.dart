@@ -94,14 +94,17 @@ void main() {
     await start(tester, phone);
     await navigate(tester, phone, '/people/aritz');
     unawaited(
-      openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz'),
+      openGiftEditor(
+        phone.container.read(rootNavigationProvider).key.currentContext!,
+        recipientId: 'aritz',
+      ),
     );
     await settle(tester);
     expect(find.byType(GiftEditorScreen), findsOneWidget);
     await save(tester, phone);
     expect(calls, isEmpty);
 
-    rootNavigatorKey.currentState!.pop();
+    phone.container.read(rootNavigationProvider).key.currentState!.pop();
     await tester.pump();
     expect(calls, isEmpty);
     await settle(tester);
@@ -153,7 +156,10 @@ void main() {
         .read(familyFullViewProvider)
         .allGifts
         .singleWhere((gift) => gift.id == 'g2');
-    final edit = openGiftEditor(rootNavigatorKey.currentContext!, gift: gift);
+    final edit = openGiftEditor(
+      phone.container.read(rootNavigationProvider).key.currentContext!,
+      gift: gift,
+    );
     await settle(tester);
     final visibility = phone.container.read(reviewVisibilityProvider);
     expect(visibility.hasCurrentPeopleList, isTrue);
@@ -265,9 +271,12 @@ void main() {
     phone,
   ) async {
     final pin = find.byType(PinVerifyScreen);
-    final calls = monitorStore(tester, onCall: () {
-      expect(pin, findsNothing);
-    });
+    final calls = monitorStore(
+      tester,
+      onCall: () {
+        expect(pin, findsNothing);
+      },
+    );
     await start(tester, phone, pin: true);
     await navigate(tester, phone, '/people/aritz');
     await save(tester, phone);
@@ -356,13 +365,16 @@ void main() {
         case 'dialog':
           unawaited(
             showDialog<void>(
-              context: rootNavigatorKey.currentContext!,
+              context: phone.container
+                  .read(rootNavigationProvider)
+                  .key
+                  .currentContext!,
               builder: (_) => const AlertDialog(content: Text('Aritz')),
             ),
           );
           await settle(tester);
           expect(opportunity(phone).isArmed, isFalse);
-          rootNavigatorKey.currentState!.pop();
+          phone.container.read(rootNavigationProvider).key.currentState!.pop();
       }
 
       await tester.pump(const Duration(seconds: 5));
@@ -394,7 +406,10 @@ void main() {
       final lookup = Completer<void>();
       store.confirmationRead = lookup.future;
       await addGiftFromPeople(tester);
-      expect(rootNavigatorObserver.isClosingRoute, isFalse);
+      expect(
+        phone.container.read(rootNavigationProvider).observer.isClosingRoute,
+        isFalse,
+      );
       expect(store.delayedRead, isTrue);
       expect(notice, findsNothing);
       expect(calls, isEmpty);
@@ -417,6 +432,7 @@ void main() {
           secrets: ref.read(secretStoreProvider),
           files: ref.read(fileStoreProvider),
           deviceKeys: ref.read(deviceKeysStoreProvider),
+          navigation: ref.read(rootNavigationProvider),
         ),
       ),
     ],
@@ -452,6 +468,7 @@ void main() {
           secrets: ref.read(secretStoreProvider),
           files: ref.read(fileStoreProvider),
           deviceKeys: ref.read(deviceKeysStoreProvider),
+          navigation: ref.read(rootNavigationProvider),
         ),
       ),
     ],
@@ -470,8 +487,14 @@ void main() {
       },
     );
     await start(tester, phone, selfRecipient: 'leo');
-    expect(rootNavigatorKey.currentState!.canPop(), isFalse);
-    final context = rootNavigatorKey.currentContext!;
+    expect(
+      phone.container.read(rootNavigationProvider).key.currentState!.canPop(),
+      isFalse,
+    );
+    final context = phone.container
+        .read(rootNavigationProvider)
+        .key
+        .currentContext!;
     final messenger = ScaffoldMessenger.of(context);
     // Supply a confirmation after the real wish editor saves and returns.
     final edit = openWishEditor(context, recipientId: 'leo').then((id) {
@@ -513,7 +536,10 @@ void main() {
       await start(tester, phone);
       await navigate(tester, phone, '/people/aritz');
       await save(tester, phone);
-      final context = rootNavigatorKey.currentContext!;
+      final context = phone.container
+          .read(rootNavigationProvider)
+          .key
+          .currentContext!;
       switch (overlay) {
         case 'PIN':
           final route = MaterialPageRoute<void>(
@@ -526,7 +552,13 @@ void main() {
             ),
           );
           phone.container.read(reviewVisibilityProvider).trackPinRoute(route);
-          unawaited(rootNavigatorKey.currentState!.push(route));
+          unawaited(
+            phone.container
+                .read(rootNavigationProvider)
+                .key
+                .currentState!
+                .push(route),
+          );
         case 'dialog':
           unawaited(
             showDialog<void>(
@@ -541,8 +573,12 @@ void main() {
       expect(calls, isEmpty);
       expect(opportunity(phone).isArmed, isFalse);
 
-      if (rootNavigatorKey.currentState!.canPop()) {
-        rootNavigatorKey.currentState!.pop();
+      if (phone.container
+          .read(rootNavigationProvider)
+          .key
+          .currentState!
+          .canPop()) {
+        phone.container.read(rootNavigationProvider).key.currentState!.pop();
       }
       await settle(tester);
       expect(calls, isEmpty);
@@ -555,8 +591,10 @@ class _DelayedViewStore extends FamilyStore {
     required super.secrets,
     required super.files,
     required super.deviceKeys,
+    required this.navigation,
   });
 
+  final RootNavigation navigation;
   Future<void>? confirmationRead;
   bool delayedRead = false;
 
@@ -564,7 +602,7 @@ class _DelayedViewStore extends FamilyStore {
   Future<int> readCommonFormatFloor() async {
     final read = confirmationRead;
     // Let the save finish and delay currentPersonView as the editor closes.
-    if (read != null && rootNavigatorObserver.isClosingRoute) {
+    if (read != null && navigation.observer.isClosingRoute) {
       delayedRead = true;
       await read;
     }

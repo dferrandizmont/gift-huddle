@@ -187,13 +187,6 @@ class PairingCheckpointUnprotectedException extends PairingException {
     : super('el común aprobado no protege a la persona del móvil nuevo');
 }
 
-final Set<String> _confirming = <String>{};
-
-/// Si este proceso está aprobando ahora mismo al invitado [guestDeviceId]
-/// ([PairingV2Host.confirm]): su marca de pendiente no es de un cierre.
-bool pairingConfirmInProgress(String guestDeviceId) =>
-    _confirming.contains(guestDeviceId);
-
 /// Revoca en el registro de este móvil al invitado [guestDeviceId] que no
 /// llegó a aprobarse (1.0.6: el emparejamiento falla en cerrado). No hace
 /// nada si ya no está o ya está revocado.
@@ -593,6 +586,10 @@ class PairingV2Host {
       _confirming.remove(guest);
     }
   }
+
+  /// Los invitados que esta familia está aprobando ahora mismo: su marca de
+  /// pendiente no es de un cierre (`AppSyncV2Local.load`).
+  Set<String> get _confirming => _local.session.confirmingGuests;
 
   bool _approvalUncertain = false;
 
@@ -1012,10 +1009,14 @@ class PairingV2Guest {
   V2WithdrawInvite? _withdrawInvite;
 
   /// Best effort, once per attempt. A late answer retries a pre-answer 404.
-  Future<void> withdraw({V2WithdrawInvite? send}) {
+  /// A restored journal can name an answer that may already have arrived.
+  Future<void> withdraw({
+    V2WithdrawInvite? send,
+    bool answerMayHaveArrived = false,
+  }) {
     _withdrawInvite ??= send;
     _withdrawRequested = true;
-    if (!_answerSent) return Future<void>.value();
+    if (!_answerSent && !answerMayHaveArrived) return Future<void>.value();
     return _withdrawal ??= _withdraw();
   }
 
@@ -1087,6 +1088,11 @@ class PairingV2Guest {
   /// este móvil está registrada en la lista aunque no se llegue a instalar.
   bool get approved => _approved;
 
+  /// Whether the server has ever said that the other phone let this one in,
+  /// also before the code was confirmed here: then it is in the list.
+  bool get seenApproved => _approved || _seenApproved;
+  bool _seenApproved = false;
+
   /// Confirms installation: the Worker erases the invitation, its encrypted
   /// package and its checkpoint. Retry transient delivery failures.
   Future<void> releaseCheckpoint() async {
@@ -1116,10 +1122,99 @@ class PairingV2Guest {
   /// La lista a la que se entra.
   String get listId => offer.listId;
 
+  /// A join that this phone had begun before its process ended, with the exact
+  /// [answer] it kept. [code] is the one that the person confirmed, or null:
+  /// then it is compared again. With [sent] false it is not known whether the
+  /// answer arrived.
+  static Future<PairingV2Guest> resume({
+    required SyncV2Transport transport,
+    required String inviteId,
+    required Object? offer,
+    required Object? answer,
+    required DeviceKeys keys,
+    required String? assignedPerson,
+    required bool sent,
+    String? code,
+    void Function()? onRequest,
+  }) async {
+    final read = await PairingOffer.fromJson(offer);
+    _requireWishProtocol(read);
+    final join = await reopenJoin(
+      offer: read,
+      answer: PairingAnswer.fromJson(answer),
+      keys: keys,
+    );
+    final guest = PairingV2Guest._(
+      transport,
+      inviteId,
+      read,
+      keys,
+      join.answer.guest.deviceId,
+      DeviceKind.mobile,
+      onRequest: onRequest,
+      assignedPerson: assignedPerson,
+    );
+    guest
+      .._prepared = join
+      .._preparedPerson = join.answer.guest.personId
+      .._preparedWithoutPerson = join.answer.withoutPerson
+      .._join = sent ? join : null
+      .._answerSent = sent
+      .._code = sent ? code : null
+      .._confirmed = sent && code != null;
+    return guest;
+  }
+
+  /// Whether the answer of this phone was accepted, as far as it knows.
+  bool get answered => _join != null;
+
+  /// Whether the server already has the answer of this phone. False does not
+  /// say why: it answers the same for an invitation that is gone, that another
+  /// phone took, or that never got it. [answer] can then be sent again.
+  Future<bool> answerArrived() async {
+    final prepared = _prepared;
+    if (_join != null) return true;
+    if (prepared == null) return false;
+    if (await _poll() is V2InviteGone) return false;
+    _join = prepared;
+    _answerSent = true;
+    return true;
+  }
+
   /// Responde con la ficha de este móvil y su persona (N2: sin persona solo
   /// con [withoutPerson]). Lanza [PairingException] o
   /// [InviteTakenException] si otro respondió antes.
   Future<void> answer({String? personId, bool withoutPerson = false}) async {
+    final join = await prepare(
+      personId: personId,
+      withoutPerson: withoutPerson,
+    );
+    final verifier = await _keys.serviceCredentialVerifier();
+    if (_withdrawRequested) {
+      throw const PairingException('emparejamiento cancelado');
+    }
+    onRequest?.call();
+    _answerSent = true;
+    try {
+      await withPairingFormatError(
+        _transport.answerInvite(
+          inviteId,
+          answer: join.answer.toJson(),
+          verifier: verifier,
+        ),
+      );
+      _join = join;
+    } finally {
+      if (_withdrawRequested) unawaited(_withdrawAfterAnswer());
+    }
+  }
+
+  /// The answer that [answer] will send, without sending it: whoever has to
+  /// survive a cut keeps it before.
+  Future<PairingJoin> prepare({
+    String? personId,
+    bool withoutPerson = false,
+  }) async {
     if (_join != null) {
       throw const PairingException('ya se ha respondido');
     }
@@ -1156,23 +1251,7 @@ class PairingV2Guest {
     _prepared = join;
     _preparedPerson = personId;
     _preparedWithoutPerson = withoutPerson;
-    if (_withdrawRequested) {
-      throw const PairingException('emparejamiento cancelado');
-    }
-    onRequest?.call();
-    _answerSent = true;
-    try {
-      await withPairingFormatError(
-        _transport.answerInvite(
-          inviteId,
-          answer: join.answer.toJson(),
-          verifier: verifier,
-        ),
-      );
-      _join = join;
-    } finally {
-      if (_withdrawRequested) unawaited(_withdrawAfterAnswer());
-    }
+    return join;
   }
 
   /// El código, en cuanto el anfitrión revela su nonce (null antes). Lanza
@@ -1207,14 +1286,16 @@ class PairingV2Guest {
     _confirmed = true;
   }
 
-  Future<V2InviteOutcome> _poll() {
+  Future<V2InviteOutcome> _poll() async {
     onRequest?.call();
-    return withPairingFormatError(
+    final outcome = await withPairingFormatError(
       _transport.pollInviteResult(
         inviteId,
         credential: _keys.serviceCredential,
       ),
     );
+    if (outcome is V2InviteApproved) _seenApproved = true;
+    return outcome;
   }
 
   /// Recoge la aprobación (null si todavía no la hay o si el servidor no da

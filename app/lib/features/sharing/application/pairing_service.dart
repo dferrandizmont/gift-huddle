@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/envelope.dart';
@@ -40,21 +41,16 @@ class PairingService {
     return text;
   }
 
-  /// Une este móvil a la familia del QR leído.
-  ///
-  /// Lanza [PairingFormatException] si el texto no es un QR de Gift Huddle.
-  /// Si este móvil ya tiene otra familia con datos, lanza
-  /// [FamilyConflictException]: la interfaz pide confirmación y repite con
-  /// `replace: true`. [deviceName] es el nombre de este móvil.
-  Future<JoinResult> joinFromQr(
-    String text, {
-    bool replace = false,
-    String deviceName = '',
-  }) async => _controller.joinFamily(
-    payload: PairingPayload.parse(text),
-    deviceName: deviceName,
-    replace: replace,
-  );
+  /// Une este móvil a la familia de un QR de la versión 1. La app ya no entra
+  /// así (ADR 0012): solo sirve a las pruebas para preparar familias v1.
+  @visibleForTesting
+  Future<JoinResult> joinFromQr(String text, {String deviceName = ''}) async =>
+      // Also only for the tests.
+      // ignore: invalid_use_of_visible_for_testing_member
+      _controller.joinFamily(
+        payload: PairingPayload.parse(text),
+        deviceName: deviceName,
+      );
 }
 
 /// El servicio de emparejamiento.

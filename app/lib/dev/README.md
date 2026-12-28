@@ -84,3 +84,22 @@ node tool/perf/web.mjs tabla antes.json despues.json
 
 `CPU=<paso,paso…>` guarda qué funciones ocupan el hilo en esos pasos (por eso `--no-strip-wasm`) y `SHOTS=<carpeta>` hace capturas para
 comparar el aspecto.
+
+## Grupos (`main_groups_demo.dart`)
+
+Las pantallas de grupos (ADR 0012) con datos de muestra («Casa» y «Familia de Girona»; Aritz, Nora y Leo), antes de conectarlas a la
+capa de datos: sin familia, sin almacén, sin PIN y sin red. Hace de capa de datos en memoria: cambiar, crear, renombrar y quitar
+funcionan hasta que se cierra. El botón «Demo: 1 / 2 / 4» cambia cuántos grupos hay; los demás abren lo que aún no tiene entrada propia
+(importar, sin destino, quitar sin red). El idioma con `--dart-define=DEMO_LOCALE=es|ca|en`; el tema sigue al del sistema. Es solo Dart y
+Flutter, así que vale cualquier destino:
+
+```sh
+flutter run -t lib/dev/main_groups_demo.dart -d chrome
+flutter build apk --debug -t lib/dev/main_groups_demo.dart --dart-define=DEMO_LOCALE=es
+```
+
+Sus capturas salen de las pruebas, sin dispositivo (van a `qa/grupos/`):
+
+```sh
+flutter test test/groups/group_capture_test.dart --dart-define=CAPTURE=true
+```

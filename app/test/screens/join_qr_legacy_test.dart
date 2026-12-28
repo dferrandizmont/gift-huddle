@@ -1,9 +1,7 @@
-// 1.0.6: en la versión de tienda, una instalación nueva no entra con el QR
-// antiguo que lleva la clave de la familia (entraría sin persona).
+// Una instalación nueva no entra con el QR antiguo que lleva la clave de la familia (entraría sin persona).
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
-import 'package:regalos/features/sharing/presentation/join_qr_screen.dart';
 
 import '../helpers/screens.dart';
 
@@ -37,7 +35,6 @@ void main() {
       );
       await tester.pumpWidget(const SizedBox());
     },
-    overrides: [legacyQrJoinAllowedProvider.overrideWithValue(false)],
     scanner: (context, onCode) => TextButton(
       onPressed: () => onCode(legacy),
       child: const Text('Leer QR antiguo'),

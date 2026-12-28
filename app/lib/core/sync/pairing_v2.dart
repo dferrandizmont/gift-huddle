@@ -997,20 +997,52 @@ Future<PairingJoin> joinPairing({
     final sig = await keys.sign(answer._commonSigBytes(offer, inviteId));
     answer = answer._signed(answer.signature!, commonSig: encodeBase64Url(sig));
   }
+  return _joinOf(offer, answer, keys);
+}
+
+Future<PairingJoin> _joinOf(
+  PairingOffer offer,
+  PairingAnswer answer,
+  DeviceKeys keys,
+) async {
+  final web = answer.guest.kind == DeviceKind.web;
   return PairingJoin(
     registry: await DeviceRegistry.empty(offer.listId).withDeclarations(
-      records: [mine, offer.host],
-      vouches: [if (kind == DeviceKind.mobile) vouch],
+      records: [answer.guest, offer.host],
+      vouches: [if (!web) answer.vouchForHost],
       anchor: RegistryAnchor(
-        deviceId: kind == DeviceKind.web ? offer.host.deviceId : deviceId,
-        signingKey: kind == DeviceKind.web
-            ? offer.host.keys.signing
-            : keys.publicKeys.signing,
+        deviceId: web ? offer.host.deviceId : answer.guest.deviceId,
+        signingKey: web ? offer.host.keys.signing : keys.publicKeys.signing,
       ),
     ),
     answer: answer,
     offer: offer,
   );
+}
+
+/// The same join, made again from the [offer] and the exact [answer] that this
+/// phone kept, after its process ended. Nothing is signed again, so the code
+/// of six digits and the transcript are the ones there were. Throws
+/// [PairingException] if they do not belong together or are not of [keys].
+Future<PairingJoin> reopenJoin({
+  required PairingOffer offer,
+  required PairingAnswer answer,
+  required DeviceKeys keys,
+}) async {
+  final guest = answer.guest;
+  final vouch = answer.vouchForHost;
+  if (guest.listId != offer.listId ||
+      guest.deviceId == offer.host.deviceId ||
+      !constantTimeEquals(guest.keys.signing, keys.publicKeys.signing) ||
+      vouch.recordDigest != offer.host.digest ||
+      vouch.byRecord != guest.digest) {
+    throw const PairingException('la respuesta guardada no es de esta oferta');
+  }
+  try {
+    return await _joinOf(offer, answer, keys);
+  } on RegistryException catch (e) {
+    throw PairingException(e.message);
+  }
 }
 
 /// El anfitrión acepta la respuesta de [session] después de que una persona

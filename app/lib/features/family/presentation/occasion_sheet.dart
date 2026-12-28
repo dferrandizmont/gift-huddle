@@ -24,6 +24,7 @@ import '../application/gift_logic.dart';
 import '../application/occasion_names.dart';
 import '../domain/occasion_presets.dart';
 import 'family_texts.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Abre la hoja para dar de alta o cambiar una ocasión.
 ///
@@ -258,7 +259,8 @@ class _OccasionSheetState extends State<_OccasionSheet> {
     final custom = kind == OccasionKind.custom;
     final recurring = _autoDate ? true : _recurring;
     final keepRaw = _isBirthday || (!_kindChanged && base != null);
-    Navigator.of(context).pop(
+    closeOwnRoute(
+      context,
       Occasion(
         id: base?.id ?? newId(),
         kind: kind,

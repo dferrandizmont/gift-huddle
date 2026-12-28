@@ -17,7 +17,7 @@ void main() {
     await seedSample(tester, phone);
     await pumpRegalos(tester, phone);
     await openSettings(tester);
-    await tapText(tester, 'Móviles de la familia');
+    await tapText(tester, 'Móviles del grupo');
   }
 
   for (final (name, readiness) in [

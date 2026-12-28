@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:web/web.dart' as web;
 
 import '../domain/sync_keys.dart';
+import 'http_sync_clock.dart';
 import 'sync_endpoint.dart';
 import 'sync_routes.dart';
 import 'sync_transport.dart';
@@ -30,7 +31,7 @@ class WebSyncTransport extends BaseSyncTransport {
     this.connectTimeout = kWebConnectTimeout,
     this.largeBodyTimeout,
     this.openSocket = _openSocket,
-  });
+  }) : super(serverClock: HttpSyncClock());
   final web.WebSocket Function(String uri, List<String> protocols) openSocket;
 
   /// Wait for the response headers of a read before trying the next host.
@@ -170,6 +171,16 @@ class WebSyncTransport extends BaseSyncTransport {
         throw const SyncRouteConnectFailure('fallo de red');
       }
       connected();
+      final responseHeaders = {
+        for (final name in [
+          'retry-after',
+          'etag',
+          'content-type',
+          'date',
+          'age',
+        ])
+          if (response.headers.get(name) case final String value) name: value,
+      };
       final builder = BytesBuilder(copy: false);
       final responseLimit = syncResponseByteLimit(method, uri);
       var size = 0;
@@ -202,10 +213,11 @@ class WebSyncTransport extends BaseSyncTransport {
           'petición cancelada',
         );
       }
-      return SyncResponse(response.status, {
-        for (final name in ['retry-after', 'etag', 'content-type'])
-          if (response.headers.get(name) case final String value) name: value,
-      }, builder.takeBytes());
+      return SyncResponse(
+        response.status,
+        responseHeaders,
+        builder.takeBytes(),
+      );
     } on SyncTransportException {
       rethrow;
     } on SyncRouteConnectFailure {

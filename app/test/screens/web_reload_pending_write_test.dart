@@ -43,7 +43,8 @@ void main() {
         reloadBlocked: () => webReloadBlocked(
           sessionOpen: true,
           work: work,
-          popupOpen: rootNavigatorHasPopup,
+          popupOpen: () =>
+              phone.container.read(rootNavigationProvider).hasPopup,
         ),
       );
       await tester.pumpWidget(
@@ -62,14 +63,15 @@ void main() {
       // The disk now takes 5 s per write.
       phone.files.writeDelay = const Duration(seconds: 5);
       await tapLabel(tester, 'Añadir persona');
-      await tester.enterText(
-        find.widgetWithText(TextField, 'Nombre'),
-        'Leo',
-      );
+      await tester.enterText(find.widgetWithText(TextField, 'Nombre'), 'Leo');
       await tester.tap(find.text('Guardar'));
       await tester.pump();
       await _wait(tester, const Duration(milliseconds: 500));
-      expect(rootNavigatorHasPopup(), isFalse, reason: 'the sheet is closed');
+      expect(
+        phone.container.read(rootNavigationProvider).hasPopup,
+        isFalse,
+        reason: 'the sheet is closed',
+      );
       expect(work.writesInFlight, greaterThan(0), reason: 'the write is not');
 
       await tester.tap(find.text('Actualizar'));

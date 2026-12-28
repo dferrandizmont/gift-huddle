@@ -60,6 +60,10 @@ import '../../../core/widgets/wish_row.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/application/groups_view_provider.dart';
+import '../../groups/presentation/group_flows.dart';
+import '../../groups/presentation/group_selector.dart';
+import '../../groups/presentation/groups_view_data.dart';
 import '../../family/application/common_v4_notices.dart';
 import '../../deliveries/presentation/content_fade.dart';
 import '../../deliveries/presentation/delivery_actions.dart';
@@ -96,6 +100,7 @@ import 'wish_claim_problem.dart' show wishNoticeInsetProvider;
 import '../../sync/presentation/removed_phone.dart';
 import 'revoked_notice.dart';
 import 'wish_editor.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Desde cuántos deseos sin coger una ocasión (o «Sin ocasión») los junta
 /// aparte, tras sus regalos, bajo «Deseos sin coger».
@@ -179,12 +184,13 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
   /// filtros fuera de la lista. Con menos (un móvil apaisado, media pantalla,
   /// una ventana baja, la letra muy grande) bajan dentro de ella. Todo eso
   /// crece con la letra ([scale]), y un aviso ([notice]) suma lo suyo; con la
-  /// letra normal no cambia nada. Las medidas, en
-  /// `person_room_sweep_test.dart`.
+  /// letra normal no cambia nada. [groupLine] es la línea propia del nombre del
+  /// grupo, con varios. Las medidas, en `person_room_sweep_test.dart`.
   static double _roomNeeded(
     double scale, {
     required double width,
     required bool notice,
+    required bool groupLine,
     required bool history,
   }) {
     // Hasta el doble, la cabecera fija con su plegado todavía deja sitio en un
@@ -196,8 +202,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
         : scale <= 2 && width >= 340
         ? (600 * scale - 300).clamp(500.0, 700.0)
         : math.max(500.0, 600 * scale - 300);
-    // El selector de historial es una fila más en lo que queda fijo.
-    final fixed = history ? need + math.max(40, 30 * scale) : need;
+    // El nombre del grupo y el selector de historial son una fila más cada uno
+    // en lo que queda fijo.
+    final fixed =
+        need +
+        (groupLine ? GroupNameLabel.heightFor(scale) : 0) +
+        (history ? math.max(40, 30 * scale) : 0);
     return notice && scale > 1.15 ? fixed + 120 * scale : fixed;
   }
 
@@ -743,10 +753,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           child: Column(
             children: [
               column(
-                ScreenHeader(
-                  title: _originName(l10n),
-                  onBack: _back,
-                  backLabel: l10n.backTo(_originName(l10n)),
+                WithGroupName(
+                  child: ScreenHeader(
+                    title: _originName(l10n),
+                    onBack: _back,
+                    backLabel: l10n.backTo(_originName(l10n)),
+                  ),
                 ),
               ),
             ],
@@ -772,7 +784,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     // leer), que falten regalos no quiere decir que no haya.
     final reading = ref.watch(giftsNoticeProvider);
     // Con los regalos ocultos, uno nuevo lo estaría también: no se ofrece.
-    final offerAdd = canAdd && !hidden;
+    final offerAdd = canAdd && !ref.watch(giftAddingBlockedProvider);
     // Quitado de la familia, no se apuntan deseos (ni propios ni para otra
     // persona) aunque quede algo a la vista.
     final removed = ref.watch(phoneRemovedProvider);
@@ -793,6 +805,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       ...lists.delivered,
     ];
     final gifts = [...current, ...lists.oldIdeas];
+    final onlyOldIdeas = current.isEmpty && lists.oldIdeas.isNotEmpty;
     final shown = [
       for (final g in gifts)
         if (_filter.matches(g, view: view)) g,
@@ -1351,6 +1364,18 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                     ? null
                     : labels.of(occasionsById[id]!)));
 
+    // El grupo abierto, con varios; en el panel de detalle lo dice la lista.
+    final groups =
+        PaneScope.roleOf(context) != PaneRole.detail &&
+            ref.watch(hasSeveralGroupsProvider)
+        ? watchGroups(context, ref)
+        : null;
+    // Con letra muy grande o en una ventana baja, una línea más desbordaba la
+    // cabecera, que no se desplaza.
+    final tight =
+        MediaQuery.textScalerOf(context).scale(14) >= 14 * 1.5 ||
+        MediaQuery.sizeOf(context).height < RegalosBreakpoints.minHeight;
+
     // Regalos en secreto de esta persona (el estado, si está pedida o activa)
     // y los pendientes de guardar.
     final notices = <Widget>[
@@ -1571,9 +1596,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           )
         : _Subtitle(
             age: age,
-            count: current.length,
+            count: onlyOldIdeas ? lists.oldIdeas.length : current.length,
+            // Solo quedan ideas de otro año: no es «Sin regalos».
             text: hidden
                 ? l10n.giftsHiddenTitle
+                : onlyOldIdeas
+                ? l10n.personOldIdeasCount(lists.oldIdeas.length)
                 : l10n.giftCount(current.length),
             // Los deseos sin coger, aparte de los regalos.
             wishText: freeWishes == 0 ? null : l10n.wishCount(freeWishes),
@@ -1585,7 +1613,13 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
             hidden: reading.pending,
             child: _CompletionLine(
               completion: completion,
-              occasionName: labels.of(completion.occasion!),
+              occasionName: _completionName(
+                l10n,
+                labels.of(completion.occasion!),
+                completion.occasion!,
+                now,
+                lists.pendingBefore,
+              ),
             ),
           )
         : null;
@@ -1616,6 +1650,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     return Scaffold(
       // El «+» se queda a 16 del borde derecho de la columna, no del panel.
       // Con dos paneles no hay «+»: «Añadir regalo» va en la cabecera.
+      floatingActionButtonLocation: ContentFabLocation(columnWidth),
       floatingActionButton:
           desktop ||
               (locked && !ownPerson && !suggestOnly) ||
@@ -1626,7 +1661,6 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
               valueListenable: _fabHidden,
               builder: (context, hiddenByScroll, child) =>
                   ContentFloatingButton(
-                    maxWidth: columnWidth,
                     // Con navegación accesible (lector de pantalla, teclado)
                     // el «+» no se esconde: tendría que aparecer para llegar
                     // a él.
@@ -1648,6 +1682,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                     ? _suggestWish(person.id)
                     : (ownPerson ? _addWish(person.id) : _addGift(person.id)),
                 child: FloatingActionButton(
+                  heroTag: null,
                   tooltip: suggestOnly
                       ? l10n.wishSuggest
                       : (ownPerson ? l10n.wishAdd : l10n.giftAdd),
@@ -1684,6 +1719,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                   scale,
                   width: room.maxWidth,
                   notice: notice,
+                  // Con letra grande el grupo va donde «Personas»: no suma.
+                  groupLine: groups != null && !(tight && onBack != null),
                   history: history.isNotEmpty,
                 );
                 final short = !desktop && height < needed;
@@ -1718,70 +1755,80 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                 _laidOut = laidOut;
                 if (shape == (slim, cramped, tiny)) return page;
                 shape = (slim, cramped, tiny);
-                final header = column(
-                  ScreenHeader(
-                    eyebrow: onBack == null || slim ? null : l10n.navPeople,
-                    title: person.name,
-                    folded: _fold,
-                    subtitleWidget: slim ? null : subtitle,
-                    footer: slim ? null : completionLine,
-                    onBack: onBack,
-                    keepBackInPane: onBack != null,
-                    backLabel: onBack == null
-                        ? null
-                        : l10n.backTo(_originName(l10n)),
-                    // El avatar vuela desde la fila de Personas; la cabecera no se
-                    // escalona (el título entra con la pantalla).
-                    leading: CompletionAvatar(
-                      avatarSize: 46,
-                      fraction: completion.total == 0
-                          ? 0
-                          : completion.bought / completion.total,
-                      complete: complete,
-                      celebration: _celebration,
-                      quiet: _quiet,
-                      showRing:
-                          completion.total > 0 &&
-                          !(reading.pending && completion.complete),
-                      // En el tablero de la web, el avatar de la barra lateral
-                      // vuela hasta aquí (`FlightTarget`); en el resto no hay
-                      // salida pendiente y no hace nada.
-                      child: FlightTarget(
-                        flightKey: AvatarHero.flightKeyFor(person.id),
-                        ghost: (context, size) => PersonAvatar(
-                          name: person.name,
-                          colorIndex: person.colorIndex,
-                          size: size.shortestSide,
-                        ),
-                        child: AvatarHero(
-                          personId: person.id,
-                          name: person.name,
-                          colorIndex: person.colorIndex,
-                          size: 46,
-                        ),
+                // Dónde va el grupo, con varios: en su línea encima de la
+                // cabecera; con la letra grande o una ventana baja, donde
+                // «Personas»; y si la cabecera tiene que quedarse corta, lo
+                // primero de la lista.
+                final groupInHeader = !slim && tight && onBack != null
+                    ? groups?.open.name
+                    : null;
+                final header = ScreenHeader(
+                  eyebrow: onBack == null || slim
+                      ? null
+                      : groupInHeader ?? l10n.navPeople,
+                  eyebrowSemanticsLabel: groupInHeader == null
+                      ? null
+                      : l10n.groupsNameLabelSemantics(groupInHeader),
+                  title: person.name,
+                  folded: _fold,
+                  subtitleWidget: slim ? null : subtitle,
+                  footer: slim ? null : completionLine,
+                  onBack: onBack,
+                  keepBackInPane: onBack != null,
+                  backLabel: onBack == null
+                      ? null
+                      : l10n.backTo(_originName(l10n)),
+                  // El avatar vuela desde la fila de Personas; la cabecera no se
+                  // escalona (el título entra con la pantalla).
+                  leading: CompletionAvatar(
+                    avatarSize: 46,
+                    fraction: completion.total == 0
+                        ? 0
+                        : completion.bought / completion.total,
+                    complete: complete,
+                    celebration: _celebration,
+                    quiet: _quiet,
+                    showRing:
+                        completion.total > 0 &&
+                        !(reading.pending && completion.complete),
+                    // En el tablero de la web, el avatar de la barra lateral
+                    // vuela hasta aquí (`FlightTarget`); en el resto no hay
+                    // salida pendiente y no hace nada.
+                    child: FlightTarget(
+                      flightKey: AvatarHero.flightKeyFor(person.id),
+                      ghost: (context, size) => PersonAvatar(
+                        name: person.name,
+                        colorIndex: person.colorIndex,
+                        size: size.shortestSide,
+                      ),
+                      child: AvatarHero(
+                        personId: person.id,
+                        name: person.name,
+                        colorIndex: person.colorIndex,
+                        size: 46,
                       ),
                     ),
-                    actions: [
-                      if (desktop && !locked && !ownPerson && offerAdd)
-                        addButton,
-                      if (desktop && suggestOnly) suggestButton,
-                      if (desktop && ownPerson && offerAdd && !removed)
-                        wishButton,
-                      editButton,
-                    ],
                   ),
+                  actions: [
+                    if (desktop && !locked && !ownPerson && offerAdd) addButton,
+                    if (desktop && suggestOnly) suggestButton,
+                    if (desktop && ownPerson && offerAdd && !removed)
+                      wishButton,
+                    editButton,
+                  ],
                 );
                 // Lo que baja dentro de la lista y se desplaza con las filas.
                 final underName = <Widget>[
-                  if (tiny) header,
-                  if (slim && (subtitle != null || completionLine != null))
+                  if (tiny) column(header),
+                  if (slim &&
+                      (groups != null ||
+                          subtitle != null ||
+                          completionLine != null))
                     column(
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [?subtitle, ?completionLine],
-                        ),
+                      _ScrolledSummary(
+                        groups: groups,
+                        subtitle: subtitle,
+                        completionLine: completionLine,
                       ),
                     ),
                 ];
@@ -1808,7 +1855,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                       );
                 return page = Column(
                   children: [
-                    if (!tiny) header,
+                    if (!tiny)
+                      column(
+                        slim || groupInHeader != null
+                            ? header
+                            : WithGroupName(child: header),
+                      ),
                     if (locked && entries.isEmpty && ownHidden)
                       // La lista de deseos vacía de la propia persona: el bloque fijo
                       // arriba y, debajo, el vacío de siempre con su acción. Todo en
@@ -1827,10 +1879,18 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                               StaggerItem(
                                 index: 1,
                                 child: EmptyState(
-                                  icon: tablerStar,
+                                  // Quitado del grupo, sus deseos pueden
+                                  // estar y no verse: no se dice que no hay.
+                                  icon: removed
+                                      ? SettingsIcons.cloudOff
+                                      : tablerStar,
                                   color: t.bg,
-                                  title: l10n.wishEmptyTitle,
-                                  message: l10n.wishEmptyMessage,
+                                  title: removed
+                                      ? l10n.wishHiddenTitle
+                                      : l10n.wishEmptyTitle,
+                                  message: removed
+                                      ? l10n.giftsHiddenBody
+                                      : l10n.wishEmptyMessage,
                                   action: removed
                                       ? null
                                       : DesktopAddGiftButton(
@@ -2515,6 +2575,63 @@ class _EmptyPerson extends StatelessWidget {
   }
 }
 
+/// Con poco alto, lo que era la cabecera bajo el nombre, ya dentro de la
+/// lista. El grupo comparte línea con la edad y la cuenta: en una línea
+/// propia, con la letra grande el primer regalo quedaba a más de un gesto.
+class _ScrolledSummary extends StatelessWidget {
+  const _ScrolledSummary({this.groups, this.subtitle, this.completionLine});
+
+  final GroupsViewData? groups;
+  final Widget? subtitle;
+  final Widget? completionLine;
+
+  /// Desde este ancho caben los dos en una línea.
+  static const double _inlineWidth = 480;
+
+  /// Lo de debajo del nombre; con un solo grupo, esto es todo.
+  Widget _lines(List<Widget> children) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: children,
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final groups = this.groups;
+    if (groups == null) return _lines([?subtitle, ?completionLine]);
+    return LayoutBuilder(
+      builder: (_, room) {
+        final inline = room.maxWidth >= _inlineWidth;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (inline)
+              Row(
+                children: [
+                  Flexible(child: GroupNameLabel(data: groups)),
+                  if (subtitle case final subtitle?)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: room.maxWidth / 2),
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 16),
+                        child: subtitle,
+                      ),
+                    ),
+                ],
+              )
+            else
+              GroupNameLabel(data: groups),
+            if (completionLine != null || (!inline && subtitle != null))
+              _lines([if (!inline) ?subtitle, ?completionLine]),
+          ],
+        );
+      },
+    );
+  }
+}
+
 /// El subtítulo de la cabecera («7 años · 4 regalos»), con la cifra de
 /// regalos rodando cuando cambia.
 class _Subtitle extends StatelessWidget {
@@ -2552,6 +2669,24 @@ class _Subtitle extends StatelessWidget {
       ],
     );
   }
+}
+
+/// El nombre de la ocasión en la línea de lo comprado. Justo después de
+/// celebrarla, o con algo suyo de antes aún sin entregar, «Navidad» a secas
+/// podría ser cualquiera de las dos: lleva el año.
+String _completionName(
+  AppLocalizations l10n,
+  String name,
+  Occasion occasion,
+  DateTime now,
+  List<Gift> pendingBefore,
+) {
+  final next = nextDateOf(occasion, now)?.year;
+  if (next == null) return name;
+  final ambiguous =
+      currentEditionYear(occasion, now) != next ||
+      pendingBefore.any((g) => g.occasionId == occasion.id);
+  return ambiguous ? l10n.occasionOfYear(name, next) : name;
 }
 
 /// «Reyes · 2 de 3 comprados», o «Todo comprado para Reyes» cuando la persona
@@ -2770,7 +2905,7 @@ class _FiltersSheetState extends ConsumerState<_FiltersSheet> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton(
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () => closeOwnRoute(context),
                   child: Text(l10n.actionDone),
                 ),
               ],

@@ -49,8 +49,7 @@ final _inviteList = find.descendant(
 );
 
 const _intro =
-    'Crea un enlace para que otra persona se una a tu familia desde su '
-    'móvil, sin estar delante.';
+    'Las invitaciones a distancia no están disponibles en esta versión.';
 
 void main() {
   tabletScreenTest(
@@ -58,7 +57,7 @@ void main() {
     (tester, phone, size) async {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
-      await _openSection(tester, 'Móviles de la familia');
+      await _openSection(tester, 'Móviles del grupo');
 
       expectColumnScreen(tester);
       // La tarjeta de estado y el botón, con sus márgenes de 16; las filas y
@@ -105,7 +104,7 @@ void main() {
     'van en la columna',
     (tester, phone, size) async {
       await _pairWithOwner(tester, phone);
-      await _openSection(tester, 'Móviles de la familia');
+      await _openSection(tester, 'Móviles del grupo');
       expectColumnScreen(tester);
       for (final title in [
         'Móvil de Eva',
@@ -152,7 +151,7 @@ void main() {
     (tester, phone, size) async {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
-      await _openSection(tester, 'Móviles de la familia');
+      await _openSection(tester, 'Móviles del grupo');
       await tapVisible(tester, find.text('Conectar otro móvil'));
       await tapText(tester, 'Está lejos');
 
@@ -173,7 +172,7 @@ void main() {
         rail: false,
       );
 
-      await tapLabel(tester, 'Volver a Móviles de la familia');
+      await tapLabel(tester, 'Volver a Móviles del grupo');
       expect(find.byType(InviteScreen), findsNothing);
       expectColumnScreen(tester);
     },
@@ -184,13 +183,13 @@ void main() {
     'con el texto al 130 % Compartir, la copia y la invitación no desbordan',
     (tester, phone, size) async {
       await _pairWithOwner(tester, phone);
-      await _openSection(tester, 'Móviles de la familia');
+      await _openSection(tester, 'Móviles del grupo');
       expectColumnScreen(tester);
       expectFillsColumn(tester, find.byType(SettingsRow));
       await tapVisible(tester, find.text('Conectar otro móvil'));
       await tapText(tester, 'Está lejos');
       expectColumnScreen(tester, rail: false, scrollable: _inviteList);
-      await tapLabel(tester, 'Volver a Móviles de la familia');
+      await tapLabel(tester, 'Volver a Móviles del grupo');
       await tapLabel(tester, 'Volver a Ajustes');
       await tapVisible(tester, _row('Copia de seguridad'));
       expectColumnScreen(tester);
@@ -207,7 +206,7 @@ void main() {
           const FakeAccessibilityFeatures(disableAnimations: true);
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
-      await _openSection(tester, 'Móviles de la familia');
+      await _openSection(tester, 'Móviles del grupo');
       expectColumnScreen(tester);
       expectFillsColumn(tester, find.byType(SettingsRow));
       await tapVisible(tester, find.text('Conectar otro móvil'));
@@ -224,7 +223,7 @@ void main() {
   ) async {
     await seedSample(tester, phone);
     await pumpRegalos(tester, phone);
-    await _openSection(tester, 'Móviles de la familia');
+    await _openSection(tester, 'Móviles del grupo');
     await tapVisible(tester, find.text('Conectar otro móvil'));
     await tapText(tester, 'Está lejos');
     expect(settingsColumn(tester, rail: false).left, 120);
@@ -240,7 +239,7 @@ void main() {
     // De vuelta en Móviles de la familia, ya en horizontal: con dos paneles va
     // a la derecha, en su columna de 560 a 95 px del filete del detalle (a
     // 1280 sigue siendo una tablet, no un escritorio).
-    await tapLabel(tester, 'Volver a Móviles de la familia');
+    await tapLabel(tester, 'Volver a Móviles del grupo');
     expect(find.byType(InviteScreen), findsNothing);
     expect(settingsColumn(tester).left, closeTo(584, 0.01));
     final header = tester.getRect(

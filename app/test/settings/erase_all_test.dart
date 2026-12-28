@@ -14,7 +14,11 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/reparto_view_provider.dart';
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_index.dart'
+    show FamilyRemoteExit;
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart'
+    show confirmedEraseFile;
 import 'package:regalos/features/family/data/secure_wipe.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/review/application/review_providers.dart';
@@ -22,6 +26,7 @@ import 'package:regalos/features/review/application/review_service.dart';
 import 'package:regalos/features/review/domain/review_policy.dart';
 import 'package:regalos/features/settings/application/appearance_provider.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
+import 'package:regalos/features/settings/application/installation_erase.dart';
 import 'package:regalos/features/settings/application/locale_provider.dart';
 import 'package:regalos/features/sharing/application/pairing_service.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
@@ -61,9 +66,13 @@ class _StuckSecrets extends MemorySecretStore {
 class _StuckFiles extends MemoryFileStore {
   bool stuck = false;
 
+  /// Cuántas veces falla antes de arreglarse solo; null, siempre.
+  int? failures;
+
   @override
   Future<void> delete(String name) async {
-    if (stuck) {
+    if (stuck && failures != 0) {
+      if (failures case final left?) failures = left - 1;
       throw FileSystemException('no se puede borrar', name);
     }
     await super.delete(name);
@@ -754,7 +763,7 @@ void main() {
           Uint8List.fromList(utf8.encode(jsonEncode({'error': code}))),
         );
       };
-      await controller.stopSyncing();
+      expect(await controller.stopSyncing(), FamilyRemoteExit.confirmed);
       expect(matched, isTrue);
       expect(statusOf(p).phase, SyncPhase.disabled);
       expect(server.calls['delete'], 1);
@@ -763,6 +772,26 @@ void main() {
       expect((await store.readSyncV2())!.syncId, isNot(id));
     });
   }
+
+  test('«Dejar de sincronizar» dice que no lo sabe si no llegó a preguntar '
+      'al servidor', () async {
+    // Sin servidor en esta compilación.
+    final alone = await newPhone();
+    await fill(alone);
+    expect(
+      await alone.container.read(syncControllerProvider.notifier).stopSyncing(),
+      FamilyRemoteExit.pending,
+    );
+    // El contenedor de la familia se cierra antes de empezar.
+    final closed = await newPhone(transport: server.connect());
+    await fill(closed, paired: true);
+    final stop = closed.container
+        .read(syncControllerProvider.notifier)
+        .stopSyncing();
+    closed.container.dispose();
+    expect(await stop, FamilyRemoteExit.pending);
+    expect(server.calls['delete'] ?? 0, 0);
+  });
 
   test('credential_replaced marca la generación como traspasada y conserva '
       'la copia v1 y la generación local', () async {
@@ -792,7 +821,7 @@ void main() {
       );
     };
 
-    await controller.stopSyncing();
+    expect(await controller.stopSyncing(), FamilyRemoteExit.none);
 
     expect(matched, isTrue);
     expect(statusOf(p).phase, SyncPhase.disabled);
@@ -1185,25 +1214,26 @@ void main() {
     });
   }
 
-  test('si el almacén seguro falla al borrar las claves una a una, lo demás '
-      'se borra igual y la app queda sin familia', () async {
-    final secrets = _StuckSecrets();
-    final p = await newPhone(secrets: secrets);
-    await fill(p);
-    File('${temp.path}/regalos-2026-11-12-1000.regalos').writeAsStringSync('x');
+  test(
+    'el barrido usa el vaciado del llavero y deja la app sin familia',
+    () async {
+      final secrets = _StuckSecrets();
+      final p = await newPhone(secrets: secrets);
+      await fill(p);
+      File('${temp.path}/regalos-2026-11-12-1000.regalos')
+          .writeAsStringSync('x');
 
-    secrets.stuck = true;
-    await expectLater(eraserOf(p).eraseLocal(), throwsStateError);
+      secrets.stuck = true;
+      await eraserOf(p).eraseLocal();
 
-    // El error sale, pero no queda nada: el barrido del almacén seguro, el
-    // documento, las preferencias y los ficheros exportados se hicieron.
-    await expectFirstUse(p);
-    expect(temp.listSync(), isEmpty);
-    // Tras cerrar y abrir, sigue sin haber nada de antes.
-    secrets.stuck = false;
-    p.restart(temp: temp);
-    expect(await hasFamily(p), isFalse);
-  });
+      await expectFirstUse(p);
+      expect(temp.listSync(), isEmpty);
+      // Tras cerrar y abrir, sigue sin haber nada de antes.
+      secrets.stuck = false;
+      p.restart(temp: temp);
+      expect(await hasFamily(p), isFalse);
+    },
+  );
 
   test('si falla el disco al borrar el documento, el almacén seguro se barre '
       'igual: sin sus claves el documento ya no se puede leer', () async {
@@ -1218,13 +1248,77 @@ void main() {
       throwsA(isA<FileSystemException>()),
     );
 
-    expect(p.secureWipes, 1);
+    expect(p.secureWipes, 2, reason: 'el borrado y la recarga de la familia');
     expect(p.secrets.values, isEmpty, reason: 'ni claves ni PIN');
     expect(p.prefs!.getKeys(), isEmpty);
     expect(temp.listSync(), isEmpty);
-    expect(await hasFamily(p), isFalse);
     final lock = await p.container.read(lockControllerProvider.future);
     expect(lock.pinSet, isFalse);
+
+    // Queda la marca: hasta terminar no hay familia, ni la de antes ni otra.
+    expect(files.files, contains(confirmedEraseFile));
+    final blocked = p.container.read(familyControllerProvider);
+    expect(blocked.error, isA<ConfirmedEraseIncomplete>());
+    expect(blocked.value?.hasFamily, isNot(isTrue));
+    expect(familyOf(p).familyKey, isNull);
+    await expectLater(
+      familyOf(p).createFamily(deviceName: 'Leo'),
+      throwsA(isA<ConfirmedEraseIncomplete>()),
+    );
+    await expectLater(
+      familyOf(p).createFamilyWith(deviceName: 'Leo', region: 'ES'),
+      throwsA(isA<ConfirmedEraseIncomplete>()),
+    );
+    expect(p.secrets.values, isEmpty);
+
+    // Otro intento con el disco igual sigue bloqueado; al volver, termina.
+    p.container.invalidate(familyControllerProvider);
+    await expectLater(hasFamily(p), throwsA(isA<ConfirmedEraseIncomplete>()));
+    files.stuck = false;
+    p.container.invalidate(familyControllerProvider);
+    expect(await hasFamily(p), isFalse);
+    expect(files.files.keys, [kInstallMarkerFileName]);
+  });
+
+  test('la familia creada tras un borrado que falló a medias sigue ahí al '
+      'volver a abrir', () async {
+    final files = _StuckFiles();
+    final p = await newPhone(files: files);
+    await fill(p);
+
+    files.stuck = true;
+    await expectLater(
+      eraserOf(p).eraseLocal(),
+      throwsA(isA<FileSystemException>()),
+    );
+    files.stuck = false;
+    // «Reintentar»: acaba el borrado y deja el bloqueo sin el PIN de antes.
+    p.container.invalidate(familyControllerProvider);
+    expect(await hasFamily(p), isFalse);
+    expect(files.files, isNot(contains(confirmedEraseFile)));
+    final lock = await p.container.read(lockControllerProvider.future);
+    expect(lock.locked, isFalse);
+    expect(lock.pinSet, isFalse);
+
+    await familyOf(p).createFamily(deviceName: 'Leo');
+    await familyOf(p).upsertRecipient(
+      const Recipient(id: 'leo', name: 'Leo', colorIndex: 1, archived: false),
+    );
+    p.restart(temp: temp);
+    expect(await p.container.read(installationEraseProvider).resume(), isFalse);
+    final state = await p.container.read(familyControllerProvider.future);
+    expect(state.view.recipients.map((r) => r.name), ['Leo']);
+  });
+
+  test('un fallo pasajero del disco lo resuelve la propia recarga', () async {
+    final files = _StuckFiles()..failures = 1;
+    final p = await newPhone(files: files);
+    await fill(p);
+    files.stuck = true;
+    await eraserOf(p).eraseLocal();
+    expect(await hasFamily(p), isFalse);
+    expect(files.files.keys, [kInstallMarkerFileName]);
+    expect(p.secrets.values, isEmpty);
   });
 
   test(

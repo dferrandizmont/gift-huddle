@@ -8,18 +8,24 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart' show SecretBlock;
 import 'package:regalos/core/widgets/hidden_gifts_note.dart';
 import 'package:regalos/core/widgets/stroke_icon.dart';
+import 'package:regalos/features/family/application/hidden_gifts.dart';
 import 'package:regalos/features/family/application/protection_providers.dart';
+import 'package:regalos/features/family/application/wish_providers.dart';
 import 'package:regalos/features/family/presentation/reparto_grid.dart';
+import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
+import 'package:regalos/features/family/presentation/secret_blocks.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
+import 'package:regalos/features/occasions/application/occasion_add_action.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart'
     show syncProjectionRevokedProvider;
+import 'package:regalos/features/sync/presentation/removed_phone.dart';
 
 import '../helpers/memory_stores.dart';
 import '../helpers/screens.dart';
 
 const _why =
-    'Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en '
-    'persona con otro móvil de la familia.';
+    'Este móvil ya no está en el grupo. Para verlos, conéctalo de nuevo en '
+    'persona con otro móvil del grupo.';
 
 /// La familia como se queda al quitar el móvil: las personas, sin regalos.
 Future<void> _seedPeople(WidgetTester tester, FakePhone phone) async {
@@ -106,6 +112,43 @@ Future<void> _walkWithoutAdding(WidgetTester tester, FakePhone phone) async {
 }
 
 void main() {
+  screenTest(
+    'quitado el móvil, la cabecera de mi lista no ofrece añadir un deseo',
+    (tester, phone) async {
+      await _seedPeople(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _go(tester, phone, '/people/aritz');
+      expect(phone.container.read(giftAddingBlockedProvider), isFalse);
+      expect(
+        find.byKey(const ValueKey<String>('add-wish-header')),
+        findsNothing,
+      );
+    },
+    size: const Size(1536, 864),
+    overrides: [
+      wishReaderProvider.overrideWithValue('aritz'),
+      phoneRemovedProvider.overrideWithValue(true),
+    ],
+  );
+
+  screenTest(
+    'mientras se comprueba la salida, una ocasión no ofrece añadir un regalo',
+    (tester, phone) async {
+      await _seedPeople(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _go(tester, phone, '/occasions/seed-kings');
+      expect(phone.container.read(giftsHiddenByRemovalProvider), isFalse);
+      expect(find.byType(FloatingActionButton), findsNothing);
+      expect(
+        phone.container.read(occasionAddActionProvider).run('seed-kings'),
+        isTrue,
+      );
+      await settle(tester);
+      expect(find.byType(GiftEditorScreen), findsNothing);
+    },
+    overrides: [giftAddingBlockedProvider.overrideWithValue(true)],
+  );
+
   for (final (name, size) in [
     ('móvil', const Size(400, 900)),
     ('tablet de dos paneles', const Size(1280, 800)),
@@ -216,6 +259,27 @@ void main() {
       ],
     );
   }
+
+  // QA 1.0.20, m3: en la página de la propia persona decía que no había
+  // apuntado ningún deseo, con los deseos ocultos.
+  screenTest(
+    'quitado el móvil, la lista propia no dice que no hay deseos',
+    (tester, phone) async {
+      await _seedPeople(tester, phone);
+      await pumpRegalos(tester, phone);
+      await _go(tester, phone, '/people/aritz');
+      expect(find.text('Aún no has apuntado ningún deseo'), findsNothing);
+      expect(find.text('Deseos ocultos'), findsOneWidget);
+      expect(find.text(_why), findsOneWidget);
+      _expectNoAdd('lista propia');
+      expect(tester.takeException(), isNull);
+    },
+    overrides: [
+      syncProjectionRevokedProvider.overrideWith((ref) async => true),
+      lockedPeopleProvider.overrideWithValue(const {'aritz'}),
+      surprisesBlockPeopleProvider.overrideWithValue(const {'aritz'}),
+    ],
+  );
 
   screenTest('con el móvil en la familia, las listas dicen lo de siempre', (
     tester,

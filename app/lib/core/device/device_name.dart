@@ -66,6 +66,7 @@ class DeviceNameField extends ConsumerStatefulWidget {
     super.key,
     required this.controller,
     this.initial = '',
+    this.onChanged,
   });
 
   /// Controlador del texto.
@@ -73,6 +74,9 @@ class DeviceNameField extends ConsumerStatefulWidget {
 
   /// Nombre que ya tenía este móvil, si lo tenía.
   final String initial;
+
+  /// Lo que escribe la persona; el modelo propuesto no pasa por aquí.
+  final ValueChanged<String>? onChanged;
 
   @override
   ConsumerState<DeviceNameField> createState() => _DeviceNameFieldState();
@@ -103,6 +107,7 @@ class _DeviceNameFieldState extends ConsumerState<DeviceNameField> {
     final l10n = AppLocalizations.of(context);
     return TextField(
       controller: widget.controller,
+      onChanged: widget.onChanged,
       textCapitalization: TextCapitalization.words,
       inputFormatters: [LengthLimitingTextInputFormatter(kDeviceNameMaxChars)],
       decoration: InputDecoration(

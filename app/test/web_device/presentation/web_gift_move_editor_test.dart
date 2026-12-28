@@ -114,6 +114,17 @@ void main() {
       );
       await _chooseLeo(tester);
       await _save(tester);
+      // Sealing is real work: a busy machine takes longer than the frames.
+      for (
+        var i = 0;
+        i < 100 && find.byType(GiftEditorScreen).evaluate().isNotEmpty;
+        i++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await settle(tester);
+      }
 
       expect(find.byType(GiftEditorScreen), findsNothing);
       expect(find.text(l10n.giftSaveError), findsNothing);

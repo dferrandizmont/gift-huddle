@@ -54,7 +54,7 @@ Future<void> _openDevices(WidgetTester tester, FakePhone phone) async {
   await pumpRegalos(tester, phone);
   await tester.tap(find.text('Ajustes').last);
   await settle(tester);
-  await tapText(tester, 'Móviles de la familia');
+  await tapText(tester, 'Móviles del grupo');
 }
 
 Future<void> _openFromSettings(WidgetTester tester) async {

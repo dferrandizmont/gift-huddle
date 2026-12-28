@@ -96,7 +96,7 @@ class _PinVerifyScreenState extends State<PinVerifyScreen> {
     final length = widget.pinLength ?? kPinMaxLength;
     return Scaffold(
       appBar: AppBar(
-        leading: BackButton(onPressed: () => Navigator.of(context).pop(false)),
+        leading: BackButton(onPressed: () => closeOwnRoute(context, false)),
       ),
       body: SafeArea(
         child: PinBlock(

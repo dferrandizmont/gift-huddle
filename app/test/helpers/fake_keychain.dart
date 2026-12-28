@@ -24,8 +24,8 @@ class FakeKeychain extends MemorySecretStore {
   final reads = <String, int>{};
   Future<void> Function(MethodCall)? beforeCall;
 
-  /// Keys that the platform answers as missing although it holds them.
-  final unread = <String>{};
+  /// Names that are there, and are listed, and read as if they were not.
+  final Set<String> silent = {};
 
   Future<Object?> _handleCall(MethodCall call) async {
     await beforeCall?.call(call);
@@ -33,9 +33,7 @@ class FakeKeychain extends MemorySecretStore {
       case 'read':
         final key = call.arguments['key'] as String;
         reads.update(key, (count) => count + 1, ifAbsent: () => 1);
-        return unread.contains(key) ? null : await super.read(key);
-      case 'readAll':
-        return Map.of(values);
+        return silent.contains(key) ? null : super.read(key);
       case 'write':
         await super.write(
           call.arguments['key'] as String,
@@ -45,6 +43,8 @@ class FakeKeychain extends MemorySecretStore {
       case 'delete':
         await super.delete(call.arguments['key'] as String);
         return null;
+      case 'readAll':
+        return Map.of(values);
       case 'deleteAll':
         await super.eraseAllSecrets();
         return null;

@@ -275,11 +275,11 @@
   "@shareErrorNotEnvelope": {
     "description": "Error al importar: los datos no son un sobre válido."
   },
-  "shareErrorWrongList": "Este envío es de otra familia. Conecta los móviles con el código QR.",
+  "shareErrorWrongList": "Este envío es de otro grupo. Conecta los móviles con el código QR.",
   "@shareErrorWrongList": {
     "description": "Error al importar: el sobre es de otra lista."
   },
-  "shareErrorAuth": "No se puede abrir este envío. Puede estar dañado o ser de otra familia.",
+  "shareErrorAuth": "No se puede abrir este envío. Puede estar dañado o ser de otro grupo.",
   "@shareErrorAuth": {
     "description": "Error al importar: la clave no vale o el sobre está manipulado."
   },
@@ -287,7 +287,7 @@
   "@shareErrorTooLarge": {
     "description": "Error al importar: el sobre supera el tamaño máximo."
   },
-  "shareErrorNoFamily": "Primero crea tu familia o únete a una con el código QR.",
+  "shareErrorNoFamily": "Primero crea tu grupo o únete a uno con el código QR.",
   "@shareErrorNoFamily": {
     "description": "Error al importar: este móvil todavía no tiene familia."
   },
@@ -299,7 +299,7 @@
   "@shareErrorLegacyFile": {
     "description": "Error al importar: un fichero .gifthuddle antiguo (sin firma) en una familia que ya usa el formato nuevo."
   },
-  "shareErrorNotReady": "Este móvil todavía no está al día con la familia. Sincroniza e inténtalo de nuevo.",
+  "shareErrorNotReady": "Este móvil todavía no está al día con el grupo. Sincroniza e inténtalo de nuevo.",
   "@shareErrorNotReady": {
     "description": "Error al importar o guardar: el móvil aún no ha pasado al formato nuevo de la familia."
   },
@@ -307,7 +307,7 @@
   "@shareErrorGeneration": {
     "description": "Error al importar: el fichero es de otra generación de la lista (tras una renovación)."
   },
-  "shareErrorRevokedWriter": "Este fichero lo guardó un móvil que ya no es de la familia. No se ha añadido nada.",
+  "shareErrorRevokedWriter": "Este fichero lo guardó un móvil que ya no es del grupo. No se ha añadido nada.",
   "@shareErrorRevokedWriter": {
     "description": "Error al importar: el autor del fichero está revocado."
   },
@@ -319,7 +319,7 @@
   "@shareErrorSyncAndReopen": {
     "description": "Error al importar: falta la clave o el autor aún no está confirmado en este móvil, y el fichero no se ha guardado."
   },
-  "shareErrorNotAllowed": "Este móvil aún no puede guardar copias. Otro móvil de la familia tiene que aprobarlo primero.",
+  "shareErrorNotAllowed": "Este móvil aún no puede guardar copias. Otro móvil del grupo tiene que aprobarlo primero.",
   "@shareErrorNotAllowed": {
     "description": "Error al guardar: el móvil está pendiente de aprobar o ya no es de la familia."
   },
@@ -860,7 +860,7 @@
     "description": "Explicación del estado vacío de la lista de quien solo regala (no recibe regalos)."
   },
   "giftsHiddenTitle": "Regalos ocultos",
-  "giftsHiddenBody": "Este móvil ya no está en la familia. Para verlos, conéctalo de nuevo en persona con otro móvil de la familia.",
+  "giftsHiddenBody": "Este móvil ya no está en el grupo. Para verlos, conéctalo de nuevo en persona con otro móvil del grupo.",
   "giftsUpdatingList": "Actualizando la lista…",
   "@giftsUpdatingList": {
     "description": "Lo que va donde irían los regalos mientras se comprueba un cambio en los móviles de la familia. Sale pasados 300 ms; el lector de pantalla lo anuncia una vez."
@@ -1143,7 +1143,7 @@
       }
     }
   },
-  "confirmDeleteBody": "Se elimina también en los móviles de tu familia.",
+  "confirmDeleteBody": "Se elimina también en los móviles de tu grupo.",
   "@confirmDeleteBody": {
     "description": "Consecuencia de eliminar un regalo, en el diálogo de confirmación."
   },
@@ -1489,6 +1489,11 @@
       }
     }
   },
+  "budgetSpentOtherYears": "Gastado en celebraciones de otro año: {amount}.",
+  "@budgetSpentOtherYears": {
+    "description": "Línea bajo las cifras de Presupuesto: lo gastado en ocasiones con presupuesto para una celebración que no es la de ese presupuesto.",
+    "placeholders": {"amount": {"type": "String"}}
+  },
   "budgetSpentOutside": "Además, la casa ha gastado {amount} fuera de las ocasiones con presupuesto.",
   "@budgetSpentOutside": {
     "description": "Línea bajo las cifras de Presupuesto: lo gastado en ocasiones sin presupuesto y en regalos sin ocasión, que las tres cifras no cuentan.",
@@ -1540,7 +1545,7 @@
   "@settingsSecurity": {
     "description": "Entrada de Ajustes y título de su pantalla."
   },
-  "settingsShare": "Móviles de la familia",
+  "settingsShare": "Móviles del grupo",
   "@settingsShare": {
     "description": "Entrada de Ajustes y título de su pantalla."
   },
@@ -1680,7 +1685,7 @@
   "@shareSendError": {
     "description": "Error al enviar cambios."
   },
-  "showQrIntro": "En el otro móvil abre Gift Huddle, toca «Unirme a una familia», luego «Escanear el QR» y apunta la cámara a este código.",
+  "showQrIntro": "En el otro móvil abre Gift Huddle, toca «Unirme a un grupo», luego «Escanear el QR» y apunta la cámara a este código.",
   "@showQrIntro": {
     "description": "Explicación de la pantalla del QR."
   },
@@ -1732,15 +1737,15 @@
   "@scannerOpenSettings": {
     "description": "Botón del aviso del lector de QR: abre los ajustes de la app para dar el permiso de cámara."
   },
-  "joinConflictTitle": "Este móvil ya tiene una lista",
+  "joinConflictTitle": "¿Volver a conectar este grupo?",
   "@joinConflictTitle": {
     "description": "Título del aviso al unirse a otra familia teniendo datos."
   },
-  "joinConflictBody": "Si te unes a la lista del otro móvil, perderás la lista de este móvil y los regalos que contiene.",
+  "joinConflictBody": "Este móvil recibirá la lista tal como está en el otro. Lo que hayas añadido o cambiado aquí y no esté en el otro móvil se perderá.",
   "@joinConflictBody": {
-    "description": "Texto del aviso al unirse a otra familia teniendo datos."
+    "description": "Texto del aviso al volver a conectar un grupo teniendo datos: lo que solo está aquí se pierde, se haya enviado o no."
   },
-  "joinReplace": "Sustituir y unirme",
+  "joinReplace": "Volver a conectar",
   "@joinReplace": {
     "description": "Botón que confirma sustituir la lista."
   },
@@ -1748,7 +1753,7 @@
   "@joinDoneTitle": {
     "description": "Título del aviso tras emparejar."
   },
-  "joinDoneBody": "Ya estás en la familia de {name}. Pídele que te envíe los cambios para ver la lista.",
+  "joinDoneBody": "Ya estás en el grupo de {name}. Pídele que te envíe los cambios para ver la lista.",
   "@joinDoneBody": {
     "description": "Texto del aviso tras emparejar.",
     "placeholders": {
@@ -1816,7 +1821,7 @@
   "@syncStopConfirmTitle": {
     "description": "Título del aviso de confirmación de Dejar de sincronizar."
   },
-  "syncStopConfirmBody": "Este móvil dejará de enviar y recibir cambios. Los demás seguirán sincronizándose entre sí. Si ningún otro móvil ni la web tienen acceso a la lista, se borrará la copia cifrada para sincronizar. Cada móvil conservará sus datos. Para volver a sincronizar, conecta de nuevo este móvil con otro de la familia.",
+  "syncStopConfirmBody": "Este móvil dejará de enviar y recibir cambios. Los demás seguirán sincronizándose entre sí. Si ningún otro móvil ni la web tienen acceso al grupo, se borrará la copia cifrada para sincronizar. Cada móvil conservará sus datos. Para volver a sincronizar, conecta de nuevo este móvil con otro del grupo.",
   "@syncStopConfirmBody": {
     "description": "Texto del aviso de confirmación de Dejar de sincronizar."
   },
@@ -1828,7 +1833,7 @@
   "@syncStopError": {
     "description": "Error al dejar de sincronizar."
   },
-  "syncPrivacyNote": "La lista se cifra con una clave que solo tienen los dispositivos de tu familia. El servidor no ve nombres, regalos ni precios. Sí ve cuándo se conecta cada dispositivo y desde qué dirección IP.",
+  "syncPrivacyNote": "La lista se cifra con una clave que solo tienen los dispositivos de tu grupo. El servidor no ve nombres, regalos ni precios. Sí ve cuándo se conecta cada dispositivo y desde qué dirección IP.",
   "@syncPrivacyNote": {
     "description": "Nota de privacidad al pie de la pantalla de sincronización."
   },
@@ -1836,7 +1841,7 @@
   "@syncStatusNotConfigured": {
     "description": "Estado: no hay servidor configurado."
   },
-  "syncStatusNoFamily": "Crea tu familia o únete a una para sincronizar.",
+  "syncStatusNoFamily": "Crea tu grupo o únete a uno para sincronizar.",
   "@syncStatusNoFamily": {
     "description": "Estado: todavía no hay familia."
   },
@@ -1912,11 +1917,15 @@
   "@syncStatusError": {
     "description": "Estado: error de sincronización."
   },
-  "syncIssueAuth": "El servidor no acepta la clave de esta familia.",
+  "syncIssueAuth": "El servidor no acepta la clave de este grupo.",
   "@syncIssueAuth": {
     "description": "Detalle del error: autenticación rechazada."
   },
   "syncIssueClockDrift": "El reloj de otro móvil va adelantado. Revisa la fecha y la hora en ese móvil.",
+  "syncUploadClockAhead": "Revisa la fecha y la hora para enviar los cambios.",
+  "@syncUploadClockAhead": {
+    "description": "Estado de sincronización cuando los cambios locales esperan a que se corrija el reloj."
+  },
   "@syncIssueClockDrift": {
     "description": "Detalle del error: el reloj del otro móvil va más de un día adelantado."
   },
@@ -1940,7 +1949,7 @@
   "@syncIssueRateLimited": {
     "description": "Detalle del error: límite de peticiones."
   },
-  "syncIssueUnreadable": "Los datos del servidor no se pueden abrir con la clave de esta familia.",
+  "syncIssueUnreadable": "Los datos del servidor no se pueden abrir con la clave de este grupo.",
   "@syncIssueUnreadable": {
     "description": "Detalle del error: el sobre del servidor no se puede descifrar."
   },
@@ -1956,7 +1965,7 @@
   "@joinInviteRowTitle": {
     "description": "Fila de Compartir y título de la pantalla para entrar con un enlace de invitación."
   },
-  "inviteIntro": "Crea un enlace para que otra persona se una a tu familia desde su móvil, sin estar delante.",
+  "inviteIntro": "Crea un enlace para que otra persona se una a tu grupo desde su móvil, sin estar delante.",
   "@inviteIntro": {
     "description": "Texto principal de la pantalla Invitar a alguien."
   },
@@ -2129,7 +2138,7 @@
   "@joinInviteConfirmTitle": {
     "description": "Título de la comparación del código."
   },
-  "joinInviteConfirmBody": "Pregunta a quien te invitó qué código ve en su móvil. Tiene que ser el mismo que este. Cuando lo confirme en su móvil, entrarás en la familia.",
+  "joinInviteConfirmBody": "Pregunta a quien te invitó qué código ve en su móvil. Tiene que ser el mismo que este. Cuando lo confirme en su móvil, entrarás en el grupo.",
   "@joinInviteConfirmBody": {
     "description": "Texto de la comparación del código."
   },
@@ -2137,11 +2146,11 @@
   "@joinInviteMismatch": {
     "description": "Botón que cancela porque el código no coincide."
   },
-  "joinInviteMismatchBody": "Has cancelado y no has entrado en la familia. Pide a quien te invitó un enlace nuevo.",
+  "joinInviteMismatchBody": "Has cancelado y no has entrado en el grupo. Pide a quien te invitó un enlace nuevo.",
   "@joinInviteMismatchBody": {
     "description": "Texto tras cancelar por un código distinto."
   },
-  "joinInviteDoneBody": "Ya estás en la familia de {name}. La lista llegará en unos segundos.",
+  "joinInviteDoneBody": "Ya estás en el grupo de {name}. La lista llegará en unos segundos.",
   "@joinInviteDoneBody": {
     "description": "Aviso tras entrar con una invitación.",
     "placeholders": {
@@ -2531,6 +2540,23 @@
   "@repartoOccasionPackets": {
     "description": "Título de las casillas con el número de regalos de cada persona en una ocasión."
   },
+  "repartoOccasionFromYear": "{count} de {year}",
+  "@repartoOccasionFromYear": {
+    "description": "En la franja de una ocasión, bajo las cuentas: los regalos de la celebración anterior que siguen en la lista.",
+    "placeholders": {"count": {"type": "int"}, "year": {"type": "String"}}
+  },
+  "repartoOccasionFromEarlier": "{count} de años anteriores",
+  "@repartoOccasionFromEarlier": {"placeholders": {"count": {"type": "int"}}},
+  "personOldIdeasCount": "{count, plural, one{{count} idea del año pasado} other{{count} ideas del año pasado}}",
+  "@personOldIdeasCount": {
+    "description": "En vez de «Sin regalos», cuando a una persona solo le quedan ideas de otro año.",
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "personAllBoughtIdeas": "{count, plural, one{todo comprado · {count} idea} other{todo comprado · {count} ideas}}",
+  "@personAllBoughtIdeas": {
+    "description": "Fila de Personas: lo que no es idea está comprado y quedan ideas.",
+    "placeholders": {"count": {"type": "int"}}
+  },
   "repartoOccasionToBuy": "{count} por comprar",
   "@repartoOccasionToBuy": {
     "description": "En la franja de una ocasión: cuántos regalos faltan por comprar.",
@@ -2639,6 +2665,10 @@
       }
     }
   },
+  "familyNoBirthdayStrip": "Sin cumpleaños apuntado",
+  "@familyNoBirthdayStrip": {
+    "description": "Franja gris de la fila de una persona sin cumpleaños apuntado, con «Cumpleaños»."
+  },
   "familySkipsLabel": "Sin {occasions}",
   "@familySkipsLabel": {
     "description": "Bajo el nombre de una persona en «Todas»: las ocasiones en las que no se le regala.",
@@ -2678,7 +2708,7 @@
   "@manageLockedThisDevice": {
     "description": "Línea bajo el nombre en Ajustes › Personas: explica por qué Archivar y Eliminar están desactivados para la persona elegida en «Este móvil es de»."
   },
-  "manageLockedOtherDevice": "Esta persona tiene otro dispositivo conectado a la familia.",
+  "manageLockedOtherDevice": "Esta persona tiene otro dispositivo conectado al grupo.",
   "@manageLockedOtherDevice": {
     "description": "Línea bajo el nombre en Ajustes › Personas: explica por qué Archivar y Eliminar están desactivados para la persona dueña de otro dispositivo conectado de la familia."
   },
@@ -2744,7 +2774,7 @@
   "@deleteCannotUndo": {
     "description": "Final de los avisos de borrado cuando el cambio no llega a otros móviles."
   },
-  "deleteIrreversible": "No se puede deshacer. Se elimina también en los móviles de tu familia.",
+  "deleteIrreversible": "No se puede deshacer. Se elimina también en los móviles de tu grupo.",
   "@deleteIrreversible": {
     "description": "Aviso final de todo diálogo de eliminar."
   },
@@ -2760,7 +2790,7 @@
   "@deleteError": {
     "description": "Aviso cuando falla el guardado al eliminar."
   },
-  "deleteDevicesNeedUpdate": "Para eliminar esto, todos los móviles de la familia necesitan la última versión.",
+  "deleteDevicesNeedUpdate": "Para eliminar esto, todos los móviles del grupo necesitan la última versión.",
   "@deleteDevicesNeedUpdate": {
     "description": "Aviso cuando eliminar una persona, quien regala o una ocasión se rechaza porque algún móvil de la familia aún no entiende los planes de deseos."
   },
@@ -2790,7 +2820,7 @@
   "@giftUndoUnavailable": {
     "description": "Aviso cuando ya no se puede cancelar un borrado de regalo."
   },
-  "settingsSectionFamily": "Familia",
+  "settingsSectionFamily": "Grupo",
   "@settingsSectionFamily": {
     "description": "Primer grupo de Ajustes: personas, quién regala, ocasiones y archivo."
   },
@@ -2842,15 +2872,19 @@
   "@eraseAllTitle": {
     "description": "Última fila de Ajustes, en rojo, y botón final de su confirmación: borra todos los datos de este móvil."
   },
-  "eraseAllHint": "La lista, el PIN y los ajustes de este móvil.",
+  "eraseAllHint": "El grupo, el PIN y los ajustes de este móvil.",
   "@eraseAllHint": {
     "description": "Frase bajo la fila Borrar todo de Ajustes."
+  },
+  "eraseAllHintGroups": "Los grupos, el PIN y los ajustes de este móvil.",
+  "@eraseAllHintGroups": {
+    "description": "Como eraseAllHint, con varios grupos."
   },
   "eraseAllConfirmTitle": "¿Borrar todo?",
   "@eraseAllConfirmTitle": {
     "description": "Título del primer diálogo de Borrar todo."
   },
-  "eraseAllConfirmBody": "Se borran de este móvil la lista entera, el PIN y los ajustes, y la app vuelve a empezar de cero. No se puede deshacer. Los demás móviles de tu familia conservan su copia.",
+  "eraseAllConfirmBody": "Se borran de este móvil el grupo entero, el PIN y los ajustes, y la app vuelve a empezar de cero. No se puede deshacer. Los demás móviles de tu grupo conservan su copia.",
   "@eraseAllConfirmBody": {
     "description": "Texto del primer diálogo de Borrar todo: qué se borra, que no se puede deshacer y que los demás móviles no cambian."
   },
@@ -2858,9 +2892,9 @@
   "@eraseAllConfirmRecovery": {
     "description": "Frase del primer diálogo de «Borrar todo», solo si este móvil tiene un código de recuperación activo."
   },
-  "eraseAllConfirmServer": "Antes, este móvil sale de la sincronización de la familia. Si no queda otro móvil ni la web conectados, también se borra la copia cifrada para sincronizar.",
+  "eraseAllConfirmServer": "Antes, este móvil desconecta las webs que conectaste con él y sale de la sincronización del grupo. Si no queda nadie más conectado, también se borra la copia cifrada.",
   "@eraseAllConfirmServer": {
-    "description": "Frase que se añade al primer diálogo de Borrar todo cuando la app puede sincronizar: este móvil sale antes de la familia y solo el último borra la copia cifrada para sincronizar."
+    "description": "Frase que se añade al primer diálogo de Borrar todo cuando la app puede sincronizar: este móvil desconecta antes las webs que conectó (ADR 0012; las de otros móviles siguen) y sale de la familia; si no queda nadie más conectado, se borra la copia cifrada."
   },
   "eraseAllContinue": "Continuar",
   "@eraseAllContinue": {
@@ -2890,6 +2924,22 @@
   "eraseAllWorking": "Borrando…",
   "@eraseAllWorking": {
     "description": "Estado del diálogo de Borrar todo mientras se borra la copia cifrada para sincronizar."
+  },
+  "eraseAllLeavingGroups": "Saliendo de tus grupos antes de borrar. Puede tardar unos segundos.",
+  "@eraseAllLeavingGroups": {
+    "description": "Espera de «Borrar todo» con varios grupos en el móvil."
+  },
+  "eraseAllStillListedGroups": "Este móvil podría seguir apareciendo en «Móviles del grupo» de alguno de tus grupos. Puedes quitarlo desde otro móvil de ese grupo.",
+  "@eraseAllStillListedGroups": {
+    "description": "Tras «Borrar todo» con varios grupos, si el servidor no confirmó alguna salida."
+  },
+  "eraseAllWebStillOpenGroups": "Una web que conectaste con este móvil podría seguir viendo la lista de alguno de tus grupos.\n\nEn otro móvil de ese grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
+  "@eraseAllWebStillOpenGroups": {
+    "description": "Como eraseAllWebStillOpenBody, con varios grupos."
+  },
+  "eraseAllConfirmRecoveryGroups": "Los códigos de recuperación creados en este móvil dejarán de valer y ya no servirán para recuperar las listas.",
+  "@eraseAllConfirmRecoveryGroups": {
+    "description": "Como eraseAllConfirmRecovery, con varios grupos."
   },
   "eraseAllFailed": "No se ha podido borrar todo. Inténtalo de nuevo.",
   "@eraseAllFailed": {
@@ -2997,7 +3047,7 @@
   "@devicesSoloTitle": {
     "description": "Título de la tarjeta de estado cuando no hay otro móvil conectado."
   },
-  "devicesSoloBody": "Conecta otro para ver la misma lista en los dos.",
+  "devicesSoloBody": "Conecta otro para ver el mismo grupo en los dos.",
   "@devicesSoloBody": {
     "description": "Frase de la tarjeta de estado cuando no hay otro móvil conectado."
   },
@@ -3173,7 +3223,7 @@
   "@devicesOtherPhone": {
     "description": "Nombre del móvil conectado cuando no se sabe cómo se llama."
   },
-  "devicesPeerHint": "Conectado a esta familia",
+  "devicesPeerHint": "Conectado a este grupo",
   "@devicesPeerHint": {
     "description": "Frase bajo el nombre del otro móvil en la lista de conectados."
   },
@@ -3221,21 +3271,17 @@
   "@devicesMore": {
     "description": "Fila de Móviles de la familia y título de su hoja."
   },
-  "devicesMoreHint": "Unirme a otra familia, dejar de sincronizar",
+  "devicesMoreHint": "Unirme a otro grupo, dejar de sincronizar",
   "@devicesMoreHint": {
     "description": "Frase de la fila Más opciones."
   },
-  "devicesJoinOther": "Unir este móvil a otra familia",
+  "devicesJoinOther": "Unirme a otro grupo",
   "@devicesJoinOther": {
     "description": "Fila de Más opciones y título de su paso."
   },
-  "devicesJoinOtherHint": "Sustituye la lista de este móvil.",
+  "devicesJoinOtherHint": "Se añade aparte de los que ya tienes.",
   "@devicesJoinOtherHint": {
     "description": "Frase de la fila Unir este móvil a otra familia."
-  },
-  "devicesJoinOtherWarning": "Si te unes a otra familia, su lista sustituirá a la de este móvil. En este móvil perderás los regalos de la lista actual.",
-  "@devicesJoinOtherWarning": {
-    "description": "Aviso del paso Unir este móvil a otra familia."
   },
   "devicesScanTitle": "Escanear su QR",
   "@devicesScanTitle": {
@@ -3297,7 +3343,7 @@
   "@backupFileNote": {
     "description": "Nota de la hoja Recuperar una copia: cómo se abre un fichero."
   },
-  "backupNote": "La copia está cifrada con la clave de la familia. Solo puedes abrirla en un móvil que ya forme parte de esa familia.",
+  "backupNote": "La copia está cifrada con la clave del grupo. Solo puedes abrirla en un móvil que ya forme parte de ese grupo.",
   "@backupNote": {
     "description": "Nota al pie de la pantalla Copia de seguridad."
   },
@@ -3373,7 +3419,9 @@
   "pairingRateLimitMinutes": "{minutes, plural, one{Demasiados intentos. Espera 1 minuto.} other{Demasiados intentos. Espera {minutes} minutos.}}",
   "@pairingRateLimitMinutes": {
     "placeholders": {
-      "minutes": {"type": "int"}
+      "minutes": {
+        "type": "int"
+      }
     }
   },
   "pairingV2NotReady": "Para continuar, hace falta conexión a internet y tener la sincronización encendida.",
@@ -3396,11 +3444,11 @@
   "@pairingV2GuestWaitingApproval": {
     "description": "Estado del invitado tras pulsar Coinciden."
   },
-  "pairingV2GuestDoneBody": "Ya estás en la familia. La lista llegará en unos segundos.",
+  "pairingV2GuestDoneBody": "Ya estás en el grupo. La lista llegará en unos segundos.",
   "@pairingV2GuestDoneBody": {
     "description": "Cuerpo de la hoja de éxito del invitado."
   },
-  "pairingV2GuestCancelled": "No has entrado en la familia. Pide a quien te invitó que empiece de nuevo.",
+  "pairingV2GuestCancelled": "No has entrado en el grupo. Pide a quien te invitó que empiece de nuevo.",
   "@pairingV2GuestCancelled": {
     "description": "Mensaje del invitado al cancelar."
   },
@@ -3444,7 +3492,7 @@
   "@pairingV2MigrateTitle": {
     "description": "Título del aviso antes de pasar la familia de la sincronización antigua a la nueva al conectar otro móvil."
   },
-  "pairingV2MigrateBody": "Si continúas, esta familia pasa a la sincronización nueva, más segura. No se puede deshacer. Los móviles que ya estaban conectados dejan de recibir los cambios de este hasta que los vuelvas a conectar, uno a uno, con «Conectar otro móvil». No se pierde nada.",
+  "pairingV2MigrateBody": "Si continúas, este grupo pasa a la sincronización nueva, más segura. No se puede deshacer. Los móviles que ya estaban conectados dejan de recibir los cambios de este hasta que los vuelvas a conectar, uno a uno, con «Conectar otro móvil». No se pierde nada.",
   "@pairingV2MigrateBody": {
     "description": "Texto del aviso antes de pasar la familia a la sincronización nueva: no se puede deshacer y hay que volver a conectar los demás móviles."
   },
@@ -3452,11 +3500,11 @@
   "@pairingV2MigrateContinue": {
     "description": "Botón del aviso que pasa la familia a la sincronización nueva."
   },
-  "joinReplacePinPrompt": "Escribe tu PIN para sustituir la lista de este móvil.",
+  "joinReplacePinPrompt": "Escribe tu PIN para volver a conectar este grupo.",
   "@joinReplacePinPrompt": {
     "description": "Explicación de la pantalla que pide el PIN antes de unirse a otra familia sustituyendo la lista de este móvil."
   },
-  "joinReplaceBiometricReason": "Confirma que quieres sustituir la lista de este móvil",
+  "joinReplaceBiometricReason": "Confirma que quieres volver a conectar este grupo",
   "@joinReplaceBiometricReason": {
     "description": "Motivo que enseña el sistema al pedir la huella o el rostro antes de sustituir la lista de este móvil."
   },
@@ -3585,7 +3633,7 @@
   "@deviceRemoveWaitTitle": {
     "description": "Título del aviso al quitar el único móvil que aprobó el cambio de persona de este."
   },
-  "deviceRemoveWaitBody": "Solo el móvil que vas a quitar aprobó el cambio de persona en el tuyo. Si lo quitas, no podrás ver las sorpresas en tu móvil hasta que otro móvil de la familia apruebe el cambio.",
+  "deviceRemoveWaitBody": "Solo el móvil que vas a quitar aprobó el cambio de persona en el tuyo. Si lo quitas, no podrás ver las sorpresas en tu móvil hasta que otro móvil del grupo apruebe el cambio.",
   "@deviceRemoveWaitBody": {
     "description": "Cuerpo del aviso N7 al quitar un móvil."
   },
@@ -3631,11 +3679,11 @@
   "@deviceApproveLater": {
     "description": "Deja un móvil para más tarde en la bandeja."
   },
-  "deviceApproveNewcomer": "Compruébalo en persona antes de aprobarlo: un móvil aprobado recibe la lista de la familia.",
+  "deviceApproveNewcomer": "Compruébalo en persona antes de aprobarlo: un móvil aprobado recibe la lista del grupo.",
   "@deviceApproveNewcomer": {
     "description": "Explicación al aprobar un móvil recién llegado."
   },
-  "deviceApprovePersonChanged": "Ha cambiado de persona. Si lo apruebas, podrá aprobar otros móviles de la familia.",
+  "deviceApprovePersonChanged": "Ha cambiado de persona. Si lo apruebas, podrá aprobar otros móviles del grupo.",
   "@deviceApprovePersonChanged": {
     "description": "Explicación al aprobar un móvil que cambió de persona."
   },
@@ -3643,7 +3691,7 @@
   "@deviceApproveOrphan": {
     "description": "Explicación al confirmar un huérfano."
   },
-  "deviceApproveDetached": "Este móvil ya no está conectado a la familia, pero antes confirmó el tuyo. Apruébalo solo si lo reconoces.",
+  "deviceApproveDetached": "Este móvil ya no está conectado al grupo, pero antes confirmó el tuyo. Apruébalo solo si lo reconoces.",
   "@deviceApproveDetached": {
     "description": "Explicación al confirmar de vuelta un móvil desenlazado."
   },
@@ -3667,7 +3715,7 @@
   "@deviceRemovedPendingSnack": {
     "description": "Aviso tras quitar un móvil cuyo acceso en el servidor aún no se ha cortado."
   },
-  "deviceApproveCanVouch": "Ha cambiado de persona: si lo apruebas, podrá aprobar otros móviles de la familia.",
+  "deviceApproveCanVouch": "Ha cambiado de persona: si lo apruebas, podrá aprobar otros móviles del grupo.",
   "@deviceApproveCanVouch": {
     "description": "Frase añadida a la explicación de un móvil cuya ficha ya cambió: al aprobarlo podrá avalar a otros."
   },
@@ -3683,7 +3731,7 @@
   "@webGateStepOpenApp": {
     "description": "Primer paso de las instrucciones de la puerta web (conectar y desbloquear una web suspendida)."
   },
-  "webGateConnectStep2": "Ve a Ajustes › Móviles de la familia y toca «Conectar la web».",
+  "webGateConnectStep2": "Ve a Ajustes › Móviles del grupo y toca «Conectar la web».",
   "@webGateConnectStep2": {
     "description": "Segundo paso de conectar la web: la ruta en el móvil."
   },
@@ -3849,7 +3897,7 @@
   "@webGateSuspendedBody": {
     "description": "Explicación de la web suspendida."
   },
-  "webGateSuspendedStep2": "Ve a Ajustes › Móviles de la familia y toca «Web».",
+  "webGateSuspendedStep2": "Ve a Ajustes › Móviles del grupo y toca «Web».",
   "@webGateSuspendedStep2": {
     "description": "Segundo paso para desbloquear una web suspendida desde el móvil."
   },
@@ -3877,7 +3925,7 @@
   "@webGateDisconnectedTitle": {
     "description": "Título cuando la familia ha quitado este ordenador o la lista ya no existe."
   },
-  "webGateDisconnectedBody": "Se ha quitado de la familia desde un móvil o la lista ya no existe.",
+  "webGateDisconnectedBody": "Se ha quitado del grupo desde un móvil o la lista ya no existe.",
   "@webGateDisconnectedBody": {
     "description": "Explicación de la web desconectada."
   },
@@ -3919,7 +3967,7 @@
   "@webGateDamagedBody": {
     "description": "Explica que la caja no se puede leer y que hay que borrarla y volver a conectar el ordenador; avisa de que se pierden los cambios sin subir."
   },
-  "webGateDamagedPhoneHint": "En el móvil, ve a Ajustes › Móviles de la familia y quita la web anterior.",
+  "webGateDamagedPhoneHint": "En el móvil, ve a Ajustes › Móviles del grupo y quita la web anterior.",
   "@webGateDamagedPhoneHint": {
     "description": "Línea que recomienda quitar la web anterior desde el móvil (Ajustes, Móviles de la familia)."
   },
@@ -4021,7 +4069,7 @@
   "@webSettingsForget": {
     "description": "Fila de Ajustes de la web que saca este ordenador de la familia."
   },
-  "webSettingsForgetHint": "Saldrá de la familia y se borrarán los datos de Gift Huddle guardados en él.",
+  "webSettingsForgetHint": "Saldrá del grupo y se borrarán los datos de Gift Huddle guardados en él.",
   "@webSettingsForgetHint": {
     "description": "Detalle de la fila Olvidar este ordenador."
   },
@@ -4029,7 +4077,7 @@
   "@webSettingsForgetTitle": {
     "description": "Título del diálogo que confirma olvidar el ordenador."
   },
-  "webSettingsForgetBody": "Este ordenador saldrá de la familia. Se borrarán los datos de Gift Huddle guardados aquí, incluidos los cambios sin subir. En tus móviles no cambia nada. Para volver a usar Gift Huddle aquí, tendrás que conectar el ordenador de nuevo.",
+  "webSettingsForgetBody": "Este ordenador saldrá del grupo. Se borrarán los datos de Gift Huddle guardados aquí, incluidos los cambios sin subir. En tus móviles no cambia nada. Para volver a usar Gift Huddle aquí, tendrás que conectar el ordenador de nuevo.",
   "@webSettingsForgetBody": {
     "description": "Texto del diálogo de olvidar el ordenador."
   },
@@ -4092,7 +4140,7 @@
   "@devicesWebTitle": {
     "description": "Título de la fila de una web cuya persona no se conoce."
   },
-  "devicesWebHint": "Ordenador conectado a esta familia",
+  "devicesWebHint": "Ordenador conectado a este grupo",
   "devicesWebUnconfirmedHint": "Este ordenador necesita un aval para ver los regalos en secreto",
   "devicesWebInactiveHint": "Este ordenador ya no tiene un móvil que lo avale. Quítalo si no lo reconoces.",
   "@devicesWebUnconfirmedHint": {
@@ -4267,7 +4315,7 @@
   "@selfChangeEffectNobody": {
     "description": "Primera consecuencia del cambio cuando se elige Nadie."
   },
-  "selfChangeEffectWait": "Hasta que se apruebe el cambio desde otro móvil de la familia, en este no verás las sorpresas de nadie.",
+  "selfChangeEffectWait": "Hasta que se apruebe el cambio desde otro móvil del grupo, en este no verás las sorpresas de nadie.",
   "@selfChangeEffectWait": {
     "description": "Segunda consecuencia del cambio de persona."
   },
@@ -4283,7 +4331,7 @@
   "@selfChangePendingTitle": {
     "description": "Título de la hoja que se enseña tras cambiar de persona en una familia con otros móviles."
   },
-  "selfChangePendingBody": "Este móvil ya es de {name}. Otro móvil de la familia tiene que aprobarlo; mientras tanto, no verás las sorpresas de nadie.",
+  "selfChangePendingBody": "Este móvil ya es de {name}. Otro móvil del grupo tiene que aprobarlo; mientras tanto, no verás las sorpresas de nadie.",
   "@selfChangePendingBody": {
     "description": "Cuerpo de la hoja de espera de aprobación.",
     "placeholders": {
@@ -4292,7 +4340,7 @@
       }
     }
   },
-  "selfChangePendingBodyNobody": "Este móvil ya no tiene una persona asignada y espera la aprobación de otro móvil de la familia. Aunque lo aprueben, no podrá ver sorpresas mientras no tenga una persona asignada.",
+  "selfChangePendingBodyNobody": "Este móvil ya no tiene una persona asignada y espera la aprobación de otro móvil del grupo. Aunque lo aprueben, no podrá ver sorpresas mientras no tenga una persona asignada.",
   "@selfChangePendingBodyNobody": {
     "description": "Cuerpo de la hoja de espera de aprobación cuando se eligió Nadie."
   },
@@ -4304,7 +4352,7 @@
   "@selfChangeExhaustedTitle": {
     "description": "Título del aviso cuando se agotan los cambios de persona."
   },
-  "selfChangeExhaustedBody": "Has llegado al límite de cambios de persona en este móvil. Para elegir a otra persona, vuelve a conectarlo a la familia como un móvil nuevo. Necesitarás tener a mano otro móvil de la familia.",
+  "selfChangeExhaustedBody": "Has llegado al límite de cambios de persona en este móvil. Para elegir a otra persona, vuelve a conectarlo al grupo como un móvil nuevo. Necesitarás tener a mano otro móvil del grupo.",
   "@selfChangeExhaustedBody": {
     "description": "Cuerpo del aviso cuando se agotan los cambios de persona."
   },
@@ -4312,11 +4360,11 @@
   "@selfWaitingHint": {
     "description": "Frase bajo la fila Este móvil es de mientras otro móvil no apruebe este."
   },
-  "healthRevokedTitle": "Han quitado este móvil de la familia",
+  "healthRevokedTitle": "Han quitado este móvil del grupo",
   "@healthRevokedTitle": {
     "description": "Título del aviso persistente de Móviles de la familia cuando otro móvil ha quitado este."
   },
-  "healthRevokedBody": "Los regalos quedan ocultos en este móvil. Tus datos siguen en él, y los cambios que no llegaron a subirse están solo aquí. Para verlos y volver a sincronizar, conéctalo de nuevo en persona con otro móvil de la familia.",
+  "healthRevokedBody": "Los regalos quedan ocultos en este móvil. Tus datos siguen en él, y los cambios que no llegaron a subirse están solo aquí. Para verlos y volver a sincronizar, conéctalo de nuevo en persona con otro móvil del grupo.",
   "@healthRevokedBody": {
     "description": "Cuerpo del aviso de móvil quitado por otro."
   },
@@ -4337,7 +4385,7 @@
   "@healthFrozenTitleGeneric": {
     "description": "Título del aviso de sorpresas congeladas sin nombres."
   },
-  "healthFrozenBody": "No se ha perdido nada. Para ver las sorpresas, este móvil debe tener una persona de la familia asignada y estar aprobado por otro móvil de la familia.",
+  "healthFrozenBody": "No se ha perdido nada. Para ver las sorpresas, este móvil debe tener una persona del grupo asignada y estar aprobado por otro móvil del grupo.",
   "@healthFrozenBody": {
     "description": "Cuerpo del aviso de sorpresas congeladas."
   },
@@ -4345,7 +4393,7 @@
   "@healthPausedTitle": {
     "description": "Título del aviso de Compartir cuando el último escritor del común es un móvil pendiente de aprobación."
   },
-  "healthPausedBody": "La sincronización de la lista familiar está en pausa. El móvil de {current} pide cambiar a {requested}. Revisa la petición para reanudarla.",
+  "healthPausedBody": "La sincronización de la lista del grupo está en pausa. El móvil de {current} pide cambiar a {requested}. Revisa la petición para reanudarla.",
   "@healthPausedBody": {
     "description": "Cuerpo del aviso de pausa: nombra a la persona que tenía el móvil que pide el cambio y a la persona que pide.",
     "placeholders": {
@@ -4357,7 +4405,7 @@
       }
     }
   },
-  "healthPausedBodyGeneric": "La sincronización de la lista familiar está en pausa. Un móvil espera tu aprobación. Revisa la petición para reanudarla.",
+  "healthPausedBodyGeneric": "La sincronización de la lista del grupo está en pausa. Un móvil espera tu aprobación. Revisa la petición para reanudarla.",
   "@healthPausedBodyGeneric": {
     "description": "Cuerpo del aviso de pausa cuando no se sabe de quién a quién cambia el móvil pendiente."
   },
@@ -4397,7 +4445,7 @@
   "@healthUnbackedTitle": {
     "description": "Fila: un acceso del servidor que no figura en la lista de móviles."
   },
-  "healthUnbackedBody": "Un acceso al servidor no figura en la lista de móviles de la familia. Si no lo reconoces, retíralo.",
+  "healthUnbackedBody": "Un acceso al servidor no figura en la lista de móviles del grupo. Si no lo reconoces, retíralo.",
   "@healthUnbackedBody": {
     "description": "Explicación de la fila Acceso sin respaldo."
   },
@@ -4418,7 +4466,7 @@
   "@healthUnbackedConfirmTitle": {
     "description": "Título de la confirmación de retirar un acceso sin respaldo."
   },
-  "healthUnbackedConfirmBody": "Se corta el acceso de ese móvil al servidor de la familia. Si era un móvil tuyo, tendrás que conectarlo otra vez en persona. No se puede deshacer.",
+  "healthUnbackedConfirmBody": "Se corta el acceso de ese móvil al servidor del grupo. Si era un móvil tuyo, tendrás que conectarlo otra vez en persona. No se puede deshacer.",
   "@healthUnbackedConfirmBody": {
     "description": "Cuerpo de la confirmación de retirar un acceso sin respaldo."
   },
@@ -4463,7 +4511,7 @@
   "@healthUnbackedNotNeeded": {
     "description": "Resultado de retirar un acceso cuando otro móvil ya lo respalda: no se ha retirado nada."
   },
-  "settingsSelfSheetHintV2": "La persona que elijas determina qué regalos y sorpresas puedes ver en este móvil. El cambio se comparte con los demás móviles de la familia.",
+  "settingsSelfSheetHintV2": "La persona que elijas determina qué regalos y sorpresas puedes ver en este móvil. El cambio se comparte con los demás móviles del grupo.",
   "@settingsSelfSheetHintV2": {
     "description": "Frase bajo el título de la hoja ¿De quién es este móvil? en una familia con la sincronización nueva: la elección se comparte y afecta a lo que se ve."
   },
@@ -4510,7 +4558,7 @@
       }
     }
   },
-  "protectionEffectOthers": "Los demás móviles de la familia con permiso siguen viéndolos y editándolos.",
+  "protectionEffectOthers": "Los demás móviles del grupo con permiso siguen viéndolos y editándolos.",
   "@protectionEffectOthers": {
     "description": "Primera consecuencia de activar la protección."
   },
@@ -4605,7 +4653,7 @@
       }
     }
   },
-  "protectionOnlyOthersChange": "Solo otra persona de la familia puede cambiarlo, desde su móvil.",
+  "protectionOnlyOthersChange": "Solo otra persona del grupo puede cambiarlo, desde su móvil.",
   "@protectionOnlyOthersChange": {
     "description": "Hoja de regalos en secreto en el móvil de la propia persona: no puede desactivarla ella."
   },
@@ -4617,7 +4665,7 @@
   "@protectionChangeFailed": {
     "description": "Aviso cuando falla pedir, activar o desactivar la protección."
   },
-  "protectionNeedConfirmer": "Para proteger los regalos de {name} hace falta un móvil de otra persona de la familia. En Ajustes, elige de quién es este móvil en «Este móvil es de». Aprueba el cambio desde otro móvil o conecta otro móvil a la familia. Si ya lo has hecho, sincroniza.",
+  "protectionNeedConfirmer": "Para proteger los regalos de {name} hace falta un móvil de otra persona del grupo. En Ajustes, elige de quién es este móvil en «Este móvil es de». Aprueba el cambio desde otro móvil o conecta otro móvil al grupo. Si ya lo has hecho, sincroniza.",
   "@protectionNeedConfirmer": {
     "description": "Aviso en la hoja de protección cuando ningún móvil de otra persona podría confirmarla y este móvil no es de la persona destinataria.",
     "placeholders": {
@@ -4626,7 +4674,7 @@
       }
     }
   },
-  "protectionNeedConfirmerOwn": "Desde este móvil no se pueden proteger los regalos de {name}. Pide a otra persona de la familia que lo haga desde el suyo.",
+  "protectionNeedConfirmerOwn": "Desde este móvil no se pueden proteger los regalos de {name}. Pide a otra persona del grupo que lo haga desde el suyo.",
   "@protectionNeedConfirmerOwn": {
     "description": "Aviso en la hoja de protección cuando ningún móvil de otra persona podría confirmarla y este móvil es el de la propia persona destinataria.",
     "placeholders": {
@@ -4635,7 +4683,7 @@
       }
     }
   },
-  "protectionRequesterPending": "Falta que alguien de la familia apruebe desde otro móvil el cambio en «Este móvil es de». Hasta entonces no puedes pedir protección para los regalos de {name}.",
+  "protectionRequesterPending": "Falta que alguien del grupo apruebe desde otro móvil el cambio en «Este móvil es de». Hasta entonces no puedes pedir protección para los regalos de {name}.",
   "@protectionRequesterPending": {
     "description": "Aviso cuando este móvil aún espera la aprobación de su persona y por eso no puede pedir la protección.",
     "placeholders": {
@@ -4644,7 +4692,7 @@
       }
     }
   },
-  "protectionRequesterRevoked": "Este móvil ya no forma parte de la familia, así que no puede pedir la protección de los regalos de {name}.",
+  "protectionRequesterRevoked": "Este móvil ya no forma parte del grupo, así que no puede pedir la protección de los regalos de {name}.",
   "@protectionRequesterRevoked": {
     "description": "Aviso cuando este móvil fue retirado de la familia.",
     "placeholders": {
@@ -4671,7 +4719,7 @@
       }
     }
   },
-  "protectionRegistryUnavailable": "Este móvil todavía no está al día con la familia. Sincroniza e inténtalo de nuevo.",
+  "protectionRegistryUnavailable": "Este móvil todavía no está al día con el grupo. Sincroniza e inténtalo de nuevo.",
   "@protectionRegistryUnavailable": {
     "description": "Aviso cuando no se puede leer el registro de móviles de la familia."
   },
@@ -4697,7 +4745,7 @@
       }
     }
   },
-  "protectionReason_noEntitlement": "Este móvil no tiene acceso a los regalos en secreto para {name}. Pide ayuda a alguien de la familia que tenga un móvil con permiso.",
+  "protectionReason_noEntitlement": "Este móvil no tiene acceso a los regalos en secreto para {name}. Pide ayuda a alguien del grupo que tenga un móvil con permiso.",
   "@protectionReason_noEntitlement": {
     "description": "Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.",
     "placeholders": {
@@ -4769,7 +4817,7 @@
       }
     }
   },
-  "protectionReason_slotsFull": "Ahora mismo no se pueden añadir más regalos en secreto a la lista de la familia.",
+  "protectionReason_slotsFull": "Ahora mismo no se pueden añadir más regalos en secreto a la lista del grupo.",
   "@protectionReason_slotsFull": {
     "description": "Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.",
     "placeholders": {
@@ -4778,7 +4826,7 @@
       }
     }
   },
-  "protectionReason_requiresV2": "Los regalos en secreto necesitan que este móvil esté conectado a la familia con la versión nueva.",
+  "protectionReason_requiresV2": "Los regalos en secreto necesitan que este móvil esté conectado al grupo con la versión nueva.",
   "@protectionReason_requiresV2": {
     "description": "Motivo por el que no se pueden guardar o elegir los regalos de una persona protegida.",
     "placeholders": {
@@ -4799,7 +4847,7 @@
   "@giftSavedLocallyAction": {
     "description": "Acción del aviso de guardado local."
   },
-  "giftOwnRequestRestricted": "Con la protección activa, no puedes añadir ni ver regalos para ti en este móvil. Pide a otra persona de la familia que apunte el regalo.",
+  "giftOwnRequestRestricted": "Con la protección activa, no puedes añadir ni ver regalos para ti en este móvil. Pide a otra persona del grupo que apunte el regalo.",
   "@giftOwnRequestRestricted": {
     "description": "Explicación de la restricción de las peticiones propias en el editor."
   },
@@ -4807,7 +4855,7 @@
   "@pendingGiftsTitle": {
     "description": "Título de la hoja de regalos pendientes de guardar o compartir."
   },
-  "pendingGiftsIntro": "Estos regalos están cifrados y solo se guardan en este móvil. Aún no aparecen en la lista compartida de la familia. Si pierdes el móvil antes de que se añadan a la lista, perderás también estos regalos.",
+  "pendingGiftsIntro": "Estos regalos están cifrados y solo se guardan en este móvil. Aún no aparecen en la lista compartida del grupo. Si pierdes el móvil antes de que se añadan a la lista, perderás también estos regalos.",
   "@pendingGiftsIntro": {
     "description": "Explicación de la hoja de regalos pendientes."
   },
@@ -4845,7 +4893,7 @@
   "@pendingGiftsDoneBody": {
     "description": "Cuerpo cuando ya no quedan pendientes."
   },
-  "pendingGiftsRemovedTitle": "Este móvil ya no está en la familia",
+  "pendingGiftsRemovedTitle": "Este móvil ya no está en el grupo",
   "@pendingGiftsRemovedTitle": {
     "description": "Título de la hoja de pendientes cuando han quitado este móvil de la familia."
   },
@@ -5105,7 +5153,7 @@
   "@tour3Body": {
     "description": "Guía, página 3: una frase."
   },
-  "tour4Title": "La familia comparte la lista",
+  "tour4Title": "El grupo comparte la lista",
   "@tour4Title": {
     "description": "Guía, página 4: título."
   },
@@ -5492,11 +5540,11 @@
   "@recoveryProblemRetiredBody": {
     "description": "Explicación del problema de código retirado."
   },
-  "recoveryProblemRemovedTitle": "Este móvil ya no está en la familia",
+  "recoveryProblemRemovedTitle": "Este móvil ya no está en el grupo",
   "@recoveryProblemRemovedTitle": {
     "description": "Título del problema de móvil quitado de la familia."
   },
-  "recoveryProblemRemovedBody": "Este código es de un móvil que se quitó de la familia. Ya no sirve para recuperar la lista.",
+  "recoveryProblemRemovedBody": "Este código es de un móvil que se quitó del grupo. Ya no sirve para recuperar la lista.",
   "@recoveryProblemRemovedBody": {
     "description": "Explicación del problema de móvil quitado de la familia."
   },
@@ -5504,7 +5552,7 @@
   "@recoveryProblemIncompleteTitle": {
     "description": "Título del problema de recuperación incompleta."
   },
-  "recoveryProblemIncompleteBody": "Falta una parte de la lista. Lo descargado se conserva. Inténtalo de nuevo cuando tengas conexión. Si tienes otro móvil conectado a esta familia, también puedes abrir allí la app un momento.",
+  "recoveryProblemIncompleteBody": "Falta una parte de la lista. Lo descargado se conserva. Inténtalo de nuevo cuando tengas conexión. Si tienes otro móvil conectado a este grupo, también puedes abrir allí la app un momento.",
   "@recoveryProblemIncompleteBody": {
     "description": "Explicación del problema de recuperación incompleta."
   },
@@ -5539,6 +5587,50 @@
   "recoveryProblemUnavailableBody": "La recuperación no está disponible en este móvil.",
   "@recoveryProblemUnavailableBody": {
     "description": "Explicación del problema de recuperación no disponible."
+  },
+  "recoveryProblemLostTitle": "Este móvil ya no conoce tu código",
+  "@recoveryProblemLostTitle": {
+    "description": "Título en la pantalla del código de recuperación cuando este móvil ha perdido los datos de su código"
+  },
+  "recoveryProblemLostBody": "Crea uno nuevo. El anterior dejará de funcionar.",
+  "@recoveryProblemLostBody": {
+    "description": "Explicación de recoveryProblemLostTitle"
+  },
+  "eraseIncomplete": "No se ha podido terminar de borrar todo. Inténtalo otra vez.",
+  "@eraseIncomplete": {
+    "description": "Pantalla de bloqueo cuando «Borrar todo» no pudo terminar; debajo, el botón lockRetry"
+  },
+  "repairTitle": "No se ha podido abrir tu grupo",
+  "@repairTitle": {
+    "description": "Título de la pantalla de reparación, cuando los datos de este móvil no se pueden abrir"
+  },
+  "repairBody": "No se ha borrado nada: tus datos siguen en este móvil.",
+  "@repairBody": {
+    "description": "Explicación de repairTitle"
+  },
+  "repairOtherPhone": "Si tienes tu código de recuperación, también puedes recuperar tu grupo en otro móvil.",
+  "@repairOtherPhone": {
+    "description": "Pantalla de reparación: qué se puede hacer con el código de recuperación"
+  },
+  "repairRebuild": "Reparar",
+  "@repairRebuild": {
+    "description": "Botón que vuelve a localizar los grupos guardados en este móvil sin borrar nada"
+  },
+  "repairRebuildFailed": "No se ha podido reparar. Tus datos siguen guardados.",
+  "@repairRebuildFailed": {
+    "description": "Aviso cuando repairRebuild no ha podido arreglarlo"
+  },
+  "repairRecoveryTitle": "La recuperación se quedó a medias",
+  "@repairRecoveryTitle": {
+    "description": "Título de la pantalla de reparación cuando una recuperación cortada no se puede continuar"
+  },
+  "repairRecoveryBody": "No se puede continuar, pero puedes empezar de nuevo con tu código.",
+  "@repairRecoveryBody": {
+    "description": "Explicación de repairRecoveryTitle"
+  },
+  "repairStartAgain": "Empezar de nuevo",
+  "@repairStartAgain": {
+    "description": "Botón que deja el móvil listo para recuperar otra vez"
   },
   "recoveryProblemOtherTitle": "Algo no ha salido bien",
   "@recoveryProblemOtherTitle": {
@@ -5689,15 +5781,43 @@
   "@transferredBody": {
     "description": "Explicación de la pantalla de solo lectura tras traspasar la lista."
   },
+  "transferredRemove": "Quitar este grupo de este móvil",
+  "@transferredRemove": {
+    "description": "Botón de la pantalla de lista traspasada que quita solo esta copia de este móvil"
+  },
+  "transferredRemoveTitle": "¿Quitar este grupo de este móvil?",
+  "@transferredRemoveTitle": {
+    "description": "Título del diálogo que confirma transferredRemove"
+  },
+  "transferredRemoveBody": "Se borrará solo la copia de este móvil. Después podrás empezar de nuevo o recuperar tu grupo con tu código.",
+  "@transferredRemoveBody": {
+    "description": "Texto del diálogo que confirma transferredRemove"
+  },
+  "transferredRemoveConfirm": "Quitar",
+  "@transferredRemoveConfirm": {
+    "description": "Botón que confirma transferredRemove"
+  },
+  "transferredRemoveFailed": "No se ha podido quitar. Inténtalo otra vez.",
+  "@transferredRemoveFailed": {
+    "description": "Aviso cuando transferredRemove falla"
+  },
+  "transferredRemovePin": "Escribe tu PIN para quitar este grupo.",
+  "@transferredRemovePin": {
+    "description": "Mensaje al pedir el PIN para transferredRemove"
+  },
+  "transferredRemoveBiometric": "Quitar este grupo de este móvil",
+  "@transferredRemoveBiometric": {
+    "description": "Motivo que enseña el sistema al pedir la huella o el rostro para transferredRemove"
+  },
   "transferredReadOnly": "Solo lectura",
   "@transferredReadOnly": {
     "description": "Etiqueta de la copia que se ve tras traspasar la lista."
   },
-  "recoveryProblemFamilyTitle": "Este código es de otra familia",
+  "recoveryProblemFamilyTitle": "Este móvil ya tiene un grupo",
   "@recoveryProblemFamilyTitle": {
     "description": "Título del problema de código de otra familia."
   },
-  "recoveryProblemFamilyBody": "Sustituiría la lista que tienes en este móvil. Si no es lo que quieres, cancela la recuperación.",
+  "recoveryProblemFamilyBody": "El código de recuperación solo sirve en un móvil vacío. No se ha cambiado nada.",
   "@recoveryProblemFamilyBody": {
     "description": "Explicación del problema de código de otra familia."
   },
@@ -5708,18 +5828,6 @@
   "recoveryProblemNotReadyBody": "Las 24 palabras aún no están disponibles. Comprueba la conexión e inténtalo de nuevo.",
   "@recoveryProblemNotReadyBody": {
     "description": "Explicación cuando la copia cifrada no ha quedado preparada."
-  },
-  "recoverReplaceTitle": "¿Sustituir la lista de este móvil?",
-  "@recoverReplaceTitle": {
-    "description": "Título del diálogo cuando el código es de otra familia."
-  },
-  "recoverReplaceBody": "Este código es de otra familia. Si continúas, verás su lista en este móvil. La que usas ahora seguirá guardada aquí, pero ya no la verás.",
-  "@recoverReplaceBody": {
-    "description": "Texto del diálogo cuando el código es de otra familia."
-  },
-  "recoverReplaceConfirm": "Sustituir",
-  "@recoverReplaceConfirm": {
-    "description": "Botón que confirma sustituir la familia de este móvil."
   },
   "recoverAbandon": "Cancelar la recuperación",
   "@recoverAbandon": {
@@ -5765,7 +5873,7 @@
   "@recoverPendingTitle": {
     "description": "Título del aviso de la bienvenida cuando hay una recuperación a medias."
   },
-  "recoverPendingBody": "Se quedó a medias en este móvil. Reanúdala o cancélala antes de crear una familia o unirte a otra.",
+  "recoverPendingBody": "Se quedó a medias en este móvil. Reanúdala o cancélala antes de crear un grupo o unirte a otro.",
   "@recoverPendingBody": {
     "description": "Texto del aviso de la bienvenida cuando hay una recuperación a medias."
   },
@@ -5777,7 +5885,7 @@
   "@recoveryProblemPendingTitle": {
     "description": "Título del problema de recuperación pendiente al crear o unirse a una familia."
   },
-  "recoveryProblemPendingBody": "Reanúdala o cancélala antes de crear una familia o unirte a otra.",
+  "recoveryProblemPendingBody": "Reanúdala o cancélala antes de crear un grupo o unirte a otro.",
   "@recoveryProblemPendingBody": {
     "description": "Explicación del problema de recuperación pendiente."
   },
@@ -5804,10 +5912,6 @@
   "recoveryRemoveBiometric": "Confirma que quieres borrar el código de recuperación",
   "@recoveryRemoveBiometric": {
     "description": "Motivo de la huella o el rostro antes de quitar el código."
-  },
-  "transferredRecover": "Recuperar con mi código",
-  "@transferredRecover": {
-    "description": "Botón de la pantalla de solo lectura que abre la recuperación con las 24 palabras."
   },
   "transferredErase": "Borrar los datos de esta app",
   "@transferredErase": {
@@ -6092,7 +6196,7 @@
   "@recoverFileConfirmTitle": {
     "description": "Título de la confirmación antes de recuperar con un fichero."
   },
-  "recoverFileConfirmBody": "Este móvil recuperará la lista y ocupará en la familia el lugar del móvil que guardó el código. Continúa solo si el fichero es tuyo.",
+  "recoverFileConfirmBody": "Este móvil recuperará la lista y ocupará en el grupo el lugar del móvil que guardó el código. Continúa solo si el fichero es tuyo.",
   "@recoverFileConfirmBody": {
     "description": "Texto de la confirmación antes de recuperar con un fichero."
   },
@@ -6133,7 +6237,7 @@
     "description": "Conserva el fichero y pide reintentar sin asumir que el móvil esté vacío."
   },
   "cameraRestricted": "Este móvil tiene restringido el acceso a la cámara. Si usas Tiempo de uso, revisa Ajustes > Tiempo de uso > Restricciones de contenido y privacidad.",
-  "obJoinFamily": "Unirme a una familia",
+  "obJoinFamily": "Unirme a un grupo",
   "@obJoinFamily": {
     "description": "Botón de la bienvenida y título de su hoja: unirse a la lista de otro móvil."
   },
@@ -6186,7 +6290,7 @@
       }
     }
   },
-  "giverPersonAddBody": "Este regalo es una sorpresa. Primero, añade a {name} a la lista de quienes regalan. Toda la familia verá su nombre en esa lista, sin ninguna referencia al regalo. Después podrás elegir a {name} aquí.",
+  "giverPersonAddBody": "Este regalo es una sorpresa. Primero, añade a {name} a la lista de quienes regalan. Todo el grupo verá su nombre en esa lista, sin ninguna referencia al regalo. Después podrás elegir a {name} aquí.",
   "@giverPersonAddBody": {
     "description": "Texto del paso previo: explica por qué hay que añadir a la persona como quién regala antes de elegirla en un regalo secreto.",
     "placeholders": {
@@ -6285,7 +6389,7 @@
       }
     }
   },
-  "devicePersonBlockedOtherBody": "{name} tiene un dispositivo conectado a la familia, así que no se puede eliminar ni archivar desde aquí.",
+  "devicePersonBlockedOtherBody": "{name} tiene un dispositivo conectado al grupo, así que no se puede eliminar ni archivar desde aquí.",
   "@devicePersonBlockedOtherBody": {
     "description": "Texto del aviso al intentar eliminar o archivar a la persona dueña de otro dispositivo de la familia.",
     "placeholders": {
@@ -6466,7 +6570,7 @@
   "@pairingV2GuestAssigned": {
     "description": "Texto fijo en el móvil que entra: no elige persona."
   },
-  "pairingV2GuestDoneFor": "Ya estás en la familia. Entras como {name}: en este móvil no verás los regalos para {name}.",
+  "pairingV2GuestDoneFor": "Ya estás en el grupo. Entras como {name}: en este móvil no verás los regalos para {name}.",
   "@pairingV2GuestDoneFor": {
     "description": "Hoja final del móvil que entra con persona.",
     "placeholders": {
@@ -6475,7 +6579,7 @@
       }
     }
   },
-  "ownGiftsHiddenBody": "En este móvil no se ven los regalos para {name}. Solo otra persona de la familia puede cambiarlo, desde su móvil.",
+  "ownGiftsHiddenBody": "En este móvil no se ven los regalos para {name}. Solo otra persona del grupo puede cambiarlo, desde su móvil.",
   "@ownGiftsHiddenBody": {
     "description": "Línea del bloque propio en el móvil de esa persona.",
     "placeholders": {
@@ -6609,7 +6713,7 @@
   "@webSecretsSharedComputer": {
     "description": "Web (1.0.6): aviso al ver regalos en secreto."
   },
-  "webForgetPendingSecrets": "Tus cambios aún no se han confirmado en la lista familiar. Si olvidas este ordenador, puedes perderlos.",
+  "webForgetPendingSecrets": "Tus cambios aún no se han confirmado en la lista del grupo. Si olvidas este ordenador, puedes perderlos.",
   "@webForgetPendingSecrets": {
     "description": "Web (1.0.6): aviso antes de olvidar el ordenador con cambios sin recoger."
   },
@@ -6666,7 +6770,7 @@
   "@secretBlockNoteWeb": {
     "description": "Frase del bloque «Regalos en secreto» en la web: este ordenador no muestra esos regalos."
   },
-  "ownGiftsHiddenBodyWeb": "En este ordenador no se ven los regalos para {name}. Solo otra persona de la familia puede cambiarlo, desde su móvil.",
+  "ownGiftsHiddenBodyWeb": "En este ordenador no se ven los regalos para {name}. Solo otra persona del grupo puede cambiarlo, desde su móvil.",
   "@ownGiftsHiddenBodyWeb": {
     "description": "Línea del bloque propio y aviso de una vez en la web cuando el ordenador es de esa persona.",
     "placeholders": {
@@ -6675,7 +6779,7 @@
       }
     }
   },
-  "ownGiftsAloneNoticeWeb": "Este ordenador ya no está conectado a ningún móvil de la familia. La app sigue ocultando las sorpresas para {name}.",
+  "ownGiftsAloneNoticeWeb": "Este ordenador ya no está conectado a ningún móvil del grupo. La app sigue ocultando las sorpresas para {name}.",
   "@ownGiftsAloneNoticeWeb": {
     "description": "Aviso al quedar el ordenador sin móviles conectados. La app sigue ocultando las sorpresas de su persona.",
     "placeholders": {
@@ -6722,11 +6826,11 @@
   "@giftUnsavedLost": {
     "description": "Segunda línea del diálogo cuando un editor con cambios sin guardar se cierra solo porque el regalo ya no se puede ver. No dice por qué ni para quién es."
   },
-  "giftOwnRequestRestrictedWeb": "Con la protección activa, no puedes añadir ni ver regalos para ti en este ordenador. Pide a otra persona de la familia que apunte el regalo.",
+  "giftOwnRequestRestrictedWeb": "Con la protección activa, no puedes añadir ni ver regalos para ti en este ordenador. Pide a otra persona del grupo que apunte el regalo.",
   "@giftOwnRequestRestrictedWeb": {
     "description": "Aviso del editor en la web cuando la persona elegida es la de este ordenador y está protegida."
   },
-  "aboutPrivacyWeb": "Sin cuentas ni publicidad. La lista solo sale de este ordenador para sincronizarse con los móviles de tu familia, y siempre va cifrada.",
+  "aboutPrivacyWeb": "Sin cuentas ni publicidad. La lista solo sale de este ordenador para sincronizarse con los móviles de tu grupo, y siempre va cifrada.",
   "@aboutPrivacyWeb": {
     "description": "Frase de privacidad de Acerca de en la web."
   },
@@ -6767,11 +6871,15 @@
   "@wishFieldDescription": {
     "description": "Campo de la descripción de un deseo."
   },
+  "wishHiddenTitle": "Deseos ocultos",
+  "@wishHiddenTitle": {
+    "description": "La lista de deseos de la propia persona en un móvil quitado del grupo."
+  },
   "wishEmptyTitle": "Aún no has apuntado ningún deseo",
   "@wishEmptyTitle": {
     "description": "Lista de deseos vacía de la propia persona."
   },
-  "wishEmptyMessage": "Apunta lo que te gustaría recibir. Tu familia lo verá, pero tú no sabrás quién lo regala.",
+  "wishEmptyMessage": "Apunta lo que te gustaría recibir. Tu grupo lo verá, pero tú no sabrás quién lo regala.",
   "@wishEmptyMessage": {
     "description": "Explica qué pasa con un deseo."
   },
@@ -6788,7 +6896,7 @@
       }
     }
   },
-  "wishDeleteBody": "Se quita de tu lista y de la que ve tu familia. No se puede deshacer.",
+  "wishDeleteBody": "Se quita de tu lista y de la que ve tu grupo. No se puede deshacer.",
   "@wishDeleteBody": {
     "description": "Consecuencia de quitar un deseo."
   },
@@ -6813,7 +6921,7 @@
       }
     }
   },
-  "wishClaimNeedsFamily": "Para coger deseos, este móvil tiene que estar conectado a la familia con la versión nueva.",
+  "wishClaimNeedsFamily": "Para coger deseos, este móvil tiene que estar conectado al grupo con la versión nueva.",
   "@wishClaimNeedsFamily": {
     "description": "Aviso al tocar «Lo regalo yo» cuando este móvil aún no está conectado a la familia con la versión nueva."
   },
@@ -7016,7 +7124,7 @@
   "@wishProblemClaimed": {
     "description": "Error: deseo ya cogido."
   },
-  "wishProblemApproval": "Este dispositivo espera la aprobación de la familia. Cuando la tenga, podrás apuntar deseos.",
+  "wishProblemApproval": "Este dispositivo espera la aprobación del grupo. Cuando la tenga, podrás apuntar deseos.",
   "@wishProblemApproval": {
     "description": "Error: dispositivo pendiente de aprobar."
   },
@@ -7024,7 +7132,7 @@
   "@wishProblemNotAllowed": {
     "description": "Error: dispositivo sin permiso."
   },
-  "wishProblemNoDevice": "{name} no tiene móvil en la familia, así que no puede ver deseos.",
+  "wishProblemNoDevice": "{name} no tiene móvil en el grupo, así que no puede ver deseos.",
   "@wishProblemNoDevice": {
     "description": "Error: la persona no tiene móvil.",
     "placeholders": {
@@ -7055,11 +7163,11 @@
   "@wishProblemFailed": {
     "description": "Error genérico al guardar un deseo."
   },
-  "wishProblemDevicesNeedUpdate": "Para coger deseos, todos los móviles de la familia necesitan la última versión.",
+  "wishProblemDevicesNeedUpdate": "Para coger deseos, todos los móviles del grupo necesitan la última versión.",
   "@wishProblemDevicesNeedUpdate": {
     "description": "Error: algún móvil de la familia aún no entiende los planes de deseos."
   },
-  "webPlansHeld": "{count, plural, one{Un cambio en un deseo cogido espera a que se actualicen los demás móviles de la familia.} other{{count} cambios en deseos cogidos esperan a que se actualicen los demás móviles de la familia.}}",
+  "webPlansHeld": "{count, plural, one{Un cambio en un deseo cogido espera a que se actualicen los demás móviles del grupo.} other{{count} cambios en deseos cogidos esperan a que se actualicen los demás móviles del grupo.}}",
   "@webPlansHeld": {
     "description": "Aviso de la web: cambios de planes de deseos retenidos hasta que los demás móviles se actualicen.",
     "placeholders": {
@@ -7072,7 +7180,7 @@
   "@surprisesV4NoticeTitle": {
     "description": "Título del aviso de privacidad previo al envío con la clave familiar."
   },
-  "surprisesV4NoticeBody": "Los dispositivos de tu familia recibirán la lista completa, cifrada con la clave familiar. En tu móvil y en la web, la app ocultará tus sorpresas y los planes de compra de tus deseos. Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría verlos. El servidor no puede leer la lista.",
+  "surprisesV4NoticeBody": "Los dispositivos de tu grupo recibirán la lista completa, cifrada con la clave del grupo. En tu móvil y en la web, la app ocultará tus sorpresas y los planes de compra de tus deseos. Alguien que modifique la app o lea sus datos internos en un dispositivo del grupo podría verlos. El servidor no puede leer la lista.",
   "@surprisesV4NoticeBody": {
     "description": "Explica qué reciben los dispositivos, qué oculta la app y qué puede leer el servidor, sin indicar si hay sorpresas."
   },
@@ -7092,7 +7200,7 @@
   "@surprisesV4NoticePoint1Title": {
     "description": "Heading of the first point in the surprise notice sheet (encrypted list)."
   },
-  "surprisesV4NoticePoint1Body": "Los dispositivos de tu familia reciben la lista completa, cifrada con la clave familiar.",
+  "surprisesV4NoticePoint1Body": "Los dispositivos de tu grupo reciben la lista completa, cifrada con la clave del grupo.",
   "@surprisesV4NoticePoint1Body": {
     "description": "Body of the first point in the surprise notice sheet: what family devices receive."
   },
@@ -7108,7 +7216,7 @@
   "@surprisesV4NoticePoint3Title": {
     "description": "Heading of the third point in the surprise notice sheet (risk of a modified app)."
   },
-  "surprisesV4NoticePoint3Body": "Alguien que modifique la app o lea sus datos internos en un dispositivo familiar podría ver tus sorpresas y tus planes de compra.",
+  "surprisesV4NoticePoint3Body": "Alguien que modifique la app o lea sus datos internos en un dispositivo del grupo podría ver tus sorpresas y tus planes de compra.",
   "@surprisesV4NoticePoint3Body": {
     "description": "Body of the third point in the surprise notice sheet: the risk with a modified app or internal data."
   },
@@ -7128,8 +7236,8 @@
   "@pairingV2NoticeRead": {
     "description": "Botón que vuelve a abrir el aviso de sorpresas desde el emparejamiento."
   },
-  "surprisesV4Capacity": "No hay espacio en la lista familiar. Acorta las notas pendientes o libera espacio.",
-  "surprisesV4ChangesUnconfirmed": "Tus cambios aún no se han confirmado en la lista familiar.",
+  "surprisesV4Capacity": "No hay espacio en la lista del grupo. Acorta las notas pendientes o libera espacio.",
+  "surprisesV4ChangesUnconfirmed": "Tus cambios aún no se han confirmado en la lista del grupo.",
   "@surprisesV4ChangesUnconfirmed": {
     "description": "Estado de los cambios propios de quien regala, sin indicar qué se ha cambiado ni cuántos cambios hay."
   },
@@ -7195,7 +7303,7 @@
   "@identityPeerNoPerson": {
     "description": "Estado de un móvil conectado que todavía no tiene persona."
   },
-  "identitySelfFixedHint": "Para cambiarla, sal de la familia y vuelve a unirte.",
+  "identitySelfFixedHint": "Para cambiarla, sal del grupo y vuelve a unirte.",
   "@identitySelfFixedHint": {
     "description": "Aclaración bajo «Este móvil es de» cuando la persona ya no se puede cambiar."
   },
@@ -7224,7 +7332,7 @@
   "@identityWebRevokedTitle": {
     "description": "Título de la web cuando se ha quitado su acceso o el de su móvil."
   },
-  "identityWebRevokedBody": "Este ordenador o el móvil que lo emparejó ya no está en la familia. Lo que no se subió sigue guardado y cifrado aquí.",
+  "identityWebRevokedBody": "Este ordenador o el móvil que lo emparejó ya no está en el grupo. Lo que no se subió sigue guardado y cifrado aquí.",
   "@identityWebRevokedBody": {
     "description": "Cuerpo de la web cuando se ha quitado su acceso o el de su móvil."
   },
@@ -7236,7 +7344,7 @@
   "@identityWebRePairBody": {
     "description": "Cuerpo de la web cuando hay que emparejarla otra vez desde el móvil."
   },
-  "identityWebInactiveHint": "El móvil de este ordenador ya no está en la familia. Quítalo si no lo reconoces.",
+  "identityWebInactiveHint": "El móvil de este ordenador ya no está en el grupo. Quítalo si no lo reconoces.",
   "@identityWebInactiveHint": {
     "description": "Estado de una web cuyo móvil ya no está en la familia (sin aprobaciones)."
   },
@@ -7274,7 +7382,7 @@
   "@devicesFormatPendingBody": {
     "description": "Cuerpo del aviso del cambio de formato cuando todos los dispositivos pendientes aparecen marcados en la lista."
   },
-  "devicesFormatPendingBodyUnlisted": "Abre o actualiza Gift Huddle en los demás dispositivos de la familia.",
+  "devicesFormatPendingBodyUnlisted": "Abre o actualiza Gift Huddle en los demás dispositivos del grupo.",
   "@devicesFormatPendingBodyUnlisted": {
     "description": "Cuerpo del aviso del cambio de formato cuando algún dispositivo pendiente no tiene fila marcada en la lista."
   },
@@ -7294,7 +7402,7 @@
   "@devicesFormatPendingRead": {
     "description": "Botón que abre el aviso «Cómo se guardan las sorpresas» desde Móviles de la familia."
   },
-  "webFormatPendingPhone": "Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.",
+  "webFormatPendingPhone": "Abre Gift Huddle en tu móvil para que estos cambios lleguen al grupo.",
   "@webFormatPendingPhone": {
     "description": "Web: hay cambios en secreto que esperan a pasar por el móvil antes del cambio de formato."
   },
@@ -7367,7 +7475,7 @@
       }
     }
   },
-  "recoveryDepartureNotice": "Tu código de recuperación anterior dejó de valer cuando salió de la familia el último móvil. Esas 24 palabras ya no recuperan la lista.",
+  "recoveryDepartureNotice": "Tu código de recuperación anterior dejó de valer cuando salió del grupo el último móvil. Esas 24 palabras ya no recuperan la lista.",
   "@recoveryDepartureNotice": {
     "description": "The old code died with the departure of the last phone."
   },
@@ -7379,7 +7487,7 @@
   "@recoverBackToStart": {
     "description": "On an empty phone whose code no longer exists: leaves recovery."
   },
-  "eraseAllLeaving": "Saliendo de la familia antes de borrar. Puede tardar unos segundos.",
+  "eraseAllLeaving": "Saliendo del grupo antes de borrar. Puede tardar unos segundos.",
   "@eraseAllLeaving": {
     "description": "Progress while the phone leaves the family before erasing everything."
   },
@@ -7387,7 +7495,7 @@
   "@eraseAllStillListedTitle": {
     "description": "Title after erasing when the server did not confirm the departure."
   },
-  "eraseAllStillListedBody": "Este móvil podría seguir apareciendo en «Móviles de la familia». Puedes quitarlo desde otro móvil de la familia.",
+  "eraseAllStillListedBody": "Este móvil podría seguir apareciendo en «Móviles del grupo». Puedes quitarlo desde otro móvil del grupo.",
   "@eraseAllStillListedBody": {
     "description": "Body after erasing when the server did not confirm the departure."
   },
@@ -7395,7 +7503,7 @@
   "@giftsReconnectTitle": {
     "description": "Where the gifts would be, when the inherited list needs this phone to reconnect."
   },
-  "giftsReconnectBody": "La lista sigue guardada. Para verla, conéctalo en persona con otro móvil de la familia.",
+  "giftsReconnectBody": "La lista sigue guardada. Para verla, conéctalo en persona con otro móvil del grupo.",
   "@giftsReconnectBody": {
     "description": "Body under giftsReconnectTitle."
   },
@@ -7407,7 +7515,7 @@
   "@giftsReconnectShort": {
     "description": "In place of a gift count in a row."
   },
-  "connectWebReconnectFirst": "Antes de conectar la web, vuelve a conectar este móvil con otro de la familia.",
+  "connectWebReconnectFirst": "Antes de conectar la web, vuelve a conectar este móvil con otro del grupo.",
   "@connectWebReconnectFirst": {
     "description": "Connecting the web refused until this phone reconnects."
   },
@@ -7446,7 +7554,7 @@
       }
     }
   },
-  "pairingV2FormerSelf": "Este móvil ya se usó como {name}. Para invitar a {name}, usa otro móvil de la familia.",
+  "pairingV2FormerSelf": "Este móvil ya se usó como {name}. Para invitar a {name}, usa otro móvil del grupo.",
   "@pairingV2FormerSelf": {
     "description": "A phone that was this person's before cannot invite a new phone for them.",
     "placeholders": {
@@ -7455,7 +7563,7 @@
       }
     }
   },
-  "eraseAllWebStillOpenBody": "La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil de la familia, quita este móvil en «Móviles de la familia». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
+  "eraseAllWebStillOpenBody": "La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil del grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
   "@eraseAllWebStillOpenBody": {
     "description": "Aviso tras «Borrar todo»: el navegador conectado desde este móvil quizá conserve el acceso. Nombra la pantalla Móviles de la familia y la fila Olvidar este ordenador de la web."
   },
@@ -7707,6 +7815,969 @@
   "historyStillPending": "{count, plural, one{{count} regalo sigue pendiente} other{{count} regalos siguen pendientes}}",
   "@historyStillPending": {
     "description": "En el historial, lo que queda sin entregar de antes.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsSheetTitle": "Tus grupos",
+  "@groupsSheetTitle": {
+    "description": "Título del selector de grupo."
+  },
+  "groupsSheetHint": "Solo se actualiza el abierto. Los nombres solo se ven en este móvil.",
+  "@groupsSheetHint": {
+    "description": "Frase bajo el título del selector."
+  },
+  "groupsButtonLabel": "Grupo abierto: {name}. Cambiar de grupo",
+  "@groupsButtonLabel": {
+    "description": "Lector de pantalla: el nombre tocable sobre el título.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsButtonPendingLabel": "Grupo abierto: {name}, con cambios sin enviar. Cambiar de grupo",
+  "@groupsButtonPendingLabel": {
+    "description": "Lector de pantalla: el nombre tocable cuando hay cambios sin enviar.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsNameLabelSemantics": "Grupo: {name}",
+  "@groupsNameLabelSemantics": {
+    "description": "Lector de pantalla: la etiqueta fija con el nombre del grupo.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsStatusUpToDate": "Al día",
+  "@groupsStatusUpToDate": {
+    "description": "Estado del grupo abierto."
+  },
+  "groupsStatusPending": "Cambios sin enviar",
+  "@groupsStatusPending": {
+    "description": "Estado de un grupo con envío pendiente."
+  },
+  "groupsStatusLocal": "Solo en este móvil",
+  "@groupsStatusLocal": {
+    "description": "Estado de un grupo que no se ha conectado."
+  },
+  "groupsStatusStopped": "Sin sincronizar",
+  "@groupsStatusStopped": {
+    "description": "Estado de un grupo que dejó de sincronizar."
+  },
+  "groupsStatusBroken": "No se puede abrir",
+  "@groupsStatusBroken": {
+    "description": "Estado de un grupo que no se puede abrir."
+  },
+  "groupsStatusRemoving": "Falta terminar de quitarlo",
+  "@groupsStatusRemoving": {
+    "description": "Estado de un grupo que se empezó a quitar."
+  },
+  "groupsStatusTransferred": "Pasado a otro móvil. Solo lectura",
+  "@groupsStatusTransferred": {
+    "description": "Estado de una copia cuya identidad pasó a otro móvil."
+  },
+  "groupsCodeReady": "Código preparado",
+  "@groupsCodeReady": {
+    "description": "Estado del código de recuperación."
+  },
+  "groupsCodeMissing": "Sin código de recuperación",
+  "@groupsCodeMissing": {
+    "description": "El grupo no tiene código de recuperación."
+  },
+  "groupsCodeUnchecked": "Código sin comprobar",
+  "@groupsCodeUnchecked": {
+    "description": "Código pendiente de confirmar o actualizar."
+  },
+  "groupsCodeAttention": "Revisa el código de recuperación",
+  "@groupsCodeAttention": {
+    "description": "El código requiere atención."
+  },
+  "groupsOpenStatus": "Abierto · {status}",
+  "@groupsOpenStatus": {
+    "description": "Fila del grupo abierto en «Grupos en este móvil».",
+    "placeholders": {
+      "status": {
+        "type": "String",
+        "example": "Al día"
+      }
+    }
+  },
+  "groupsSettingsOpenGroup": "Grupo abierto · {status}",
+  "@groupsSettingsOpenGroup": {
+    "description": "Ajustes: línea bajo el nombre del grupo abierto.",
+    "placeholders": {
+      "status": {
+        "type": "String",
+        "example": "Al día"
+      }
+    }
+  },
+  "groupsSettingsSwitch": "Cambiar",
+  "@groupsSettingsSwitch": {
+    "description": "Ajustes: acción de la fila del grupo abierto."
+  },
+  "groupsSettingsAddHint": "Aparte de este: otras personas y regalos.",
+  "@groupsSettingsAddHint": {
+    "description": "Ajustes: frase de la fila «Añadir otro grupo»."
+  },
+  "groupsCreate": "Crear un grupo",
+  "@groupsCreate": {
+    "description": "Acción del selector."
+  },
+  "groupsJoin": "Unirme a un grupo",
+  "@groupsJoin": {
+    "description": "Acción del selector y de «Añadir otro grupo»."
+  },
+  "groupsManage": "Gestionar grupos",
+  "@groupsManage": {
+    "description": "Acción del selector."
+  },
+  "groupsLimitHint": "Máximo {max} grupos en este móvil. Quita uno para añadir otro.",
+  "@groupsLimitHint": {
+    "description": "Por qué no se puede crear ni unirse.",
+    "placeholders": {
+      "max": {
+        "type": "int",
+        "example": "4"
+      }
+    }
+  },
+  "groupsLimitTitle": "Ya tienes {max} grupos",
+  "@groupsLimitTitle": {
+    "description": "Título de la hoja del límite.",
+    "placeholders": {
+      "max": {
+        "type": "int",
+        "example": "4"
+      }
+    }
+  },
+  "groupsAddTitle": "Añadir otro grupo",
+  "@groupsAddTitle": {
+    "description": "Título de la hoja y fila de Ajustes."
+  },
+  "groupsAddHint": "Va aparte del que tienes: no comparte personas, deseos ni compras.",
+  "@groupsAddHint": {
+    "description": "Frase de la hoja «Añadir otro grupo»."
+  },
+  "groupsCreateEmpty": "Crear un grupo vacío",
+  "@groupsCreateEmpty": {
+    "description": "Puerta de «Añadir otro grupo»."
+  },
+  "groupsCreateEmptyHint": "Para empezar de cero, por ejemplo para los primos.",
+  "@groupsCreateEmptyHint": {
+    "description": "Frase de la puerta de crear."
+  },
+  "groupsJoinHint": "Con el QR o el enlace de quien ya está dentro.",
+  "@groupsJoinHint": {
+    "description": "Frase de la puerta de unirse."
+  },
+  "groupsNameBothTitle": "Ponles nombre",
+  "@groupsNameBothTitle": {
+    "description": "Título al crear el segundo grupo: se nombran los dos."
+  },
+  "groupsNameBothHint": "Solo se ven en este móvil. Puedes cambiarlos cuando quieras.",
+  "@groupsNameBothHint": {
+    "description": "Frase al nombrar los dos grupos."
+  },
+  "groupsNameOneTitle": "Ponle nombre",
+  "@groupsNameOneTitle": {
+    "description": "Título al crear un grupo cuando ya hay varios."
+  },
+  "groupsNameOneHint": "Solo se ve en este móvil. Puedes cambiarlo cuando quieras.",
+  "@groupsNameOneHint": {
+    "description": "Frase al nombrar un grupo."
+  },
+  "groupsJoinedTitle": "Ya estás dentro",
+  "@groupsJoinedTitle": {
+    "description": "Título al nombrar el grupo al que se acaba de unir."
+  },
+  "groupsJoinedHint": "¿Cómo quieres llamar a este grupo? Solo se ve en este móvil.",
+  "@groupsJoinedHint": {
+    "description": "Frase al nombrar el grupo al que se acaba de unir."
+  },
+  "groupsCurrentNameField": "El que ya tienes",
+  "@groupsCurrentNameField": {
+    "description": "Etiqueta del nombre del grupo que ya había."
+  },
+  "groupsNewNameField": "El nuevo",
+  "@groupsNewNameField": {
+    "description": "Etiqueta del nombre del grupo nuevo."
+  },
+  "groupsNameField": "Nombre del grupo",
+  "@groupsNameField": {
+    "description": "Etiqueta del campo de nombre."
+  },
+  "groupsDefaultName": "Casa",
+  "@groupsDefaultName": {
+    "description": "Nombre propuesto para el grupo que ya había."
+  },
+  "groupsSuggestionCousins": "Los primos",
+  "@groupsSuggestionCousins": {
+    "description": "Nombre sugerido."
+  },
+  "groupsSuggestionFriends": "Amigos",
+  "@groupsSuggestionFriends": {
+    "description": "Nombre sugerido."
+  },
+  "groupsSuggestionWork": "Trabajo",
+  "@groupsSuggestionWork": {
+    "description": "Nombre sugerido."
+  },
+  "groupsNameTaken": "Ya tienes un grupo con ese nombre.",
+  "@groupsNameTaken": {
+    "description": "Error del campo de nombre."
+  },
+  "groupsCreateNamed": "Crear «{name}»",
+  "@groupsCreateNamed": {
+    "description": "Botón de crear con el nombre escrito.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsCreateButton": "Crear grupo",
+  "@groupsCreateButton": {
+    "description": "Botón de crear sin nombre todavía."
+  },
+  "groupsSaveAndOpen": "Guardar y abrir",
+  "@groupsSaveAndOpen": {
+    "description": "Botón al nombrar el grupo al que se acaba de unir."
+  },
+  "groupsRenameTitle": "Cambiar nombre",
+  "@groupsRenameTitle": {
+    "description": "Título de la hoja y fila para renombrar."
+  },
+  "groupsRenameHint": "Solo se ve en este móvil. No cambia nada a los demás.",
+  "@groupsRenameHint": {
+    "description": "Frase de la hoja de renombrar."
+  },
+  "groupsAddedNotice": "Grupo «{name}» añadido.",
+  "@groupsAddedNotice": {
+    "description": "Aviso tras crear o unirse.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsPendingNotice": "Los cambios de «{name}» se enviarán cuando vuelvas a ese grupo.",
+  "@groupsPendingNotice": {
+    "description": "Aviso al salir de un grupo con cambios sin enviar.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRemovedNotice": "«{name}» se ha quitado de este móvil.",
+  "@groupsRemovedNotice": {
+    "description": "Aviso tras quitar un grupo.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsPendingNoteTitle": "Cambios sin enviar.",
+  "@groupsPendingNoteTitle": {
+    "description": "Nota en Personas: principio en negrita."
+  },
+  "groupsPendingNoteBody": "Se enviarán al volver la conexión.",
+  "@groupsPendingNoteBody": {
+    "description": "Nota en Personas: continuación."
+  },
+  "groupsManageTitle": "Grupos en este móvil",
+  "@groupsManageTitle": {
+    "description": "Título de la pantalla y fila de Ajustes."
+  },
+  "groupsManageHint": "Los nombres solo se ven en este móvil.",
+  "@groupsManageHint": {
+    "description": "Subtítulo de la pantalla de gestión."
+  },
+  "groupsOpenThis": "Abrir este grupo",
+  "@groupsOpenThis": {
+    "description": "Fila de la ficha de un grupo cerrado."
+  },
+  "groupsThisPhoneSection": "En este móvil",
+  "@groupsThisPhoneSection": {
+    "description": "Sección de la ficha de un grupo."
+  },
+  "groupsStopSync": "Dejar de sincronizar",
+  "@groupsStopSync": {
+    "description": "Fila de la ficha de un grupo."
+  },
+  "groupsStopSyncHint": "Te quedas con una copia aquí. No envía ni recibe cambios.",
+  "@groupsStopSyncHint": {
+    "description": "Frase de «Dejar de sincronizar»."
+  },
+  "groupsRemoveRow": "Quitar este grupo del móvil",
+  "@groupsRemoveRow": {
+    "description": "Fila destructiva de la ficha de un grupo."
+  },
+  "groupsRemoveRowHint": "Se borran sus datos de este móvil. {count, plural, one{El otro grupo sigue igual.} other{Los demás grupos siguen igual.}}",
+  "@groupsRemoveRowHint": {
+    "description": "Frase de «Quitar este grupo»; count es cuántos grupos quedan.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "2"
+      }
+    }
+  },
+  "groupsRemoveTitle": "¿Quitar «{name}» de este móvil?",
+  "@groupsRemoveTitle": {
+    "description": "Título del diálogo de quitar.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRemoveDataOneOther": "Se borran de este móvil sus personas y regalos. «{other}» y el PIN no cambian.",
+  "@groupsRemoveDataOneOther": {
+    "description": "Qué se borra, cuando queda un solo grupo más.",
+    "placeholders": {
+      "other": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRemoveData": "Se borran de este móvil sus personas y regalos. Los demás grupos y el PIN no cambian.",
+  "@groupsRemoveData": {
+    "description": "Qué se borra, cuando quedan varios grupos."
+  },
+  "groupsRemoveAccess": "Este móvil y sus navegadores dejan de tener acceso. Los demás móviles conservan su copia.",
+  "@groupsRemoveAccess": {
+    "description": "Qué pasa con el acceso cuando hay (o puede haber) otros móviles."
+  },
+  "groupsRemoveOnlyHere": "Este grupo solo está en este móvil: no hay otra copia y no se puede deshacer.",
+  "@groupsRemoveOnlyHere": {
+    "description": "El grupo no está en ningún otro móvil."
+  },
+  "groupsRemoveCodeStops": "Su código de recuperación dejará de servir.",
+  "@groupsRemoveCodeStops": {
+    "description": "El grupo tiene código y se va a invalidar."
+  },
+  "groupsRemovePending": "Hay cambios sin enviar. Se intentarán enviar antes de salir.",
+  "@groupsRemovePending": {
+    "description": "Aviso del diálogo de quitar."
+  },
+  "groupsRemoveNoCodeOthers": "Este grupo no tiene código de recuperación. Para volver a tenerlo aquí, tendrán que invitarte desde otro móvil.",
+  "@groupsRemoveNoCodeOthers": {
+    "description": "Sin código y con otros móviles."
+  },
+  "groupsRemoveNoCodeUnknown": "Este grupo no tiene código de recuperación. Si no está en ningún otro móvil, sus personas y regalos se pierden para siempre.",
+  "@groupsRemoveNoCodeUnknown": {
+    "description": "Sin código y sin saber si hay otros móviles."
+  },
+  "groupsRemoveNoCodeOnly": "No hay código de recuperación ni otra copia: sus personas y regalos se pierden para siempre.",
+  "@groupsRemoveNoCodeOnly": {
+    "description": "Sin código y solo en este móvil."
+  },
+  "groupsRemoveBroken": "Como no se puede abrir, se quita solo de este móvil.",
+  "groupsRemoveTransferred": "Este grupo pasó a otro móvil. Aquí solo se borra la copia de lectura.",
+  "@groupsRemoveTransferred": {
+    "description": "Quitar una copia transferida."
+  },
+  "groupsRemoveConfirm": "Quitar «{name}»",
+  "@groupsRemoveConfirm": {
+    "description": "Botón destructivo del diálogo.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsOfflineTitle": "No se ha podido contactar con el servidor",
+  "@groupsOfflineTitle": {
+    "description": "Quitar sin red."
+  },
+  "groupsOfflineBody": "«{name}» sigue en este móvil. Puedes reintentarlo más tarde o quitarlo solo aquí.",
+  "@groupsOfflineBody": {
+    "description": "Cuerpo al quitar sin red.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsOfflineLater": "Reintentar más tarde",
+  "@groupsOfflineLater": {
+    "description": "Botón: dejarlo para luego."
+  },
+  "groupsOfflineLocal": "Quitar solo en este móvil",
+  "@groupsOfflineLocal": {
+    "description": "Botón: borrar solo aquí."
+  },
+  "groupsLocalOnlyTitle": "¿Quitar solo en este móvil?",
+  "@groupsLocalOnlyTitle": {
+    "description": "Segunda confirmación."
+  },
+  "groupsLocalOnlyPending": "Los cambios sin enviar de «{name}» se pierden.",
+  "@groupsLocalOnlyPending": {
+    "description": "Segunda confirmación: lo que se pierde.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsLocalOnlyAccess": "Este móvil, sus navegadores y el código de recuperación pueden seguir dando acceso hasta que alguien los quite desde otro móvil.",
+  "@groupsLocalOnlyAccess": {
+    "description": "Segunda confirmación, con código de recuperación."
+  },
+  "groupsLocalOnlyAccessNoCode": "Este móvil y sus navegadores pueden seguir dando acceso hasta que alguien los quite desde otro móvil.",
+  "@groupsLocalOnlyAccessNoCode": {
+    "description": "Segunda confirmación, sin código de recuperación."
+  },
+  "groupsLocalOnlyConfirm": "Quitar solo aquí",
+  "@groupsLocalOnlyConfirm": {
+    "description": "Botón destructivo de la segunda confirmación."
+  },
+  "groupsImportTitle": "Añadir la copia",
+  "@groupsImportTitle": {
+    "description": "Hoja de destino de una copia importada."
+  },
+  "groupsImportHint": "Comprueba a qué grupo va. Los grupos no se mezclan.",
+  "@groupsImportHint": {
+    "description": "Frase de la hoja de destino."
+  },
+  "groupsImportWrongGroup": "Esta copia no es de este grupo",
+  "@groupsImportWrongGroup": {
+    "description": "Grupo que no admite la copia."
+  },
+  "groupsImportNotOpen": "Ojo: «{name}» no es el grupo que tienes abierto.",
+  "@groupsImportNotOpen": {
+    "description": "El destino no es el grupo abierto.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsImportConfirm": "Añadir a «{name}»",
+  "@groupsImportConfirm": {
+    "description": "Botón que confirma el destino.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsImportChoose": "Elige un grupo",
+  "@groupsImportChoose": {
+    "description": "Botón desactivado sin destino."
+  },
+  "groupsImportNoneTitle": "Esta copia no es de ningún grupo de este móvil",
+  "@groupsImportNoneTitle": {
+    "description": "Copia sin destino."
+  },
+  "groupsImportNoneBody": "No se ha añadido nada.",
+  "@groupsImportNoneBody": {
+    "description": "Copia sin destino: cuerpo."
+  },
+  "groupsSwitchingTitle": "Abriendo «{name}»",
+  "@groupsSwitchingTitle": {
+    "description": "Pantalla mientras se cambia de grupo.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsSwitchingSaving": "Guardando los cambios de «{name}»",
+  "@groupsSwitchingSaving": {
+    "description": "Cambiando: se guarda el grupo que se deja.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsSwitchingSending": "Enviando los cambios de «{name}»",
+  "@groupsSwitchingSending": {
+    "description": "Cambiando: se intenta enviar lo pendiente.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsSwitchingWait": "Un momento",
+  "@groupsSwitchingWait": {
+    "description": "Cambiando: se abre el grupo elegido."
+  },
+  "groupsUnnamed": "Grupo sin nombre",
+  "@groupsUnnamed": {
+    "description": "Un grupo que todavía no tiene nombre privado."
+  },
+  "groupsBrokenNotice": "«{name}» no se ha podido abrir. No se ha borrado nada.",
+  "@groupsBrokenNotice": {
+    "description": "Aviso: el grupo elegido no se abre y se queda el de antes.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsActionFailed": "No se ha podido hacer. No ha cambiado nada.",
+  "@groupsActionFailed": {
+    "description": "Aviso: un cambio en los grupos no ha salido."
+  },
+  "groupsAddBlockedTitle": "Ahora no se puede añadir otro grupo",
+  "@groupsAddBlockedTitle": {
+    "description": "Título: algo impide añadir un grupo."
+  },
+  "groupsAddBlockedOperation": "Tu grupo tiene un cambio a medias, como una recuperación o un cambio de código. Con conexión suele acabar solo. Si sigue igual, revisa tu código de recuperación.",
+  "@groupsAddBlockedOperation": {
+    "description": "No se puede añadir: la identidad del grupo está cambiando."
+  },
+  "groupsAddBlockedOperationAction": "Revisar el código",
+  "@groupsAddBlockedOperationAction": {
+    "description": "Botón: abre Código de recuperación."
+  },
+  "groupsAddBlockedOther": "En este móvil hay datos que la app no reconoce. No los borra por si son tuyos, y mientras sigan ahí no se puede añadir otro grupo. El que tienes funciona igual.",
+  "@groupsAddBlockedOther": {
+    "description": "No se puede añadir: hay un documento sin dueño. No se arregla solo."
+  },
+  "groupsAddBlockedDamaged": "Algo de lo guardado de tu grupo no encaja y por eso no se puede añadir otro. No se ha borrado nada y puedes seguir usándolo igual.",
+  "@groupsAddBlockedDamaged": {
+    "description": "No se puede añadir: las partes del grupo no concuerdan."
+  },
+  "groupsAddBlockedStorage": "El móvil no ha podido leer lo guardado. No ha cambiado nada: vuelve a intentarlo en un momento.",
+  "@groupsAddBlockedStorage": {
+    "description": "No se puede añadir: el almacenamiento no responde."
+  },
+  "groupsRemovePin": "Escribe tu PIN para quitar «{name}» de este móvil.",
+  "@groupsRemovePin": {
+    "description": "Pantalla del PIN antes de quitar un grupo.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRemoveBiometric": "Confirma que eres tú para quitar el grupo",
+  "@groupsRemoveBiometric": {
+    "description": "Huella o rostro antes de quitar un grupo."
+  },
+  "groupsRemoving": "Quitando «{name}»",
+  "@groupsRemoving": {
+    "description": "Mientras se quita un grupo.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRemoveFailed": "No se ha podido quitar «{name}». Sigue en este móvil.",
+  "@groupsRemoveFailed": {
+    "description": "Aviso: quitar un grupo ha fallado antes de decidirse.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "repairGroupTitle": "No se ha podido abrir «{name}»",
+  "@repairGroupTitle": {
+    "description": "Reparación, con varios grupos.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "repairOtherGroups": "Tus otros grupos siguen aquí.",
+  "@repairOtherGroups": {
+    "description": "Reparación: antes de los botones para abrir otro grupo."
+  },
+  "groupsOpenNamed": "Abrir «{name}»",
+  "@groupsOpenNamed": {
+    "description": "Botón: abre otro grupo del móvil.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "eraseAllConfirmGroups": "Se borran de este móvil todos tus grupos ({names}), el PIN y los ajustes, y la app vuelve a empezar de cero. No se puede deshacer. Los demás móviles de cada grupo conservan su copia.",
+  "@eraseAllConfirmGroups": {
+    "description": "«Borrar todo» con varios grupos.",
+    "placeholders": {
+      "names": {
+        "type": "String",
+        "example": "Casa, Los primos"
+      }
+    }
+  },
+  "eraseAllConfirmGroupsServer": "Antes, este móvil desconecta las webs que conectaste con él y sale de la sincronización de cada grupo. Si en alguno no queda nadie más conectado, también se borra su copia cifrada.",
+  "@eraseAllConfirmGroupsServer": {
+    "description": "«Borrar todo» con varios grupos que sincronizan."
+  },
+  "groupsSeeProblem": "Ver qué pasa",
+  "@groupsSeeProblem": {
+    "description": "Fila de la ficha de un grupo que no se abre."
+  },
+  "groupsBrokenTitle": "«{name}» no se puede abrir",
+  "@groupsBrokenTitle": {
+    "description": "Título de la pantalla de un grupo que no se abre.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsBrokenBody": "En este móvil no se pueden leer sus datos. No se ha borrado nada y los demás grupos funcionan.",
+  "@groupsBrokenBody": {
+    "description": "Explicación en la pantalla de un grupo que no se abre (falta una clave o está dañado)."
+  },
+  "groupsBrokenRecover": "Recuperar con mi código",
+  "@groupsBrokenRecover": {
+    "description": "Botón y título de la ayuda para recuperar un grupo que no se abre."
+  },
+  "groupsSearchAgain": "Volver a buscar los grupos",
+  "@groupsSearchAgain": {
+    "description": "Botón: vuelve a leer lo guardado y prueba otra vez."
+  },
+  "groupsOpenAnother": "Abrir otro grupo",
+  "@groupsOpenAnother": {
+    "description": "Botón de la pantalla de un grupo que no se abre: abre el selector."
+  },
+  "groupsSearched": "Grupos revisados. No se ha borrado nada.",
+  "@groupsSearched": {
+    "description": "Aviso: tras buscar otra vez, el grupo ya se abre."
+  },
+  "groupsStillBroken": "Sigue sin poder abrirse. No se ha borrado nada.",
+  "@groupsStillBroken": {
+    "description": "Aviso: tras buscar otra vez, el grupo sigue sin abrirse."
+  },
+  "groupsOpensAgain": "«{name}» ya se abre. No se ha borrado nada.",
+  "@groupsOpensAgain": {
+    "description": "Aviso: iba a quitarse un grupo que no se abría y ahora sí se abre.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRecoverOnlyEmpty": "Solo se puede en un móvil sin ningún grupo.",
+  "@groupsRecoverOnlyEmpty": {
+    "description": "Ayuda para recuperar con el código."
+  },
+  "groupsRecoverNothingReplaced": "Este móvil tiene otros grupos: aquí no se sustituye ni se borra nada.",
+  "@groupsRecoverNothingReplaced": {
+    "description": "Ayuda para recuperar con el código."
+  },
+  "groupsRecoverStep1": "Instala Gift Huddle en un móvil sin ningún grupo.",
+  "@groupsRecoverStep1": {
+    "description": "Primer paso para recuperar en otro móvil."
+  },
+  "groupsRecoverStep2": "Elige «{button}».",
+  "@groupsRecoverStep2": {
+    "description": "Segundo paso; button es el texto del botón de la bienvenida.",
+    "placeholders": {
+      "button": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupsRecoverStep3": "Usa las 24 palabras, el QR o el fichero de «{name}».",
+  "@groupsRecoverStep3": {
+    "description": "Tercer paso para recuperar en otro móvil.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Casa"
+      }
+    }
+  },
+  "groupJoinSheetHint": "Se añade aparte. Los que ya tienes no cambian.",
+  "@groupJoinSheetHint": {
+    "description": "Bajo «Unirme a un grupo»: no se toca lo que hay."
+  },
+  "groupJoinInvitedTitle": "Te invitan a otro grupo",
+  "@groupJoinInvitedTitle": {
+    "description": "Título al llegar una invitación con un grupo ya en el móvil."
+  },
+  "groupJoinInvitedBody": "Se añade aparte del tuyo. No cambia nada en el que ya tienes.",
+  "@groupJoinInvitedBody": {
+    "description": "Bajo «Te invitan a otro grupo»."
+  },
+  "groupJoinKnown": "Ya tienes este grupo en este móvil.",
+  "@groupJoinKnown": {
+    "description": "La invitación es de un grupo que ya está en el móvil."
+  },
+  "groupJoinRetrying": "Sin conexión. Se sigue intentando.",
+  "@groupJoinRetrying": {
+    "description": "La entrada sigue en marcha, pero el servidor no responde."
+  },
+  "groupJoinOneAtATime": "Tienes esta entrada a medias. Termínala o cancélala antes de abrir otra invitación.",
+  "@groupJoinOneAtATime": {
+    "description": "Se abrió otra invitación con una entrada a medias."
+  },
+  "groupJoinHalfwayNotice": "Te falta comparar un código para entrar en un grupo.",
+  "@groupJoinHalfwayNotice": {
+    "description": "Al abrir la app con una entrada sin terminar."
+  },
+  "groupJoinContinue": "Seguir",
+  "@groupJoinContinue": {
+    "description": "Botón: vuelve a la entrada que quedó a medias."
+  },
+  "groupJoinedNotice": "«{name}» ya está en este móvil.",
+  "@groupJoinedNotice": {
+    "description": "El otro móvil dio acceso con la pantalla de unirse cerrada.",
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "example": "Primos"
+      }
+    }
+  },
+  "groupJoinLostNotice": "No has entrado en el grupo: la invitación ya no vale. Pide otra.",
+  "@groupJoinLostNotice": {
+    "description": "Una entrada a medias que ya no se puede terminar."
+  },
+  "groupJoinDefaultName": "Grupo nuevo",
+  "@groupJoinDefaultName": {
+    "description": "Nombre que lleva un grupo recién añadido hasta que se elige otro."
+  },
+  "groupReconnectTitle": "Volver a conectar este grupo",
+  "@groupReconnectTitle": {
+    "description": "Volver a conectar un grupo que ya está en este móvil."
+  },
+  "groupReconnectHint": "Con el QR o el enlace de otro móvil del grupo.",
+  "@groupReconnectHint": {
+    "description": "Bajo «Volver a conectar este grupo»."
+  },
+  "groupReconnectOther": "Esta invitación es de otro grupo. Para añadirlo, elige «Unirme a otro grupo».",
+  "@groupReconnectOther": {
+    "description": "La invitación no es del grupo que se quiere volver a conectar."
+  },
+  "groupsAccessGiving": "Vas a dar acceso a",
+  "@groupsAccessGiving": {
+    "description": "Placa sobre el nombre del grupo al invitar."
+  },
+  "groupsAccessMatch": "Si coincide, entrará en",
+  "@groupsAccessMatch": {
+    "description": "Placa al comparar el código en el móvil que invita."
+  },
+  "groupsAccessWeb": "La web verá solo el grupo",
+  "@groupsAccessWeb": {
+    "description": "Placa al conectar la web."
+  },
+  "groupsAccessNobody": "Todavía nadie",
+  "@groupsAccessNobody": {
+    "description": "En la placa, un grupo sin personas."
+  },
+  "groupsAccessPhones": "{count, plural, one{Ahora solo la ve este móvil} other{Ya tienen acceso {count} móviles}}",
+  "@groupsAccessPhones": {
+    "description": "En la placa, cuántos móviles y navegadores tienen acceso.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsNotThisGroup": "No es este grupo",
+  "@groupsNotThisGroup": {
+    "description": "En la placa, abre el selector de grupos."
+  },
+  "groupsNameNotSent": "El nombre «{name}» no viaja: solo lo ves tú.",
+  "@groupsNameNotSent": {
+    "description": "Junto al enlace de invitación.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsCreateLink": "Crear enlace para «{name}»",
+  "@groupsCreateLink": {
+    "description": "Botón que crea la invitación con enlace.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsMatchGive": "Coinciden: dar acceso a «{name}»",
+  "@groupsMatchGive": {
+    "description": "Botón que da acceso tras comparar el código.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsScanConnect": "Escanear y conectar «{name}»",
+  "@groupsScanConnect": {
+    "description": "Botón que abre la cámara para conectar la web.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsCodeGivesAccess": "Este código da acceso a «{name}».",
+  "@groupsCodeGivesAccess": {
+    "description": "Sobre el QR de invitar.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsWebOneGroup": "Cada navegador ve un solo grupo. Si luego cambias de grupo en el móvil, la web no cambia.",
+  "@groupsWebOneGroup": {
+    "description": "Al conectar la web, con varios grupos."
+  },
+  "groupsAccessSent": "Acceso a «{name}» enviado. El otro móvil tiene que completar la conexión.",
+  "@groupsAccessSent": {
+    "description": "Tras dar acceso, con varios grupos.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupJoinAddedBeside": "Se añade aparte. «{name}» no cambia.",
+  "@groupJoinAddedBeside": {
+    "description": "Bajo cada paso de unirse a otro grupo.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupJoinNotNow": "Ahora no",
+  "@groupJoinNotNow": {
+    "description": "Cierra una invitación sin pedir nada."
+  },
+  "groupJoinNoChange": "No cambia",
+  "@groupJoinNoChange": {
+    "description": "Junto a cada grupo que ya se tiene, al unirse a otro."
+  },
+  "groupJoinAdded": "Se añade",
+  "@groupJoinAdded": {
+    "description": "Junto al grupo nuevo de la invitación."
+  },
+  "groupJoinReading": "Leyendo la invitación",
+  "@groupJoinReading": {
+    "description": "Título mientras se lee la invitación."
+  },
+  "groupJoinWaitingTitle": "Falta el otro móvil",
+  "@groupJoinWaitingTitle": {
+    "description": "Título mientras el otro móvil no ha enviado el código."
+  },
+  "groupJoinKeepOpen": "El otro móvil tiene que seguir en la pantalla de la invitación.",
+  "@groupJoinKeepOpen": {
+    "description": "Qué hay que hacer mientras no llega el código."
+  },
+  "groupJoinApprovalTitle": "Falta que te den acceso",
+  "@groupJoinApprovalTitle": {
+    "description": "Título tras confirmar el código en este móvil."
+  },
+  "groupJoinInstallingTitle": "Te han dado acceso",
+  "@groupJoinInstallingTitle": {
+    "description": "Título mientras se guarda el grupo."
+  },
+  "groupJoinInstallingBody": "Guardando el grupo en este móvil. Un momento.",
+  "@groupJoinInstallingBody": {
+    "description": "Mientras se guarda el grupo."
+  },
+  "groupJoinKnownOut": "Para sincronizarlo con quien te invita, vuelve a conectarlo.",
+  "@groupJoinKnownOut": {
+    "description": "La invitación es de un grupo de este móvil, que está fuera de él o, solo en su copia, se ha quedado en otra."
+  },
+  "groupJoinKnownOtherCopy": "Esta invitación es de otra copia de este grupo. Si te conectas a ella, este móvil dejará la que tiene ahora: quien siga en esa no verá lo que cambies aquí.",
+  "@groupJoinKnownOtherCopy": {
+    "description": "La invitación es de otra copia de un grupo de este móvil, y por lo que este sabe en la de aquí puede haber más móviles. También puede que le hayan quitado y aún no lo sepa: tiene que ser verdad en los dos casos, sin afirmar que ahora comparte con nadie. Se dice junto a «Volver a conectar» y en su confirmación."
+  },
+  "groupJoinKnownDisconnected": "Ya tienes este grupo, pero este móvil ya no está conectado a él. Si lo vuelves a conectar con esta invitación, lo de aquí se sustituye por lo del otro móvil y los cambios sin enviar se pierden.",
+  "@groupJoinKnownDisconnected": {
+    "description": "La invitación es de un grupo de este móvil al que ya no está conectado (le quitaron o dejó de sincronizar). Volver a conectarlo sustituye lo que tiene, no lo mezcla. Va encima de «Volver a conectar este grupo»."
+  },
+  "groupJoinCancelledTitle": "No has entrado",
+  "@groupJoinCancelledTitle": {
+    "description": "Título de una entrada cancelada."
+  },
+  "groupJoinGoneTitle": "La invitación ya no vale",
+  "@groupJoinGoneTitle": {
+    "description": "Título de una invitación caducada."
+  },
+  "groupJoinGoneBody": "Ha caducado o no se ha aceptado. Pide otra a quien te invitó.",
+  "@groupJoinGoneBody": {
+    "description": "Qué hacer si la invitación ya no vale."
+  },
+  "groupJoinUpdateTitle": "Hay que actualizar",
+  "@groupJoinUpdateTitle": {
+    "description": "Título si una de las dos versiones es antigua."
+  },
+  "groupJoinOfflineTitle": "Sin conexión",
+  "@groupJoinOfflineTitle": {
+    "description": "Título si no se ha llegado al servidor."
+  },
+  "groupJoinFailedTitle": "No se ha podido completar",
+  "@groupJoinFailedTitle": {
+    "description": "Título de un fallo sin causa conocida."
+  },
+  "groupJoinLeftover": "Puede que el otro móvil muestre este como conectado. Si es así, quítalo allí en «{screen}».",
+  "@groupJoinLeftover": {
+    "description": "Aviso tras terminar mal una entrada ya aprobada.",
+    "placeholders": {
+      "screen": {
+        "type": "String"
+      }
+    }
+  },
+  "groupJoinNoticeOpen": "Abrir",
+  "@groupJoinNoticeOpen": {
+    "description": "Botón del aviso de grupo añadido."
+  },
+  "groupReconnectPlate": "Vas a volver a conectar",
+  "@groupReconnectPlate": {
+    "description": "Sobre el nombre del grupo al volver a conectarlo."
+  },
+  "groupJoinUntouched": "{count, plural, one{El grupo que ya tienes no ha cambiado.} other{Los grupos que ya tienes no han cambiado.}}",
+  "@groupJoinUntouched": {
+    "description": "Tras no haber entrado en otro grupo.",
     "placeholders": {
       "count": {
         "type": "int"

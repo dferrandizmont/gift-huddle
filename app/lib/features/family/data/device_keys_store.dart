@@ -260,5 +260,5 @@ class DeviceKeysStore {
 
 /// El guardado de las claves del móvil.
 final deviceKeysStoreProvider = Provider<DeviceKeysStore>(
-  (ref) => DeviceKeysStore(ref.watch(secretStoreProvider)),
+  (ref) => DeviceKeysStore(ref.watch(activeGenerationSecretsProvider)),
 );

@@ -6,7 +6,7 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:cryptography/dart.dart' show DartSha256;
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/platform/task_runner.dart';
@@ -21,6 +21,7 @@ import '../../../core/sync/model.dart' show Collections;
 import '../../../core/sync/pairing_v2.dart' show SyncIdentityV2;
 import '../../../core/sync/protected_doc.dart' show SlotSet;
 import 'device_keys_store.dart';
+import 'family_index.dart';
 import 'generation_storage.dart';
 import 'storage.dart';
 import 'storage_providers.dart';
@@ -265,6 +266,7 @@ class FamilyStore {
     required SecretStore secrets,
     required FileStore files,
     required this._deviceKeys,
+    this._beforeListChange,
     this._runDocumentTask = runTask,
   }) : _secrets = GenerationSecretStore.active(secrets),
        _files = GenerationFileStore.active(files, secrets);
@@ -293,14 +295,52 @@ class FamilyStore {
   Future<T> runFamilyTask<T>(Future<T> Function() task) =>
       _runDocumentTask(task);
 
+  /// Raw inputs for the shadow migration. Read the original bytes with a
+  /// fixed prefix and never invoke load() or the local key generator.
+  static Future<
+    ({
+      String? identity,
+      String? familyKey,
+      String? syncIdentity,
+      String? localKey,
+      Uint8List? document,
+
+      /// The names, without prefix, of the keys that read as missing.
+      Set<String> missing,
+    })
+  >
+  readShadowSource(SecretStore secrets, FileStore files, String prefix) async {
+    final identity = await secrets.read('$prefix$_identityKey');
+    final familyKey = await secrets.read('$prefix$_familyKeyKey');
+    final syncIdentity = await secrets.read('$prefix$_syncV2Key');
+    final localKey = await secrets.read('$prefix$_localKeyKey');
+    return (
+      identity: identity,
+      familyKey: familyKey,
+      syncIdentity: syncIdentity,
+      localKey: localKey,
+      document: await files.read('$prefix$_docFile'),
+      missing: {
+        if (identity == null) _identityKey,
+        if (familyKey == null) _familyKeyKey,
+        if (syncIdentity == null) _syncV2Key,
+        if (localKey == null) _localKeyKey,
+      },
+    );
+  }
+
+  static Future<String> authenticateShadowDocument(
+    Uint8List document,
+    String localKey,
+  ) async => (await runTask(_readDocTask(document, localKey))).listId;
+
   /// What the key store holds in this namespace, consulted only when a read
   /// finds nothing. Null if it cannot be listed.
   Future<Set<String>?> _listedKeys() async {
-    final root = (_secrets as GenerationSecretStore).root;
-    if (root is! ListableSecretStore) return const {};
     try {
-      return (await root.listKeys()).toSet();
-    } on Object {
+      return await listedSecrets((_secrets as GenerationSecretStore).root) ??
+          const {};
+    } on FamilyStoreUnavailable {
       return null;
     }
   }
@@ -324,14 +364,15 @@ class FamilyStore {
     final selects = !scoped.fixedNamespace && scoped.syncId == null;
     if (!hasDoc && !selects) return null;
     final keys = await _listedKeys();
-    if (selects &&
-        keys != null &&
-        installedGenerationUnknown(
-          keys,
-          await GenerationDirectory.read(scoped.root),
-          await legacyFamilyPrefix(scoped.root),
-        )) {
-      throw const FamilyStoreUnavailable();
+    if (selects && keys != null) {
+      final directory = await GenerationDirectory.read(scoped.root);
+      final legacyPrefix = await legacyFamilyPrefix(scoped.root);
+      if (installedGenerationUnknown(keys, directory, legacyPrefix) ||
+          // It answers now, but this load looked in another namespace.
+          (directory?.prefixFor(directory.active) ?? legacyPrefix) !=
+              await scoped.prefix()) {
+        throw const FamilyStoreUnavailable();
+      }
     }
     return hasDoc ? _readListed(_identityKey, keys) : null;
   }
@@ -426,6 +467,7 @@ class FamilyStore {
 
   /// Restricted adapters own their storage and never run mobile recovery.
   bool get supportsRecovery => true;
+  bool get rebuildClockFromStoredStamp => false;
   Future<void> saveGiftDeleteIntent(
     FamilyDoc before,
     FamilyDoc after,
@@ -1692,6 +1734,18 @@ class FamilyStore {
   Future<bool> hasFamily() =>
       _inGeneration(() async => await _readIdentity() != null);
 
+  /// Whether the installation of a v2 family in this place ended: its identity
+  /// and its list are here, and nothing is left pending. A key store that says
+  /// «nothing» of something it holds is not an answer: it throws
+  /// [FamilyStoreUnavailable].
+  Future<bool> isInstalledWhole() => _inGeneration(() async {
+    if (await _readIdentity() == null) return false;
+    Future<String?> read(String name) async =>
+        await _secrets.read(name) ??
+        await _readListed(name, await _listedKeys());
+    return await read(_syncV2Key) != null && await read(_pendingV2Key) == null;
+  });
+
   /// La persona de «Yo» guardada, o null (también sin familia).
   /// Las personas anteriores de la identidad guardada
   /// ([FamilyIdentity.formerSelf]).
@@ -2344,9 +2398,24 @@ class FamilyStore {
     await _secrets.write(_identityKey, jsonEncode(identity.toJson()));
   });
 
+  // Phase A snapshots use the same queue as changes to the root identity.
+  Future<T> _withListLifecycle<T>(Future<T> Function() task) {
+    final selector = _secrets as GenerationSecretStore;
+    if (kIsWeb || selector.fixedNamespace || selector.syncId != null) {
+      return task();
+    }
+    return GenerationStorageQueue.on(
+      selector.root,
+      familyListQueueName,
+    ).run(task);
+  }
+
   /// Guarda una familia entera. La identidad va la última: es la que hace
   /// que la familia exista.
-  Future<void> saveFamily(StoredFamily family) => _inGeneration(() async {
+  Future<void> saveFamily(StoredFamily family) =>
+      _withListLifecycle(() => _inGeneration(() => _saveFamily(family)));
+
+  Future<void> _saveFamily(StoredFamily family) async {
     if (await _generationManaged()) {
       final rawIdentity = await _secrets.read(_identityKey);
       final key = await _secrets.read(_familyKeyKey);
@@ -2364,10 +2433,35 @@ class FamilyStore {
         );
       }
     }
+    if (await _replacesList(family.identity.listId)) {
+      await _announceListChange();
+    }
     await saveDoc(family.doc);
     await _secrets.write(_familyKeyKey, family.key.toBase64Url());
     await saveIdentity(family.identity);
-  });
+  }
+
+  Future<bool> _replacesList(String listId) async {
+    final selector = _secrets as GenerationSecretStore;
+    if (kIsWeb || selector.fixedNamespace || selector.syncId != null) {
+      return false;
+    }
+    try {
+      final raw = await _secrets.read(_identityKey);
+      return raw == null || (jsonDecode(raw) as Map)['listId'] != listId;
+    } on FormatException {
+      // The former list cannot be told any more: the new one is another.
+      return true;
+    } on TypeError {
+      return true;
+    }
+  }
+
+  /// Lets the index of the installation note that this root is about to hold
+  /// another list, or none (ADR 0012). If it cannot, nothing changes.
+  final Future<void> Function()? _beforeListChange;
+
+  Future<void> _announceListChange() async => _beforeListChange?.call();
 
   /// Stages a legacy join in a fresh namespace. A single pointer selects the
   /// new identity, its document and the destination's implicit format floor 1.
@@ -2385,7 +2479,11 @@ class FamilyStore {
     await requireNoUnreadSelector(selector.root);
     final id = SyncIdentityV2.newSyncId();
     final prefix = 'generation.$id.';
-    final secrets = GenerationSecretStore.pinned(selector.root, prefix);
+    final secrets = GenerationSecretStore.pinned(
+      selector.root,
+      prefix,
+      provisional: true,
+    );
     final destination = FamilyStore(
       secrets: secrets,
       files: GenerationFileStore((_files as GenerationFileStore).root, secrets),
@@ -2393,7 +2491,12 @@ class FamilyStore {
       runDocumentTask: _runDocumentTask,
     );
     await destination.saveFamily(family);
-    await selector.root.write(legacyFamilyNamespaceKey, id);
+    await _withListLifecycle(() async {
+      if (await _replacesList(family.identity.listId)) {
+        await _announceListChange();
+      }
+      await selector.root.write(legacyFamilyNamespaceKey, id);
+    });
     _loadedActivation = (0, prefix);
     _slotsCache = null;
   }
@@ -2401,13 +2504,18 @@ class FamilyStore {
   /// Borra todo lo guardado, incluida la clave local y las claves del
   /// móvil y de sorpresas (son de esta familia). Primero los secretos y la
   /// identidad al final: si se corta a medias no quedan secretos huérfanos.
-  /// Rechaza generaciones conservadas: «Borrar todo» confirmado debe usar
-  /// GenerationStore.eraseAllConfirmed antes del reset del controlador.
-  Future<void> clear() => _inGeneration(() async {
+  /// Rechaza generaciones conservadas. La instalación coordina «Borrar todo».
+  Future<void> clear() => _withListLifecycle(() => _inGeneration(_clear));
+
+  Future<void> _clear() async {
     if (await _generationManaged()) {
       throw const FamilyStoreException(
         'generación conservada para recuperación',
       );
+    }
+    final selector = _secrets as GenerationSecretStore;
+    if (!selector.fixedNamespace && selector.syncId == null) {
+      await _announceListChange();
     }
     _slotsCache = null;
     await _files.delete('family.protection');
@@ -2466,13 +2574,7 @@ class FamilyStore {
     await _files.delete(_registryFile);
     await _files.delete(_docFile);
     await _secrets.delete(_identityKey);
-  });
-
-  /// Inventory before a confirmed full wipe. Read encrypted indexes before
-  /// deleting anything, so an interrupted wipe can replay the saved inventory
-  /// even after the platform secure store has been swept.
-  Future<({Set<String> secrets, Set<String> files})>
-  confirmedEraseInventory() => _eraseInventory(readIndexes: true);
+  }
 
   Future<({Set<String> secrets, Set<String> files})> _eraseInventory({
     required bool readIndexes,
@@ -2566,19 +2668,18 @@ class FamilyStore {
     if (!scoped.recoveryStaging) throw StateError('not recovery staging');
     final prefix = await scoped.prefix();
     final directory = await GenerationDirectory.read(scoped.root);
-    if (directory == null) {
-      final legacyPrefix = await legacyFamilyPrefix(scoped.root);
-      if (prefix == legacyPrefix) return;
-      // The key store may hold a selector that it has just failed to read,
-      // and this namespace may be the installed family.
-      if (scoped.root case final ListableSecretStore root) {
-        try {
-          final keys = (await root.listKeys()).toSet();
-          if (installedGenerationUnknown(keys, directory, legacyPrefix)) return;
-        } on Object {
-          return;
-        }
-      }
+    final installed = await legacyFamilyPrefix(scoped.root);
+    if (prefix == installed) return;
+    final rootSecrets = scoped.root;
+    final listed = rootSecrets is ListableSecretStore
+        ? (await rootSecrets.listKeys()).toSet()
+        : null;
+    // A selector that is there and reads as absent could be naming this one.
+    if (listed != null &&
+        (prefix.startsWith('generation.')
+            ? installedGenerationUnknown(listed, directory, installed)
+            : directory == null && listed.contains(generationDirectoryKey))) {
+      return;
     }
     if (directory != null &&
         directory.entries.keys.any(
@@ -2601,13 +2702,17 @@ class FamilyStore {
         (await rootFiles.listNames()).where((n) => n.startsWith(prefix)),
       );
     }
+    final secrets = {
+      ...inventory.secrets,
+      ...?listed?.where((n) => n.startsWith(prefix)),
+    };
     final ageFile = '$prefix$recoveryWorkspaceAgeFile';
     files.remove(ageFile);
     for (final file in files) {
       await rootFiles.delete(file);
     }
-    for (final key in inventory.secrets) {
-      await scoped.root.delete(key);
+    for (final key in secrets) {
+      await rootSecrets.delete(key);
     }
     await rootFiles.delete(ageFile);
   });
@@ -2774,8 +2879,9 @@ class FamilyStore {
 /// El guardado de la familia, sobre los almacenes de la app.
 final familyStoreProvider = Provider<FamilyStore>(
   (ref) => FamilyStore(
-    secrets: ref.watch(secretStoreProvider),
-    files: ref.watch(fileStoreProvider),
+    secrets: ref.watch(activeGenerationSecretsProvider),
+    files: ref.watch(activeGenerationFilesProvider),
+    beforeListChange: ref.watch(beforeFamilyListChangeProvider),
     deviceKeys: ref.watch(deviceKeysStoreProvider),
   ),
 );

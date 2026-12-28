@@ -20,6 +20,7 @@ import '../../../core/sync/family_candidate.dart'
 import '../../../core/sync/legacy_contribution.dart';
 import '../../../core/sync/protected_doc.dart' show kMaxSlotsPerList;
 import '../../../core/sync/renewal_protocol.dart';
+import 'http_sync_clock.dart';
 import 'sync_transport.dart';
 import 'sync_transport_common.dart';
 
@@ -1043,6 +1044,34 @@ typedef V2Send = Future<SyncResponse> Function(
 /// código.
 typedef V2Socket = Stream<SyncEvent> Function(Uri uri, List<String> protocols);
 
+extension V2ServerTime on SyncV2Transport {
+  HttpSyncClock? get _serverClock => switch (this) {
+    final SyncV2Client client => client.serverClock,
+    _ => null,
+  };
+
+  DateTime? get serverNow => _serverClock?.serverNow;
+  bool get needsServerTimeRefresh => _serverClock?.needsRefresh ?? false;
+
+  Future<void> checkUploadClock(
+    V2Auth auth,
+    void Function(DateTime? serverNow) check, {
+    int? version,
+  }) async {
+    final serverClock = _serverClock;
+    if (serverClock == null) {
+      check(null);
+      return;
+    }
+    await serverClock.checkUpload(
+      check,
+      refresh: () async {
+        await getList(auth, ifNoneMatch: version);
+      },
+    );
+  }
+}
+
 /// [SyncV2Transport] sobre el `send` de un transporte de la app.
 class SyncV2Client implements SyncV2Transport {
   /// Crea el cliente hacia [base].
@@ -1050,6 +1079,7 @@ class SyncV2Client implements SyncV2Transport {
     required this.base,
     required this.sendRequest,
     this.openSocket,
+    this.serverClock,
   });
 
   /// Dirección base.
@@ -1060,6 +1090,7 @@ class SyncV2Client implements SyncV2Transport {
 
   /// Cómo se abre el WebSocket (null: sin WebSocket).
   final V2Socket? openSocket;
+  final HttpSyncClock? serverClock;
 
   Uri _uri(String path) => base.replace(path: path);
 
@@ -1538,6 +1569,7 @@ class SyncV2Client implements SyncV2Transport {
     int? ifNoneMatch,
     bool requireWorkerError = true,
   }) async {
+    final observeDate = serverClock?.startRequest();
     final r = await sendRequest(
       'GET',
       _uri(_list(auth)),
@@ -1545,6 +1577,7 @@ class SyncV2Client implements SyncV2Transport {
         if (ifNoneMatch != null) 'If-None-Match': _etag(ifNoneMatch),
       }),
     );
+    observeDate?.call(r.status, r.headers);
     if (requireWorkerError) _checkWorkerError(r);
     switch (r.status) {
       case 200:

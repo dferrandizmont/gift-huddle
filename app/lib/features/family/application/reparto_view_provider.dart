@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/prefs/shared_preferences_provider.dart';
+import '../../../core/prefs/family_preferences.dart';
 
 /// Las dos vistas de Reparto: la rejilla (B) y la lista por ocasión (C).
 enum RepartoView {
@@ -21,7 +21,7 @@ class RepartoViewNotifier extends Notifier<RepartoView> {
 
   @override
   RepartoView build() {
-    final stored = ref.watch(sharedPreferencesProvider).getString(prefsKey);
+    final stored = ref.watch(familyPreferencesProvider).getString(prefsKey);
     return stored == 'occasion' ? RepartoView.occasion : RepartoView.grid;
   }
 
@@ -33,7 +33,7 @@ class RepartoViewNotifier extends Notifier<RepartoView> {
     state = view;
     unawaited(
       ref
-          .read(sharedPreferencesProvider)
+          .read(familyPreferencesProvider)
           .setString(
             prefsKey,
             view == RepartoView.occasion ? 'occasion' : 'grid',

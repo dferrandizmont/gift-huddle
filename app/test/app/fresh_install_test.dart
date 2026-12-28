@@ -115,6 +115,26 @@ void main() {
     expect(files.files[kFamilyDocFileName], [1, 2, 3]);
   });
 
+  test(
+    'iPhone sin marca conserva un manifiesto de una raíz con prefijo',
+    () async {
+      const manifest = 'families.AAAAAAAAAAAAAAAAAAAAAA.family.manifest';
+      await files.writeAtomic(manifest, Uint8List.fromList([7]));
+      expect(
+        await clearKeychainOnFreshInstall(
+          prefs: await mockPrefs(),
+          files: files,
+          wipeSecureStorage: wipe,
+          isIOS: true,
+        ),
+        isFalse,
+      );
+      expect(wipes, 0);
+      expect(marked(files), isTrue);
+      expect(await files.read(manifest), [7]);
+    },
+  );
+
   group('la marca antigua, en las preferencias', () {
     test('se migra al fichero sin borrar nada, y la preferencia se quita '
         'para que no viaje en las copias', () async {

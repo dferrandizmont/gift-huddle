@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/platform/monotonic.dart';
+import '../../family/data/family_index.dart' show familyIndexActiveFile;
 import '../../family/data/storage.dart';
 import '../../family/data/storage_providers.dart';
 import '../data/biometrics.dart';
@@ -90,7 +92,7 @@ class LockController extends AsyncNotifier<AppLockState> {
   SecretStore get _secrets => ref.read(secretStoreProvider);
 
   @override
-  Future<AppLockState> build() async {
+  FutureOr<AppLockState> build() async {
     final config = await _readConfig();
     final enabled = config.enabled ?? true;
     final pinSet = await _readPinSet(enabled: enabled);
@@ -104,21 +106,29 @@ class LockController extends AsyncNotifier<AppLockState> {
     );
   }
 
-  /// Without an inventory, only a phone with no list at all has no PIN.
+  /// Whether there is a PIN now, without changing what the app shows.
+  Future<bool> hasPin() async =>
+      _readPinSet(enabled: (await _readConfig()).enabled ?? true);
+
+  /// Without an inventory, only a phone with no list at all has no PIN. One
+  /// that has had a group keeps its PIN also after removing the last one.
   Future<bool> _readPinSet({required bool enabled}) async {
     try {
       return await _vault.isSet(expected: enabled);
     } on LockSecretUnavailable catch (e) {
-      if (e.listed || await _hasFamilyDocument()) rethrow;
+      if (e.listed || await _hasFamilyTraces()) rethrow;
       return false;
     }
   }
 
-  Future<bool> _hasFamilyDocument() async {
+  Future<bool> _hasFamilyTraces() async {
     final files = ref.read(fileStoreProvider);
     return files is! ListableFileStore ||
         (await files.listNames()).any(
-          (name) => name == 'family.doc' || name.endsWith('.family.doc'),
+          (name) =>
+              name == familyIndexActiveFile ||
+              name == 'family.doc' ||
+              name.endsWith('.family.doc'),
         );
   }
 

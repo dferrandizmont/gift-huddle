@@ -16,6 +16,7 @@ import 'recovery_file_parts.dart';
 import 'recovery_file_problem.dart';
 import 'recovery_parts.dart';
 import 'recovery_problem.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// «Guardar en un fichero» (ADR 0008): se abre desde la pantalla de las
 /// palabras, con el código de esa entrega ([display]). Explica qué es el
@@ -178,7 +179,7 @@ class _RecoveryFileSaveScreenState
           problem?.inner == RecoveryProblem.rotationCancelled) {
         // Con estas palabras ya no hay nada que guardar.
         _flow.cancel();
-        Navigator.of(context).pop(false);
+        closeOwnRoute(context, false);
         onCancelled();
       } else if (mounted && problem != null) {
         ref.read(hapticsProvider).error();
@@ -216,7 +217,7 @@ class _RecoveryFileSaveScreenState
 
   void _close() {
     _flow.cancel();
-    Navigator.of(context).pop(_saved);
+    closeOwnRoute(context, _saved);
   }
 
   // ---- Pantalla

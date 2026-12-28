@@ -111,7 +111,7 @@ Future<void> _openDevices(WidgetTester tester, FakePhone phone) async {
   await tester.runAsync(() => familyOf(phone).markPaired(peerName: 'Nora'));
   await pumpRegalos(tester, phone);
   await openSettings(tester);
-  await tapVisible(tester, find.text('Móviles de la familia'));
+  await tapVisible(tester, find.text('Móviles del grupo'));
 }
 
 void main() {
@@ -245,14 +245,14 @@ void main() {
         );
         await tapVisible(tester, row);
         expect(
-          find.textContaining('salió de la familia el último móvil'),
+          find.textContaining('salió del grupo el último móvil'),
           findsOneWidget,
         );
         expect(tester.takeException(), isNull);
         await tapVisible(tester, find.text('Entendido'));
         expect(departed.calls, contains('dismissDeparture:lista-antigua'));
         expect(
-          find.textContaining('salió de la familia el último móvil'),
+          find.textContaining('salió del grupo el último móvil'),
           findsNothing,
         );
         expect(find.text('Crear código de recuperación'), findsOneWidget);
@@ -468,7 +468,7 @@ void main() {
       for (var i = 0; i < 6; i++) {
         await tester.pump(const Duration(milliseconds: 120));
       }
-      final row = find.widgetWithText(SettingsRow, 'Móviles de la familia');
+      final row = find.widgetWithText(SettingsRow, 'Móviles del grupo');
       await tester.ensureVisible(row);
       await tester.pump();
       await tester.tap(row);

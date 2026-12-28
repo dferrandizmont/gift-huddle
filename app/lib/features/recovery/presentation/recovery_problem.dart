@@ -38,8 +38,7 @@ enum RecoveryProblem {
   /// Este móvil no tiene servidor al que hablar.
   unavailable,
 
-  /// El código es de otra familia y sustituiría la de este móvil: pide
-  /// confirmación.
+  /// Este móvil ya tiene una familia: el código solo sirve en uno vacío.
   otherFamily,
 
   /// La copia cifrada no ha quedado preparada en el servidor.
@@ -52,6 +51,9 @@ enum RecoveryProblem {
   /// La persona de «Yo» cambió (o hay una invalidación pendiente) y el código
   /// ya no es el de la persona actual: hay que crear uno nuevo.
   personChanged,
+
+  /// Este móvil perdió los datos de su código: hay que crear uno nuevo.
+  lost,
 
   /// Falta aceptar el aviso de cómo se guardan las sorpresas.
   notice,
@@ -84,8 +86,11 @@ RecoveryProblem recoveryProblemOf(String? code) => switch (code) {
   'protocol' ||
   'tooLarge' ||
   'recovery_too_large' => RecoveryProblem.unsupported,
+  'recovery_journal_replaced' => RecoveryProblem.lost,
   'not_configured' => RecoveryProblem.unavailable,
-  'different_family' || 'existing_v1_family' => RecoveryProblem.otherFamily,
+  'has_family' ||
+  'different_family' ||
+  'existing_v1_family' => RecoveryProblem.otherFamily,
   'publication_pending' => RecoveryProblem.notReady,
   'restore_pending' => RecoveryProblem.restorePending,
   'privacy_notice_required' => RecoveryProblem.notice,
@@ -138,10 +143,6 @@ bool recoveryProblemAllowsRetry(RecoveryProblem problem) =>
     problem == RecoveryProblem.notice ||
     problem == RecoveryProblem.other;
 
-/// Los que piden confirmar antes de sustituir la familia de este móvil.
-bool recoveryProblemNeedsReplace(RecoveryProblem problem) =>
-    problem == RecoveryProblem.otherFamily;
-
 /// El título de [problem].
 String recoveryProblemTitle(AppLocalizations l10n, RecoveryProblem problem) =>
     switch (problem) {
@@ -158,6 +159,7 @@ String recoveryProblemTitle(AppLocalizations l10n, RecoveryProblem problem) =>
       RecoveryProblem.notReady => l10n.recoveryProblemNotReadyTitle,
       RecoveryProblem.restorePending => l10n.recoveryProblemPendingTitle,
       RecoveryProblem.personChanged => l10n.recoveryProblemPersonTitle,
+      RecoveryProblem.lost => l10n.recoveryProblemLostTitle,
       RecoveryProblem.notice => l10n.recoveryProblemNoticeTitle,
       RecoveryProblem.rotationCancelled =>
         l10n.recoveryProblemRotationCancelledTitle,
@@ -219,6 +221,7 @@ String recoveryProblemBody(
       RecoveryProblem.notReady => l10n.recoveryProblemNotReadyBody,
       RecoveryProblem.restorePending => l10n.recoveryProblemPendingBody,
       RecoveryProblem.personChanged => l10n.recoveryProblemPersonBody,
+      RecoveryProblem.lost => l10n.recoveryProblemLostBody,
       RecoveryProblem.notice => l10n.recoveryProblemNoticeBody,
       RecoveryProblem.rotationCancelled =>
         l10n.recoveryProblemRotationCancelledBody,

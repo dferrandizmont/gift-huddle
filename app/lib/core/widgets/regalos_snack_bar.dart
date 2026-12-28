@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../layout/pane_scope.dart';
@@ -84,37 +86,72 @@ SnackBar regalosSnackBar(
   final shifted =
       WindowClass.of(context).usesRail &&
       (besideRail ?? PaneScope.anchorOf(context) != null);
-  if (!shifted) {
+  final rail = shifted ? RegalosLayout.railWidth : 0.0;
+  // Con botón flotante también se sube en la tablet: sus 480 lo pisaban. Lo
+  // que falta sobre el margen de abajo que el aviso ya lleva.
+  final below = math.max(
+    0.0,
+    lift -
+        (Theme.of(context).snackBarTheme.insetPadding?.bottom ?? _bottomMargin),
+  );
+  if (rail == 0 && below == 0) {
     return _resized(snackBar, width: RegalosLayout.snackBarWidth);
   }
-  // El `Scaffold` solo sabe centrar el aviso en sí mismo. Se le da un aviso
-  // un raíl más ancho, centrado en la ventana, que solo pinta (y solo recibe
-  // toques) en la parte que no cae del lado del raíl: esa parte mide 480 y
-  // queda centrada en el área de contenido, también al girar.
-  const rail = EdgeInsetsDirectional.only(start: RegalosLayout.railWidth);
+  // El `Scaffold` solo sabe centrar el aviso en sí mismo y no admite ancho y
+  // margen a la vez. Se le da un aviso más grande que solo pinta (y solo
+  // recibe toques) en su parte: la que no cae del lado del raíl, que mide 480
+  // y queda centrada en el área de contenido, y la que queda sobre el botón.
+  // Con el ancho fijo, también se mantiene al girar.
   final shape =
       snackBar.shape ??
       Theme.of(context).snackBarTheme.shape ??
       const RoundedRectangleBorder(borderRadius: RegalosShape.card);
+  // El hueco de abajo va en el margen interior del aviso, por fuera del texto
+  // y de la acción, para que los dos sigan alineados; entonces el aire del
+  // texto lo pone el contenido.
+  final air = below > 0 ? _contentAir : 0.0;
   return _resized(
     snackBar,
-    width: RegalosLayout.snackBarWidth + RegalosLayout.railWidth,
-    shape: _InsetShape(shape, rail),
-    content: Padding(padding: rail, child: snackBar.content),
+    width: RegalosLayout.snackBarWidth + rail,
+    shape: _InsetShape(
+      shape,
+      EdgeInsetsDirectional.only(start: rail, bottom: below),
+    ),
+    padding: below == 0
+        ? null
+        : EdgeInsetsDirectional.only(
+            start: _contentStart,
+            end: snackBar.action != null ? _actionEnd : _contentStart,
+            bottom: below,
+          ),
+    content: Padding(
+      padding: EdgeInsetsDirectional.only(start: rail, top: air, bottom: air),
+      child: snackBar.content,
+    ),
     hitTestBehavior: HitTestBehavior.deferToChild,
   );
 }
+
+/// Las medidas de un aviso flotante de Material, para rehacerlas cuando hay
+/// que darle un margen interior: el margen de abajo, el del texto a los lados
+/// y arriba y abajo, y el del final si lleva acción (con ese, «Deshacer» queda
+/// a la misma distancia del borde).
+const double _bottomMargin = 10;
+const double _contentStart = 16;
+const double _contentAir = 14;
+const double _actionEnd = 16 / 3;
 
 /// Una copia de [snackBar] con otra [action] y todo lo demás igual.
 SnackBar snackBarWithAction(SnackBar snackBar, SnackBarAction action) =>
     _resized(snackBar, width: snackBar.width, action: action);
 
-/// Una copia de [snackBar] con otro ancho y, si se dan, otra forma, otro
-/// contenido, otra acción y otra manera de recibir toques.
+/// Una copia de [snackBar] con otro ancho y, si se dan, otros márgenes, otra
+/// forma, otro contenido, otra acción y otra manera de recibir toques.
 SnackBar _resized(
   SnackBar snackBar, {
   double? width,
   EdgeInsetsGeometry? margin,
+  EdgeInsetsGeometry? padding,
   ShapeBorder? shape,
   Widget? content,
   HitTestBehavior? hitTestBehavior,
@@ -124,7 +161,7 @@ SnackBar _resized(
   content: content ?? snackBar.content,
   backgroundColor: snackBar.backgroundColor,
   elevation: snackBar.elevation,
-  padding: snackBar.padding,
+  padding: padding ?? snackBar.padding,
   width: width,
   margin: margin ?? snackBar.margin,
   shape: shape ?? snackBar.shape,

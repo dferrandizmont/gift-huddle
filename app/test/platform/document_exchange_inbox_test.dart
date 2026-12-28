@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/platform/document_exchange_native.dart';
+import 'package:regalos/core/sync/envelope.dart';
 
 /// Revisión de seguridad: iOS guarda en `Documents/Inbox` una copia de cada
 /// `.regalos` que se abre con la app. «Borrar todo» (`clearExports`) pide al
@@ -38,6 +39,24 @@ void main() {
         .setMockMethodCallHandler(kIncomingChannel, null);
     temp.deleteSync(recursive: true);
   });
+
+  test(
+    'two exports in one minute keep their own bytes and visible name',
+    () async {
+      final native = exchange();
+      final name = envelopeFileName(DateTime(2026, 12, 25, 8, 30));
+      final first = await native.exportBytes(Uint8List.fromList([1]), name);
+      final second = await native.exportBytes(Uint8List.fromList([2]), name);
+      expect(first.name, name);
+      expect(second.name, name);
+      expect(first.path, isNot(second.path));
+      expect(await first.readAsBytes(), [1]);
+      expect(await second.readAsBytes(), [2]);
+      await native.clearExports();
+      expect(await File(first.path).exists(), isFalse);
+      expect(await File(second.path).exists(), isFalse);
+    },
+  );
 
   test('en iPhone, además de los exportados, vacía Inbox por el canal '
       'nativo', () async {

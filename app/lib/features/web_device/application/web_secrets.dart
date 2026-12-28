@@ -13,6 +13,8 @@
 //   `absorbWebInbox` y `buildWebInbox` en `protected_doc.dart`.
 library;
 
+import 'package:clock/clock.dart';
+
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
@@ -349,7 +351,13 @@ class WebSecrets {
       }
     }
     _cache.removeWhere((key, _) => !live.contains(key));
-    final (verified, _) = await SlotSet.verified(wanted, view: chosen);
+    final serverTime = transport.serverNow;
+    final (verified, _) = await (serverTime == null
+        ? SlotSet.verified(wanted, view: chosen)
+        : withClock(
+            Clock.fixed(serverTime),
+            () => SlotSet.verified(wanted, view: chosen),
+          ));
     check();
     final unverified = <String>{};
     for (final ref in relevant) {

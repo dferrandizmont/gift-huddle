@@ -204,7 +204,7 @@ void main() {
   });
 
   group('unirse a otra familia', () {
-    test('con datos exige replace', () async {
+    test('con datos no entra: nunca sustituye', () async {
       final a = track(await phoneWithFamily('A'));
       final c = track(await phoneWithFamily('C'));
       final qr = await pairing(a).qrTextForPairing();
@@ -222,14 +222,9 @@ void main() {
       );
       expect((await stateOf(c)).listId, oldList);
       expect((await stateOf(c)).view.gifts, hasLength(1));
-
-      final result = await pairing(c).joinFromQr(qr, replace: true);
-      expect(result.replacedFamily, isTrue);
-      expect((await stateOf(c)).listId, (await stateOf(a)).listId);
-      expect((await stateOf(c)).view.gifts, isEmpty);
     });
 
-    test('sin datos no hace falta replace', () async {
+    test('sin datos entra', () async {
       final a = track(await phoneWithFamily('A'));
       final empty = track(FakePhone());
       await ctl(empty).createFamily(deviceName: 'Vacío');
@@ -239,7 +234,7 @@ void main() {
       expect((await stateOf(empty)).listId, (await stateOf(a)).listId);
     });
 
-    test('la misma lista con otra clave exige replace', () async {
+    test('la misma lista con otra clave no entra', () async {
       final a = track(await phoneWithFamily('A'));
       final b = track(FakePhone());
       await pairing(b).joinFromQr(await pairing(a).qrTextForPairing());
@@ -257,11 +252,6 @@ void main() {
       );
       expect(ctl(b).familyKey, goodKey);
       expect((await stateOf(b)).view.gifts, hasLength(1));
-
-      final result = await pairing(b).joinFromQr(other, replace: true);
-      expect(result.replacedFamily, isTrue);
-      expect(ctl(b).familyKey, isNot(goodKey));
-      expect((await stateOf(b)).view.gifts, isEmpty);
     });
 
     test('un texto que no es un QR de la app da su error', () async {

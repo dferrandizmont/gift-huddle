@@ -116,6 +116,10 @@ class PinVault {
   Duration? _waitStartedAt;
   Duration _waitLength = Duration.zero;
 
+  /// The attempts that could not be written: they count all the same while the
+  /// app is open.
+  (int, DateTime?, DateTime?)? _unwritten;
+
   /// Iteraciones con las que se hashea un PIN nuevo.
   final int iterations;
 
@@ -188,6 +192,7 @@ class PinVault {
 
   /// Borra el PIN y los fallos.
   Future<void> clear() async {
+    _unwritten = null;
     await _secrets.delete(_pinKey);
     await _secrets.delete(_throttleKey);
   }
@@ -224,6 +229,7 @@ class PinVault {
     }
     if (matches) {
       _waitStartedAt = null;
+      _unwritten = null;
       if (failures != 0 || until != null) {
         // The PIN is right: failing to write it down does not shut the owner
         // out. The old attempts stay noted, and the next time it is tried again.
@@ -240,20 +246,27 @@ class PinVault {
     until = wait == Duration.zero ? null : clock.now().add(wait);
     _waitStartedAt = wait == Duration.zero ? null : _monotonic();
     _waitLength = wait;
-    await _writeThrottle(failures, until);
+    try {
+      await _writeThrottle(failures, until);
+    } on Object {
+      _unwritten = (failures, until, clock.now());
+    }
     return PinWrong(failures: failures, waitUntil: until);
   }
 
   /// With a PIN there is always a record, also of zero failures: a missing one
   /// is then suspicious, and normal use never needs the inventory.
-  Future<void> _writeThrottle(int failures, DateTime? until) => _secrets.write(
-    _throttleKey,
-    jsonEncode(<String, Object?>{
-      'failures': failures,
-      'until': until?.millisecondsSinceEpoch,
-      if (failures != 0) 'last': clock.now().millisecondsSinceEpoch,
-    }),
-  );
+  Future<void> _writeThrottle(int failures, DateTime? until) async {
+    await _secrets.write(
+      _throttleKey,
+      jsonEncode(<String, Object?>{
+        'failures': failures,
+        'until': until?.millisecondsSinceEpoch,
+        if (failures != 0) 'last': clock.now().millisecondsSinceEpoch,
+      }),
+    );
+    _unwritten = null;
+  }
 
   /// Hasta cuándo sigue la espera, o `null` si ya pasó.
   ///
@@ -283,6 +296,7 @@ class PinVault {
   }
 
   Future<(int, DateTime?, DateTime?)> _readThrottle() async {
+    if (_unwritten case final unwritten?) return unwritten;
     var raw = await _secrets.read(_throttleKey);
     if (raw == null) {
       try {

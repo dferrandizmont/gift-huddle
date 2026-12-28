@@ -24,6 +24,7 @@ import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gifts_notice.dart';
 import '../../family/application/hidden_gifts.dart';
@@ -257,13 +258,16 @@ class BudgetScreen extends ConsumerWidget {
               bottom: 24 + MediaQuery.paddingOf(context).bottom,
             ),
             children: [
-              ScreenHeader(
-                eyebrow: l10n.navOccasions,
-                title: l10n.budgetTitle,
-                subtitle: budgetSubtitleText(l10n, budget),
-                backLabel: l10n.backTo(l10n.navOccasions),
-                onBack: () =>
-                    context.canPop() ? context.pop() : context.go('/occasions'),
+              WithGroupName(
+                child: ScreenHeader(
+                  eyebrow: l10n.navOccasions,
+                  title: l10n.budgetTitle,
+                  subtitle: budgetSubtitleText(l10n, budget),
+                  backLabel: l10n.backTo(l10n.navOccasions),
+                  onBack: () => context.canPop()
+                      ? context.pop()
+                      : context.go('/occasions'),
+                ),
               ),
               if (pending)
                 const Padding(

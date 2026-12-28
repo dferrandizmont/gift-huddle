@@ -350,7 +350,9 @@ void main() {
       expect(find.textContaining('Mínimo 15 caracteres'), findsOneWidget);
       expect(find.textContaining('elegidas al azar'), findsOneWidget);
       expect(
-        find.textContaining('Aún podrás recuperar la lista con las 24 palabras'),
+        find.textContaining(
+          'Aún podrás recuperar la lista con las 24 palabras',
+        ),
         findsOneWidget,
       );
       expect(tester.widget<FilledButton>(saveButton).onPressed, isNull);
@@ -849,7 +851,7 @@ void main() {
               supportedLocales: AppLocalizations.supportedLocales,
               routerConfig: phone.container.read(routerProvider),
               builder: (_, child) => RecoveryFileListener(
-                navigatorKey: rootNavigatorKey,
+                navigatorKey: phone.container.read(rootNavigationProvider).key,
                 child: ValueListenableBuilder(
                   valueListenable: ready,
                   builder: (_, visible, _) =>
@@ -860,7 +862,10 @@ void main() {
           ),
         ),
       );
-      expect(rootNavigatorKey.currentContext, isNull);
+      expect(
+        phone.container.read(rootNavigationProvider).key.currentContext,
+        isNull,
+      );
       await tester.pumpAndSettle();
       expect(tester.binding.hasScheduledFrame, isFalse);
       expect(

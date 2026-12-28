@@ -375,23 +375,25 @@ void main() {
     return record['title'] as String?;
   }
 
-  Future<void> pumpGiftTitles(WidgetTester tester, ProviderContainer container) =>
-      tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: Consumer(
-            builder: (context, ref, child) {
-              final gifts = ref.watch(familyFullViewProvider).allGifts;
-              return Column(
-                children: [
-                  for (final gift in gifts)
-                    Text(gift.title, textDirection: TextDirection.ltr),
-                ],
-              );
-            },
-          ),
-        ),
-      );
+  Future<void> pumpGiftTitles(
+    WidgetTester tester,
+    ProviderContainer container,
+  ) => tester.pumpWidget(
+    UncontrolledProviderScope(
+      container: container,
+      child: Consumer(
+        builder: (context, ref, child) {
+          final gifts = ref.watch(familyFullViewProvider).allGifts;
+          return Column(
+            children: [
+              for (final gift in gifts)
+                Text(gift.title, textDirection: TextDirection.ltr),
+            ],
+          );
+        },
+      ),
+    ),
+  );
 
   test(
     'a real isolate opens a signed slot with a verified view and keyring',
@@ -543,7 +545,10 @@ void main() {
     expect(find.text('Tren'), findsOneWidget);
     expect(store.started.isCompleted, isFalse);
     expect(
-      container.read(familyControllerProvider).requireValue.authorizationRevision,
+      container
+          .read(familyControllerProvider)
+          .requireValue
+          .authorizationRevision,
       same(revision),
     );
   });
@@ -601,7 +606,10 @@ void main() {
             expect(find.text('Tren'), findsNothing);
           }
           expect(deletion.authorizationRevision, same(revision));
-          expect(container.read(authorizedProjectionProvider).isLoading, isTrue);
+          expect(
+            container.read(authorizedProjectionProvider).isLoading,
+            isTrue,
+          );
         } finally {
           store.release.complete();
         }
@@ -666,7 +674,10 @@ void main() {
           expect(empty, findsNothing);
         }
 
-        Future<void> checkFramesUntil(bool Function() done, String reason) async {
+        Future<void> checkFramesUntil(
+          bool Function() done,
+          String reason,
+        ) async {
           for (var frame = 0; frame < 300; frame++) {
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 10)),
@@ -822,7 +833,9 @@ void main() {
   ) async {
     final phone = (await tester.runAsync(() async {
       final (phone, _, _) = await createPhone();
-      final controller = phone.container.read(familyControllerProvider.notifier);
+      final controller = phone.container.read(
+        familyControllerProvider.notifier,
+      );
       expect(await controller.deleteGiftWithUndo('s0'), isTrue);
       phone.restart();
       await phone.container.read(familyControllerProvider.future);
@@ -837,10 +850,8 @@ void main() {
         container: phone.container,
         child: ValueListenableBuilder<bool>(
           valueListenable: visible,
-          builder: (_, visible, child) => TickerMode(
-            enabled: visible,
-            child: child!,
-          ),
+          builder: (_, visible, child) =>
+              TickerMode(enabled: visible, child: child!),
           child: const ReopenedGiftDeleteNotice(child: SizedBox()),
         ),
       ),
@@ -852,59 +863,73 @@ void main() {
     final undo = tester.widget<SnackBarAction>(find.byType(SnackBarAction));
     await tester.runAsync(() async {
       undo.onPressed();
-      final controller = phone.container.read(familyControllerProvider.notifier);
+      final controller = phone.container.read(
+        familyControllerProvider.notifier,
+      );
       await controller.flushPendingDeletes();
       await phone.container.read(authorizedProjectionProvider.future);
     });
     expect(paintedTitle(phone), 'Bloques');
   });
 
-  test('publishing a common deletion keeps the open scope during resealing', () async {
-    final (phone, store, _) = await createPhone(worker: FakeWorkerV2());
-    final container = phone.container;
-    final sync = container.read(syncControllerProvider.notifier);
-    final controller = container.read(familyControllerProvider.notifier);
-    await sync.syncNow();
-    expect(container.read(syncControllerProvider).phase, SyncPhase.synced);
-    await container.read(authorizedProjectionProvider.future);
-    expect(paintedTitle(phone), 'Bloques');
-    expect(await controller.deleteGiftWithUndo('public'), isTrue);
-    await controller.flushPendingDeletes();
-    await container.read(authorizedProjectionProvider.future);
-    final syncState = V2SyncState.fromJson(await store.readSyncV2State());
-    await store.saveSyncV2State(
-      syncState.copyWith(deferred: {...syncState.deferred, 'nora'}).toJson(),
-    );
+  test(
+    'publishing a common deletion keeps the open scope during resealing',
+    () async {
+      final (phone, store, _) = await createPhone(worker: FakeWorkerV2());
+      final container = phone.container;
+      final sync = container.read(syncControllerProvider.notifier);
+      final controller = container.read(familyControllerProvider.notifier);
+      await sync.syncNow();
+      expect(container.read(syncControllerProvider).phase, SyncPhase.synced);
+      await container.read(authorizedProjectionProvider.future);
+      expect(paintedTitle(phone), 'Bloques');
+      expect(await controller.deleteGiftWithUndo('public'), isTrue);
+      await controller.flushPendingDeletes();
+      await container.read(authorizedProjectionProvider.future);
+      final syncState = V2SyncState.fromJson(await store.readSyncV2State());
+      await store.saveSyncV2State(
+        syncState.copyWith(deferred: {...syncState.deferred, 'nora'}).toJson(),
+      );
 
-    final frames = <(String?, bool)>[];
-    final subscription = container.listen(projectedFamilyDocProvider, (_, doc) {
-      frames.add((
-        doc.record(Collections.gifts, 's0')?['title'] as String?,
-        doc.record(Collections.gifts, 'public')?.isDeleted ?? false,
-      ));
-    }, fireImmediately: true);
-    addTearDown(subscription.close);
-    store.pauseSlotWrite = true;
-    final round = sync.syncNow();
-    const timeout = Duration(seconds: 10);
-    try {
-      final writing = await Future.any([
-        store.savingSlots.future.then((_) => true),
-        round.then((_) => false),
-      ]).timeout(timeout);
-      expect(writing, isTrue, reason: 'The sync round must reseal the open slot');
+      final frames = <(String?, bool)>[];
+      final subscription = container.listen(projectedFamilyDocProvider, (
+        _,
+        doc,
+      ) {
+        frames.add((
+          doc.record(Collections.gifts, 's0')?['title'] as String?,
+          doc.record(Collections.gifts, 'public')?.isDeleted ?? false,
+        ));
+      }, fireImmediately: true);
+      addTearDown(subscription.close);
+      store.pauseSlotWrite = true;
+      final round = sync.syncNow();
+      const timeout = Duration(seconds: 10);
+      try {
+        final writing = await Future.any([
+          store.savingSlots.future.then((_) => true),
+          round.then((_) => false),
+        ]).timeout(timeout);
+        expect(
+          writing,
+          isTrue,
+          reason: 'The sync round must reseal the open slot',
+        );
+        await container.pump();
+        expect(container.read(authorizedProjectionProvider).isLoading, isTrue);
+        expect(frames.last, ('Bloques', true));
+      } finally {
+        store.releaseSlots.complete();
+      }
+      await round.timeout(timeout);
+      expect(container.read(syncControllerProvider).phase, SyncPhase.synced);
+      await container
+          .read(authorizedProjectionProvider.future)
+          .timeout(timeout);
       await container.pump();
-      expect(container.read(authorizedProjectionProvider).isLoading, isTrue);
-      expect(frames.last, ('Bloques', true));
-    } finally {
-      store.releaseSlots.complete();
-    }
-    await round.timeout(timeout);
-    expect(container.read(syncControllerProvider).phase, SyncPhase.synced);
-    await container.read(authorizedProjectionProvider.future).timeout(timeout);
-    await container.pump();
-    expect(frames, everyElement(('Bloques', true)));
-  });
+      expect(frames, everyElement(('Bloques', true)));
+    },
+  );
 
   testWidgets('a slot update preserves an authorized gift draft', (
     tester,
@@ -943,7 +968,10 @@ void main() {
     late Future<void> round;
     try {
       await tester.runAsync(() async {
-        final current = container.read(familyControllerProvider).requireValue.doc;
+        final current = container
+            .read(familyControllerProvider)
+            .requireValue
+            .doc;
         final clock = HlcClock(node: family.leo.id, last: current.maxStamp);
         final remote = await SealedSlot.seal(
           writerKeys: family.leo.keys,
@@ -1016,69 +1044,73 @@ void main() {
   });
 
   for (final change in ['unrelated', 'reassigned', 'deleted']) {
-    testWidgets('the open gift editor follows the current projection: $change', (
-      tester,
-    ) async {
-      final (phone, store, _) = (await tester.runAsync(createPhone))!;
-      final container = phone.container;
-      final gift = container
-          .read(familyFullViewProvider)
-          .allGifts
-          .singleWhere((g) => g.id == 'public');
-      var closed = false;
-      await pumpThemed(
-        tester,
-        UncontrolledProviderScope(
-          container: container,
-          child: GiftEditorScreen(
-            gift: gift,
-            asPanel: true,
-            onClose: (_) => closed = true,
+    testWidgets(
+      'the open gift editor follows the current projection: $change',
+      (tester) async {
+        final (phone, store, _) = (await tester.runAsync(createPhone))!;
+        final container = phone.container;
+        final gift = container
+            .read(familyFullViewProvider)
+            .allGifts
+            .singleWhere((g) => g.id == 'public');
+        var closed = false;
+        await pumpThemed(
+          tester,
+          UncontrolledProviderScope(
+            container: container,
+            child: GiftEditorScreen(
+              gift: gift,
+              asPanel: true,
+              onClose: (_) => closed = true,
+            ),
           ),
-        ),
-      );
-      final fields = find.descendant(
-        of: find.byType(GiftEditorScreen),
-        matching: find.byType(TextField),
-      );
-      expect(fields, findsWidgets);
-      final clock = HlcClock(node: family.leo.id, last: common.maxStamp);
-      final changed = switch (change) {
-        'unrelated' => common.set(clock, Collections.recipients, 'nora-home', {
-          'colorIndex': 4,
-        }),
-        'reassigned' => common.set(clock, Collections.gifts, gift.id, {
-          'recipientId': 'aritz',
-        }),
-        _ => common.delete(clock, Collections.gifts, gift.id),
-      };
-      final visible = change == 'unrelated';
-      store.pauseAfterDocWrite = true;
-      try {
-        await tester.runAsync(() async {
-          await container
-              .read(familyControllerProvider.notifier)
-              .mergeRemote(changed, fromNode: family.leo.id);
-          unawaited(container.read(authorizedProjectionProvider.future));
-          await store.started.future.timeout(const Duration(seconds: 5));
-        });
-        for (var frame = 0; frame < 3; frame++) {
-          await tester.pump();
-          expect(fields, visible ? findsWidgets : findsNothing);
-          expect(closed, isFalse);
+        );
+        final fields = find.descendant(
+          of: find.byType(GiftEditorScreen),
+          matching: find.byType(TextField),
+        );
+        expect(fields, findsWidgets);
+        final clock = HlcClock(node: family.leo.id, last: common.maxStamp);
+        final changed = switch (change) {
+          'unrelated' => common.set(
+            clock,
+            Collections.recipients,
+            'nora-home',
+            {'colorIndex': 4},
+          ),
+          'reassigned' => common.set(clock, Collections.gifts, gift.id, {
+            'recipientId': 'aritz',
+          }),
+          _ => common.delete(clock, Collections.gifts, gift.id),
+        };
+        final visible = change == 'unrelated';
+        store.pauseAfterDocWrite = true;
+        try {
+          await tester.runAsync(() async {
+            await container
+                .read(familyControllerProvider.notifier)
+                .mergeRemote(changed, fromNode: family.leo.id);
+            unawaited(container.read(authorizedProjectionProvider.future));
+            await store.started.future.timeout(const Duration(seconds: 5));
+          });
+          for (var frame = 0; frame < 3; frame++) {
+            await tester.pump();
+            expect(fields, visible ? findsWidgets : findsNothing);
+            expect(closed, isFalse);
+          }
+        } finally {
+          store.release.complete();
         }
-      } finally {
-        store.release.complete();
-      }
-      await tester.runAsync(
-        () => container.read(authorizedProjectionProvider.future),
-      );
-      await tester.pump();
-      // El cierre es posfotograma: aquí los campos ya deben estar retirados.
-      expect(fields, visible ? findsWidgets : findsNothing);
-      expect(closed, !visible);
-      await tester.pumpAndSettle();
-    });
+        await tester.runAsync(
+          () => container.read(authorizedProjectionProvider.future),
+        );
+        await tester.pump();
+        // El cierre es posfotograma: aquí los campos ya deben estar retirados.
+        expect(fields, visible ? findsWidgets : findsNothing);
+        expect(closed, !visible);
+        await tester.pumpAndSettle();
+      },
+    );
   }
 
   test('a common-only sync keeps open gifts in every projection', () async {
@@ -1243,119 +1275,150 @@ void main() {
     expect(paintedTitle(phone), isNull);
   });
 
-  test('a new device in the same generation does not inherit revocation', () async {
-    final worker = FakeWorkerV2();
-    final (phone, store, keys) = await createPhone(worker: worker);
-    final container = phone.container;
-    worker.tamper = (_, _, _) => SyncResponse(
-      403,
-      const {},
-      Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
-    );
-    await container.read(syncControllerProvider.notifier).syncNow();
-    expect(container.read(syncControllerProvider).phase, SyncPhase.removed);
-    expect(await container.read(syncProjectionRevokedProvider.future), isTrue);
-    expect(
-      (await container.read(localRegistryViewProvider.future))!.selfApproved,
-      isTrue,
-    );
-
-    final replacement = await Phone.create('new-aritz-phone', 'aritz', 4);
-    await store.clear();
-    await keys.restore(replacement.keys);
-    await store.saveFamily(
-      StoredFamily(
-        identity: FamilyIdentity(
-          listId: kListId,
-          node: replacement.id,
-          deviceName: 'Aritz',
-          selfRecipientId: 'aritz',
-          paired: true,
-        ),
-        key: familyKey,
-        doc: common,
-      ),
-    );
-    await store.saveSyncV2(
-      SyncIdentityV2(
-        listId: kListId,
-        deviceId: replacement.id,
-        syncId: _syncId,
-      ),
-    );
-    await store.saveRegistry(
-      await registryOf([replacement, family.leo, family.nora]),
-    );
-    container.invalidate(familyControllerProvider);
-    await container.read(familyControllerProvider.future);
-    container.invalidate(localRegistryReadProvider);
-    final view = (await container.read(localRegistryViewProvider.future))!;
-    expect(view.self.deviceId, replacement.id);
-    expect(view.selfApproved, isTrue);
-    expect(await container.read(syncProjectionRevokedProvider.future), isFalse);
-  });
-
-  for (final common4 in [false, true]) {
-    final format = common4 ? 'RG 4' : 'RG 1';
-    test('giver impact hides surprises after service revocation ($format)', () async {
+  test(
+    'a new device in the same generation does not inherit revocation',
+    () async {
       final worker = FakeWorkerV2();
-      final (phone, _, _) = await createPhone(worker: worker, common4: common4);
+      final (phone, store, keys) = await createPhone(worker: worker);
       final container = phone.container;
-      final controller = container.read(familyControllerProvider.notifier);
-      expect(
-        (await controller.giverAliasDeleteImpact('nosotros'))
-            .affectedGifts.map((gift) => gift.title),
-        contains('Bloques'),
-      );
       worker.tamper = (_, _, _) => SyncResponse(
         403,
         const {},
         Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
       );
       await container.read(syncControllerProvider.notifier).syncNow();
+      expect(container.read(syncControllerProvider).phase, SyncPhase.removed);
+      expect(
+        await container.read(syncProjectionRevokedProvider.future),
+        isTrue,
+      );
       expect(
         (await container.read(localRegistryViewProvider.future))!.selfApproved,
         isTrue,
       );
-      expect(
-        (await controller.giverAliasDeleteImpact('nosotros'))
-            .affectedGifts.map((gift) => gift.title),
-        isNot(contains('Bloques')),
-      );
-    });
 
-    test('auxiliary sync hides surprises before saving revocation ($format)', () async {
-      final worker = FakeWorkerV2();
-      final (phone, store, _) = await createPhone(worker: worker, common4: common4);
-      final container = phone.container;
-      expect(paintedTitle(phone), 'Bloques');
-      final saved = V2SyncState.fromJson(await store.readSyncV2State());
-      await store.saveSyncV2State(saved.copyWith(
-        health: V2Health(unbackedCredentials: ['unbacked-phone']),
-      ).toJson());
-      worker.tamper = (_, _, _) => SyncResponse(
-        403,
-        const {},
-        Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
+      final replacement = await Phone.create('new-aritz-phone', 'aritz', 4);
+      await store.clear();
+      await keys.restore(replacement.keys);
+      await store.saveFamily(
+        StoredFamily(
+          identity: FamilyIdentity(
+            listId: kListId,
+            node: replacement.id,
+            deviceName: 'Aritz',
+            selfRecipientId: 'aritz',
+            paired: true,
+          ),
+          key: familyKey,
+          doc: common,
+        ),
       );
-      store.pauseRevocationWrite = true;
-      final result = expectLater(
-        container.read(v2ResolutionActionsProvider)
-            .revokeUnbackedCredential('unbacked-phone'),
-        throwsA(isA<V2RevokedException>()),
+      await store.saveSyncV2(
+        SyncIdentityV2(
+          listId: kListId,
+          deviceId: replacement.id,
+          syncId: _syncId,
+        ),
       );
-      try {
-        await store.savingRevocation.future.timeout(const Duration(seconds: 5));
-        expect(paintedTitle(phone), isNull);
-        expect(
-          V2SyncState.fromJson(await store.readSyncV2State()).health?.revokedByOthers,
-          isFalse,
+      await store.saveRegistry(
+        await registryOf([replacement, family.leo, family.nora]),
+      );
+      container.invalidate(familyControllerProvider);
+      await container.read(familyControllerProvider.future);
+      container.invalidate(localRegistryReadProvider);
+      final view = (await container.read(localRegistryViewProvider.future))!;
+      expect(view.self.deviceId, replacement.id);
+      expect(view.selfApproved, isTrue);
+      expect(
+        await container.read(syncProjectionRevokedProvider.future),
+        isFalse,
+      );
+    },
+  );
+
+  for (final common4 in [false, true]) {
+    final format = common4 ? 'RG 4' : 'RG 1';
+    test(
+      'giver impact hides surprises after service revocation ($format)',
+      () async {
+        final worker = FakeWorkerV2();
+        final (phone, _, _) = await createPhone(
+          worker: worker,
+          common4: common4,
         );
-      } finally {
-        store.releaseRevocation.complete();
-        await result;
-      }
-    });
+        final container = phone.container;
+        final controller = container.read(familyControllerProvider.notifier);
+        expect(
+          (await controller.giverAliasDeleteImpact('nosotros')).affectedGifts
+              .map((gift) => gift.title),
+          contains('Bloques'),
+        );
+        worker.tamper = (_, _, _) => SyncResponse(
+          403,
+          const {},
+          Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
+        );
+        await container.read(syncControllerProvider.notifier).syncNow();
+        expect(
+          (await container.read(localRegistryViewProvider.future))!
+              .selfApproved,
+          isTrue,
+        );
+        expect(
+          (await controller.giverAliasDeleteImpact('nosotros')).affectedGifts
+              .map((gift) => gift.title),
+          isNot(contains('Bloques')),
+        );
+      },
+    );
+
+    test(
+      'auxiliary sync hides surprises before saving revocation ($format)',
+      () async {
+        final worker = FakeWorkerV2();
+        final (phone, store, _) = await createPhone(
+          worker: worker,
+          common4: common4,
+        );
+        final container = phone.container;
+        expect(paintedTitle(phone), 'Bloques');
+        final saved = V2SyncState.fromJson(await store.readSyncV2State());
+        await store.saveSyncV2State(
+          saved
+              .copyWith(
+                health: V2Health(unbackedCredentials: ['unbacked-phone']),
+              )
+              .toJson(),
+        );
+        worker.tamper = (_, _, _) => SyncResponse(
+          403,
+          const {},
+          Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
+        );
+        store.pauseRevocationWrite = true;
+        final result = expectLater(
+          container
+              .read(v2ResolutionActionsProvider)
+              .revokeUnbackedCredential('unbacked-phone'),
+          throwsA(isA<V2RevokedException>()),
+        );
+        try {
+          await store.savingRevocation.future.timeout(
+            const Duration(seconds: 5),
+          );
+          expect(paintedTitle(phone), isNull);
+          expect(
+            V2SyncState.fromJson(await store.readSyncV2State())
+                .health
+                ?.revokedByOthers,
+            isFalse,
+          );
+        } finally {
+          store.releaseRevocation.complete();
+          await result;
+        }
+      },
+    );
   }
 
   test('scope deletion signals before removing the protected copy', () async {

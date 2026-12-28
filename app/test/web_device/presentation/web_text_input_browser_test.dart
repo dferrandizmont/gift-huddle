@@ -121,7 +121,10 @@ void main() {
       scope.container.read(routerProvider).go(AppRoutes.settings);
       await tester.pumpAndSettle();
 
-      final navigator = rootNavigatorKey.currentState!;
+      final navigator = scope.container
+          .read(rootNavigationProvider)
+          .key
+          .currentState!;
       unawaited(openGiftEditor(navigator.context, recipientId: 'nora'));
       await tester.pumpAndSettle();
       final titleField = find.widgetWithText(

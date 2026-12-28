@@ -5,11 +5,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/prefs/shared_preferences_provider.dart';
+import '../../../core/prefs/family_preferences.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../l10n/app_localizations.dart';
 import '../application/own_gifts_notice.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Avisa, una sola vez, de que en este móvil ya no se ven los regalos para su
 /// persona (tras actualizar o al conectar otro móvil), y de que el móvil se ha
@@ -74,7 +75,7 @@ class _OwnGiftsNoticeListenerState
       return;
     }
     final notice = nextOwnGiftsNotice(
-      ref.read(sharedPreferencesProvider),
+      ref.read(familyPreferencesProvider),
       situation,
     );
     if (notice == null) return;
@@ -156,7 +157,7 @@ class OwnGiftsNoticeDialog extends StatelessWidget {
           const SizedBox(height: 20),
           FilledButton(
             style: regalosDialogPrimaryStyle(t),
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => closeOwnRoute(context),
             child: Text(l10n.actionUnderstood),
           ),
         ],

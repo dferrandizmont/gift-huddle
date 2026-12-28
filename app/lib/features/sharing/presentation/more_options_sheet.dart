@@ -7,22 +7,27 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Lo que se decide en la hoja «Más opciones» y hace la pantalla al cerrarla.
 enum MoreChoice {
-  /// Unir este móvil a otra familia leyendo su QR.
-  scanQr,
+  /// Unirse a otro grupo, aparte de los que hay.
+  join,
 
-  /// Unir este móvil a otra familia con un enlace de invitación.
-  pasteLink,
+  /// Volver a conectar este grupo leyendo el QR de otro de sus móviles.
+  reconnectQr,
+
+  /// Volver a conectar este grupo con un enlace de invitación.
+  reconnectLink,
 
   /// Dejar de sincronizar (ya confirmado).
   stopSync,
 }
 
-/// Abre la hoja «Más opciones» de «Móviles de la familia»: unir este móvil a
-/// otra familia, dejar de sincronizar (solo con [canStopSync]) y cómo se
-/// protege la lista ([showPrivacy], si la versión sincroniza).
+/// Abre la hoja «Más opciones» de «Móviles del grupo»: volver a conectarlo
+/// (con [canReconnect]: este móvil está fuera), unirse a otro, dejar de
+/// sincronizar (solo con [canStopSync]) y cómo se protege la lista
+/// ([showPrivacy], si la versión sincroniza).
 ///
 /// Cada fila lleva a su paso dentro de la misma hoja: el paso entra por la
 /// derecha y la hoja cambia de alto con `snap`. «Dejar de sincronizar» se
@@ -31,20 +36,29 @@ Future<MoreChoice?> showMoreOptionsSheet(
   BuildContext context, {
   required bool canStopSync,
   required bool showPrivacy,
+  bool canReconnect = false,
 }) => showRegalosSheet<MoreChoice>(
   context,
   flat: true,
   isScrollControlled: true,
   useSafeArea: true,
-  builder: (_) =>
-      _MoreSheet(canStopSync: canStopSync, showPrivacy: showPrivacy),
+  builder: (_) => _MoreSheet(
+    canStopSync: canStopSync,
+    showPrivacy: showPrivacy,
+    canReconnect: canReconnect,
+  ),
 );
 
-enum _Step { menu, joinOther, stop, privacy }
+enum _Step { menu, reconnect, stop, privacy }
 
 class _MoreSheet extends StatefulWidget {
-  const _MoreSheet({required this.canStopSync, required this.showPrivacy});
+  const _MoreSheet({
+    required this.canStopSync,
+    required this.showPrivacy,
+    required this.canReconnect,
+  });
 
+  final bool canReconnect;
   final bool canStopSync;
   final bool showPrivacy;
 
@@ -61,7 +75,7 @@ class _MoreSheetState extends State<_MoreSheet> {
     _back = back;
   });
 
-  void _done(MoreChoice choice) => Navigator.of(context).pop(choice);
+  void _done(MoreChoice choice) => closeOwnRoute(context, choice);
 
   @override
   Widget build(BuildContext context) {
@@ -97,11 +111,18 @@ class _MoreSheetState extends State<_MoreSheet> {
         children = [
           SheetHeading(title: l10n.devicesMore),
           Divider(height: 1, thickness: 1, color: t.separator),
+          if (widget.canReconnect)
+            SettingsRow(
+              icon: SettingsIcons.link,
+              title: l10n.groupReconnectTitle,
+              hint: l10n.groupReconnectHint,
+              onTap: () => _go(_Step.reconnect),
+            ),
           SettingsRow(
             icon: SettingsIcons.leave,
             title: l10n.devicesJoinOther,
             hint: l10n.devicesJoinOtherHint,
-            onTap: () => _go(_Step.joinOther),
+            onTap: () => _done(MoreChoice.join),
           ),
           if (widget.canStopSync)
             SettingsRow(
@@ -118,28 +139,24 @@ class _MoreSheetState extends State<_MoreSheet> {
               onTap: () => _go(_Step.privacy),
             ),
         ];
-      case _Step.joinOther:
+      case _Step.reconnect:
         children = [
           SheetHeading(
-            title: l10n.devicesJoinOther,
+            title: l10n.groupReconnectTitle,
             backLabel: backLabel,
             onBack: toMenu,
           ),
-          padded([
-            WarningBox(l10n.devicesJoinOtherWarning),
-            const SizedBox(height: 12),
-          ]),
           SheetDoor(
             icon: SettingsIcons.qr,
             title: l10n.devicesScanTitle,
             hint: l10n.devicesScanHint,
-            onTap: () => _done(MoreChoice.scanQr),
+            onTap: () => _done(MoreChoice.reconnectQr),
           ),
           SheetDoor(
             icon: SettingsIcons.link,
             title: l10n.devicesPasteLinkTitle,
             hint: l10n.devicesPasteLinkHint,
-            onTap: () => _done(MoreChoice.pasteLink),
+            onTap: () => _done(MoreChoice.reconnectLink),
           ),
         ];
       case _Step.stop:
@@ -165,7 +182,7 @@ class _MoreSheetState extends State<_MoreSheet> {
               child: Text(l10n.syncStopTitle),
             ),
             const SizedBox(height: 8),
-            ghost(l10n.actionCancel, () => Navigator.of(context).pop()),
+            ghost(l10n.actionCancel, () => closeOwnRoute(context)),
           ]),
         ];
       case _Step.privacy:
@@ -181,7 +198,7 @@ class _MoreSheetState extends State<_MoreSheet> {
               style: t.styles.body.copyWith(color: t.textSecondary),
             ),
             const SizedBox(height: 16),
-            ghost(l10n.actionUnderstood, () => Navigator.of(context).pop()),
+            ghost(l10n.actionUnderstood, () => closeOwnRoute(context)),
           ]),
         ];
     }

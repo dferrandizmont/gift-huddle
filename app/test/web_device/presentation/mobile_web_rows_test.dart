@@ -127,10 +127,10 @@ void main() {
         'móvil, como siempre', (tester) async {
       await _open(tester, rows: const [_self, _phoneNora, _webNora]);
       expect(find.text('Web de Nora'), findsOneWidget);
-      expect(find.text('Ordenador conectado a esta familia'), findsOneWidget);
+      expect(find.text('Ordenador conectado a este grupo'), findsOneWidget);
       // El móvil de Nora sigue con su nombre y su frase de siempre.
       expect(find.text('Nora'), findsOneWidget);
-      expect(find.text('Conectado a esta familia'), findsOneWidget);
+      expect(find.text('Conectado a este grupo'), findsOneWidget);
       // El contador cuenta todos los dispositivos activos.
       expect(find.text('3'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
@@ -377,7 +377,7 @@ void main() {
       );
       expect(notice, findsNWidgets(2));
       expect(find.text('1'), findsOneWidget);
-      expect(find.text('Ordenador conectado a esta familia'), findsNothing);
+      expect(find.text('Ordenador conectado a este grupo'), findsNothing);
       await _tapText(tester, 'Web');
       expect(notice.hitTestable(), findsOneWidget);
       expect(find.text('Quitar esta web'), findsOneWidget);

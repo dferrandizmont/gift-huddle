@@ -15,6 +15,9 @@ import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 
 import 'recovery_audit_test.dart' show AuditWorker;
+
+import 'package:regalos/features/settings/application/installation_erase.dart';
+
 import 'recovery_engine_test.dart' show family, StoredPhone, sid;
 
 void main() {
@@ -1129,7 +1132,12 @@ void main() {
         'recovery.read.$sid.family.scope.orphan',
         Uint8List(1),
       );
-      await p.generations.eraseAllConfirmed();
+      await InstallationErase(
+        secrets: p.secrets,
+        files: p.files,
+        wipeSecrets: p.secrets.eraseAllSecrets,
+        finishLocalReset: () async {},
+      ).confirm();
       workspaceEmpty(p);
       expect(p.secrets.values, isEmpty);
     },

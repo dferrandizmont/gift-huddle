@@ -5,6 +5,7 @@ import '../../../core/motion/stagger.dart';
 import '../../../core/motion/success_mark.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
 
@@ -181,14 +182,14 @@ class _ConfirmSheet extends StatelessWidget {
                         minimumSize: const Size(44, 48),
                         shape: _buttonShape,
                       ),
-                      onPressed: () => Navigator.of(context).pop(true),
+                      onPressed: () => closeOwnRoute(context, true),
                       child: Text(l10n.selfChangeConfirmAction),
                     ),
                     const SizedBox(height: 8),
                     _ghost(
                       t,
                       l10n.actionCancel,
-                      () => Navigator.of(context).pop(false),
+                      () => closeOwnRoute(context, false),
                     ),
                   ],
                 ),
@@ -256,20 +257,20 @@ class _PendingSheet extends StatelessWidget {
                       minimumSize: const Size(44, 48),
                       shape: _buttonShape,
                     ),
-                    onPressed: () => Navigator.of(context).pop(true),
+                    onPressed: () => closeOwnRoute(context, true),
                     child: Text(l10n.deviceReviewOpen),
                   ),
                   const SizedBox(height: 8),
                   _ghost(
                     t,
                     l10n.deviceApproveLater,
-                    () => Navigator.of(context).pop(false),
+                    () => closeOwnRoute(context, false),
                   ),
                 ] else
                   _ghost(
                     t,
                     l10n.actionUnderstood,
-                    () => Navigator.of(context).pop(false),
+                    () => closeOwnRoute(context, false),
                   ),
               ],
             ),
@@ -312,7 +313,7 @@ class _ExhaustedSheet extends StatelessWidget {
                   _ghost(
                     t,
                     l10n.actionUnderstood,
-                    () => Navigator.of(context).pop(),
+                    () => closeOwnRoute(context),
                   ),
                 ],
               ),

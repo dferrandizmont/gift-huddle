@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 /// Almacenamiento seguro de claves y textos pequeños (Keystore en Android,
@@ -31,9 +32,29 @@ abstract interface class FileRevisionStore implements FileStore {
   Future<Object?> readRevision(String name, {required int headerLength});
 }
 
+Future<Object?> readStorageRevision(
+  FileStore store,
+  String name, {
+  required int headerLength,
+}) async {
+  if (store is FileRevisionStore) {
+    return store.readRevision(name, headerLength: headerLength);
+  }
+  final bytes = await store.read(name);
+  if (bytes == null) return null;
+  return (bytes.length, base64Encode(bytes.take(headerLength).toList()));
+}
+
 /// Confirmed cryptographic erasure, including secrets unknown to this version.
 abstract interface class ErasableSecretStore implements SecretStore {
   Future<void> eraseAllSecrets();
+}
+
+/// Remembers what it read, also that a name was not there.
+abstract interface class CachedSecretStore implements SecretStore {
+  /// Everything is read again from the keychain. «Try again» depends on it: a
+  /// keychain that answered «nothing» once would keep answering it.
+  Future<void> forgetReads();
 }
 
 /// Inventory of secure-storage names without exposing stored values.

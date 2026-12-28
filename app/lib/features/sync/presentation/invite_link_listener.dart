@@ -6,13 +6,9 @@ import 'package:go_router/go_router.dart';
 
 import '../../../app/root_navigator.dart';
 import '../../../l10n/app_localizations.dart';
-import '../../family/application/family_controller.dart';
-import '../../lock/application/lock_controller.dart';
 import '../../lock/application/lock_gate_state.dart';
-import '../../recovery/application/recovery_hold.dart';
 
 import '../application/pairing_v2_controller.dart';
-import '../application/replace_join_hold.dart';
 import '../invites/incoming_invite.dart';
 import 'join_invite_screen.dart';
 
@@ -39,20 +35,18 @@ class InviteLinkListener extends ConsumerStatefulWidget {
 class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
   bool _scheduled = false;
   bool _joining = false;
-  late final RecoveryHold _hold = ref.read(recoveryHoldProvider);
+  late final _navigatorObserver = ref.read(rootNavigationProvider).observer;
 
   @override
   void initState() {
     super.initState();
-    rootNavigatorObserver.addListener(_retryWhenReady);
-    _hold.addListener(_retryWhenReady);
+    _navigatorObserver.addListener(_retryWhenReady);
     _retryWhenReady();
   }
 
   @override
   void dispose() {
-    rootNavigatorObserver.removeListener(_retryWhenReady);
-    _hold.removeListener(_retryWhenReady);
+    _navigatorObserver.removeListener(_retryWhenReady);
     super.dispose();
   }
 
@@ -84,13 +78,7 @@ class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
       ref.read(incomingInviteProvider.notifier).consume();
       return;
     }
-    if (lockGateContent(
-          family: ref.read(familyControllerProvider),
-          lock: ref.read(lockControllerProvider),
-          recoveryHeld: _hold.value,
-          replacingFamily: ref.read(replaceJoinHoldProvider).value,
-        ) !=
-        LockGateContent.none) {
+    if (ref.read(lockGateContentProvider) != LockGateContent.none) {
       return;
     }
     final navigator = widget.navigatorKey.currentState;
@@ -151,8 +139,7 @@ class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
       }
     });
     ref.listen<String?>(incomingInviteProvider, (_, _) => _retryWhenReady());
-    ref.listen(familyControllerProvider, (_, _) => _retryWhenReady());
-    ref.listen(lockControllerProvider, (_, _) => _retryWhenReady());
+    ref.listen(lockGateContentProvider, (_, _) => _retryWhenReady());
     return widget.child;
   }
 }

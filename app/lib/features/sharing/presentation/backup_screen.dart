@@ -13,10 +13,15 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/sync/envelope.dart' show parseShared;
+import '../../groups/application/groups_view_provider.dart';
+import '../../groups/presentation/group_flows.dart';
+import '../application/incoming_share.dart' show listIdOfCopy;
 import '../../settings/presentation/settings_column.dart';
 import '../application/share_service.dart';
 import 'share_dialogs.dart';
 import 'share_error_text.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Ajustes › Copia de seguridad: guardar la lista en un fichero `.gifthuddle`
 /// cifrado y recuperarla (lo que antes eran «Enviar cambios» y «Pegar
@@ -70,6 +75,11 @@ class BackupScreen extends ConsumerWidget {
       return;
     }
     try {
+      if (ref.read(hasSeveralGroupsProvider)) {
+        final copy = parseShared(text);
+        await importIntoGroup(context, ref, copy, listIdOfCopy(copy));
+        return;
+      }
       final summary = await ref.read(shareServiceProvider).importFromText(text);
       if (context.mounted) {
         await showImportSummaryDialog(context, summary);
@@ -96,13 +106,16 @@ class BackupScreen extends ConsumerWidget {
           child: ListView(
             padding: settingsColumnPadding(context),
             children: [
-              ScreenHeader(
-                eyebrow: l10n.navSettings,
-                title: l10n.settingsBackup,
-                subtitle: l10n.backupSubtitle,
-                backLabel: l10n.backTo(l10n.navSettings),
-                onBack: () =>
-                    context.canPop() ? context.pop() : context.go('/settings'),
+              WithGroupName(
+                child: ScreenHeader(
+                  eyebrow: l10n.navSettings,
+                  title: l10n.settingsBackup,
+                  subtitle: l10n.backupSubtitle,
+                  backLabel: l10n.backTo(l10n.navSettings),
+                  onBack: () => context.canPop()
+                      ? context.pop()
+                      : context.go('/settings'),
+                ),
               ),
               StaggerItem(
                 index: 0,
@@ -176,7 +189,7 @@ class _RestoreSheet extends StatelessWidget {
               icon: SettingsIcons.clipboard,
               title: l10n.backupPasteTitle,
               hint: l10n.backupPasteHint,
-              onTap: () => Navigator.of(context).pop(true),
+              onTap: () => closeOwnRoute(context, true),
             ),
             Divider(height: 1, thickness: 1, color: t.separator),
             // Elegir el fichero desde la app pide un selector de ficheros que

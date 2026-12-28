@@ -11,6 +11,7 @@ import '../../../core/sync/wish_plan.dart' show WishPlan;
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
 import '../application/wish_service.dart';
+import '../../../core/widgets/close_route.dart';
 
 // Una persona de la familia como «quién regala»: la sección «Personas» de los
 // selectores, el paso explícito de un regalo secreto y la asignación.
@@ -66,12 +67,12 @@ Future<bool> showRegalosAsk(
               confirmLabel: confirmLabel,
               cancel: OutlinedButton(
                 style: regalosDialogCancelStyle(t),
-                onPressed: () => Navigator.of(dialogContext).pop(false),
+                onPressed: () => closeOwnRoute(dialogContext, false),
                 child: Text(cancelLabel),
               ),
               confirm: FilledButton(
                 style: regalosDialogPrimaryStyle(t),
-                onPressed: () => Navigator.of(dialogContext).pop(true),
+                onPressed: () => closeOwnRoute(dialogContext, true),
                 child: Text(confirmLabel),
               ),
             ),
@@ -109,7 +110,7 @@ Future<void> showRegalosNotice(
           const SizedBox(height: 20),
           FilledButton(
             style: regalosDialogPrimaryStyle(t),
-            onPressed: () => Navigator.of(dialogContext).pop(),
+            onPressed: () => closeOwnRoute(dialogContext),
             child: Text(okLabel),
           ),
         ],

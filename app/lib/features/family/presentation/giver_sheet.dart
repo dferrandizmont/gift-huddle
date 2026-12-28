@@ -18,6 +18,7 @@ import '../application/family_providers.dart';
 import '../application/gift_logic.dart';
 import 'family_texts.dart';
 import 'giver_person_flow.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Abre la hoja para dar de alta o cambiar a quien regala.
 ///
@@ -115,7 +116,8 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     // Enlazado, el nombre y el color son los de la persona: aquí no se editan
     // (el controlador los descartaría).
     if (current?.recipientId != null) {
-      Navigator.of(context).pop(
+      closeOwnRoute(
+        context,
         Giver(
           id: current!.id,
           name: current.name,
@@ -138,7 +140,8 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     if (current != null && name == _baseName.trim()) {
       name = current.name;
     }
-    Navigator.of(context).pop(
+    closeOwnRoute(
+      context,
       Giver(
         id: widget.initial?.id ?? newId(),
         name: name,

@@ -171,6 +171,10 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
   bool _readyOpen = false;
   final ScrollController _scroll = ScrollController();
   final GlobalKey _viewKey = GlobalKey();
+  // Al bajar la ventana el tablero pasa a ir dentro de otro desplazamiento:
+  // con la clave se mueve entero, sin crear otra vista sobre `_scroll`
+  // mientras la de antes sigue enganchada.
+  final GlobalKey _fadeKey = GlobalKey();
   late final ValueNotifier<Offset?> _pointer = ref.read(
     boardDragPointerProvider,
   );
@@ -397,7 +401,11 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
             );
             final popover = _readyOpen && phase > 0.5;
             Widget content = layout.scrolls
-                ? _HorizontalFade(controller: _scroll, child: lanes)
+                ? _HorizontalFade(
+                    key: _fadeKey,
+                    controller: _scroll,
+                    child: lanes,
+                  )
                 : lanes;
             if (box.maxHeight < BoardLanesView.minHeight) {
               content = SingleChildScrollView(
@@ -573,7 +581,11 @@ class _FoldedReady extends StatelessWidget {
 /// Una fila de carriles que se desplaza en horizontal, con un degradado en el
 /// borde mientras queda más por ver.
 class _HorizontalFade extends StatelessWidget {
-  const _HorizontalFade({required this.controller, required this.child});
+  const _HorizontalFade({
+    super.key,
+    required this.controller,
+    required this.child,
+  });
 
   final ScrollController controller;
   final Widget child;

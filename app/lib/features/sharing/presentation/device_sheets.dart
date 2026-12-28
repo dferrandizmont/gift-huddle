@@ -1047,7 +1047,7 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
 
   void _later(int count) {
     if (count <= 1) {
-      Navigator.of(context).pop();
+      closeOwnRoute(context);
       return;
     }
     setState(() {
@@ -1114,7 +1114,7 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
                     borderRadius: RegalosShape.button,
                   ),
                 ),
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () => closeOwnRoute(context),
                 child: Text(l10n.actionUnderstood),
               ),
             ],

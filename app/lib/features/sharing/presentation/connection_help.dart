@@ -12,6 +12,7 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// La ayuda «Si no se puede conectar» (ADR 0014, opción D): qué pasa con los
 /// cambios y qué probar. Todo son textos de la app, así que se lee sin
@@ -90,7 +91,7 @@ class _ConnectionHelpSheet extends StatelessWidget {
                       borderRadius: RegalosShape.button,
                     ),
                   ),
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () => closeOwnRoute(context),
                   child: Text(l10n.actionUnderstood),
                 ),
               ),

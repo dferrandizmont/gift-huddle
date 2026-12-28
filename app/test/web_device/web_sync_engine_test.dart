@@ -175,6 +175,7 @@ void main() {
         queue: h.queue,
         commonV2Ready: false,
         now: time.now,
+        monotonicNow: () => time.time.elapsed,
       );
       engine.start();
       await time.elapse(Duration.zero);
@@ -292,6 +293,7 @@ void main() {
         queue: h.queue,
         commonV2Ready: false,
         now: time.now,
+        monotonicNow: () => time.time.elapsed,
       );
       engine.start();
       await time.elapse(Duration.zero);
@@ -349,6 +351,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         engine.start();
         await time.elapse(Duration.zero);
@@ -389,6 +392,7 @@ void main() {
         queue: h.queue,
         commonV2Ready: false,
         now: time.now,
+        monotonicNow: () => time.time.elapsed,
       );
       engine.start();
       await time.elapse(Duration.zero);
@@ -434,6 +438,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         addTearDown(engine.stop);
         await engine.start();
@@ -513,6 +518,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         addTearDown(engine.stop);
         // Outside the fake clock: the worker answers on a real timer.
@@ -633,6 +639,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         addTearDown(engine.stop);
         await expectLater(
@@ -740,6 +747,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         engine.start();
         await time.elapse(Duration.zero);
@@ -784,6 +792,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         engine.start();
         await time.elapse(Duration.zero);
@@ -836,6 +845,7 @@ void main() {
         queue: h.queue,
         commonV2Ready: false,
         now: time.now,
+        monotonicNow: () => time.time.elapsed,
         isVisible: () => visible,
       );
       engine.start();
@@ -889,6 +899,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
         );
         engine.start();
         await time.elapse(Duration.zero);
@@ -953,6 +964,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
           isVisible: () => visible,
         );
         engine.start();
@@ -1025,6 +1037,7 @@ void main() {
           queue: h.queue,
           commonV2Ready: false,
           now: time.now,
+          monotonicNow: () => time.time.elapsed,
           isVisible: () => visible,
           onError: errors.add,
         );
@@ -1110,6 +1123,7 @@ void main() {
         queue: h.queue,
         commonV2Ready: false,
         now: time.now,
+        monotonicNow: () => time.time.elapsed,
       );
       engine.start();
       await time.elapse(Duration.zero);
@@ -1917,13 +1931,15 @@ void main() {
     test('a network failure reads offline and clears on the next success; '
         'onChanged fires on each change', () async {
       var changes = 0;
-      var instant = DateTime.utc(2026);
+      final start = DateTime.utc(2026);
+      var instant = start;
       final engine = WebSyncEngine(
         transport: h.client,
         vault: h.vault,
         queue: h.queue,
         onChanged: () => changes++,
         now: () => instant,
+        monotonicNow: () => instant.difference(start),
       );
       addTearDown(engine.stop);
       h.worker.offline = true;
@@ -1946,12 +1962,14 @@ void main() {
 
     test('HTML during sync preserves pairing and retries before a Worker 404 '
         'disconnects the web', () async {
-      var instant = DateTime.utc(2026);
+      final start = DateTime.utc(2026);
+      var instant = start;
       final engine = WebSyncEngine(
         transport: h.client,
         vault: h.vault,
         queue: h.queue,
         now: () => instant,
+        monotonicNow: () => instant.difference(start),
       );
       addTearDown(engine.stop);
       final header = h.vault.opened.header;

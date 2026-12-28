@@ -95,11 +95,8 @@ void main() {
       // Sin familia aún no hay «Móviles de la familia» a la que volver: la
       // cabecera solo dice el paso (QA 1.0.7 de iOS).
       expect(find.text('Unirme con un enlace'), findsOneWidget);
-      expect(find.text('Móviles de la familia'), findsNothing);
-      expect(
-        find.bySemanticsLabel('Volver a Móviles de la familia'),
-        findsNothing,
-      );
+      expect(find.text('Móviles del grupo'), findsNothing);
+      expect(find.bySemanticsLabel('Volver a Móviles del grupo'), findsNothing);
       await _ask(tester);
       expect(coldGuest.calls, ['begin:$id']);
       expect(phone.container.read(incomingInviteProvider), isNull);
@@ -145,7 +142,7 @@ void main() {
         await settle(tester);
         expect(find.byType(JoinInviteScreen), findsOneWidget);
         // Con familia, la cabecera sigue diciendo de dónde se viene.
-        expect(find.text('Móviles de la familia'), findsOneWidget);
+        expect(find.text('Móviles del grupo'), findsOneWidget);
         expect(phone.container.read(incomingInviteProvider), isNull);
         phone.container.read(routerProvider).pop();
         await settle(tester);
@@ -210,11 +207,15 @@ void main() {
           addTearDown(links.controller.close);
           await pumpRegalos(tester, phone);
           if (manual) {
-            rootNavigatorKey.currentState!.push<void>(
-              MaterialPageRoute<void>(
-                builder: (_) => const JoinInviteScreen(initialInvite: id),
-              ),
-            );
+            phone.container
+                .read(rootNavigationProvider)
+                .key
+                .currentState!
+                .push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const JoinInviteScreen(initialInvite: id),
+                  ),
+                );
             await settle(tester);
           }
           await _ask(tester);

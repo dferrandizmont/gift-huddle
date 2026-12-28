@@ -7,8 +7,7 @@ import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 import 'package:go_router/go_router.dart';
 
 import '../../../app/root_navigator.dart';
-import '../../../core/prefs/shared_preferences_provider.dart';
-import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/prefs/family_preferences.dart';
 import '../../../core/device/device_name.dart';
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/window_class.dart';
@@ -21,13 +20,17 @@ import '../../family/application/family_providers.dart'
     show familyStateProvider;
 import '../../family/application/own_gifts_notice.dart'
     show markOwnGiftsHiddenSeen;
-import '../../sharing/presentation/connection_help.dart';
+import '../../groups/application/group_join.dart';
+import '../../groups/application/phone_groups.dart';
+import '../../groups/application/groups_view_provider.dart'
+    show hasSeveralGroupsProvider;
+import '../../groups/presentation/group_join_view.dart';
+import '../../groups/presentation/group_plate.dart';
+import '../../groups/presentation/groups_view_data.dart' show kMaxGroups;
 import '../../sharing/presentation/paired_sheet.dart';
 import '../application/pairing_v2_controller.dart';
 import '../data/sync_config.dart';
-import '../invites/invite_guest.dart';
 import '../invites/invite_link.dart';
-import 'code_card.dart';
 import 'pairing_v2_guest_view.dart';
 
 /// Tracks joins opened from links, Settings or QR until their views unmount.
@@ -54,6 +57,40 @@ class JoinInvitePresence {
   }
 
   bool get isActive => _owners.isNotEmpty;
+
+  MapEntry<Object, Route<dynamic>>? _screenIn(NavigatorState navigator) =>
+      _routes.entries
+          .where(
+            (e) =>
+                e.value.isActive &&
+                e.value.navigator == navigator &&
+                // Reconnecting the open group is not the screen that waits.
+                !(e.key as _JoinInviteScreenState).widget.reconnect,
+          )
+          .firstOrNull;
+
+  /// Si para traer al frente la pantalla de unirse habría que cerrar algo que
+  /// no se deja: un formulario a medias, un borrado en curso.
+  bool isHeld(NavigatorState navigator, RouteClosingObserver routes) {
+    final screen = _screenIn(navigator);
+    return screen != null && !routes.canCloseDownTo(screen.value);
+  }
+
+  /// Quita lo que haya encima de la pantalla de unirse. `false` si no hay
+  /// ninguna en [navigator].
+  bool bringToFront(NavigatorState navigator) {
+    final screen = _screenIn(navigator);
+    if (screen == null) return false;
+    navigator.popUntil((other) => identical(other, screen.value));
+    return true;
+  }
+
+  /// La pantalla de unirse de [navigator] vuelve a su formulario con
+  /// [invitation], que la persona aún no ha pedido.
+  void showForm(NavigatorState navigator, GroupWaiting invitation) {
+    final screen = _screenIn(navigator)?.key;
+    if (screen is _JoinInviteScreenState) screen._showForm(invitation);
+  }
 
   /// Quita de [navigator] las pantallas de unirse que sigan abiertas (las
   /// páginas del router no: esas las quita `go`).
@@ -128,6 +165,7 @@ Future<void> finishJoin({
   String? body,
   String? assignedPersonId,
 }) async {
+  final rootKey = container.read(rootNavigationProvider).key;
   // [body] solo lo trae la entrada v1; en v2 se dice de quién es el móvil.
   final sheetBody =
       body ??
@@ -151,7 +189,7 @@ Future<void> finishJoin({
   router?.go('/people');
   await WidgetsBinding.instance.endOfFrame;
   final sheetContext =
-      rootNavigatorKey.currentContext ??
+      rootKey.currentContext ??
       (navigator != null && navigator.mounted
           ? navigator.overlay?.context
           : null);
@@ -163,7 +201,7 @@ Future<void> finishJoin({
       body: sheetBody,
     );
     if (hidesOwnGifts) {
-      markOwnGiftsHiddenSeen(container.read(sharedPreferencesProvider));
+      markOwnGiftsHiddenSeen(container.read(familyPreferencesProvider));
     }
     await shown;
   }
@@ -179,8 +217,23 @@ class JoinInviteScreen extends ConsumerStatefulWidget {
     this.initialInvite,
     this.fromWelcome = false,
     this.fromQr = false,
+    this.reconnect = false,
+    this.asked = false,
     this.deviceName = '',
+    this.typedName = '',
   });
+
+  /// Nombre escrito para este móvil sin haber pedido entrar aún: rellena el
+  /// campo y el formulario espera a su botón.
+  final String typedName;
+
+  /// Si [initialInvite] ya se pidió, con [deviceName] tal cual, y ahora puede
+  /// seguir: no se vuelve a preguntar nada.
+  final bool asked;
+
+  /// Para volver a conectar el grupo abierto en su sitio. Si no, y ya hay un
+  /// grupo en el móvil, el de la invitación se añade aparte.
+  final bool reconnect;
 
   /// Si se abrió al leer un QR (1.0.6): el título no habla de enlaces.
   final bool fromQr;
@@ -206,9 +259,8 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     text: widget.initialInvite ?? '',
   );
   late final TextEditingController _name = TextEditingController(
-    text: widget.deviceName,
+    text: widget.deviceName.isEmpty ? widget.typedName : widget.deviceName,
   );
-  bool _dialogOpen = false;
 
   /// Si este móvil aún no tiene familia al abrirse (bienvenida, lector de QR o
   /// un enlace de invitación en una instalación nueva): no hay «Móviles de la
@@ -216,6 +268,12 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
   /// abrir: «Sustituir y unirme» pasa un momento sin familia y no cambia nada.
   late final bool _beforeFamily =
       widget.fromWelcome || ref.read(familyStateProvider)?.hasFamily == false;
+
+  /// Si el grupo de la invitación se añade a los que ya hay. Se fija al abrir.
+  late final bool _adds =
+      !widget.reconnect &&
+      !_beforeFamily &&
+      ref.read(groupJoinActionsProvider) != null;
 
   /// Lo que necesita [finishJoin], guardado mientras la pantalla está activa:
   /// «hecho» puede llegar con su elemento desactivado o en plena salida, y
@@ -253,36 +311,7 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     }
   }
 
-  void _ask() {
-    FocusScope.of(context).unfocus();
-    ref
-        .read(inviteGuestProvider.notifier)
-        .begin(_link.text, deviceName: deviceNameToSend(ref, _name.text));
-  }
-
-  Future<void> _askReplace() async {
-    if (_dialogOpen) {
-      return;
-    }
-    _dialogOpen = true;
-    final l10n = AppLocalizations.of(context);
-    final controller = ref.read(inviteGuestProvider.notifier);
-    final replace = await showRegalosConfirm(
-      context,
-      title: l10n.joinConflictTitle,
-      body: l10n.joinConflictBody,
-      confirmLabel: l10n.joinReplace,
-      cancelLabel: l10n.actionCancel,
-    );
-    _dialogOpen = false;
-    if (replace) {
-      await controller.confirmReplace();
-    } else {
-      controller.reset();
-    }
-  }
-
-  // ---- v2: se entra comparando un número (ADR 0004).
+  // Se entra comparando un número (ADR 0004).
 
   /// El id de la invitación que ya se está abriendo en v2; null: se pide el
   /// enlace.
@@ -293,6 +322,16 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
   /// que ya venía confirmado): no se vuelve a leer del campo después, porque
   /// la sugerencia del modelo puede llegar en medio. Vacío también vale.
   String _v2Name = '';
+
+  /// Llegó con una invitación y los cuatro sitios están ocupados: se abre sin
+  /// preguntar nada, que es como se sabe si es de un grupo que ya está y, si no,
+  /// se dice el límite de entrada.
+  bool _atLimit = false;
+
+  bool get _noRoom {
+    final phone = ref.read(phoneGroupsProvider);
+    return phone != null && phone.groups.length + phone.reserved >= kMaxGroups;
+  }
 
   @override
   void initState() {
@@ -306,10 +345,21 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     // persona ve el campo del nombre de este móvil, con el modelo propuesto, y
     // pulsa «Pedir entrada». El enlace ya está en [_link].
     if (initial != null &&
-        widget.deviceName.trim().isNotEmpty &&
+        (widget.asked || widget.deviceName.trim().isNotEmpty) &&
         ref.read(pairingV2AvailableProvider)) {
       _v2Invite = _inviteIdOf(initial);
-      _v2Name = deviceNameToSend(ref, widget.deviceName);
+      _v2Name = widget.asked
+          ? widget.deviceName
+          : deviceNameToSend(ref, widget.deviceName);
+    }
+    if (_v2Invite == null &&
+        initial != null &&
+        _adds &&
+        !_halfway &&
+        _noRoom &&
+        ref.read(pairingV2AvailableProvider)) {
+      _v2Invite = _inviteIdOf(initial);
+      _atLimit = _v2Invite != null;
     }
   }
 
@@ -351,10 +401,53 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     final name = deviceNameToSend(ref, _name.text);
     setState(() {
       _v2Name = name;
-      _v2Invite = id;
+      final l10n = AppLocalizations.of(context);
+      final available = ref.read(pairingV2AvailableProvider);
       _v2Error = id == null
-          ? AppLocalizations.of(context).joinInviteBadLink
+          ? l10n.joinInviteBadLink
+          : !available
+          ? l10n.joinInviteUnavailable
           : null;
+      _v2Invite = available ? id : null;
+    });
+  }
+
+  /// Se llegó con la invitación ya en la mano (un enlace que se tocó) y aún no
+  /// se ha pedido nada.
+  bool get _invited =>
+      _adds &&
+      widget.initialInvite != null &&
+      !widget.fromQr &&
+      !_again &&
+      !_halfway &&
+      _v2Invite == null;
+
+  /// Se volvió al formulario después de un intento.
+  bool _again = false;
+
+  void _startAgain() {
+    // La que ya no vale, o no coincidía, no se propone otra vez.
+    final phase = ref.read(groupJoinProvider).phase;
+    if (phase == GroupJoinPhase.gone || phase == GroupJoinPhase.cancelled) {
+      _link.clear();
+    }
+    setState(() {
+      _v2Invite = null;
+      _halfway = false;
+      _again = true;
+      _atLimit = false;
+    });
+  }
+
+  void _showForm(GroupWaiting invitation) {
+    if (_inviteIdOf(_link.text) != invitation.inviteId) {
+      _link.text = invitation.inviteId;
+    }
+    if (invitation.deviceName.isNotEmpty) _name.text = invitation.deviceName;
+    setState(() {
+      _v2Invite = null;
+      _halfway = false;
+      _atLimit = false;
     });
   }
 
@@ -362,6 +455,16 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     final invite = _v2Invite;
+    if (_adds && (invite != null || _halfway)) {
+      return GroupJoinView(
+        key: ValueKey<String?>(invite),
+        inviteId: invite ?? widget.initialInvite,
+        resuming: invite == null,
+        deviceName: _v2Name,
+        asksName: _atLimit,
+        onExit: _startAgain,
+      );
+    }
     if (invite != null) {
       return PairingV2GuestView(
         key: ValueKey<String>(invite),
@@ -388,219 +491,88 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
         onExit: () => setState(() => _v2Invite = null),
       );
     }
+    final invited = _invited;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(l10n.joinInviteIntro, style: t.styles.body),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _link,
-          keyboardType: TextInputType.url,
-          autocorrect: false,
-          enableSuggestions: false,
-          minLines: 1,
-          maxLines: 3,
-          decoration: InputDecoration(
-            labelText: l10n.joinInviteFieldLabel,
-            suffixIcon: TextButton(
-              onPressed: _paste,
-              child: Text(l10n.joinInvitePaste),
+        if (_adds) ...[
+          Text(
+            ref.watch(hasSeveralGroupsProvider)
+                ? l10n.groupJoinSheetHint
+                : l10n.groupJoinInvitedBody,
+            style: t.styles.body,
+          ),
+          const SizedBox(height: 12),
+          const GroupsBesideCard(),
+          const SizedBox(height: 16),
+        ],
+        // Quien ha tocado el enlace no tiene que verlo ni pegarlo.
+        if (!invited) ...[
+          Text(l10n.joinInviteIntro, style: t.styles.body),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _link,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            enableSuggestions: false,
+            minLines: 1,
+            maxLines: 3,
+            decoration: InputDecoration(
+              labelText: l10n.joinInviteFieldLabel,
+              suffixIcon: TextButton(
+                onPressed: _paste,
+                child: Text(l10n.joinInvitePaste),
+              ),
             ),
           ),
-        ),
-        const SizedBox(height: 12),
+          const SizedBox(height: 12),
+        ],
         DeviceNameField(controller: _name),
         if (_v2Error != null) ...[
           const SizedBox(height: 12),
           Text(_v2Error!, style: t.styles.body),
         ],
         const SizedBox(height: 20),
-        FilledButton(onPressed: _askV2, child: Text(l10n.joinInviteAsk)),
+        FilledButton(
+          onPressed: _askV2,
+          child: Text(l10n.joinInviteAsk, textAlign: TextAlign.center),
+        ),
+        if (invited) ...[
+          const SizedBox(height: 4),
+          TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+            onPressed: () => Navigator.of(context).maybePop(),
+            child: Text(l10n.groupJoinNotNow),
+          ),
+        ],
       ],
     );
   }
 
-  String? _errorText(AppLocalizations l10n, InviteGuestState s) {
-    switch (s.phase) {
-      case JoinPhase.gone:
-        return l10n.joinInviteGone;
-      case JoinPhase.taken:
-        return l10n.joinInviteTaken;
-      case JoinPhase.mismatch:
-        return l10n.joinInviteMismatchBody;
-      case JoinPhase.failed:
-        return switch (s.issue ?? JoinIssue.unknown) {
-          JoinIssue.badLink => l10n.joinInviteBadLink,
-          JoinIssue.unavailable => l10n.joinInviteUnavailable,
-          JoinIssue.network => l10n.joinInviteNetwork,
-          JoinIssue.tampered => l10n.joinInviteTampered,
-          JoinIssue.unknown => l10n.joinInviteUnknown,
-        };
-      default:
-        return null;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    if (ref.watch(pairingV2AvailableProvider)) {
-      return _frame(
-        context,
-        _v2Body(context),
-        _v2Invite != null ? 'guest' : 'entry',
-        _v2Invite != null ? 1 : 0,
-      );
-    }
-    final l10n = AppLocalizations.of(context);
-    final t = RegalosTokens.of(context);
-    ref.listen<InviteGuestState>(inviteGuestProvider, (previous, next) {
-      if (next.phase == JoinPhase.conflict &&
-          previous?.phase != JoinPhase.conflict) {
-        _askReplace();
-      } else if (next.phase == JoinPhase.joined &&
-          previous?.phase != JoinPhase.joined) {
-        final container = _container;
-        if (container == null) return;
-        unawaited(
-          finishJoin(
-            container: container,
-            l10n: l10n,
-            router: _router,
-            navigator: _navigator,
-            route: _route,
-            body: l10n.joinInviteDoneBody(next.hostName ?? ''),
-          ),
-        );
-      }
-    });
-    final state = ref.watch(inviteGuestProvider);
-    final controller = ref.read(inviteGuestProvider.notifier);
-
-    Widget progress() => const Padding(
-      padding: EdgeInsets.symmetric(vertical: 32),
-      child: Center(child: CircularProgressIndicator()),
-    );
-
-    final Widget body;
-    switch (state.phase) {
-      case JoinPhase.requesting:
-      case JoinPhase.joining:
-        body = progress();
-      case JoinPhase.waiting:
-        body = Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(
-                l10n.joinInviteWaitingTitle,
-                style: t.styles.screenTitleSmall,
+    final inside = _v2Invite != null || (_adds && _halfway);
+    // Al volver a conectar, de qué grupo se trata no se pierde de vista.
+    final body = widget.reconnect
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              GroupPlate(
+                verb: AppLocalizations.of(context).groupReconnectPlate,
+                details: false,
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(l10n.joinInviteWaitingBody, style: t.styles.body),
-            progress(),
-            TextButton(
-              onPressed: controller.reset,
-              child: Text(l10n.actionCancel),
-            ),
-          ],
-        );
-      case JoinPhase.compare:
-        body = Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(
-                l10n.joinInviteConfirmTitle,
-                style: t.styles.screenTitleSmall,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(l10n.joinInviteConfirmBody, style: t.styles.body),
-            const SizedBox(height: 16),
-            VerificationCodeCard(
-              label: l10n.inviteCodeLabel,
-              code: state.code ?? '',
-            ),
-            const SizedBox(height: 12),
-            Text(
-              l10n.joinInviteWaitingForConfirm,
-              style: t.styles.meta,
-              textAlign: TextAlign.center,
-            ),
-            progress(),
-            OutlinedButton(
-              onPressed: controller.reject,
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(44, 48),
-                foregroundColor: t.text,
-                side: BorderSide(color: t.controlBorder),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: Text(l10n.joinInviteMismatch),
-            ),
-          ],
-        );
-      case JoinPhase.joined:
-        body = progress();
-      case JoinPhase.idle:
-      case JoinPhase.conflict:
-      case JoinPhase.mismatch:
-      case JoinPhase.gone:
-      case JoinPhase.taken:
-      case JoinPhase.failed:
-        final error = _errorText(l10n, state);
-        body = Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(l10n.joinInviteIntro, style: t.styles.body),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _link,
-              keyboardType: TextInputType.url,
-              autocorrect: false,
-              enableSuggestions: false,
-              minLines: 1,
-              maxLines: 3,
-              decoration: InputDecoration(
-                labelText: l10n.joinInviteFieldLabel,
-                suffixIcon: TextButton(
-                  onPressed: _paste,
-                  child: Text(l10n.joinInvitePaste),
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            DeviceNameField(controller: _name),
-            if (error != null) ...[
-              const SizedBox(height: 12),
-              Text(error, style: t.styles.body),
+              _v2Body(context),
             ],
-            const SizedBox(height: 20),
-            FilledButton(onPressed: _ask, child: Text(l10n.joinInviteAsk)),
-            if (state.phase == JoinPhase.failed &&
-                state.issue == JoinIssue.network) ...[
-              const SizedBox(height: 8),
-              const ConnectionHelpButton(),
-            ],
-          ],
-        );
-    }
-
-    final (step, order) = switch (state.phase) {
-      JoinPhase.requesting ||
-      JoinPhase.joining ||
-      JoinPhase.joined => ('busy', 1),
-      JoinPhase.waiting => ('waiting', 2),
-      JoinPhase.compare => ('compare', 3),
-      _ => ('entry', 0),
-    };
-    return _frame(context, body, step, order);
+          )
+        : _v2Body(context);
+    return _frame(context, body, inside ? 'guest' : 'entry', inside ? 1 : 0);
   }
+
+  /// Al abrir había una entrada a medias, o un grupo al que ponerle nombre: se
+  /// vuelve ahí.
+  late bool _halfway = switch (ref.read(groupJoinProvider)) {
+    final join => join.halfway || join.phase == GroupJoinPhase.done,
+  };
 
   /// El orden del paso de ahora y si el último cambio volvió atrás (un fallo
   /// devuelve al formulario): el paso entra desde el lado contrario.
@@ -613,46 +585,62 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
       _stepOrder = order;
     }
     final l10n = AppLocalizations.of(context);
+    final header = ContentWidth(
+      maxWidth: RegalosLayout.onboardingColumn,
+      child: ScreenHeader(
+        eyebrow: _beforeFamily || _adds ? null : l10n.settingsShare,
+        title: widget.reconnect
+            ? l10n.groupReconnectTitle
+            : _adds
+            ? _invited || _atLimit && !widget.fromQr
+                  ? l10n.groupJoinInvitedTitle
+                  : l10n.groupsJoin
+            : widget.fromQr
+            ? l10n.joinQrPairingTitle
+            : l10n.joinInviteRowTitle,
+        backLabel: _beforeFamily || _adds
+            ? l10n.actionBack
+            : l10n.backTo(l10n.settingsShare),
+        onBack: () => widget.fromWelcome && !context.canPop()
+            ? context.go('/welcome')
+            : Navigator.of(context).maybePop(),
+      ),
+    );
+    final content = ContentWidth(
+      maxWidth: RegalosLayout.onboardingColumn,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+        child: SheetSteps(
+          step: step,
+          back: _stepBack,
+          distance: 24,
+          child: body,
+        ),
+      ),
+    );
+    // Apaisado o con la letra muy grande la cabecera dejaría sin sitio al
+    // paso: se desplaza con él.
+    final short =
+        MediaQuery.sizeOf(context).height <
+        280 * MediaQuery.textScalerOf(context).scale(1);
     return Scaffold(
       body: SafeArea(
         bottom: false,
         // En tablet, una columna de 520 centrada, como el primer uso
         // (la guía de diseño para tablet, §3); en el móvil cabe entera.
-        child: Column(
-          children: [
-            ContentWidth(
-              maxWidth: RegalosLayout.onboardingColumn,
-              child: ScreenHeader(
-                eyebrow: _beforeFamily ? null : l10n.settingsShare,
-                title: widget.fromQr
-                    ? l10n.joinQrPairingTitle
-                    : l10n.joinInviteRowTitle,
-                backLabel: _beforeFamily
-                    ? l10n.actionBack
-                    : l10n.backTo(l10n.settingsShare),
-                onBack: () => widget.fromWelcome && !context.canPop()
-                    ? context.go('/welcome')
-                    : Navigator.of(context).maybePop(),
-              ),
-            ),
-            Expanded(
-              child: SingleChildScrollView(
-                child: ContentWidth(
-                  maxWidth: RegalosLayout.onboardingColumn,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-                    child: SheetSteps(
-                      step: step,
-                      back: _stepBack,
-                      distance: 24,
-                      child: body,
-                    ),
-                  ),
+        child: short
+            ? SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [header, content],
                 ),
+              )
+            : Column(
+                children: [
+                  header,
+                  Expanded(child: SingleChildScrollView(child: content)),
+                ],
               ),
-            ),
-          ],
-        ),
       ),
     );
   }

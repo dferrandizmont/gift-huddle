@@ -138,8 +138,10 @@ class _BoardSidebarState extends ConsumerState<BoardSidebar> {
   Future<void> _addPerson(BuildContext context) async {
     final l10n = AppLocalizations.of(context);
     final people = ref.read(recipientsProvider);
+    // Desde la ventana, no desde la barra lateral: la hoja se centraría en
+    // ella y saldría con su ancho.
     final result = await showPersonSheet(
-      context,
+      Navigator.of(context, rootNavigator: true).context,
       defaultColorIndex: people.length,
     );
     if (result != null && context.mounted) {

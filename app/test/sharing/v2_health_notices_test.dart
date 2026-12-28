@@ -300,7 +300,7 @@ V2Health _pausedByNora({bool unshared = true}) => V2Health(
 );
 
 const _pausedBody =
-    'La sincronización de la lista familiar está en pausa. El móvil de Nora '
+    'La sincronización de la lista del grupo está en pausa. El móvil de Nora '
     'pide cambiar a Leo. Revisa la petición para reanudarla.';
 const _unsharedLine =
     'Tus cambios están guardados en este móvil y aún no se han compartido.';
@@ -325,7 +325,7 @@ void main() {
         tester,
         V2Health(revokedByOthers: true, frozenPeople: const ['nora']),
       );
-      expect(find.text('Han quitado este móvil de la familia'), findsOneWidget);
+      expect(find.text('Han quitado este móvil del grupo'), findsOneWidget);
       expect(find.textContaining('Tus datos siguen en él'), findsOneWidget);
       // Y lo mismo que dicen las listas: los regalos están ocultos (1.0.17).
       expect(find.textContaining('quedan ocultos'), findsOneWidget);
@@ -339,7 +339,7 @@ void main() {
       expect(find.text('No se puede conectar'), findsNothing);
       expect(find.text('No se pudo sincronizar'), findsNothing);
       expect(
-        find.text('El servidor no acepta la clave de esta familia.'),
+        find.text('El servidor no acepta la clave de este grupo.'),
         findsNothing,
       );
       expect(find.text('Todo al día'), findsNothing);
@@ -356,7 +356,7 @@ void main() {
       await _open(tester, V2Health(frozenPeople: const ['nora', 'leo', 'x']));
       expect(find.text('Sorpresas en pausa para Leo y Nora'), findsOneWidget);
       expect(find.textContaining('No se ha perdido nada'), findsOneWidget);
-      expect(find.text('Han quitado este móvil de la familia'), findsNothing);
+      expect(find.text('Han quitado este móvil del grupo'), findsNothing);
       await _tapText(tester, 'Revisar móviles');
       // La bandeja está vacía: dice que todo está revisado.
       expect(find.text('Todo revisado'), findsOneWidget);
@@ -468,7 +468,7 @@ void main() {
       );
       expect(
         find.text(
-          'La sincronización de la lista familiar está en pausa. Un móvil '
+          'La sincronización de la lista del grupo está en pausa. Un móvil '
           'espera tu aprobación. Revisa la petición para reanudarla.',
         ),
         findsOneWidget,
@@ -624,7 +624,7 @@ void main() {
         ),
         review: item,
       );
-      expect(find.text('Han quitado este móvil de la familia'), findsOneWidget);
+      expect(find.text('Han quitado este móvil del grupo'), findsOneWidget);
       expect(find.text('Sincronización en pausa'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });

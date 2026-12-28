@@ -279,11 +279,11 @@ void main() {
         expect(find.text('Olvidar este ordenador'), findsOneWidget);
         expect(find.text('Idioma'), findsOneWidget);
         expect(find.text('Apariencia'), findsOneWidget);
-        expect(find.text('Familia'), findsOneWidget);
+        expect(find.text('Grupo'), findsOneWidget);
         // Ko-fi ya no está en la app, tampoco en la web.
         expect(find.textContaining('Ko-fi'), findsNothing);
         // Lo que no aplica.
-        expect(find.text('Móviles de la familia'), findsNothing);
+        expect(find.text('Móviles del grupo'), findsNothing);
         expect(find.text('Copia de seguridad'), findsNothing);
         expect(find.text('Bloqueo'), findsNothing);
         expect(find.text('Este móvil es de'), findsNothing);
@@ -308,7 +308,7 @@ void main() {
       );
       await settle(tester);
       await tapText(tester, 'Ajustes');
-      expect(find.text('Móviles de la familia'), findsOneWidget);
+      expect(find.text('Móviles del grupo'), findsOneWidget);
       expect(find.text('Copia de seguridad'), findsOneWidget);
       expect(find.text('Este móvil es de'), findsOneWidget);
       expect(find.text('Este ordenador'), findsNothing);
@@ -367,7 +367,7 @@ void main() {
         await settle(tester);
         expect(find.text('Este ordenador'), findsOneWidget, reason: path);
         expect(find.text('Copia de seguridad'), findsNothing, reason: path);
-        expect(find.text('Móviles de la familia'), findsNothing, reason: path);
+        expect(find.text('Móviles del grupo'), findsNothing, reason: path);
       }
     },
     size: const Size(1280, 800),
@@ -453,6 +453,7 @@ void main() {
                 WebSyncIndicator.saving => l10n.webGateSaving,
                 WebSyncIndicator.saved => l10n.webSyncSaved,
                 WebSyncIndicator.offline => l10n.webSyncOffline,
+                WebSyncIndicator.clockAhead => l10n.syncUploadClockAhead,
                 WebSyncIndicator.awaitingConfirm => l10n.webSyncAwaitingConfirm,
                 WebSyncIndicator.hidden => '',
               };

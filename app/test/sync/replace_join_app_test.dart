@@ -145,7 +145,11 @@ void main() {
               PairingV2GuestPhase.compare,
       reason: 'los dos enseñan el código',
     );
-    final oldList = b.container.read(familyControllerProvider).value!.doc.listId;
+    final oldList = b.container
+        .read(familyControllerProvider)
+        .value!
+        .doc
+        .listId;
     final hold = b.container.read(replaceJoinHoldProvider);
     final lists = <String?>[];
     b.container.listen(familyControllerProvider, (_, next) {
@@ -159,9 +163,9 @@ void main() {
     );
     // Pausa el cambio de generación mientras la pantalla se desmonta.
     final releaseInstall = Completer<void>();
-    final blocker = b.container.read(v2FamilyLockProvider).run(
-      () => releaseInstall.future,
-    );
+    final blocker = b.container
+        .read(v2FamilyLockProvider)
+        .run(() => releaseInstall.future);
     try {
       guest.confirmCode();
       await host.container.read(pairingV2HostProvider.notifier).confirm();
@@ -218,37 +222,34 @@ void main() {
         locked: true,
       ),
     );
-    final empty = AsyncData(FamilyState.noFamily());
-    expect(
-      lockGateContent(family: empty, lock: locked, recoveryHeld: false),
-      LockGateContent.none,
-      reason: 'primer uso: sin familia no hay PIN que pedir',
-    );
-    expect(
-      lockGateContent(
-        family: empty,
-        lock: locked,
-        recoveryHeld: false,
-        replacingFamily: true,
-      ),
-      LockGateContent.locked,
-    );
+    // The PIN belongs to the phone: it locks with and without a family.
+    for (final hasFamily in [false, true]) {
+      expect(
+        lockGateContent(
+          lock: locked,
+          familyLoading: false,
+          hasFamily: hasFamily,
+          recoveryHeld: false,
+        ),
+        LockGateContent.locked,
+      );
+    }
   });
 
-  screenTest(
-    'bloqueado a media sustitución: la pantalla de bloqueo tapa la app',
-    (tester, phone) async {
-      await pumpRegalos(tester, phone);
-      expect(find.byType(LockScreen), findsNothing);
-      final hold = phone.container.read(replaceJoinHoldProvider)..acquire();
-      await settle(tester);
-      expect(find.byType(LockScreen), findsOneWidget);
-      hold.release();
-      await settle(tester);
-      expect(find.byType(LockScreen), findsNothing);
-    },
-    overrides: [lockControllerProvider.overrideWith(_LockedPin.new)],
-  );
+  screenTest('el PIN bloquea antes, durante y después de una sustitución', (
+    tester,
+    phone,
+  ) async {
+    await pumpRegalos(tester, phone);
+    // También sin familia: el PIN es del móvil.
+    expect(find.byType(LockScreen), findsOneWidget);
+    final hold = phone.container.read(replaceJoinHoldProvider)..acquire();
+    await settle(tester);
+    expect(find.byType(LockScreen), findsOneWidget);
+    hold.release();
+    await settle(tester);
+    expect(find.byType(LockScreen), findsOneWidget);
+  }, overrides: [lockControllerProvider.overrideWith(_LockedPin.new)]);
 
   for (final (label, size, close) in [
     ('una columna', const Size(390, 844), _Close.no),
@@ -300,13 +301,17 @@ void main() {
         // enlace» abre la pantalla en el navegador raíz, encima de Ajustes.
         await tester.tap(find.text('Ajustes').last);
         await settle(tester);
-        await tapText(tester, 'Móviles de la familia');
+        await tapText(tester, 'Móviles del grupo');
         unawaited(
-          rootNavigatorKey.currentState!.push<void>(
-            MaterialPageRoute<void>(
-              builder: (_) => JoinInviteScreen(initialInvite: inviteId),
-            ),
-          ),
+          phone.container
+              .read(rootNavigationProvider)
+              .key
+              .currentState!
+              .push<void>(
+                MaterialPageRoute<void>(
+                  builder: (_) => JoinInviteScreen(initialInvite: inviteId),
+                ),
+              ),
         );
         await settle(tester);
         // Desde aquí hay indicadores de progreso que no acaban: se avanza a
@@ -326,10 +331,10 @@ void main() {
             phone.container.read(pairingV2GuestProvider).phase;
         await until(
           () =>
-              find.text('Este móvil ya tiene una lista').evaluate().isNotEmpty,
+              find.text('¿Volver a conectar este grupo?').evaluate().isNotEmpty,
           'pregunta si sustituir la lista',
         );
-        await tester.tap(find.text('Sustituir y unirme'));
+        await tester.tap(find.text('Volver a conectar'));
         // El primer layout inicia la animación de tamaño del paso. El botón
         // puede estar en el árbol antes de que su centro reciba el toque.
         final matchCode = find.text('Coinciden').hitTestable();
@@ -387,7 +392,7 @@ void main() {
             () => guestController.installing,
             'ha empezado la instalación',
           );
-          rootNavigatorKey.currentState!.pop();
+          phone.container.read(rootNavigationProvider).key.currentState!.pop();
           // La pantalla de antes se desmonta del todo (fuera también su
           // transición de salida) antes de que acabe la instalación.
           await until(
@@ -431,11 +436,15 @@ void main() {
           // Otra pantalla de unirse, que se queda en el formulario (sin vista
           // que escuche el emparejamiento).
           unawaited(
-            rootNavigatorKey.currentState!.push<void>(
-              MaterialPageRoute<void>(
-                builder: (_) => JoinInviteScreen(initialInvite: inviteId),
-              ),
-            ),
+            phone.container
+                .read(rootNavigationProvider)
+                .key
+                .currentState!
+                .push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) => JoinInviteScreen(initialInvite: inviteId),
+                  ),
+                ),
           );
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
@@ -453,7 +462,7 @@ void main() {
         expect(find.text('Móviles conectados'), findsOneWidget);
         expect(
           find.text(
-            'Ya estás en la familia. Entras como Nora: en este móvil no verás '
+            'Ya estás en el grupo. Entras como Nora: en este móvil no verás '
             'los regalos para Nora.',
           ),
           findsOneWidget,
@@ -547,7 +556,10 @@ void main() {
       );
     });
     // Sin la app montada no hay dónde enseñar la hoja.
-    expect(rootNavigatorKey.currentContext, isNull);
+    expect(
+      phone.container.read(rootNavigationProvider).key.currentContext,
+      isNull,
+    );
     final finished = finishJoin(
       container: phone.container,
       l10n: lookupAppLocalizations(const Locale('es')),

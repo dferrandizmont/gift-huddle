@@ -3,7 +3,6 @@
 // solo. Un editor que se cierra solo con cambios escritos lo dice.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/core/theme/regalos_tokens.dart';
@@ -77,9 +76,12 @@ Future<void> _keyboard(WidgetTester tester, double from, double to) async {
 void main() {
   setUpAll(loadInter);
 
-  screenTest('el deseo sin título: el foco va al título', (tester, phone) async {
+  screenTest('el deseo sin título: el foco va al título', (
+    tester,
+    phone,
+  ) async {
     await _start(tester, phone);
-    openWishEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+    openWishEditor(rootContext(tester), recipientId: 'aritz');
     await settle(tester);
     await _save(tester);
     expect(
@@ -100,11 +102,7 @@ void main() {
     'el plan con un precio que no vale: el foco va a ese precio',
     (tester, phone) async {
       await _start(tester, phone);
-      openWishPlanEditor(
-        rootNavigatorKey.currentContext!,
-        person: 'aritz',
-        plan: _plan,
-      );
+      openWishPlanEditor(rootContext(tester), person: 'aritz', plan: _plan);
       await settle(tester);
       final actual = find.widgetWithText(TextField, 'Precio real');
       await tester.ensureVisible(actual);
@@ -150,13 +148,10 @@ void main() {
   ]) {
     screenTest('$name sin nombre: el foco va al nombre', (tester, phone) async {
       await _start(tester, phone);
-      open(rootNavigatorKey.currentContext!);
+      open(rootContext(tester));
       await settle(tester);
       await _save(tester);
-      expect(
-        _focusedIn(tester, find.widgetWithText(TextField, field)),
-        isTrue,
-      );
+      expect(_focusedIn(tester, find.widgetWithText(TextField, field)), isTrue);
     });
   }
 
@@ -167,7 +162,7 @@ void main() {
     await _start(tester, phone);
     final occasions = phone.container.read(familyViewProvider).occasions;
     showBudgetSheet(
-      rootNavigatorKey.currentContext!,
+      rootContext(tester),
       occasion: occasions.first,
       nameOf: (o) => o.name,
     );
@@ -183,7 +178,7 @@ void main() {
     'foco en el botón de la fecha',
     (tester, phone) async {
       await _start(tester, phone);
-      showOccasionSheet(rootNavigatorKey.currentContext!);
+      showOccasionSheet(rootContext(tester));
       await settle(tester);
       await tester.enterText(
         find.widgetWithText(TextField, 'Nombre'),
@@ -191,9 +186,7 @@ void main() {
       );
       await _save(tester);
       final notice = tester.widget<Text>(find.text('Elige una fecha.'));
-      final t = RegalosTokens.of(
-        tester.element(find.text('Elige una fecha.')),
-      );
+      final t = RegalosTokens.of(tester.element(find.text('Elige una fecha.')));
       expect(notice.style!.color, t.danger);
       final button = find.widgetWithText(OutlinedButton, 'Elegir fecha');
       final side = tester
@@ -211,12 +204,9 @@ void main() {
     phone,
   ) async {
     await _start(tester, phone);
-    openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+    openGiftEditor(rootContext(tester), recipientId: 'aritz');
     await settle(tester);
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Regalo'),
-      'Cometa',
-    );
+    await tester.enterText(find.widgetWithText(TextField, 'Regalo'), 'Cometa');
     final price = find.widgetWithText(TextField, 'Previsto');
     await tester.scrollUntilVisible(
       price,
@@ -240,7 +230,7 @@ void main() {
     'apaisado, un guardado que no sale no reabre el teclado al volver arriba',
     (tester, phone) async {
       await _start(tester, phone);
-      openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+      openGiftEditor(rootContext(tester), recipientId: 'aritz');
       await settle(tester);
       final ratio = tester.view.devicePixelRatio;
       tester.view.padding = FakeViewPadding(top: 50 * ratio);
@@ -304,7 +294,7 @@ void main() {
             .read(familyFullViewProvider)
             .allGifts
             .firstWhere((g) => g.recipientId == 'aritz');
-        openGiftEditor(rootNavigatorKey.currentContext!, gift: gift);
+        openGiftEditor(rootContext(tester), gift: gift);
         await settle(tester);
         if (typed) {
           await tester.enterText(

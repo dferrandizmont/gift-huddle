@@ -11,6 +11,7 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../sync/application/recovery_providers.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Lo que se puede elegir en las hojas de la bienvenida.
 enum _WelcomeChoice { joinQr, joinLink, recoverCode, recoverFile }
@@ -134,7 +135,7 @@ class _WelcomeSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    void pick(_WelcomeChoice choice) => Navigator.of(context).pop(choice);
+    void pick(_WelcomeChoice choice) => closeOwnRoute(context, choice);
     return SafeArea(
       top: false,
       child: SingleChildScrollView(

@@ -80,6 +80,28 @@ class SettingsRow extends StatelessWidget {
   /// cerrarse (`showAnchoredPicker(returnFocusTo: …)`).
   final FocusNode? focusNode;
 
+  /// Lo ancho de la palabra más larga de [text] y del texto en una línea.
+  static ({double word, double whole}) _measure(
+    BuildContext context,
+    String text,
+    TextStyle style,
+  ) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: DefaultTextStyle.of(context).style.merge(style),
+      ),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+    )..layout();
+    final sizes = (
+      word: painter.minIntrinsicWidth,
+      whole: painter.maxIntrinsicWidth,
+    );
+    painter.dispose();
+    return sizes;
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
@@ -102,10 +124,33 @@ class SettingsRow extends StatelessWidget {
                 color: danger ? t.danger : t.textSecondary,
                 strokeWidth: 1.9,
               ));
-    // Con el texto muy grande el valor baja bajo el título: lado a lado se
-    // quedaban sin sitio los dos («Aparie…» y el valor partido).
+    // La fila mide lo que su panel (plan de tablet, norma 2) y nunca más que
+    // la columna de Ajustes.
+    final width = math.min(
+      PaneScope.widthOf(context),
+      RegalosLayout.formColumn,
+    );
+    // El valor ocupa lo suyo, como mucho media fila.
+    final valueMax = width * 0.5;
+    final valueStyle = inList
+        ? t.styles.meta
+        : t.styles.meta.copyWith(fontSize: 14);
+    // Con el texto muy grande, o si al lado del valor una palabra del título
+    // no cabe entera, el valor baja bajo el título: si no, «Aparie-ncia».
     final stacked =
-        value != null && MediaQuery.textScalerOf(context).scale(14) >= 14 * 1.5;
+        value != null &&
+        (MediaQuery.textScalerOf(context).scale(14) >= 14 * 1.5 ||
+            _measure(context, title, t.styles.rowTitle).word >
+                width -
+                    // Rellenos, icono, hueco del valor y flecha.
+                    (inList ? 24 : (inDetail ? 32 : 28)) -
+                    (lead == null ? 0 : 36) -
+                    12 -
+                    28 -
+                    math.min(
+                      valueMax,
+                      _measure(context, value!, valueStyle).whole,
+                    ));
     // El subtítulo; con clave propia para que [animateHint] lo cambie con un
     // fundido cuando cambia el texto.
     Widget hintText(String text, RegalosTokens t) => Text(
@@ -176,27 +221,16 @@ class SettingsRow extends StatelessWidget {
           ),
           if (value != null && !stacked) ...[
             const SizedBox(width: 12),
-            // El valor ocupa lo suyo (como mucho media fila) y el título, el
-            // resto. La fila mide lo que su panel (plan de tablet, norma 2) y
-            // nunca más que la columna de Ajustes.
+            // Y el título, el resto.
             ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth:
-                    math.min(
-                      PaneScope.widthOf(context),
-                      RegalosLayout.formColumn,
-                    ) *
-                    0.5,
-              ),
+              constraints: BoxConstraints(maxWidth: valueMax),
               child: ValueSwitcher(
                 dy: 8,
                 alignment: Alignment.centerRight,
                 child: Text(
                   value!,
                   key: ValueKey<String>(value!),
-                  style: inList
-                      ? t.styles.meta
-                      : t.styles.meta.copyWith(fontSize: 14),
+                  style: valueStyle,
                   textAlign: TextAlign.end,
                 ),
               ),

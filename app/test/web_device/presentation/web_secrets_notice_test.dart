@@ -243,8 +243,8 @@ void main() {
 
     group('cambios en secreto que esperan a pasar por el móvil', () {
       const es =
-          'Abre Gift Huddle en tu móvil para que estos cambios lleguen a la '
-          'familia.';
+          'Abre Gift Huddle en tu móvil para que estos cambios lleguen al '
+          'grupo.';
 
       testWidgets('solo con cambios pendientes y antes del corte a RG 4', (
         tester,
@@ -354,7 +354,7 @@ void main() {
       expect(
         find.text(
           '2 cambios en deseos cogidos esperan a que se actualicen los demás '
-          'móviles de la familia.',
+          'móviles del grupo.',
         ),
         findsOneWidget,
       );

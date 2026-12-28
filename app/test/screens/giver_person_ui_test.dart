@@ -952,7 +952,7 @@ void main() {
         await settle(tester);
 
         expect(
-          find.text('Han quitado este móvil de la familia'),
+          find.text('Han quitado este móvil del grupo'),
           findsOneWidget,
         );
         expect(find.text('Nosotros'), findsOneWidget);
@@ -1103,7 +1103,7 @@ void main() {
         );
         expect(
           find.text(
-            'Nora tiene un dispositivo conectado a la familia, así que no se puede '
+            'Nora tiene un dispositivo conectado al grupo, así que no se puede '
             'eliminar ni archivar desde aquí.',
           ),
           findsOneWidget,
@@ -1140,7 +1140,7 @@ void main() {
 
         expect(
           find.text(
-            'Para eliminar esto, todos los móviles de la familia necesitan la '
+            'Para eliminar esto, todos los móviles del grupo necesitan la '
             'última versión.',
           ),
           findsOneWidget,

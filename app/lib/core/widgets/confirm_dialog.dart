@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../theme/regalos_motion.dart';
 import '../theme/regalos_shape.dart';
 import '../theme/regalos_tokens.dart';
+import 'close_route.dart';
 
 /// Pregunta antes de borrar (§2.10 de la guía de movimiento).
 ///
@@ -190,12 +191,12 @@ class ConfirmDialog extends StatelessWidget {
             confirmLabel: confirmLabel,
             cancel: OutlinedButton(
               style: regalosDialogCancelStyle(t),
-              onPressed: () => Navigator.of(context).pop(false),
+              onPressed: () => closeOwnRoute(context, false),
               child: Text(cancelLabel),
             ),
             confirm: FilledButton(
               style: regalosDialogDangerStyle(t),
-              onPressed: () => Navigator.of(context).pop(true),
+              onPressed: () => closeOwnRoute(context, true),
               child: Text(confirmLabel),
             ),
           ),

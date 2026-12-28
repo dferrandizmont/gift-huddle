@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/motion/sheet_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -6,7 +7,9 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_plate.dart';
 import 'pairing_qr_view.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// Lo que se elige en la hoja «Conectar otro móvil» y necesita otra pantalla.
 enum ConnectChoice {
@@ -32,14 +35,14 @@ Future<ConnectChoice?> showConnectSheet(BuildContext context) =>
 
 enum _Step { choose, here }
 
-class _ConnectSheet extends StatefulWidget {
+class _ConnectSheet extends ConsumerStatefulWidget {
   const _ConnectSheet();
 
   @override
-  State<_ConnectSheet> createState() => _ConnectSheetState();
+  ConsumerState<_ConnectSheet> createState() => _ConnectSheetState();
 }
 
-class _ConnectSheetState extends State<_ConnectSheet> {
+class _ConnectSheetState extends ConsumerState<_ConnectSheet> {
   _Step _step = _Step.choose;
   bool _back = false;
 
@@ -52,6 +55,7 @@ class _ConnectSheetState extends State<_ConnectSheet> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
+    final group = watchSharedGroupName(context, ref);
     final Widget body;
     switch (_step) {
       case _Step.choose:
@@ -63,6 +67,11 @@ class _ConnectSheetState extends State<_ConnectSheet> {
               title: l10n.devicesConnect,
               subtitle: l10n.devicesConnectQuestion,
             ),
+            GroupPlate(
+              verb: l10n.groupsAccessGiving,
+              change: true,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            ),
             SheetDoor(
               icon: SettingsIcons.qr,
               title: l10n.devicesHereTitle,
@@ -73,7 +82,7 @@ class _ConnectSheetState extends State<_ConnectSheet> {
               icon: SettingsIcons.link,
               title: l10n.devicesFarTitle,
               hint: l10n.devicesFarHint,
-              onTap: () => Navigator.of(context).pop(ConnectChoice.far),
+              onTap: () => closeOwnRoute(context, ConnectChoice.far),
             ),
           ],
         );
@@ -84,7 +93,9 @@ class _ConnectSheetState extends State<_ConnectSheet> {
           children: [
             SheetHeading(
               title: l10n.devicesHereTitle,
-              subtitle: l10n.showQrIntro,
+              subtitle: group == null
+                  ? l10n.showQrIntro
+                  : l10n.groupsCodeGivesAccess(group),
               backLabel: l10n.backTo(l10n.devicesConnect),
               onBack: () => _go(_Step.choose, back: true),
             ),
@@ -105,7 +116,7 @@ class _ConnectSheetState extends State<_ConnectSheet> {
                         borderRadius: RegalosShape.button,
                       ),
                     ),
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () => closeOwnRoute(context),
                     child: Text(l10n.actionClose),
                   ),
                 ],

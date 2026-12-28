@@ -5,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/layout/content_gutter.dart';
-import '../../../core/layout/window_class.dart';
 import '../../../core/motion/haptics.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
@@ -131,10 +130,17 @@ class _FabExtent extends InheritedWidget {
 /// el «+» de la cabecera, que añade personas u ocasiones.
 class AddGiftButton extends ConsumerWidget {
   /// Crea el botón.
-  const AddGiftButton({super.key, this.hidden = false});
+  const AddGiftButton({
+    super.key,
+    this.hidden = false,
+    this.suggestedOccasionId,
+  });
 
   /// Si se esconde (la búsqueda abierta); con el teclado se esconde solo.
   final bool hidden;
+
+  /// La ocasión que propone el editor, donde un regalo sin ella no se vería.
+  final String? suggestedOccasionId;
 
   Future<void> _open(BuildContext context, WidgetRef ref) async {
     ref.read(hapticsProvider).light();
@@ -142,7 +148,11 @@ class AddGiftButton extends ConsumerWidget {
         ? ref.read(reviewOpportunityProvider).waitForConfirmation()
         : null;
     try {
-      final id = await openGiftEditor(context, chooseRecipient: true);
+      final id = await openGiftEditor(
+        context,
+        chooseRecipient: true,
+        suggestedOccasionId: suggestedOccasionId,
+      );
       if (id == null || !context.mounted) {
         return;
       }
@@ -181,7 +191,7 @@ class AddGiftButton extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Quitado el móvil de la familia, lo que se apunte saldría ya oculto.
-    if (ref.watch(giftsHiddenByRemovalProvider)) return const SizedBox.shrink();
+    if (ref.watch(giftAddingBlockedProvider)) return const SizedBox.shrink();
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     final compact = addGiftButtonCompact(context);
@@ -220,7 +230,6 @@ class AddGiftButton extends ConsumerWidget {
     }
 
     return ContentFloatingButton(
-      maxWidth: RegalosLayout.listColumn,
       hidden: hidden,
       child: extended == null
           ? button(true)

@@ -27,6 +27,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../core/widgets/fit_text.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
 import '../application/gifts_notice.dart';
@@ -591,7 +592,16 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
     final empty =
         (grid.recipients.isEmpty && grid.outsideReparto.isEmpty) ||
         grid.givers.isEmpty;
-    final excluded = {for (final r in grid.excludedRecipients) r.id};
+    // Con «Cumpleaños», quien no tiene cumpleaños apuntado no tiene casilla:
+    // lo que se añadiera desde ella saldría «Sin ocasión» y se perdería de
+    // vista. Su fila lo dice y lleva a su ficha.
+    final noBirthday = group?.key == kBirthdaysKey
+        ? _withoutBirthday(grid.recipients, occasions, stats)
+        : const <String>{};
+    final excluded = {
+      for (final r in grid.excludedRecipients) r.id,
+      ...noBirthday,
+    };
     final skipLabels = group == null
         ? _skipLabels(l10n, view, grid.recipients)
         : const <String, String>{};
@@ -703,7 +713,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                       ),
                       const SliverToBoxAdapter(child: SizedBox(height: 10)),
                       RepartoGrid(
-                        noAdding: ref.watch(giftsHiddenByRemovalProvider),
+                        noAdding: ref.watch(giftAddingBlockedProvider),
                         unread: reading.pending,
                         recipients: grid.recipients,
                         givers: grid.givers,
@@ -720,6 +730,10 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                         ownHidden: ref.watch(surprisesBlockPeopleProvider),
                         skipLabels: skipLabels,
                         excludedText: excludedText,
+                        stripTexts: {
+                          for (final id in noBirthday)
+                            id: l10n.familyNoBirthdayStrip,
+                        },
                         outside: grid.outsideReparto,
                         onOpenPerson: _openPerson,
                         onInclude: (r) => ref
@@ -858,19 +872,21 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                   );
                   below = fit.factor < 1 || !fit.fits;
                 }
-                final header = ScreenHeader(
-                  title: l10n.navFamily,
-                  // Actualizando, lo dice donde iba el filtro que se ve.
-                  subtitle: reading == GiftsNotice.updating
-                      ? l10n.giftsUpdatingList
-                      : subtitle,
-                  footer: below
-                      ? Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: toggle,
-                        )
-                      : null,
-                  actions: [if (!below) ?toggle],
+                final header = WithGroupName(
+                  child: ScreenHeader(
+                    title: l10n.navFamily,
+                    // Actualizando, lo dice donde iba el filtro que se ve.
+                    subtitle: reading == GiftsNotice.updating
+                        ? l10n.giftsUpdatingList
+                        : subtitle,
+                    footer: below
+                        ? Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: toggle,
+                          )
+                        : null,
+                    actions: [if (!below) ?toggle],
+                  ),
                 );
                 return column == null
                     ? header
@@ -937,6 +953,24 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
         ).toString(),
       ),
     );
+  }
+
+  /// Quienes no tienen cumpleaños apuntado (ni regalos que contar en él).
+  static Set<String> _withoutBirthday(
+    List<Recipient> recipients,
+    List<Occasion> occasions,
+    Map<String, RepartoCellStats> stats,
+  ) {
+    final birthdays = {
+      for (final o in occasions)
+        if (o.kind == OccasionKind.birthday) o.recipientId,
+    };
+    return {
+      for (final r in recipients)
+        if (!birthdays.contains(r.id) &&
+            !stats.keys.any((key) => key.startsWith(repartoCellKey(r.id, ''))))
+          r.id,
+    };
   }
 
   /// «Sin Navidad, Reyes»: bajo el nombre de quien se salta alguna ocasión,

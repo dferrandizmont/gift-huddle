@@ -1,6 +1,6 @@
 // Sea cual sea la ventana y la letra (de 1× a 3,2×, de 320 a 1024 de ancho, de
-// 300 a 1300 de alto) la página de una persona no se desborda y se llega al
-// primer regalo (pruebas de iOS de la 1.0.18: con AX3 a AX5 en vertical la
+// 300 a 1300 de alto), con uno o varios grupos, la página de una persona no se
+// desborda y se llega a todos los regalos (pruebas de iOS de la 1.0.18: con AX3 a AX5 en vertical la
 // cabecera quedaba fija, no se desplazaba nada y no se llegaba a ninguno).
 import 'dart:math' show max, min;
 
@@ -16,6 +16,7 @@ import 'package:regalos/features/family/presentation/protection_sheet.dart'
     show protectionAvailableProvider;
 import 'package:regalos/features/gifts/presentation/person_list_screen.dart';
 
+import '../groups/group_test_support.dart' show longGroupName, severalGroups;
 import '../helpers/fonts.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
@@ -97,7 +98,11 @@ Future<void> _open(
 }
 
 /// Qué falla en esta ventana y esta letra, o `null`.
-Future<String?> _check(WidgetTester tester, _Variant variant) async {
+Future<String?> _check(
+  WidgetTester tester,
+  _Variant variant, {
+  required bool several,
+}) async {
   final thrown = tester.takeException();
   if (thrown != null) {
     return '$thrown'.split('\n').first;
@@ -152,19 +157,61 @@ Future<String?> _check(WidgetTester tester, _Variant variant) async {
           '${box.bottom.round()})';
     }
   }
+  problem ??= await _walk(tester, list.first, several: several);
   position.jumpTo(min(start, position.maxScrollExtent));
   await tester.pump();
   return tester.takeException() == null ? problem : 'error al desplazar';
 }
 
+/// Recorre la lista de arriba abajo: pasan los seis regalos y, con varios
+/// grupos, el nombre del abierto está en algún sitio de la pantalla.
+Future<String?> _walk(
+  WidgetTester tester,
+  Finder list, {
+  required bool several,
+}) async {
+  Finder inPage(Finder finder) =>
+      find.descendant(of: find.byType(PersonListScreen), matching: finder);
+  final position = tester.state<ScrollableState>(list).position;
+  final seen = <String>{};
+  var named = false;
+  position.jumpTo(0);
+  await tester.pump();
+  for (var i = 0; i < 200; i++) {
+    final box = tester.getRect(list);
+    for (var n = 0; n < 6; n++) {
+      final title = inPage(find.text('Tren de madera $n'));
+      if (title.evaluate().isEmpty) continue;
+      final rect = tester.getRect(title.first);
+      if (rect.bottom > box.top && rect.top < box.bottom) seen.add('$n');
+    }
+    // En dos paneles lo dice la lista de al lado, no la ficha.
+    named = named || find.text(longGroupName).evaluate().isNotEmpty;
+    if (position.pixels >= position.maxScrollExtent) break;
+    position.jumpTo(
+      min(position.pixels + max(20, box.height), position.maxScrollExtent),
+    );
+    await tester.pump();
+  }
+  if (seen.length < 6) return 'solo se llega a ${seen.length} regalos';
+  if (several && !named) return 'no se ve el grupo';
+  if (!several && named) return 'sale un grupo sin haber varios';
+  return null;
+}
+
 void main() {
   setUpAll(loadInter);
 
-  for (final variant in _Variant.values) {
+  for (final (variant, several) in [
+    for (final variant in _Variant.values) (variant, false),
+    // Con varios grupos, lo que más alto pide y lo de siempre.
+    (_Variant.priced, true),
+    (_Variant.secret, true),
+  ]) {
     for (final width in _widths) {
       screenTest(
-        '${variant.name}, ${width.round()} de ancho: nunca se desborda y se '
-        'llega al primer regalo',
+        '${variant.name}${several ? ' con varios grupos' : ''}, '
+        '${width.round()} de ancho: nunca se desborda y se llega a los regalos',
         (tester, phone) async {
           await _open(tester, phone, variant);
           final failures = <String>[];
@@ -175,7 +222,7 @@ void main() {
               await tester.pump();
               await tester.pump(const Duration(milliseconds: 600));
               await tester.pump(const Duration(milliseconds: 600));
-              final problem = await _check(tester, variant);
+              final problem = await _check(tester, variant, several: several);
               if (problem != null) {
                 failures.add('${height.round()} ×$scale: $problem');
               }
@@ -185,6 +232,7 @@ void main() {
         },
         size: Size(width, 844),
         overrides: [
+          if (several) ...severalGroups,
           if (variant == _Variant.secret) ..._secret(),
           if (variant == _Variant.removed)
             giftsHiddenByRemovalProvider.overrideWithValue(true),

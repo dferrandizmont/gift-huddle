@@ -126,14 +126,15 @@ abstract final class AppRoutes {
 /// Con [redirect] y [refreshListenable] la app manda al primer uso mientras
 /// no haya familia.
 GoRouter buildRouter({
+  required RootNavigation navigation,
   String initialLocation = AppRoutes.people,
   GoRouterRedirect? redirect,
   Listenable? refreshListenable,
 }) {
   late final GoRouter router;
   router = GoRouter(
-    navigatorKey: rootNavigatorKey,
-    observers: [rootNavigatorObserver],
+    navigatorKey: navigation.key,
+    observers: [navigation.observer],
     initialLocation: initialLocation,
     redirect: (context, state) {
       // Los documentos y enlaces /i y /s tienen sus propios receptores.
@@ -153,34 +154,36 @@ GoRouter buildRouter({
     routes: [
       GoRoute(
         path: AppRoutes.welcome,
-        parentNavigatorKey: rootNavigatorKey,
+        parentNavigatorKey: navigation.key,
         pageBuilder: regalosPage((context, state) => const OnboardingScreen()),
       ),
       GoRoute(
         path: AppRoutes.join,
-        parentNavigatorKey: rootNavigatorKey,
+        parentNavigatorKey: navigation.key,
         pageBuilder: regalosPage(
-          (context, state) =>
-              JoinQrScreen(deviceName: state.extra as String? ?? ''),
+          (context, state) => JoinQrScreen(
+            deviceName: state.extra as String? ?? '',
+            reconnect: state.uri.queryParameters.containsKey('reconnect'),
+          ),
         ),
       ),
       GoRoute(
         path: AppRoutes.recover,
-        parentNavigatorKey: rootNavigatorKey,
+        parentNavigatorKey: navigation.key,
         pageBuilder: regalosPage(
           (context, state) => const RecoveryRestoreScreen(),
         ),
       ),
       GoRoute(
         path: AppRoutes.recoverFile,
-        parentNavigatorKey: rootNavigatorKey,
+        parentNavigatorKey: navigation.key,
         pageBuilder: regalosPage(
           (context, state) => const RecoveryRestoreScreen(fileMode: true),
         ),
       ),
       GoRoute(
         path: AppRoutes.tour,
-        parentNavigatorKey: rootNavigatorKey,
+        parentNavigatorKey: navigation.key,
         pageBuilder: regalosPage(
           (context, state) => TourScreen(
             fromSettings: state.uri.queryParameters['from'] == 'settings',
@@ -189,7 +192,7 @@ GoRouter buildRouter({
       ),
       GoRoute(
         path: AppRoutes.joinLink,
-        parentNavigatorKey: rootNavigatorKey,
+        parentNavigatorKey: navigation.key,
         pageBuilder: regalosPage(
           (context, state) => JoinInviteScreen(
             fromWelcome: true,
@@ -207,7 +210,7 @@ GoRouter buildRouter({
             ),
         branches: [
           StatefulShellBranch(
-            observers: [peopleNavigatorObserver],
+            observers: [navigation.people],
             routes: [
               GoRoute(
                 path: AppRoutes.people,
@@ -414,6 +417,7 @@ final routerProvider = Provider<GoRouter>((ref) {
   final backGuard = ref.read(browserBackGuardProvider);
   WidgetsBinding.instance.addObserver(backGuard);
   final router = buildRouter(
+    navigation: ref.watch(rootNavigationProvider),
     refreshListenable: refresh,
     redirect: (context, state) {
       final family = ref.read(familyStateProvider);

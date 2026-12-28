@@ -3,18 +3,27 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'family_scoped_storage.dart' show isFlatStorageName;
 import 'family_store.dart' show FamilyStoreUnavailable;
 import 'storage.dart';
+
+part 'legacy_family_storage.dart';
+
+const confirmedEraseFile = 'family.confirmedErase';
+const generationDirectoryQueueName = 'generations';
 
 /// One atomic secure-store record selects the active namespace. The original
 /// generation keeps its existing filenames; adopting it never copies secrets.
 const generationDirectoryKey = 'family.generations';
 const legacyFamilyNamespaceKey = 'family.legacyNamespace';
+
+/// A claim is being installed: ordinary edits wait.
+const recoveryRestoringKey = 'family.recoveryRestoring';
 const renewalJournalEncryptionKey = 'family.renewalJournalKey';
 const recoveryWorkspaceAgeFile = 'family.recoveryWorkspaceAge';
 
 void checkGenerationId(String id) {
-  if (!RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(id)) {
+  if (id.length != 22 || !RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(id)) {
     throw const FormatException('invalid generation id');
   }
 }
@@ -37,6 +46,20 @@ bool installedGenerationUnknown(
     (keys.contains(generationDirectoryKey) ||
         (legacyPrefix.isEmpty && keys.contains(legacyFamilyNamespaceKey)));
 
+/// What the key store holds, or null if it is not one that can be listed.
+/// Throws [FamilyStoreUnavailable] if it can and does not answer.
+Future<Set<String>?> listedSecrets(SecretStore root) async {
+  if (root is! ListableSecretStore) return null;
+  try {
+    return (await root.listKeys()).toSet();
+  } on UnsupportedError {
+    // A scoped view over a store that cannot be listed.
+    return null;
+  } on Object {
+    throw const FamilyStoreUnavailable();
+  }
+}
+
 /// Call before writing a selector where none was read: replacing one that is
 /// there would leave its family out for good. An inventory that fails proves
 /// nothing, so it does not block a first installation. [legacyPrefix] is the
@@ -45,11 +68,10 @@ Future<void> requireNoUnreadSelector(
   SecretStore root, {
   String? legacyPrefix,
 }) async {
-  if (root is! ListableSecretStore) return;
   final Set<String> keys;
   try {
-    keys = (await root.listKeys()).toSet();
-  } on Object {
+    keys = await listedSecrets(root) ?? const {};
+  } on FamilyStoreUnavailable {
     return;
   }
   legacyPrefix ??= await legacyFamilyPrefix(root);
@@ -61,14 +83,8 @@ Future<void> requireNoUnreadSelector(
 /// [key] again after it read as missing, or null if the key store does not
 /// hold it either. Listing makes the store forget the miss.
 Future<String?> rereadSecret(SecretStore root, String key) async {
-  if (root is! ListableSecretStore) return null;
-  final List<String> keys;
-  try {
-    keys = await root.listKeys();
-  } on Object {
-    throw const FamilyStoreUnavailable();
-  }
-  if (!keys.contains(key)) return null;
+  final keys = await listedSecrets(root);
+  if (keys == null || !keys.contains(key)) return null;
   return await root.read(key) ?? (throw const FamilyStoreUnavailable());
 }
 
@@ -257,11 +273,21 @@ class GenerationStorageQueue {
   }
 }
 
+/// Roots whose recovery journal exists but cannot be read, see RecoveryStore.
+/// Their `family.recoveryRestoring` mark names no operation, so it must not
+/// turn a healthy family read-only. Never persisted: the mark stays on disk.
+final _unreadableRecoveryJournals = Expando<bool>();
+
+void noteRecoveryJournal(SecretStore root, {required bool readable}) =>
+    _unreadableRecoveryJournals[root] = !readable;
+
 /// null selects the active generation dynamically; a syncId pins a handle.
 /// [inGeneration] pins the selector throughout a compound operation.
 /// Before v2 adoption, the active handle reads the installed legacy namespace.
 class GenerationSecretStore implements SecretStore {
-  GenerationSecretStore(this.root, {this.syncId}) : recoveryStaging = false {
+  GenerationSecretStore(this.root, {this.syncId})
+    : recoveryStaging = false,
+      _provisional = false {
     if (syncId != null) checkGenerationId(syncId!);
   }
 
@@ -269,10 +295,18 @@ class GenerationSecretStore implements SecretStore {
     this.root,
     String prefix, {
     this.recoveryStaging = false,
+    bool provisional = false,
   }) : syncId = null,
-       _fixedPrefix = prefix;
+       _provisional = provisional || recoveryStaging,
+       _fixedPrefix = prefix {
+    if ((prefix.isNotEmpty || _provisional) &&
+        _workspacePrefix.firstMatch(prefix)?[0] != prefix) {
+      throw const FormatException('invalid generation prefix');
+    }
+  }
 
   final bool recoveryStaging;
+  final bool _provisional;
   bool get fixedNamespace => _fixedPrefix != null;
 
   final SecretStore root;
@@ -292,8 +326,11 @@ class GenerationSecretStore implements SecretStore {
         {};
     if (prefixes.containsKey(key)) return task();
     final selected = await prefix();
+    final store = root;
     return runZoned(
-      task,
+      () => _provisional && store is _LegacySecretStore
+          ? store._namespaces.inWorkspace(selected, task)
+          : task(),
       zoneValues: {
         _operationPrefixes: {...prefixes, key: selected},
       },
@@ -326,12 +363,14 @@ class GenerationSecretStore implements SecretStore {
   }
 
   @override
-  Future<String?> read(String key) async => root.read('${await prefix()}$key');
+  Future<String?> read(String key) =>
+      inGeneration(() async => root.read('${await prefix()}$key'));
 
   /// Checked when queued work actually executes, including writes through old
   /// handles. Reads remain available to a transferred installation.
-  Future<void> assertWritable() async {
+  Future<void> assertWritable() => inGeneration(() async {
     if (!recoveryStaging &&
+        _unreadableRecoveryJournals[root] != true &&
         await root.read('family.recoveryRestoring') == 'true') {
       throw StateError('recovery_in_progress');
     }
@@ -339,10 +378,10 @@ class GenerationSecretStore implements SecretStore {
     if (await root.read('${selected}family.transferred') == 'true') {
       throw StateError('transferred');
     }
-  }
+  });
 
   @override
-  Future<void> write(String key, String value) async {
+  Future<void> write(String key, String value) => inGeneration(() async {
     await assertWritable();
     if (isRecoveryMaterialSecret(key) &&
         jsonEncode(recoverySecretMaterial(key, await read(key))) !=
@@ -350,10 +389,10 @@ class GenerationSecretStore implements SecretStore {
       await markRecoveryDirty();
     }
     await root.write('${await prefix()}$key', value);
-  }
+  });
 
   /// Persist intent before changing recovery material, including queued writes.
-  Future<void> markRecoveryDirty() async {
+  Future<void> markRecoveryDirty() => inGeneration(() async {
     final selected = await prefix();
     if (await root.read('${selected}family.recoveryConfigured') != 'true') {
       return;
@@ -362,16 +401,16 @@ class GenerationSecretStore implements SecretStore {
       '${selected}family.recoveryDirty',
       '${DateTime.now().microsecondsSinceEpoch}:${Random.secure().nextInt(1 << 32)}',
     );
-  }
+  });
 
   @override
-  Future<void> delete(String key) async {
+  Future<void> delete(String key) => inGeneration(() async {
     await assertWritable();
     if (isRecoveryMaterialSecret(key) && await read(key) != null) {
       await markRecoveryDirty();
     }
     await root.delete('${await prefix()}$key');
-  }
+  });
 }
 
 /// Files and secrets resolve through the same namespace selector. Local AES
@@ -390,17 +429,19 @@ class GenerationFileStore implements FileStore {
         );
 
   @override
-  Future<Uint8List?> read(String name) async =>
-      root.read('${await secrets.prefix()}$name');
+  Future<Uint8List?> read(String name) => secrets.inGeneration(
+    () async => root.read('${await secrets.prefix()}$name'),
+  );
   @override
-  Future<void> writeAtomic(String name, Uint8List bytes) async {
-    await secrets.assertWritable();
-    await root.writeAtomic('${await secrets.prefix()}$name', bytes);
-  }
+  Future<void> writeAtomic(String name, Uint8List bytes) =>
+      secrets.inGeneration(() async {
+        await secrets.assertWritable();
+        await root.writeAtomic('${await secrets.prefix()}$name', bytes);
+      });
 
   @override
-  Future<void> delete(String name) async {
+  Future<void> delete(String name) => secrets.inGeneration(() async {
     await secrets.assertWritable();
     await root.delete('${await secrets.prefix()}$name');
-  }
+  });
 }

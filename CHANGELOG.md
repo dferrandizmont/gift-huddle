@@ -2,6 +2,29 @@
 
 All notable changes to Gift Huddle are listed here. Store versions may skip numbers.
 
+## 1.1.0 · 2026-12-29
+
+- **Groups.** One phone can keep up to four separate groups, such as home and cousins, each with its own people, gifts, occasions, budget and phones. Nothing passes from one to another. Add one in Settings, join one by QR code or link, and switch between them from People.
+- Removing a group from a phone leaves the other groups and the PIN as they were, and waits until its last changes have been sent, unless you confirm to remove it from this phone only.
+- **Delete everything** saves your confirmation before contacting the server, resumes local erasure after an interruption, and warns if a pending invitation may still list this phone. Erasing from the repair screen gives the same warnings, and so does opening the app again after it was closed halfway.
+- "Delete everything" says that the phone first disconnects the web browsers you connected with it, instead of suggesting that they keep the list. With several groups, its row in Settings says "groups".
+- **Pending deliveries on People.** After a celebration, the "Pending deliveries" card now also shows on People, above the countdown, and opens the same review as on Occasions.
+- With the "Birthdays" filter of "Who gives what", somebody without a birthday noted says so instead of offering cells where a new gift would disappear from view.
+- Web: adding or opening a gift from a "Who gives what" cell on a wide screen closes the cell panel, which used to stay on top of the editor.
+- A card that counts the next celebration ("Christmas 2027") now opens that year, not the one that has just passed, which stays one tap away.
+- A gift added from the list of Occasions comes with the next shared occasion filled in, so it is counted in its row instead of disappearing without an occasion.
+- After a celebration, "All bought for" names the year when it could be either one; a person with only last year's ideas no longer reads as "No gifts"; the People row no longer says that something is still to buy when only ideas are left; and "Who gives what" by occasion counts the coming celebration next to the days left, with earlier gifts said apart and marked with their year.
+- Budget: what is spent for next year's celebration is named as such, instead of "outside the occasions with a budget".
+- With a screen reader, activating a button of a dialog or sheet twice in a row no longer closes the screen underneath as well.
+- A phone removed from the group no longer says on your own page that you have not noted any wish: it says your wishes are hidden.
+- Web: making the window low and then taller on "Today" no longer leaves a grey strip over the right edge of the board.
+- Web: "New person" from the sidebar opens at its normal width in the middle of the window, instead of squeezed into the sidebar.
+- On a phone held sideways, the add button sits beside the column whenever it fits in the margin, also next to the camera cutout, instead of covering the end of a card.
+- On a tablet, notices such as "Gift added" now sit above the add button instead of covering it.
+- **Web sync.** When the computer's date is wrong, what you change on the web stays saved there and is sent once the date is corrected, without replacing newer changes made on another device. A wrong date on the computer no longer stops the group from syncing.
+- Web: the card of a one-off occasion that has passed says "Already passed" instead of "· days".
+- Web: when the automatic lock comes on just as you click or press a key, gifts open normally after unlocking. With a screen reader, the page used to stop answering until it was reloaded.
+
 ## 1.0.20 · 2026-12-28
 
 - **Deliveries.** Once a celebration has passed, "Review deliveries" marks everything that was given in two taps, and one "Undo" takes it back.
@@ -35,6 +58,46 @@ All notable changes to Gift Huddle are listed here. Store versions may skip numb
 - With the largest text size, long words are no longer split in Settings and on the welcome screen. In Catalan, names that start with a vowel get the apostrophe ("Mòbil d'Aritz").
 
 ## 1.0.19 · 2026-12-27
+
+- Switching groups during Undo keeps the full seven seconds and marks the group as having work to send when you return.
+- When joining a group, both private names are saved together, so you can give the new group the name the existing one just gave up.
+- When the server asks you to wait before opening an invitation, the wait applies across groups and after restarting, and you can cancel the invitation while you wait.
+- A phone can now hold up to four separate groups, each with its own people, gifts and occasions. Add another from Settings, "Add another group". With a single group nothing else changes.
+- Each group has a private name that only shows on that phone. Switch from the name above "People" or from Settings. Only the group that is open syncs; changes left to send are kept and go out when you open it again.
+- "Groups on this phone" lets you rename a group or remove just that one, after a warning and your PIN. The others, the PIN and the settings stay.
+- When you remove a group, Gift Huddle tries to send pending changes first and keeps the group on your phone if it can't confirm they were sent.
+- With several groups, a copy opened from outside asks which group it belongs to before adding anything. Several copies are asked about one by one, also if you change group meanwhile.
+- Joining another group by QR code or link now adds it next to the ones you have, up to four, instead of replacing your list. Nothing changes in the others, and you choose its name on this phone.
+- If the app closes or the connection drops while you are joining a group, it goes on where it was. If the other person had already let you in, the group is there when you come back.
+- An invitation to a group that is already on the phone offers to open it instead of adding it twice. If the two phones are no longer connected (this one was removed, its key is no longer accepted, or the other one stopped syncing and started again), the same invitation offers to reconnect it, also when the group was not the open one. If the phone already knows it is disconnected, it says first that reconnecting replaces what it has, including unsent changes.
+- If the app closes before you name a group you have just joined, it reminds you the next time it opens, and "Open" asks for the names first.
+- With four groups, an invitation says so as soon as it opens. Remove one from "Manage groups" and the same invitation comes back for you to ask to join; if you had already asked, it goes on by itself.
+- "Reconnect this group", in the group's phones, is now separate from joining another one, and only accepts an invitation to that same group.
+- With several groups, before you give anyone access (invite, QR code, code comparison or the web) the app names the group in large type, with who is in it. Joining one shows that the ones you have stay as they are.
+- Long group names are shown in full where there is room, and on tablets the name is no longer repeated next to the list.
+- With very large text and several groups, a person's screen still fits: the group name takes the place of "People".
+- With several groups, on a phone in landscape the group name scrolls with the list, on the same line as the age and gift count, so the gifts are still within reach.
+- Settings: with slightly larger text, "Appearance" is no longer split in two; its value moves underneath.
+- In a group's page, a long name no longer squeezes "Rename": it is shown underneath.
+- A group that can't be opened is removed only from this phone, and the warning now says that instead of blaming the server.
+- A group that can't be opened now has its own screen: try again, search for your groups again, open another one, see how to recover it on another phone, or remove just that group from this phone, with a warning and your PIN. Before offering to remove it, and again right before removing it, the app looks for your groups again and tries to open it: if it opens, nothing is removed. Nothing is deleted on its own.
+- With several groups, a copy opened while "moved to another phone" is on screen is now asked about on top of it, not hidden behind it.
+- The people who share a list are now called a "group" instead of a "family" everywhere in the app.
+- If Gift Huddle can't open what is stored on the phone, it now says so and helps you repair it, instead of starting as if it were new. Nothing is deleted.
+- "Erase everything" also takes the phone out of sync in the groups that do open when another one is damaged.
+- If "Erase everything" could not finish, the app now says exactly that and lets you try again.
+- If the phone loses track of its recovery code, the app tells you to create a new one and retires the old one. Before, changing who the phone belongs to could stop syncing without any notice.
+- With the app locked, a keyboard no longer reaches the screen behind the PIN: what was typed there could end up in an open form.
+- An invitation opened just as your PIN is checked, or while "Erase everything" waits for the server, no longer leaves that screen stuck.
+- Your PIN now protects the app at all times, even when there is no list on the phone or it can't be opened.
+- Links and files opened from other apps wait until you unlock Gift Huddle. An invitation that brings the app back from the background is no longer lost if the PIN is asked first.
+- "Erase everything" and "Stop syncing" now tell you when they could not confirm it with the server.
+- A recovery code or file now only works on a phone without a list, so it can never replace the one you have.
+- Invitations and QR codes made by very old versions no longer work: update both phones and send a new one.
+- When your list has moved to another phone, you can remove just that copy and keep the PIN and settings.
+- With a slow connection, what you write while the list is being uploaded for the first time, or its recovery backup is being updated, is saved at once. Before, it could wait up to 20 seconds, and was lost if you closed the app meanwhile.
+
+## 1.0.19
 
 - While the phone checks a change in the family's devices, the screens no longer say that there are no gifts, or show zeros or "everything bought": they keep the place, say that the list is updating if it takes more than a moment, and if it cannot be read they say that the gifts have not been deleted and offer to try again.
 - While the list is being checked, or if it cannot be read, no screen says any more that a person's gifts are secret and that this phone does not show them. That is only said once it is known; the gifts of the person of this phone stay closed all the time.
@@ -95,7 +158,6 @@ Released on the App Store only.
 - If the phone's key storage fails to answer when you open Gift Huddle, the app now says it could not read the list and lets you try again, instead of showing the welcome screen as if there were no family.
 - If the phone's key storage fails to answer, Gift Huddle no longer takes it for a phone without a PIN: it says the lock could not be checked, and asks for the PIN as soon as it can be read. Failed attempts are not forgotten either.
 - A phone no longer forgets its recovery code, nor stops updating the backup, if the key storage fails to answer once.
-- With a slow connection, what you write while the recovery backup is being updated is now saved in about a second. Before, it could wait up to 20 seconds, and was lost if you closed the app meanwhile.
 
 ## 1.0.17 · 2026-12-23
 

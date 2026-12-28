@@ -45,6 +45,7 @@ import 'occasion_garland.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
 import '../../deliveries/presentation/content_fade.dart';
 import '../../deliveries/presentation/delivery_review_sheet.dart';
 import '../../deliveries/presentation/delivery_actions.dart';
@@ -73,6 +74,7 @@ import '../../gifts/presentation/wish_plan_note.dart';
 import 'budget_sheet.dart';
 import '../../settings/presentation/occasion_scope.dart';
 import '../application/occasion_add_action.dart';
+import '../application/occasion_year_request.dart';
 
 /// El tema de una ocasión: el de su tipo (Papá Noel, Tió, Reyes, cumpleaños,
 /// Año Nuevo Chino, boda...) o, en una ocasión «Otra», el de su color y su
@@ -141,6 +143,10 @@ class _BodyState extends ConsumerState<_Body>
   // La celebración que se mira; `null`, la que toca ahora.
   int? _year;
 
+  // La que pidió la tarjeta por la que se llegó: su año sale aunque aún no
+  // tenga regalos.
+  int? _asked;
+
   // El regalo que se acaba de apuntar desde aquí.
   String? _added;
 
@@ -155,6 +161,19 @@ class _BodyState extends ConsumerState<_Body>
     super.initState();
     _yearFade = ContentFade(this);
     _addAction = ref.read(occasionAddActionProvider);
+    _serve(ref.read(occasionYearRequestProvider));
+  }
+
+  /// Enseña el año que pide [request], si es para esta ocasión.
+  bool _serve(OccasionYearRequest? request) {
+    if (request == null || request.occasionId != occasionId) return false;
+    _year = _asked = request.year;
+    final requests = ref.read(occasionYearRequestProvider.notifier);
+    // Un proveedor no se toca mientras se monta o se avisa.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => requests.served(request),
+    );
+    return true;
   }
 
   @override
@@ -206,6 +225,11 @@ class _BodyState extends ConsumerState<_Body>
     _seenRemote = remote;
     final view = ref.watch(familyViewProvider);
     final occasion = full.occasionsById[occasionId];
+    ref.listen(occasionYearRequestProvider, (_, request) {
+      if (request?.occasionId != occasionId) return;
+      if (request!.year != _year) _yearFade.run(context);
+      setState(() => _serve(request));
+    });
     // En tablet va en una columna de 640 centrada en el panel (o en la
     // ventana, si el detalle creció desde la cuenta atrás de Personas): el
     // margen es relleno de la lista (`ContentListView`). En el panel de
@@ -216,6 +240,8 @@ class _BodyState extends ConsumerState<_Body>
     final panes = PaneScope.roleOf(context) == PaneRole.detail;
     // Con los regalos ocultos, uno nuevo lo estaría también: no se ofrece.
     final noAdding = ref.watch(giftsHiddenByRemovalProvider);
+    // Ni mientras no se sabe si lo están.
+    final noButton = ref.watch(giftAddingBlockedProvider);
     // Mientras falte algo por leer, ni «sin regalos», ni ceros, ni «no hay
     // compras pendientes».
     final reading = ref.watch(giftsNoticeProvider);
@@ -225,11 +251,13 @@ class _BodyState extends ConsumerState<_Body>
         body: SafeArea(
           child: ContentWidth(
             maxWidth: columnWidth,
-            child: ScreenHeader(
-              title: l10n.navOccasions,
-              onBack: () => _back(context),
-              backLabel: l10n.backTo(
-                fromPeople ? l10n.navPeople : l10n.navOccasions,
+            child: WithGroupName(
+              child: ScreenHeader(
+                title: l10n.navOccasions,
+                onBack: () => _back(context),
+                backLabel: l10n.backTo(
+                  fromPeople ? l10n.navPeople : l10n.navOccasions,
+                ),
               ),
             ),
           ),
@@ -248,6 +276,7 @@ class _BodyState extends ConsumerState<_Body>
         currentEditionYear(occasion, now) ?? occasion.year ?? now.year;
     final years = {
       current,
+      ?_asked,
       ...ref.watch(occasionYearsProvider(occasion.id)),
     }.toList()..sort((a, b) => b.compareTo(a));
     var year = years.contains(_year) ? _year! : current;
@@ -320,7 +349,7 @@ class _BodyState extends ConsumerState<_Body>
     _addAction.show(
       this,
       occasion.id,
-      noAdding || !offersAdd
+      noButton || !offersAdd
           ? null
           : () => _openEditor(recipientId: birthdayPerson?.id),
     );
@@ -558,47 +587,49 @@ class _BodyState extends ConsumerState<_Body>
 
       top.add(
         OccasionExpandReveal(
-          child: ScreenHeader(
-            eyebrow: l10n.navOccasions,
-            title: occasionTitle(
-              l10n,
-              occasion,
-              personName: birthdayPerson?.name,
-            ),
-            subtitle: subtitle,
-            onBack: () => _back(context),
-            // Abierto creciendo desde la cuenta atrás de Personas es
-            // una pantalla encima, aunque ocupe el panel de detalle:
-            // la flecha es la salida.
-            keepBackInPane: expand != null,
-            backLabel: l10n.backTo(
-              fromPeople ? l10n.navPeople : l10n.navOccasions,
-            ),
-            actions: [
-              if (panes && !noAdding && offersAdd)
-                Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: DesktopAddGiftButton(
-                    key: const ValueKey<String>('add-gift-header'),
-                    // Como en la ficha de una persona: con la letra de
-                    // accesibilidad en una tablet, solo el «+».
-                    compact:
-                        MediaQuery.textScalerOf(context).scale(16) > 32 &&
-                        MediaQuery.sizeOf(context).width <
-                            RegalosBreakpoints.desktop,
-                    onPressed: () =>
-                        _openEditor(recipientId: birthdayPerson?.id),
+          child: WithGroupName(
+            child: ScreenHeader(
+              eyebrow: l10n.navOccasions,
+              title: occasionTitle(
+                l10n,
+                occasion,
+                personName: birthdayPerson?.name,
+              ),
+              subtitle: subtitle,
+              onBack: () => _back(context),
+              // Abierto creciendo desde la cuenta atrás de Personas es
+              // una pantalla encima, aunque ocupe el panel de detalle:
+              // la flecha es la salida.
+              keepBackInPane: expand != null,
+              backLabel: l10n.backTo(
+                fromPeople ? l10n.navPeople : l10n.navOccasions,
+              ),
+              actions: [
+                if (panes && !noButton && offersAdd)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: DesktopAddGiftButton(
+                      key: const ValueKey<String>('add-gift-header'),
+                      // Como en la ficha de una persona: con la letra de
+                      // accesibilidad en una tablet, solo el «+».
+                      compact:
+                          MediaQuery.textScalerOf(context).scale(16) > 32 &&
+                          MediaQuery.sizeOf(context).width <
+                              RegalosBreakpoints.desktop,
+                      onPressed: () =>
+                          _openEditor(recipientId: birthdayPerson?.id),
+                    ),
                   ),
-                ),
-              editButton,
-              if (ref
-                  .watch(deliveryReviewProvider)
-                  .any((s) => s.occasion.id == occasion.id))
-                _OccasionMenu(
-                  onReview: () =>
-                      openDeliveryReview(_below, occasionId: occasion.id),
-                ),
-            ],
+                editButton,
+                if (ref
+                    .watch(deliveryReviewProvider)
+                    .any((s) => s.occasion.id == occasion.id))
+                  _OccasionMenu(
+                    onReview: () =>
+                        openDeliveryReview(_below, occasionId: occasion.id),
+                  ),
+              ],
+            ),
           ),
         ),
       );
@@ -658,7 +689,7 @@ class _BodyState extends ConsumerState<_Body>
           block(
             _NoGiftsBlock(
               // En el móvil ya está el «+» flotante.
-              onAdd: panes && !noAdding && offersAdd
+              onAdd: panes && !noButton && offersAdd
                   ? () => _openEditor(recipientId: birthdayPerson?.id)
                   : null,
             ),
@@ -1053,16 +1084,17 @@ class _BodyState extends ConsumerState<_Body>
           ),
         ),
       ];
-      final hasFab = !(flying || panes || noAdding) && offersAdd;
+      final hasFab = !(flying || panes || noButton) && offersAdd;
       final page = Scaffold(
         // Mientras el detalle crece, el fondo lo pone el vuelo.
         backgroundColor: flying ? Colors.transparent : null,
         // El «+» se queda a 16 del borde derecho de la columna, no del panel.
+        floatingActionButtonLocation: ContentFabLocation(columnWidth),
         floatingActionButton: !hasFab
             ? null
             : ContentFloatingButton(
-                maxWidth: columnWidth,
                 child: FloatingActionButton(
+                  heroTag: null,
                   tooltip: l10n.giftAdd,
                   onPressed: () => _openEditor(recipientId: birthdayPerson?.id),
                   child: StrokeIcon(

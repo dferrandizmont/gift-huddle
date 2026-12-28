@@ -96,7 +96,7 @@ void main() {
         expect(
           find.textContaining(
             'Este móvil ya se usó como Leo. Para invitar a Leo, usa otro '
-            'móvil de la familia.',
+            'móvil del grupo.',
           ),
           former ? findsOneWidget : findsNothing,
         );

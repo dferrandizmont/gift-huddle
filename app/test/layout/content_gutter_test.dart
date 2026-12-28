@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/layout/content_gutter.dart';
+import 'package:regalos/core/layout/content_width.dart';
 
 // `ContentGutter` y lo que se apoya en él: el margen de la columna sale de
 // las restricciones de la maquetación, no de un ancho heredado.
@@ -91,31 +92,117 @@ void main() {
     expect(tester.state(find.byType(Scrollable)), same(state));
   });
 
-  testWidgets('ContentFloatingButton: el botón queda al borde de la columna '
-      'y mide lo mismo', (tester) async {
+  // El «+» bajo un cuerpo como el de las pantallas: zona segura y una columna
+  // de 640. Devuelve el botón y los bordes de la columna.
+  Future<(Rect button, Rect column)> fab(
+    WidgetTester tester,
+    Size size, {
+    double cutout = 0,
+    double buttonWidth = 56,
+    TextDirection direction = TextDirection.ltr,
+  }) async {
     tester.view
-      ..physicalSize = const Size(1400, 800)
-      ..devicePixelRatio = 1;
+      ..physicalSize = size
+      ..devicePixelRatio = 1
+      ..padding = FakeViewPadding(left: cutout)
+      ..viewPadding = FakeViewPadding(left: cutout);
     addTearDown(tester.view.reset);
-    Widget scaffold() => MaterialApp(
-      home: Scaffold(
-        floatingActionButton: ContentFloatingButton(
-          maxWidth: 640,
-          child: FloatingActionButton(onPressed: () {}),
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) =>
+            Directionality(textDirection: direction, child: child!),
+        home: Scaffold(
+          floatingActionButtonLocation: const ContentFabLocation(640),
+          floatingActionButton: ContentFloatingButton(
+            child: SizedBox(
+              key: const ValueKey<String>('fab'),
+              width: buttonWidth,
+              height: 56,
+            ),
+          ),
+          body: const SafeArea(
+            child: ContentWidth(
+              maxWidth: 640,
+              child: SizedBox.expand(key: ValueKey<String>('column')),
+            ),
+          ),
         ),
       ),
     );
-    final button = find.byType(FloatingActionButton);
-
-    await tester.pumpWidget(scaffold());
     await tester.pumpAndSettle();
+    return (
+      tester.getRect(find.byKey(const ValueKey<String>('fab'))),
+      tester.getRect(find.byKey(const ValueKey<String>('column'))),
+    );
+  }
+
+  testWidgets('el «+» queda al borde de la columna y mide lo mismo', (
+    tester,
+  ) async {
     // Ventana de 1400: columna de 640 con 380 a cada lado.
-    expect(tester.getRect(button).right, 1400 - 380 - 16);
-    expect(tester.getSize(button), const Size(56, 56));
+    var (button, _) = await fab(tester, const Size(1400, 800));
+    expect(button.right, 1400 - 380 - 16);
+    expect(button.size, const Size(56, 56));
 
-    tester.view.physicalSize = const Size(390, 800);
-    await tester.pumpAndSettle();
-    expect(tester.getRect(button).right, 390 - 16);
-    expect(tester.getSize(button), const Size(56, 56));
+    (button, _) = await fab(tester, const Size(390, 800));
+    expect(button.right, 390 - 16);
+    expect(button.size, const Size(56, 56));
+  });
+
+  testWidgets('con la cámara a un lado, sigue la columna de la zona segura', (
+    tester,
+  ) async {
+    final (button, column) = await fab(
+      tester,
+      const Size(1400, 800),
+      cutout: 100,
+    );
+    expect(column.right, 100 + 330 + 640);
+    expect(button.right, column.right - 16);
+  });
+
+  // QA 1.1.0 m2: un OnePlus 10 Pro tumbado, con la cámara a la izquierda, deja
+  // 66 a cada lado de la columna y el botón mide 58.
+  testWidgets('tumbado, sale de la columna si cabe entero en el margen', (
+    tester,
+  ) async {
+    final (button, column) = await fab(
+      tester,
+      const Size(804, 360),
+      cutout: 32,
+      buttonWidth: 58,
+    );
+    expect(column.right, 738);
+    expect(button.left, column.right + 4);
+    expect(button.right, 804 - 4);
+  });
+
+  testWidgets('tumbado y con margen de sobra, a 16 de la columna', (
+    tester,
+  ) async {
+    final (button, column) = await fab(tester, const Size(1000, 360));
+    expect(button.left, column.right + 16);
+  });
+
+  testWidgets('tumbado y sin sitio al lado, se queda en la columna', (
+    tester,
+  ) async {
+    // 31 a cada lado: no cabe.
+    final (button, column) = await fab(tester, const Size(702, 360));
+    expect(button.right, column.right - 16);
+  });
+
+  testWidgets('en un idioma de derecha a izquierda, al otro lado', (
+    tester,
+  ) async {
+    final (button, column) = await fab(
+      tester,
+      const Size(804, 360),
+      cutout: 32,
+      buttonWidth: 58,
+      direction: TextDirection.rtl,
+    );
+    expect(button.right, column.left - 4);
+    expect(button.left, greaterThanOrEqualTo(0));
   });
 }

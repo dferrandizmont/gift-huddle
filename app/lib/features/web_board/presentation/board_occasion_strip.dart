@@ -95,6 +95,7 @@ class BoardOccasionStrip extends ConsumerStatefulWidget {
   // El cuerpo de la tarjeta: tamaños de los días, el nombre y los datos, el
   // alto de línea de estos dos, el relleno de arriba y de abajo y la barra.
   static const double _numberSize = 28;
+  static const double _passedSize = 20;
   static const double _titleSize = 14;
   static const double _dataSize = 12;
   static const double _lineHeight = 1.15;
@@ -288,8 +289,10 @@ double _cardNeed(
   final data = _dataStyle(t);
   var need = BoardOccasionStrip.hardMinCardWidth;
   for (final x in texts) {
-    final days =
-        widthOf('${x.days ?? '·'}', number) + 8 + widthOf(x.unit, data);
+    final count = x.days;
+    final days = count == null
+        ? widthOf(x.headline, _passedStyle(t))
+        : widthOf('$count', number) + 8 + widthOf(x.unit, data);
     final body = math.max(
       days,
       math.max(
@@ -309,6 +312,11 @@ TextStyle _numberStyle(RegalosTokens t) => t.styles.screenTitle.copyWith(
   fontSize: BoardOccasionStrip._numberSize,
 );
 
+/// «Ya pasó», donde van los días: más pequeño que el número, en la misma
+/// línea de su alto.
+TextStyle _passedStyle(RegalosTokens t) =>
+    _numberStyle(t).copyWith(fontSize: BoardOccasionStrip._passedSize);
+
 TextStyle _titleStyle(RegalosTokens t) => t.styles.label.copyWith(
   height: BoardOccasionStrip._lineHeight,
   fontSize: BoardOccasionStrip._titleSize,
@@ -319,12 +327,13 @@ TextStyle _dataStyle(RegalosTokens t) => t.styles.caption.copyWith(
   fontSize: BoardOccasionStrip._dataSize,
 );
 
-/// Lo que dice una tarjeta de ocasión: el nombre, los días con su unidad, la
-/// fecha y el recuento de comprados, tal como los lee la tira y la propia
-/// tarjeta.
+/// Lo que dice una tarjeta de ocasión: el nombre, los días con su unidad (o,
+/// si ya pasó y no se repite, [headline] en su sitio), la fecha y el recuento
+/// de comprados, tal como los lee la tira y la propia tarjeta.
 typedef _CardTexts = ({
   String title,
   int? days,
+  String headline,
   String unit,
   String date,
   String detail,
@@ -350,9 +359,14 @@ _CardTexts _cardTexts(WidgetRef ref, AppLocalizations l10n, Occasion occasion) {
   final count = _nextCount(ref, occasion, now);
   final days = daysUntil(occasion, now);
   final date = nextDateOf(occasion, now);
-  final dateText = date == null
-      ? l10n.occasionPassed
-      : shortDate(date, l10n.localeName);
+  // Si ya pasó no hay días que contar: «Ya pasó» va donde irían, y abajo, el
+  // día que fue.
+  final passed = days == null;
+  final day = occasionDayMonth(occasion, now);
+  final dateText = shortDate(
+    date ?? DateTime(2028, day.month, day.day),
+    l10n.localeName,
+  );
   final empty = count.total == 0;
   final detail = empty
       ? l10n.boardNoGiftsYet
@@ -366,12 +380,13 @@ _CardTexts _cardTexts(WidgetRef ref, AppLocalizations l10n, Occasion occasion) {
   return (
     title: title,
     days: days,
-    unit: l10n.daysUnit(days ?? 0),
+    headline: passed ? l10n.occasionPassed : '',
+    unit: passed ? '' : l10n.daysUnit(days),
     date: dateText,
     detail: detail,
     semantics: [
       title,
-      if (days != null) '$days ${l10n.daysUnit(days)}',
+      if (passed) l10n.occasionPassed else '$days ${l10n.daysUnit(days)}',
       dateText,
       detail,
     ].join(', '),
@@ -462,21 +477,29 @@ class BoardOccasionCard extends ConsumerWidget {
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.baseline,
-                            textBaseline: TextBaseline.alphabetic,
-                            children: [
-                              if (texts.days == null)
-                                Text('·', style: numberStyle)
-                              else
-                                RollingNumber(
-                                  value: texts.days!,
-                                  style: numberStyle,
-                                ),
-                              const SizedBox(width: 8),
-                              Text(texts.unit, style: dataStyle),
-                            ],
-                          ),
+                          if (texts.days case final days?)
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.baseline,
+                              textBaseline: TextBaseline.alphabetic,
+                              children: [
+                                RollingNumber(value: days, style: numberStyle),
+                                const SizedBox(width: 8),
+                                Text(texts.unit, style: dataStyle),
+                              ],
+                            )
+                          else
+                            Text(
+                              texts.headline,
+                              maxLines: 1,
+                              // La línea mide lo que la del número: los
+                              // nombres de la tira siguen alineados.
+                              strutStyle: StrutStyle.fromTextStyle(
+                                numberStyle,
+                                forceStrutHeight: true,
+                              ),
+                              style: _passedStyle(t)
+                                  .copyWith(color: colors.ink),
+                            ),
                           Text(
                             texts.title,
                             maxLines: 1,

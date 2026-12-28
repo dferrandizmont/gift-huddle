@@ -42,7 +42,7 @@ void main() {
               await showRegalosConfirm(
                 context,
                 title: '¿Borrar «Patinete»?',
-                body: 'Se elimina también en los móviles de tu familia.',
+                body: 'Se elimina también en los móviles de tu grupo.',
                 confirmLabel: 'Borrar',
                 cancelLabel: 'Cancelar',
               ),

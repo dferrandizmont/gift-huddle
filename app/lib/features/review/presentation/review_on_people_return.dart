@@ -36,6 +36,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   final _binding = WidgetsBinding.instance;
   late final _router = ref.read(routerProvider).routerDelegate;
   late final _opportunity = ref.read(reviewOpportunityProvider);
+  late final _navigation = ref.read(rootNavigationProvider);
   late final _visibility = ref.read(reviewVisibilityProvider);
   bool _wasOnPeople = false;
   bool _waitForListDeparture = false;
@@ -59,8 +60,8 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
     _opportunity.confirmationChanges.addListener(_schedule);
     _router.addListener(_onRouteChanged);
     _visibility.addListener(_onPeopleListChanged);
-    rootNavigatorObserver.addListener(_onNavigatorChanged);
-    peopleNavigatorObserver.addListener(_onNavigatorChanged);
+    _navigation.observer.addListener(_onNavigatorChanged);
+    _navigation.people.addListener(_onNavigatorChanged);
     _wasOnPeople = _isPeopleRoute();
   }
 
@@ -71,8 +72,8 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
     _opportunity.confirmationChanges.removeListener(_schedule);
     _router.removeListener(_onRouteChanged);
     _visibility.removeListener(_onPeopleListChanged);
-    rootNavigatorObserver.removeListener(_onNavigatorChanged);
-    peopleNavigatorObserver.removeListener(_onNavigatorChanged);
+    _navigation.observer.removeListener(_onNavigatorChanged);
+    _navigation.people.removeListener(_onNavigatorChanged);
     _clearNoticeWait();
     super.dispose();
   }
@@ -99,11 +100,11 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   }
 
   void _onArmed() {
-    _rootClosuresAtSave = rootNavigatorObserver.completedClosures;
+    _rootClosuresAtSave = _navigation.observer.completedClosures;
     // An editor can open over the People route. Wait for it to finish closing.
     _coverAtSave =
-        _isPeopleRoute() && rootNavigatorKey.currentState?.canPop() == true
-        ? rootNavigatorObserver.topRoute
+        _isPeopleRoute() && _navigation.key.currentState?.canPop() == true
+        ? _navigation.observer.topRoute
         : null;
     // A quick edit in the tablet detail can leave the list visible at save.
     _waitForListDeparture =
@@ -135,8 +136,8 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
 
   void _onNavigatorChanged() {
     if (_waitingForNotice &&
-        (rootNavigatorKey.currentState?.canPop() != false ||
-            peopleNavigatorObserver.topRoute != _peopleRouteWhileWaiting)) {
+        (_navigation.key.currentState?.canPop() != false ||
+            _navigation.people.topRoute != _peopleRouteWhileWaiting)) {
       _discard();
     }
     _schedule();
@@ -153,7 +154,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   }
 
   void _check() {
-    final navigator = rootNavigatorKey.currentState;
+    final navigator = _navigation.key.currentState;
     if (navigator == null || !_isPeopleRoute()) return;
     if (!_visibility.hasCurrentPeopleList) {
       _waitForListDeparture = false;
@@ -165,7 +166,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
     }
     // A root overlay can close without the list losing its place in its tab.
     if (_waitForListDeparture &&
-        (rootNavigatorObserver.completedClosures == _rootClosuresAtSave ||
+        (_navigation.observer.completedClosures == _rootClosuresAtSave ||
             navigator.canPop())) {
       return;
     }
@@ -175,7 +176,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
       // Leaving this first return before the notice is decided spends it.
       if (!navigator.canPop()) {
         _returnedWhileConfirming = true;
-        _peopleRouteWhileWaiting ??= peopleNavigatorObserver.topRoute;
+        _peopleRouteWhileWaiting ??= _navigation.people.topRoute;
       }
       return;
     }
@@ -220,13 +221,13 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
   }
 
   bool get _isRouteClosing =>
-      rootNavigatorObserver.isClosingRoute ||
-      peopleNavigatorObserver.isClosingRoute;
+      _navigation.observer.isClosingRoute ||
+      _navigation.people.isClosingRoute;
 
   bool _canPresentApartFromNotices(String listId) {
     if (!_visibility.canPresent ||
         _binding.lifecycleState != AppLifecycleState.resumed ||
-        rootNavigatorKey.currentState?.canPop() != false ||
+        _navigation.key.currentState?.canPop() != false ||
         _isRouteClosing ||
         ref.read(familyControllerProvider).asData?.value.listId != listId ||
         !_isPeopleRoute() ||
@@ -248,7 +249,7 @@ class _ReviewOnPeopleReturnState extends ConsumerState<ReviewOnPeopleReturn>
 
   void _waitForNotices(Set<Animation<double>?> animations) {
     _clearNoticeWait();
-    _peopleRouteWhileWaiting = peopleNavigatorObserver.topRoute;
+    _peopleRouteWhileWaiting = _navigation.people.topRoute;
     _noticeAnimations = animations;
     for (final animation in animations) {
       animation?.addStatusListener(_onNoticeStatusChanged);

@@ -7,6 +7,7 @@ import '../../../core/motion/unfold_section.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/person_avatar.dart';
 import '../../../core/widgets/settings_icons.dart';
@@ -550,13 +551,13 @@ class _SameNameDialog extends StatelessWidget {
             cancel: OutlinedButton(
               key: const ValueKey<String>('sameNameOther'),
               style: regalosDialogCancelStyle(t),
-              onPressed: () => Navigator.of(context).pop(false),
+              onPressed: () => closeOwnRoute(context, false),
               child: Text(ask.no),
             ),
             confirm: FilledButton(
               key: const ValueKey<String>('sameNameYes'),
               style: regalosDialogPrimaryStyle(t),
-              onPressed: () => Navigator.of(context).pop(true),
+              onPressed: () => closeOwnRoute(context, true),
               child: Text(ask.yes),
             ),
           ),

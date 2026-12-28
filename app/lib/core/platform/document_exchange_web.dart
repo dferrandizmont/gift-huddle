@@ -11,6 +11,14 @@ import '../sync/envelope.dart';
 import '../sync/exchange_file_names.dart';
 import 'document_exchange.dart';
 
+/// A browser has no temporary folder. It exists because the installation shares
+/// it with every group, as on a phone; nothing asks for the folder on the web.
+final tempDirectoryProvider = Provider<Future<Never> Function()>(
+  (ref) =>
+      () async =>
+          throw UnsupportedError('There is no temporary folder on the web'),
+);
+
 class WebDocumentExchange implements DocumentExchange {
   @override
   Future<XFile> exportBytes(Uint8List bytes, String name) async {

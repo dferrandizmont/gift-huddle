@@ -47,6 +47,9 @@ import '../../../core/widgets/sheet_parts.dart' show WarningBox;
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../groups/presentation/group_flows.dart';
+import '../../groups/presentation/group_selector.dart';
+import '../../groups/application/groups_view_provider.dart';
 import '../../family/application/deliveries.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_controller.dart';
@@ -80,6 +83,7 @@ import 'pending_gift_delete.dart';
 import 'revoked_notice.dart';
 import 'wish_editor.dart'
     show openWishEditor, openWishPlanEditor, showWishProblem;
+import '../../../core/widgets/close_route.dart';
 
 const _editorAutofillHints = kIsWeb ? null : <String>[];
 
@@ -102,6 +106,9 @@ final giftEditorAsDialogProvider = Provider<bool>(
 /// formulario solo guarda un deseo visible para [recipientId]: «Visible para»
 /// va encendido y fijo, y la sorpresa, apagada con su motivo.
 ///
+/// [suggestedOccasionId] es la ocasión que viene propuesta sin que nadie la
+/// haya pedido: no se queda puesta para quien no la celebra.
+///
 /// Devuelve el id del regalo guardado, o `null` si no se guardó nada (se
 /// cerró o se borró).
 Future<String?> openGiftEditor(
@@ -113,6 +120,7 @@ Future<String?> openGiftEditor(
   GiftStatus? status,
   bool chooseRecipient = false,
   bool suggestVisible = false,
+  String? suggestedOccasionId,
 }) {
   // En el móvil de la propia persona no se apuntan regalos para ella, solo
   // deseos (ADR 0010): si la persona de este móvil es la única que puede
@@ -169,6 +177,7 @@ Future<String?> openGiftEditor(
     status: status,
     chooseRecipient: chooseRecipient,
     suggestVisible: suggestVisible,
+    suggestedOccasionId: suggestedOccasionId,
     onOwnPerson: (id, draft) => handoff.add((id, draft)),
   ).then((id) async {
     if (handoff.isNotEmpty) {
@@ -188,6 +197,19 @@ Future<String?> openGiftEditor(
   });
 }
 
+/// Si [openGiftEditor] enseñaría [gift] (o un regalo nuevo) en el panel fijo
+/// del tablero. El panel no es una ruta: una hoja abierta lo taparía, así que
+/// quien lo abre desde una tiene que cerrarla antes.
+bool giftEditorOpensInPanel(BuildContext context, {Gift? gift}) {
+  final container = ProviderScope.containerOf(context);
+  if (gift != null && container.read(wishPlanOfGiftProvider(gift.id)) != null) {
+    return false;
+  }
+  return container.read(giftEditorPanelProvider).hosted &&
+      container.read(webBoardEnabledProvider) &&
+      boardWidth(MediaQuery.sizeOf(context).width);
+}
+
 Future<String?> _openGiftEditorFrame(
   BuildContext context, {
   void Function(String personId, VisibleWishPatch draft)? onOwnPerson,
@@ -198,6 +220,7 @@ Future<String?> _openGiftEditorFrame(
   GiftStatus? status,
   bool chooseRecipient = false,
   bool suggestVisible = false,
+  String? suggestedOccasionId,
 }) {
   // Un deseo que alguien ha cogido se ve como un regalo, pero se edita con su
   // plan (ADR 0010): lo suyo es quién regala, el estado y lo privado.
@@ -227,11 +250,9 @@ Future<String?> _openGiftEditorFrame(
   }
   // En el tablero de la web de escritorio (desde 1280) el editor es el panel
   // fijo de la derecha: no tapa nada y se puede pasar de un regalo a otro.
-  final container = ProviderScope.containerOf(context);
-  final panel = container.read(giftEditorPanelProvider);
-  if (panel.hosted &&
-      container.read(webBoardEnabledProvider) &&
-      boardWidth(MediaQuery.sizeOf(context).width)) {
+  if (giftEditorOpensInPanel(context)) {
+    final panel = ProviderScope.containerOf(context)
+        .read(giftEditorPanelProvider);
     return panel.open(
       gift: gift,
       recipientId: recipientId,
@@ -263,6 +284,7 @@ Future<String?> _openGiftEditorFrame(
       initialStatus: status,
       chooseRecipient: chooseRecipient,
       suggestVisible: suggestVisible,
+      suggestedOccasionId: suggestedOccasionId,
       onOwnPerson: onOwnPerson,
       asDialog: dialog,
     ),
@@ -412,6 +434,7 @@ class GiftEditorScreen extends ConsumerStatefulWidget {
     this.chooseRecipient = false,
     this.onOwnPerson,
     this.suggestVisible = false,
+    this.suggestedOccasionId,
     this.asDialog = false,
     this.asPanel = false,
     this.onClose,
@@ -437,6 +460,9 @@ class GiftEditorScreen extends ConsumerStatefulWidget {
 
   /// Ocasión de un regalo nuevo.
   final String? initialOccasionId;
+
+  /// La ocasión propuesta a un regalo nuevo (ver [openGiftEditor]).
+  final String? suggestedOccasionId;
 
   /// Quién regala en un regalo nuevo.
   final String? initialGiverId;
@@ -792,11 +818,25 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       _giverId = initialGiver?.recipientId == _recipientId
           ? _none
           : widget.initialGiverId ?? _none;
-      _occasionId = widget.initialOccasionId ?? _none;
+      _occasionId =
+          widget.initialOccasionId ?? _proposedOccasion(view, _recipientId);
       _status = widget.initialStatus ?? GiftStatus.idea;
       // Con el bloque de la persona cerrado solo cabe un deseo visible.
       _visible = widget.suggestVisible;
     }
+  }
+
+  /// Si la persona ya eligió ocasión: la propuesta no la pisa.
+  bool _occasionPicked = false;
+
+  /// La ocasión propuesta para [recipientId], o ninguna si no la celebra.
+  String _proposedOccasion(FamilyView view, String recipientId) {
+    final proposed = widget.suggestedOccasionId;
+    if (proposed == null ||
+        (view.recipientsById[recipientId]?.skipsOccasion(proposed) ?? false)) {
+      return _none;
+    }
+    return proposed;
   }
 
   bool _pricesShown = false;
@@ -1301,12 +1341,12 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                       confirmLabel: l10n.giftDuplicateSave,
                       cancel: OutlinedButton(
                         style: regalosDialogCancelStyle(dt),
-                        onPressed: () => Navigator.of(dialogContext).pop(false),
+                        onPressed: () => closeOwnRoute(dialogContext, false),
                         child: Text(l10n.giftDuplicateReview),
                       ),
                       confirm: FilledButton(
                         style: regalosDialogPrimaryStyle(dt),
-                        onPressed: () => Navigator.of(dialogContext).pop(true),
+                        onPressed: () => closeOwnRoute(dialogContext, true),
                         child: Text(l10n.giftDuplicateSave),
                       ),
                     ),
@@ -1562,6 +1602,9 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       }
       if (_giverPersonId == id) {
         _giverPersonId = null;
+      }
+      if (widget.suggestedOccasionId != null && !_occasionPicked) {
+        _occasionId = _proposedOccasion(view, id);
       }
       if (_occasionId != _none) {
         for (final o in view.occasions) {
@@ -2223,7 +2266,10 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                 ? _occasionId
                 : _none,
             options: occasionOptions,
-            onChanged: (v) => setState(() => _occasionId = v),
+            onChanged: (v) => setState(() {
+              _occasionPicked = true;
+              _occasionId = v;
+            }),
           ),
           gap,
           UnfoldSection(
@@ -2597,35 +2643,37 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  ScreenHeader(
-                    title: title,
-                    compactTitle: true,
-                    actions: [
-                      Semantics(
-                        button: true,
-                        label: l10n.actionClose,
-                        excludeSemantics: true,
-                        onTap: _busy || _saved ? null : _requestClose,
-                        child: Tooltip(
-                          message: l10n.actionClose,
-                          excludeFromSemantics: true,
-                          child: SizedBox.square(
-                            dimension: 44,
-                            child: InkResponse(
-                              onTap: _busy || _saved ? null : _requestClose,
-                              radius: 22,
-                              child: Center(
-                                child: StrokeIcon(
-                                  AppIcons.close,
-                                  size: 22,
-                                  color: t.text,
+                  WithGroupName(
+                    child: ScreenHeader(
+                      title: title,
+                      compactTitle: true,
+                      actions: [
+                        Semantics(
+                          button: true,
+                          label: l10n.actionClose,
+                          excludeSemantics: true,
+                          onTap: _busy || _saved ? null : _requestClose,
+                          child: Tooltip(
+                            message: l10n.actionClose,
+                            excludeFromSemantics: true,
+                            child: SizedBox.square(
+                              dimension: 44,
+                              child: InkResponse(
+                                onTap: _busy || _saved ? null : _requestClose,
+                                radius: 22,
+                                child: Center(
+                                  child: StrokeIcon(
+                                    AppIcons.close,
+                                    size: 22,
+                                    color: t.text,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                   Expanded(child: body),
                   Container(
@@ -2664,7 +2712,9 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  ScreenHeader(title: title, compactTitle: true),
+                  WithGroupName(
+                    child: ScreenHeader(title: title, compactTitle: true),
+                  ),
                   Flexible(child: body),
                   Container(
                     padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
@@ -2698,11 +2748,18 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                 onBack: () => unawaited(_requestClose()),
                 enabled: !_closeBlocked,
                 child: EditorSheetBody(
-                  header: ScreenHeader(
-                    title: title,
-                    onBack: () => unawaited(_requestClose()),
-                    backLabel: l10n.actionClose,
-                    compactTitle: true,
+                  headerExtra: ref.watch(hasSeveralGroupsProvider)
+                      ? GroupNameLabel.heightFor(
+                          MediaQuery.textScalerOf(context).scale(16) / 16,
+                        )
+                      : 0,
+                  header: WithGroupName(
+                    child: ScreenHeader(
+                      title: title,
+                      onBack: () => unawaited(_requestClose()),
+                      backLabel: l10n.actionClose,
+                      compactTitle: true,
+                    ),
                   ),
                   body: body,
                   primary: FilledButton(onPressed: onSave, child: saveChild),

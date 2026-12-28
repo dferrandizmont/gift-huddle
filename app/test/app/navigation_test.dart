@@ -102,7 +102,7 @@ void main() {
         'Archivo',
         'Bloqueo',
         'Apariencia',
-        'Móviles de la familia',
+        'Móviles del grupo',
         'Copia de seguridad',
       ]) {
         await tester.ensureVisible(find.text(row).first);

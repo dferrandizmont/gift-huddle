@@ -113,6 +113,7 @@ class WebFamilyStore extends FamilyStore {
     }
     // Only the public actions of the queue before RG 4, or admitted visible
     // RG 4 entries after cutover: never leak hidden foreign timestamps.
+    _latest = null;
     for (final entry in entries) {
       if ((engine.isCommonV4 && entry.commonV4 && !entry.setAside) ||
           (!engine.isCommonV4 &&
@@ -136,6 +137,8 @@ class WebFamilyStore extends FamilyStore {
   bool get durableGiftDeletes => true;
   @override
   bool get supportsRecovery => false;
+  @override
+  bool get rebuildClockFromStoredStamp => true;
   @override
   Future<int> readCommonFormatFloor() async =>
       webCommonFloor(vault.opened.data);

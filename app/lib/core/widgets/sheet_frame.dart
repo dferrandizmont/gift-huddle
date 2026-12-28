@@ -5,6 +5,7 @@ import '../motion/sheet_motion.dart';
 import '../theme/regalos_tokens.dart';
 import 'error_reveal.dart';
 import 'regalos_switch.dart';
+import 'close_route.dart';
 
 /// Marco de las hojas inferiores de edición: título, contenido que se
 /// desplaza con el teclado y los botones Cancelar y Guardar.
@@ -62,7 +63,7 @@ class SheetFrame extends StatelessWidget {
                   runSpacing: 4,
                   children: [
                     TextButton(
-                      onPressed: () => Navigator.of(context).pop(),
+                      onPressed: () => closeOwnRoute(context),
                       child: Text(l10n.actionCancel),
                     ),
                     FilledButton(

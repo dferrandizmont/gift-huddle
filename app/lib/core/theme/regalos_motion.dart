@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/physics.dart';
 import 'package:flutter/widgets.dart';
 
@@ -64,6 +66,15 @@ class SpringCurve extends Curve {
   );
 }
 
+class _NoOvershoot extends Curve {
+  const _NoOvershoot(this.curve);
+
+  final Curve curve;
+
+  @override
+  double transformInternal(double t) => math.min(1, curve.transform(t));
+}
+
 /// Las curvas listas de cada muelle.
 abstract final class RegalosCurves {
   static final SpringCurve snap = SpringCurve(
@@ -82,6 +93,10 @@ abstract final class RegalosCurves {
     RegalosSprings.flight,
     RegalosSprings.flightDuration,
   );
+
+  /// El de [soft] sin pasarse de largo, para fundir un tema con otro: más allá
+  /// de sus dos extremos un valor puede no valer (una elevación bajo cero).
+  static final Curve theme = _NoOvershoot(soft);
 
   /// Las salidas no rebotan: la hoja que se cierra...
   static const Cubic sheetExit = Cubic(0.4, 0, 1, 1);

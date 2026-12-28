@@ -182,6 +182,15 @@ final personGiftCountsProvider =
       return (total: gifts.length, pending: gifts.where(needsBuying).length);
     });
 
+/// Cuántas de las cosas pendientes de una persona son solo ideas.
+final personIdeaCountProvider = Provider.family<int, String>(
+  (ref, personId) => ref
+      .watch(familyViewWithWishPlansProvider)
+      .giftsFor(personId)
+      .where((g) => g.status == GiftStatus.idea)
+      .length,
+);
+
 /// La rejilla de la familia (personas y quien regala activos, con la fila de
 /// «sin asignar» del modelo).
 final familyGridProvider = Provider<FamilyGrid>(

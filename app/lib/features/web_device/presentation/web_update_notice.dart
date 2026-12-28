@@ -47,7 +47,12 @@ class WebUpdateNoticeLayer extends StatelessWidget {
     required this.child,
     this.placement = WebUpdatePlacement.bottom,
     this.versionLabel = false,
+    this.routes,
   });
+
+  /// Las rutas del navegador de debajo: con una hoja o un diálogo abiertos, el
+  /// aviso espera. Sin ellas, no espera a nada.
+  final RouteClosingObserver? routes;
 
   /// Si lleva también la versión abierta abajo a la izquierda (la pantalla de
   /// bloqueo; la de la app va en el pie del raíl y de la barra lateral).
@@ -69,7 +74,11 @@ class WebUpdateNoticeLayer extends StatelessWidget {
         Positioned.fill(child: child),
         if (versionLabel) Positioned.fill(child: WebVersionLabel(check: check)),
         Positioned.fill(
-          child: _UpdateNoticeHost(check: check, placement: placement),
+          child: _UpdateNoticeHost(
+            check: check,
+            placement: placement,
+            routes: routes,
+          ),
         ),
       ],
     );
@@ -77,10 +86,15 @@ class WebUpdateNoticeLayer extends StatelessWidget {
 }
 
 class _UpdateNoticeHost extends StatefulWidget {
-  const _UpdateNoticeHost({required this.check, required this.placement});
+  const _UpdateNoticeHost({
+    required this.check,
+    required this.placement,
+    required this.routes,
+  });
 
   final WebVersionCheck check;
   final WebUpdatePlacement placement;
+  final RouteClosingObserver? routes;
 
   @override
   State<_UpdateNoticeHost> createState() => _UpdateNoticeHostState();
@@ -107,14 +121,14 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
   void initState() {
     super.initState();
     widget.check.addListener(_sync);
-    rootNavigatorObserver.addListener(_onRoutes);
+    widget.routes?.addListener(_onRoutes);
     _covered = _popupOnTop();
     _mounted = _visible;
     if (_mounted) _enter.value = 1;
   }
 
   bool _popupOnTop() {
-    final route = rootNavigatorObserver.topRoute;
+    final route = widget.routes?.topRoute;
     return widget.placement == WebUpdatePlacement.bottom &&
         route is PopupRoute &&
         route.isActive;
@@ -135,6 +149,11 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
   @override
   void didUpdateWidget(_UpdateNoticeHost old) {
     super.didUpdateWidget(old);
+    if (old.routes != widget.routes) {
+      old.routes?.removeListener(_onRoutes);
+      widget.routes?.addListener(_onRoutes);
+      _onRoutes();
+    }
     if (old.check != widget.check) {
       old.check.removeListener(_sync);
       widget.check.addListener(_sync);
@@ -145,7 +164,7 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
   @override
   void dispose() {
     widget.check.removeListener(_sync);
-    rootNavigatorObserver.removeListener(_onRoutes);
+    widget.routes?.removeListener(_onRoutes);
     _enter.dispose();
     super.dispose();
   }

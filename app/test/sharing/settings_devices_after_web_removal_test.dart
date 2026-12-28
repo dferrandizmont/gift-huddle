@@ -28,7 +28,7 @@ import '../sync/invite_approval_view_test.dart' show screenApp, phoneSize;
 import '../sync/sync_harness.dart';
 
 Finder _row(String value) =>
-    find.bySemanticsLabel('Móviles de la familia. $value');
+    find.bySemanticsLabel('Móviles del grupo. $value');
 
 void main() {
   testWidgets('this phone + a web, remove the web: Settings says «Solo este»', (
@@ -110,7 +110,7 @@ void main() {
     addTearDown(a.dispose);
 
     await tester.pumpWidget(screenApp(a.container, const SettingsScreen()));
-    await waitForRow(find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. 2')));
+    await waitForRow(find.bySemanticsLabel(RegExp(r'^Móviles del grupo\. 2')));
 
     // «Quitar» goes through these actions. Work the screen started while
     // pumping (a sync round under the v2 lock) runs in the test zone, so the
@@ -141,7 +141,7 @@ void main() {
       hasLength(1),
     );
     expect(
-      find.bySemanticsLabel(RegExp(r'^Móviles de la familia\. \d')),
+      find.bySemanticsLabel(RegExp(r'^Móviles del grupo\. \d')),
       findsNothing,
       reason: 'no stale count',
     );

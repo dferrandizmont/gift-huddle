@@ -434,8 +434,8 @@ class RecoveryFileController extends Notifier<RecoveryFileState> {
 
   /// Restaura con la E del fichero abierto: el mismo flujo que con las
   /// palabras (`RecoveryApplication.restoreCode`). Si falla, la E se conserva
-  /// para reintentar (p. ej. con [replaceExisting]) sin volver a derivar.
-  Future<void> restore({bool replaceExisting = false}) async {
+  /// para reintentar sin volver a derivar.
+  Future<void> restore() async {
     final op = _begin();
     try {
       final code = _opened;
@@ -450,7 +450,7 @@ class RecoveryFileController extends Notifier<RecoveryFileState> {
       await _requireNoFamily(op);
       await ref
           .read(recoveryApplicationProvider.notifier)
-          .restoreCode(code, replaceExisting: replaceExisting);
+          .restoreCode(code);
       if (ref.mounted && identical(_opened, code)) _dropSelection();
     } catch (_) {
       // Un error tardío de una operación ya cancelada o sustituida no se

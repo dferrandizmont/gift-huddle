@@ -34,6 +34,7 @@ class EditorSheetBody extends StatelessWidget {
     required this.header,
     required this.body,
     this.primary,
+    this.headerExtra = 0,
   });
 
   /// La cabecera.
@@ -45,6 +46,10 @@ class EditorSheetBody extends StatelessWidget {
 
   /// El botón principal, o `null` si no hay.
   final Widget? primary;
+
+  /// Lo que la cabecera mide de más (con varios grupos, el nombre del abierto):
+  /// la forma corta llega antes, y el formulario no se queda sin sitio.
+  final double headerExtra;
 
   /// Por debajo de este alto la cabecera ya no va fija: es el de un móvil
   /// apaisado con el teclado abierto.
@@ -83,7 +88,7 @@ class EditorSheetBody extends StatelessWidget {
         top: false,
         child: LayoutBuilder(
           builder: (context, box) {
-            final short = box.maxHeight < shortHeight;
+            final short = box.maxHeight < shortHeight + headerExtra;
             final loose = primary != null && box.maxHeight < pinned;
             return _ShortSheetScope(
               header: short ? header : null,

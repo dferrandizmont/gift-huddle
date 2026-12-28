@@ -21,6 +21,9 @@ import '../../family/application/family_providers.dart'
         familyFullViewProvider,
         familyStateProvider,
         giftRecipientAccessProvider;
+import '../../groups/application/groups_view_provider.dart'
+    show hasSeveralGroupsProvider;
+import '../../groups/presentation/group_plate.dart';
 import '../../sharing/presentation/pairing_qr_view.dart';
 import '../application/family_device_rows.dart';
 import '../application/family_devices.dart' show FamilyDeviceRow;
@@ -59,6 +62,10 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
   bool _asking = false;
   bool _noticing = false;
 
+  /// Con varios grupos, el enlace no se crea al abrir: antes se dice a qué
+  /// grupo va y se pide que se cree (ADR 0012).
+  late bool _confirmGroup = widget.far && ref.read(hasSeveralGroupsProvider);
+
   /// Los móviles con nombre cuando se dio acceso (1.0.6, QA m3): cuando
   /// aparece otro, el invitado ha terminado y «Acceso enviado» se cierra
   /// solo.
@@ -80,6 +87,7 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
     // El estado no se toca mientras se construye el árbol.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted &&
+          !_confirmGroup &&
           ref.read(pairingV2HostProvider).phase == PairingV2HostPhase.idle) {
         // 1.0.6: primero se elige para quién es el móvil nuevo.
         unawaited(_controller.choose());
@@ -206,9 +214,22 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
       }
     });
     final state = ref.watch(pairingV2HostProvider);
+    final group = watchSharedGroupName(context, ref);
     final Widget body;
     final name = state.guestPersonName ?? '';
+    final confirming =
+        _confirmGroup &&
+        group != null &&
+        state.phase == PairingV2HostPhase.idle;
     switch (state.phase) {
+      case PairingV2HostPhase.idle when confirming:
+        body = _CreateLink(
+          name: group,
+          onCreate: () {
+            setState(() => _confirmGroup = false);
+            unawaited(_controller.choose());
+          },
+        );
       case PairingV2HostPhase.choosePerson:
         body = _ChoosePerson(
           people: state.people,
@@ -227,6 +248,7 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
       case PairingV2HostPhase.waiting:
         body = _Waiting(
           link: state.link ?? '',
+          group: group,
           far: widget.far,
           onShare: (box) => _share(box, state.link ?? ''),
           onCancel: _controller.cancel,
@@ -237,6 +259,7 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
           hostPicked: state.hostPicked,
           personName: state.guestPersonName,
           busy: false,
+          group: group,
           onMatch: _controller.confirm,
           onNoMatch: _controller.cancel,
         );
@@ -261,11 +284,12 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
                 hostPicked: state.hostPicked,
                 personName: state.guestPersonName,
                 busy: true,
+                group: group,
                 onMatch: () {},
                 onNoMatch: () {},
               );
       case PairingV2HostPhase.done:
-        body = _Done(far: widget.far);
+        body = _Done(far: widget.far, group: group);
       case PairingV2HostPhase.cancelled:
         body = _Failure(
           text: l10n.pairingV2HostCancelled,
@@ -317,7 +341,66 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
       PairingV2HostPhase.confirmMigration => PairingV2HostPhase.preparing,
       final phase => phase,
     };
-    return SheetSteps(step: step, child: body);
+    // La placa se queda quieta mientras cambian los pasos; al terminar, bien o
+    // mal, ya no hay acceso que dar y se va.
+    final verb = switch (step) {
+      PairingV2HostPhase.done ||
+      PairingV2HostPhase.cancelled ||
+      PairingV2HostPhase.failed => null,
+      PairingV2HostPhase.compare => l10n.groupsAccessMatch,
+      _ => l10n.groupsAccessGiving,
+    };
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (verb != null)
+          GroupPlate(
+            verb: verb,
+            // Cambiar de grupo anula la invitación: se ofrece antes de
+            // enseñar el código de dar acceso, y solo con el enlace.
+            change:
+                widget.far &&
+                (step == PairingV2HostPhase.choosePerson ||
+                    step == PairingV2HostPhase.preparing ||
+                    step == PairingV2HostPhase.waiting ||
+                    confirming),
+          ),
+        SheetSteps(step: confirming ? 'group' : step, child: body),
+      ],
+    );
+  }
+}
+
+/// Antes de crear el enlace, con varios grupos: a cuál va y que el nombre no
+/// viaja en el mensaje.
+class _CreateLink extends StatelessWidget {
+  const _CreateLink({required this.name, required this.onCreate});
+
+  final String name;
+  final VoidCallback onCreate;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(l10n.inviteIntro, style: t.styles.body),
+        const SizedBox(height: 8),
+        Text(
+          l10n.groupsNameNotSent(name),
+          style: t.styles.meta.copyWith(color: t.textSecondary),
+        ),
+        const SizedBox(height: 20),
+        FilledButton(
+          onPressed: onCreate,
+          child: Text(l10n.groupsCreateLink(name), textAlign: TextAlign.center),
+        ),
+      ],
+    );
   }
 }
 
@@ -421,9 +504,13 @@ class _Waiting extends StatelessWidget {
     required this.far,
     required this.onShare,
     required this.onCancel,
+    this.group,
   });
 
   final String link;
+
+  /// El nombre del grupo, con varios.
+  final String? group;
   final bool far;
   final void Function(BuildContext) onShare;
   final VoidCallback onCancel;
@@ -459,6 +546,13 @@ class _Waiting extends StatelessWidget {
               style: t.styles.body.copyWith(color: t.textOnSoft),
             ),
           ),
+          if (group != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              l10n.groupsNameNotSent(group!),
+              style: t.styles.meta.copyWith(color: t.textSecondary),
+            ),
+          ],
           const SizedBox(height: 12),
           Builder(
             builder: (box) => FilledButton(
@@ -475,6 +569,16 @@ class _Waiting extends StatelessWidget {
               ),
             ),
           ),
+        // Con varios grupos la hoja dice arriba a cuál da acceso el código, y
+        // cómo leerlo pasa aquí.
+        if (!far && group != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            l10n.showQrIntro,
+            style: t.styles.meta,
+            textAlign: TextAlign.center,
+          ),
+        ],
         const SizedBox(height: 16),
         WarningBox(l10n.pairingV2NoticeExpires),
         const SizedBox(height: 12),
@@ -506,8 +610,11 @@ class _Compare extends StatelessWidget {
     required this.onNoMatch,
     this.hostPicked = false,
     this.personName,
+    this.group,
   });
 
+  /// El nombre del grupo, con varios: el botón lo repite.
+  final String? group;
   final String code;
   final bool hostPicked;
   final String? personName;
@@ -555,7 +662,15 @@ class _Compare extends StatelessWidget {
             textAlign: TextAlign.center,
           ),
         ] else ...[
-          FilledButton(onPressed: onMatch, child: Text(l10n.pairingV2Match)),
+          FilledButton(
+            onPressed: onMatch,
+            child: Text(
+              group == null
+                  ? l10n.pairingV2Match
+                  : l10n.groupsMatchGive(group!),
+              textAlign: TextAlign.center,
+            ),
+          ),
           const SizedBox(height: 8),
           OutlinedButton(
             onPressed: onNoMatch,
@@ -641,9 +756,10 @@ class _ConfirmPerson extends StatelessWidget {
 }
 
 class _Done extends StatefulWidget {
-  const _Done({required this.far});
+  const _Done({required this.far, this.group});
 
   final bool far;
+  final String? group;
 
   @override
   State<_Done> createState() => _DoneState();
@@ -689,7 +805,9 @@ class _DoneState extends State<_Done> {
               child: Semantics(
                 liveRegion: true,
                 child: Text(
-                  l10n.pairingV2HostDone,
+                  widget.group == null
+                      ? l10n.pairingV2HostDone
+                      : l10n.groupsAccessSent(widget.group!),
                   style: t.styles.screenTitleSmall,
                   textAlign: TextAlign.center,
                 ),

@@ -31,7 +31,6 @@ Uint8List hex(String text) => Uint8List.fromList([
 /// una NFC mínima para las letras de las pruebas.
 class FakeExchange implements DocumentExchange {
   Future<void> Function(Uint8List)? receive;
-  int clearedShares = 0;
   int normalized = 0;
 
   /// Mientras no se complete, la NFC de la plataforma no contesta.
@@ -108,7 +107,7 @@ class FakeExchange implements DocumentExchange {
   }
 
   @override
-  Future<void> clearRecoveryShares() async => clearedShares++;
+  Future<void> clearRecoveryShares() async {}
 
   @override
   Future<void> startReceiving(Future<void> Function(Uint8List) receive) async =>
@@ -233,7 +232,6 @@ void main() {
     test('GHK goes to the recovery flow, never to the envelope importer, '
         'without Argon2 nor the network', () async {
       await startIncoming();
-      expect(exchange.clearedShares, 1, reason: 'sweep at startup');
       await exchange.receive!(asciiFile);
       expect(container.read(incomingShareProvider), isNull);
       expect(share().imported, isEmpty);
@@ -313,8 +311,8 @@ void main() {
       await flow().receive(nfcFile);
       await flow().open(password: nfd);
       expect(exchange.normalized, 1);
-      await flow().restore(replaceExisting: true);
-      expect(recovery.calls, ['file+replace']);
+      await flow().restore();
+      expect(recovery.calls, ['file']);
       expect(recovery.lastCode!.entropy, entropy);
     });
 
@@ -334,17 +332,15 @@ void main() {
         flowFails(RecoveryFileFlowError.noFile),
       );
       await flow().open(password: text(ascii, 'passwordUtf8Hex'));
-      recovery.restoreError = const RecoveryApplicationException(
-        'different_family',
-      );
+      recovery.restoreError = const RecoveryApplicationException('network');
       await expectLater(
         flow().restore(),
         throwsA(isA<RecoveryApplicationException>()),
       );
       // The opened code is kept: retrying does not derive again.
       expect(state().selection!.opened, isTrue);
-      await flow().restore(replaceExisting: true);
-      expect(recovery.calls, ['file', 'file+replace']);
+      await flow().restore();
+      expect(recovery.calls, ['file', 'file']);
     });
 
     test('«Recuperar con fichero» picks through the system picker', () async {

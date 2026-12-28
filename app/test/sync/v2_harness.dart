@@ -13,6 +13,7 @@ import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/pairing_v2.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
+import 'package:regalos/features/family/data/family_session.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
@@ -89,6 +90,9 @@ class MemoryV2Phone implements SyncV2Local {
       person,
     );
   }
+
+  @override
+  final FamilySession session = FamilySession();
 
   @override
   SyncIdentityV2 identity;

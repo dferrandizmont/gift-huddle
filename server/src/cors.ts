@@ -41,7 +41,7 @@ export function apiHeaders(response: Response, request: Request, configured: str
   const origin = request.headers.get("Origin");
   if (origin !== null && allowedOrigin(request, configured)) {
     headers.set("Access-Control-Allow-Origin", origin);
-    headers.set("Access-Control-Expose-Headers", "ETag, Retry-After");
+    headers.set("Access-Control-Expose-Headers", "ETag, Retry-After, Date");
   }
   return new Response(response.body, {
     status: response.status, statusText: response.statusText, headers,

@@ -11,6 +11,7 @@ import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/person_avatar.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../../core/widgets/close_route.dart';
 
 /// La hoja de «Móviles emparejados» (§3.2 y «momento L» de
 /// la guía de movimiento), que sustituye al `AlertDialog`.
@@ -122,7 +123,7 @@ class _PairedSheet extends ConsumerWidget {
                 index: 2,
                 dy: 8,
                 child: FilledButton(
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () => closeOwnRoute(context),
                   child: Text(l10n.actionDone),
                 ),
               ),

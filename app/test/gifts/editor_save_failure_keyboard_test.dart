@@ -3,7 +3,6 @@
 // pierde.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart'
     show ProtectedPersonException, ProtectedPersonReason;
@@ -175,13 +174,13 @@ void _expectReadable(
 }
 
 Future<Finder> _openGift(WidgetTester tester) async {
-  openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+  openGiftEditor(rootContext(tester), recipientId: 'aritz');
   await settle(tester);
   return find.byType(GiftEditorScreen);
 }
 
 Future<Finder> _openWish(WidgetTester tester) async {
-  openWishEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+  openWishEditor(rootContext(tester), recipientId: 'aritz');
   await settle(tester);
   return find.byType(WishEditor);
 }
@@ -291,11 +290,7 @@ void main() {
       _wishes.problem = WishProblem.failed;
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
-      openWishPlanEditor(
-        rootNavigatorKey.currentContext!,
-        person: 'aritz',
-        plan: _plan,
-      );
+      openWishPlanEditor(rootContext(tester), person: 'aritz', plan: _plan);
       await settle(tester);
       final editor = find.byType(WishPlanEditor);
       _view(tester);
@@ -356,7 +351,7 @@ void main() {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       openGiftEditor(
-        rootNavigatorKey.currentContext!,
+        rootContext(tester),
         recipientId: 'aritz',
         suggestVisible: true,
       );
@@ -404,58 +399,56 @@ void main() {
   );
 
   // En vertical hay sitio de sobra: el teclado se queda como estaba.
-  screenTest(
-    'en vertical, el aviso de un regalo sale sin cerrar el teclado',
-    (tester, phone) async {
-      await seedSample(tester, phone);
-      await pumpRegalos(tester, phone);
-      final editor = await _openGift(tester);
-      _Family.fail = _Fail.throws;
-      addTearDown(() => _Family.fail = _Fail.none);
-      addTearDown(tester.view.resetViewInsets);
-      final closed = await _typeAndSave(
-        tester,
-        editor,
-        _giftTitle,
-        keyboard: 300,
-      );
-      expect(closed, isFalse);
-      expect(
-        find.descendant(
-          of: editor,
-          matching: find.textContaining('No se ha podido guardar el regalo'),
-        ),
-        findsOneWidget,
-      );
-      expect(tester.takeException(), isNull);
-    },
-    overrides: overrides,
-  );
+  screenTest('en vertical, el aviso de un regalo sale sin cerrar el teclado', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    final editor = await _openGift(tester);
+    _Family.fail = _Fail.throws;
+    addTearDown(() => _Family.fail = _Fail.none);
+    addTearDown(tester.view.resetViewInsets);
+    final closed = await _typeAndSave(
+      tester,
+      editor,
+      _giftTitle,
+      keyboard: 300,
+    );
+    expect(closed, isFalse);
+    expect(
+      find.descendant(
+        of: editor,
+        matching: find.textContaining('No se ha podido guardar el regalo'),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  }, overrides: overrides);
 
-  screenTest(
-    'en vertical, el aviso de un deseo sale sin cerrar el teclado',
-    (tester, phone) async {
-      _wishes.problem = WishProblem.failed;
-      await seedSample(tester, phone);
-      await pumpRegalos(tester, phone);
-      final editor = await _openWish(tester);
-      addTearDown(tester.view.resetViewInsets);
-      final closed = await _typeAndSave(
-        tester,
-        editor,
-        _wishTitle(editor),
-        keyboard: 300,
-      );
-      expect(closed, isFalse);
-      expect(
-        find.descendant(
-          of: editor,
-          matching: find.textContaining('No se ha podido guardar. Inténtalo'),
-        ),
-        findsOneWidget,
-      );
-      expect(tester.takeException(), isNull);
-    },
-    overrides: overrides,
-  );
+  screenTest('en vertical, el aviso de un deseo sale sin cerrar el teclado', (
+    tester,
+    phone,
+  ) async {
+    _wishes.problem = WishProblem.failed;
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    final editor = await _openWish(tester);
+    addTearDown(tester.view.resetViewInsets);
+    final closed = await _typeAndSave(
+      tester,
+      editor,
+      _wishTitle(editor),
+      keyboard: 300,
+    );
+    expect(closed, isFalse);
+    expect(
+      find.descendant(
+        of: editor,
+        matching: find.textContaining('No se ha podido guardar. Inténtalo'),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  }, overrides: overrides);
 }

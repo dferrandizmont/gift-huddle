@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert' show utf8;
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 import 'dart:typed_data';
+
+import 'package:clock/clock.dart' show Clock, clock, withClock;
 
 import '../../../core/platform/monotonic.dart';
 import '../../../core/sync/access_policy.dart';
@@ -33,6 +35,7 @@ import '../../sync/application/common_v2_cutover.dart';
 import '../../sync/application/sync_v2_engine.dart' show V2RollbackException;
 import '../../sync/data/sync_transport.dart';
 import '../../sync/data/sync_transport_v2.dart';
+import '../../sync/domain/sync_clock.dart';
 import '../data/vault_store.dart';
 import 'legacy_queue_migration.dart';
 import 'pending_queue.dart';
@@ -40,6 +43,7 @@ import 'vault_service.dart';
 import 'web_common.dart';
 import 'web_gift_move.dart';
 import 'web_secrets.dart';
+import 'web_upload_clock.dart';
 
 part 'web_delivery_service.dart';
 
@@ -57,6 +61,7 @@ const String _retiredWebsField = 'retiredWebs';
 /// this web.
 const String kWebMigrationInventoryRevisionField = 'migrationInventoryRev';
 const String _webMigrationContributionField = 'migrationContribution';
+const String _webClockHoldField = 'uploadClockHeld';
 
 /// The people of all the records of each phone that vouched [screen]'s own
 /// record (the web's current one) while that phone was of the web's person
@@ -285,6 +290,9 @@ enum WebSyncActivity {
 
   /// A network failure or a dropped socket is being retried.
   offline,
+
+  /// Local edits are saved and publication is waiting for the clock.
+  clockAhead,
 }
 
 /// Restricted v2 engine. Its only publication call is PUT S/common. All
@@ -299,17 +307,391 @@ class WebSyncEngine {
     this.onDisconnected,
     this.onError,
     DateTime Function()? now,
+    DateTime Function()? uploadNow,
     MonotonicNow? monotonicNow,
     this.commonV2Ready = kCommonV2Ready,
     this.rg4Ready = true,
     this.refreshInterval = const Duration(seconds: 60),
     bool Function()? isVisible,
   }) : now = now ?? DateTime.now,
+       _uploadNow = uploadNow ?? (() => clock.now()),
        _monotonicNow = monotonicNow ?? systemMonotonicNow,
        isVisible = isVisible ?? (() => true);
   final DateTime Function() now;
+  final DateTime Function() _uploadNow;
   final MonotonicNow _monotonicNow;
   final bool Function() isVisible;
+  bool get _clockHeld =>
+      vault.status == VaultStatus.open &&
+      vault.opened.data[_webClockHoldField] == true;
+
+  /// Time used for local undo deadlines while the wall clock is ahead.
+  DateTime get editTime {
+    final serverNow = transport.serverNow;
+    if (serverNow == null) return now();
+    final drift = _uploadNow().difference(serverNow);
+    return drift > kMaxHlcDrift ? now().subtract(drift) : now();
+  }
+
+  DateTime? get _undoExpiryTime =>
+      _clockHeld && transport.serverNow == null ? null : editTime;
+
+  // Only used to date edits against the first fresh Date in this tab, if
+  // wall time and elapsed time agree across the interval.
+  final _unmeasuredEdits = <String, (DateTime, Duration)>{};
+
+  Hlc? _inboxUploadBasis(
+    Hlc? basis,
+    Iterable<PendingEntry> entries,
+    Set<String> attemptedIds,
+  ) {
+    // A slow clock can legitimately follow an earlier inbox write that the
+    // phone has yet to collect. It only anchors the upload limit.
+    for (final entry in entries) {
+      if (!attemptedIds.contains(entry.id)) continue;
+      final stamp = entry.delta.maxStamp;
+      if (stamp != null && (basis == null || stamp > basis)) basis = stamp;
+    }
+    return basis;
+  }
+
+  String _clockCollection(String collection) =>
+      collection == Collections.surprises ? Collections.gifts : collection;
+
+  SyncRecord? _clockRecord(FamilyDoc? doc, String collection, String id) =>
+      doc?.record(collection, id) ??
+      switch (collection) {
+        Collections.gifts => doc?.record(Collections.surprises, id),
+        Collections.surprises => doc?.record(Collections.gifts, id),
+        _ => null,
+      };
+
+  Map<ClockField, Hlc> _replacedClockStamps(
+    FamilyDoc delta,
+    FamilyDoc? before,
+    Map<String, GiftMove> moves,
+  ) {
+    final stamps = <ClockField, Hlc>{};
+    for (final collection in delta.collections.entries) {
+      for (final record in collection.value.values) {
+        final id = moves[record.id]?.fromId ?? record.id;
+        final prior = _clockRecord(before, collection.key, id);
+        for (final name in record.fields.keys) {
+          if (prior?.field(name) case final field?) {
+            stamps[(_clockCollection(collection.key), id, name)] = field.stamp;
+          }
+        }
+      }
+    }
+    return stamps;
+  }
+
+  Future<void> _addLocalEntry(
+    PendingEntry entry,
+    FamilyDoc before, {
+    FamilyDoc? editedFields,
+  }) => _addLocalEntries([entry], before, editedFields: editedFields);
+
+  Future<void> _addLocalEntries(
+    List<PendingEntry> entries,
+    FamilyDoc before, {
+    FamilyDoc? editedFields,
+    Map<String, FamilyDoc> scopes = const {},
+  }) async {
+    final wall = _uploadNow();
+    final elapsed = _monotonicNow();
+    final server = transport.serverNow;
+    final ids = await queue.addBatch([
+      for (final entry in entries)
+        _dateLocalEntry(
+          entry,
+          scopes[entry.inboxPerson] ?? before,
+          editedFields ?? entry.delta,
+          wall,
+          server,
+        ),
+    ]);
+    if (server == null) {
+      for (final id in ids) {
+        _unmeasuredEdits[id] = (wall, elapsed);
+      }
+    }
+  }
+
+  PendingEntry _dateLocalEntry(
+    PendingEntry entry,
+    FamilyDoc before,
+    FamilyDoc editedFields,
+    DateTime wall,
+    DateTime? server,
+  ) {
+    final stamp = entry.delta.maxStamp;
+    final person = entry.inboxPerson;
+    final basis = entry.isLegacyPrivate
+        ? _inboxUploadBasis(
+            secrets.opened[person]?.doc.maxStamp,
+            _inbox[person] ?? const [],
+            {
+              for (final record in _inboxHistory()[person] ?? const [])
+                ...record.ids,
+            },
+          )
+        : _confirmedCommonStamp;
+    final limit = webUploadLimit(wall, server, basis);
+    int? editMillis;
+    if (server == null) {
+      if (_clockHeld) editMillis = 0;
+    } else {
+      final suspect =
+          wall.difference(server) > kMaxHlcDrift ||
+          (stamp != null && stamp.millis > limit);
+      editMillis = suspect
+          ? min(server.millisecondsSinceEpoch, wall.millisecondsSinceEpoch)
+          : PendingEntry.clockStampInRange;
+    }
+    return entry.copyWith(
+      clockEditMillis: editMillis,
+      clockReplacedStamps: editMillis == PendingEntry.clockStampInRange
+          ? null
+          : _replacedClockStamps(editedFields, before, entry.moves),
+    );
+  }
+
+  Future<void> _setClockHeld(int g, bool held) async {
+    if (_clockHeld == held) return;
+    final before = activity;
+    await _updateVaultData({_webClockHoldField: held ? true : null});
+    _check(g);
+    if (activity != before) onChanged?.call();
+  }
+
+  Future<void> _checkUploadStamp(
+    int g,
+    Hlc? stamp, {
+    Hlc? seen,
+    required int version,
+  }) async {
+    await transport.checkUploadClock(auth, (serverNow) {
+      final wall = _uploadNow();
+      if (serverNow != null && wall.difference(serverNow) > kMaxHlcDrift) {
+        throw SyncUploadClockException(serverNow);
+      }
+      SyncUploadClockException.check(stamp, now: serverNow ?? wall, seen: seen);
+      if (serverNow != null && serverNow.isAfter(wall)) {
+        // An implausibly late Date must never relax the local stamp bound.
+        SyncUploadClockException.check(stamp, now: wall, seen: seen);
+      }
+    }, version: version);
+    _check(g);
+  }
+
+  Map<String, PendingEntry?> _repairQueuedStamps(
+    List<PendingEntry> entries,
+    _PreparedSnapshot prepared,
+    FamilyDoc initialDoc,
+    Map<String, OpenedScope> initialScopes,
+  ) {
+    final wall = _uploadNow();
+    final server = transport.serverNow;
+    if (prepared.status != WebSyncStatus.confirmed) return {};
+    final staleDate = transport.needsServerTimeRefresh;
+    final wallAhead = server != null && wall.difference(server) > kMaxHlcDrift;
+    final node = auth.deviceId;
+    final elapsed = _monotonicNow();
+    final scoped = <(bool, String?), List<PendingEntry>>{};
+    for (final entry in entries) {
+      final private = entry.isLegacyPrivate;
+      (scoped[(private, private ? entry.inboxPerson : null)] ??= []).add(entry);
+    }
+    final history = _inboxHistory();
+    final updates = <String, PendingEntry?>{};
+    for (final MapEntry(key: (private, person), value: group)
+        in scoped.entries) {
+      final confirmed = private
+          ? prepared.identity.secrets.opened[person]?.doc
+          : prepared.basis;
+      final initial = private ? initialScopes[person]?.doc : initialDoc;
+      if (private && confirmed == null && prepared.mode == null) continue;
+      if (!private &&
+          prepared.commonStatus != null &&
+          prepared.commonStatus != RemoteCommonStatus.opened) {
+        continue;
+      }
+      final attemptedIds = {
+        if (private)
+          for (final record in history[person] ?? const <WebInboxRecord>[])
+            ...record.ids,
+      };
+      final basis = _inboxUploadBasis(confirmed?.maxStamp, group, attemptedIds);
+      final limit = webUploadLimit(wall, server, basis);
+      final initialLimit = webUploadLimit(
+        wall,
+        server,
+        _inboxUploadBasis(initial?.maxStamp, group, attemptedIds),
+      );
+      final lastEdit = <ClockField, (Hlc, Hlc)>{};
+      final repairedEntries = <String, PendingEntry>{};
+      var withinLimit = true;
+      for (final entry in group) {
+        final stamp = entry.delta.maxStamp;
+        if (stamp == null || (entry.setAside && !isSetAsideGiftMove(entry))) {
+          continue;
+        }
+        // Keep the original stamp if the write could already have been read.
+        final fixed =
+            entry.clockEditMillis == PendingEntry.clockStampInRange ||
+            attemptedIds.contains(entry.id) ||
+            !private &&
+                confirmed != null &&
+                (entry.commonV4
+                    ? isEntryCoveredByConfirmedRg4(entry, confirmed)
+                    : confirmed.covers(entry.delta));
+        final inRange =
+            entry.clockEditMillis == null &&
+            !_clockHeld &&
+            !staleDate &&
+            stamp.millis <= initialLimit;
+        if (fixed || inRange) {
+          for (final collection in entry.delta.collections.entries) {
+            for (final record in collection.value.values) {
+              for (final field in record.fields.entries) {
+                final stamp = field.value.stamp;
+                final key = (
+                  _clockCollection(collection.key),
+                  record.id,
+                  field.key,
+                );
+                final prior = lastEdit[key];
+                if (stamp.node == node && (prior == null || stamp > prior.$1)) {
+                  lastEdit[key] = (stamp, stamp);
+                }
+              }
+            }
+          }
+          if (!fixed) {
+            updates[entry.id] = entry.copyWith(
+              clockEditMillis: PendingEntry.clockStampInRange,
+            );
+          }
+          continue;
+        }
+        // A confirmed read can replace the saved snapshot even if repair
+        // needs another Date sample or the corrected stamps cannot upload yet.
+        var measured = entry;
+        final replaced =
+            entry.clockReplacedStamps ??
+            _replacedClockStamps(entry.delta, initial, entry.moves);
+        if (entry.clockReplacedStamps == null) {
+          measured = entry.copyWith(clockReplacedStamps: replaced);
+          updates[entry.id] = measured;
+        }
+        if (staleDate) continue;
+        var editMillis = entry.clockEditMillis ?? 0;
+        // A jump or a sleep that paused the monotonic clock invalidates
+        // extrapolation back to an edit that had no Date when it was saved.
+        if (_unmeasuredEdits[entry.id] case (final editWall, final editElapsed)
+            when editMillis == 0 && server != null) {
+          final elapsedAge = elapsed - editElapsed;
+          final wallAge = wall.difference(editWall);
+          if (elapsedAge >= Duration.zero &&
+              wallAge >= Duration.zero &&
+              (wallAge - elapsedAge).abs() < const Duration(seconds: 2)) {
+            final age = wallAge > elapsedAge ? wallAge : elapsedAge;
+            editMillis = min(
+              server.subtract(age).millisecondsSinceEpoch,
+              editWall.millisecondsSinceEpoch,
+            );
+            final offset = editWall.millisecondsSinceEpoch - editMillis;
+            final due = entry.publishAfter;
+            if (due != null && offset > kMaxHlcDrift.inMilliseconds) {
+              measured = measured.copyWith(
+                publishAfter: due.subtract(Duration(milliseconds: offset)),
+              );
+            }
+          }
+        }
+        measured = measured.copyWith(clockEditMillis: editMillis);
+        updates[entry.id] = measured;
+        // A conflicted move has no confirmed source field to compare yet.
+        if (wallAhead ||
+            entry.moves.values.any(
+              (move) =>
+                  confirmed?.hasGiftRecipientConflict(move.fromId) == true,
+            )) {
+          continue;
+        }
+        final due = measured.publishAfter;
+        if (due != null && due.difference(editTime) > kMaxHlcDrift) {
+          final editWall =
+              _unmeasuredEdits[entry.id]?.$1 ??
+              DateTime.fromMillisecondsSinceEpoch(stamp.millis);
+          measured = measured.copyWith(
+            publishAfter: editTime.add(due.difference(editWall)),
+          );
+        }
+        final entryEdits = <ClockField, (Hlc, Hlc)>{};
+        final repaired = mapWebStamps(entry.delta, (
+          collection,
+          id,
+          name,
+          original,
+        ) {
+          if (original.node != node) return original;
+          final sourceId = entry.moves[id]?.fromId ?? id;
+          final fieldCollection = _clockCollection(collection);
+          final key = (fieldCollection, id, name);
+          final sourceKey = (fieldCollection, sourceId, name);
+          final prior = lastEdit[key] ?? lastEdit[sourceKey];
+          // A move can carry fields from a previous write to the source gift.
+          if (prior != null && prior.$1 == original) {
+            entryEdits[key] = prior;
+            return prior.$2;
+          }
+          if (entry.moves.isNotEmpty &&
+              original != stamp &&
+              original.millis <= limit &&
+              (editMillis == 0 || original.eligibleAtMillis <= editMillis)) {
+            if (prior == null || prior.$1 < original) {
+              entryEdits[key] = (original, original);
+            }
+            return original;
+          }
+          final record = _clockRecord(confirmed, collection, sourceId);
+          final current = record?.field(name)?.stamp;
+          Hlc? floor;
+          if (current != null && current == replaced[sourceKey]) {
+            floor = current;
+          } else if (current == null && editMillis == 0 && record != null) {
+            for (final field in record.fields.values) {
+              if (floor == null || field.stamp > floor) floor = field.stamp;
+            }
+          }
+          if (prior != null &&
+              prior.$1 < original &&
+              (floor == null || prior.$2 > floor)) {
+            floor = prior.$2;
+          }
+          final corrected = repairWebStamp(
+            editMillis,
+            node: node,
+            after: floor,
+          );
+          if (corrected.millis > limit) withinLimit = false;
+          if (prior == null || prior.$1 < original) {
+            entryEdits[key] = (original, corrected);
+          }
+          return corrected;
+        });
+        lastEdit.addAll(entryEdits);
+        repairedEntries[entry.id] = measured.copyWith(
+          delta: repaired,
+          clockEditMillis: PendingEntry.clockStampInRange,
+        );
+      }
+      if (withinLimit) updates.addAll(repairedEntries);
+    }
+    return updates;
+  }
 
   /// Backup check after a successful sync, only while the tab is visible.
   final Duration refreshInterval;
@@ -489,15 +871,18 @@ class WebSyncEngine {
   /// actions waiting in the queue. Never holds opened secrets, wish plans or
   /// inbox changes; its newest stamp is the public clock ([publicStamp]).
   FamilyDoc? _commonDoc;
+  Hlc? _pendingUndoStamp;
 
   /// Inboxes the Worker refused, until when they wait (M3). The common
   /// keeps publishing meanwhile.
-  final Map<String, DateTime> _inboxHeld = {};
+  final Map<String, Duration> _inboxHeld = {};
+  final Set<String> _inboxClockHeld = {};
 
   /// People whose inbox the Worker refused in this session.
   Set<String> get heldInboxPeople => {
+    ..._inboxClockHeld,
     for (final e in _inboxHeld.entries)
-      if (now().isBefore(e.value)) e.key,
+      if (_monotonicNow() < e.value) e.key,
   };
   WebSyncStatus status = WebSyncStatus.pending;
   int setAsideCount = 0;
@@ -531,8 +916,12 @@ class WebSyncEngine {
   static const _helloWait = Duration(seconds: 2);
   Timer? _retry;
   Timer? _syncRetry;
-  DateTime? _notBefore;
-  DateTime? _serverNotBefore;
+  Duration? _notBefore;
+  Duration? _serverNotBefore;
+  Duration? _clockReadAfter;
+  static const _clockReadInterval = Duration(seconds: 15);
+  V2Snapshot? _lastSnapshot;
+  Hlc? _confirmedCommonStamp;
   bool _networkBackoff = false;
   bool _handlingOnline = false;
   Timer? _refresh;
@@ -560,7 +949,11 @@ class WebSyncEngine {
   bool get hasFailedLocalSave => _failedLocalWrites.isNotEmpty;
 
   /// Network activity for the status line; [onChanged] fires when it changes.
-  WebSyncActivity get activity => _syncOffline || _socketDown
+  WebSyncActivity get activity => _syncOffline
+      ? WebSyncActivity.offline
+      : _clockHeld
+      ? WebSyncActivity.clockAhead
+      : _socketDown
       ? WebSyncActivity.offline
       : _uploading
       ? WebSyncActivity.uploading
@@ -630,7 +1023,10 @@ class WebSyncEngine {
             for (final field in record.fields.entries)
               field.key: field.value.value,
           };
-          yield (collection.key, sha256Hex(utf8.encode(canonicalJsonOf(content))));
+          yield (
+            collection.key,
+            sha256Hex(utf8.encode(canonicalJsonOf(content))),
+          );
         } else {
           for (final name in record.fields.keys) {
             yield (collection.key, record.id, name);
@@ -687,7 +1083,7 @@ class WebSyncEngine {
     await socket?.cancel();
     if (_stopped || !isVisible() || watchGeneration != _watchGeneration) return;
     _watch(syncOnOpen: false);
-    await requestSync();
+    await _requestSync(forceClockRead: true);
   }
 
   /// A browser network recovery invalidates only local network backoff.
@@ -702,7 +1098,7 @@ class WebSyncEngine {
       _watch(syncOnOpen: false);
     }
     unawaited(
-      requestSync()
+      _requestSync(forceClockRead: true)
           .catchError((Object _) {})
           .whenComplete(() => _handlingOnline = false),
     );
@@ -738,8 +1134,18 @@ class WebSyncEngine {
   /// action and retries with bounded backoff; Retry-After is a lower bound.
   Future<void> requestSync() => _requestSync();
 
-  Future<void> _requestSync({bool backupRefresh = false}) async {
+  Future<void> _requestSync({
+    bool backupRefresh = false,
+    bool forceClockRead = false,
+  }) async {
     if (_stopped || !isVisible() || _deferSync()) return;
+    final clockReadAfter = _clockReadAfter;
+    if (!forceClockRead &&
+        clockReadAfter != null &&
+        _monotonicNow() < clockReadAfter) {
+      if (_refresh == null) _scheduleRefresh();
+      return;
+    }
     _refresh?.cancel();
     _refresh = null;
     _syncRetry?.cancel();
@@ -762,22 +1168,22 @@ class WebSyncEngine {
 
   bool _deferSync() {
     final deadline = _deadline;
-    if (deadline == null || !now().isBefore(deadline)) return false;
+    if (deadline == null || _monotonicNow() >= deadline) return false;
     _armSyncRetry();
     return true;
   }
 
-  DateTime? get _deadline {
+  Duration? get _deadline {
     final local = _notBefore;
     final server = _serverNotBefore;
     if (local == null) return server;
-    if (server == null || local.isAfter(server)) return local;
+    if (server == null || local > server) return local;
     return server;
   }
 
   void _armSyncRetry() {
     if (_stopped || !isVisible() || _syncRetry != null) return;
-    final delay = _deadline!.difference(now());
+    final delay = _deadline! - _monotonicNow();
     _syncRetry = Timer(delay.isNegative ? Duration.zero : delay, () {
       _syncRetry = null;
       unawaited(requestSync());
@@ -797,14 +1203,15 @@ class WebSyncEngine {
         }.contains(e.failure)) {
       return;
     }
-    var delay = Duration(
+    final delay = Duration(
       seconds: [5, 15, 45, 120, 300][(_failures++).clamp(0, 4)],
     );
-    _notBefore = now().add(delay);
+    final retryBase = _monotonicNow();
+    _notBefore = retryBase + delay;
     _networkBackoff = e.failure == SyncFailure.network;
     if (e.retryAfter != null) {
-      final deadline = now().add(e.retryAfter!);
-      if (_serverNotBefore == null || deadline.isAfter(_serverNotBefore!)) {
+      final deadline = retryBase + e.retryAfter!;
+      if (_serverNotBefore == null || deadline > _serverNotBefore!) {
         _serverNotBefore = deadline;
       }
     }
@@ -823,7 +1230,17 @@ class WebSyncEngine {
       return;
     }
     _refresh?.cancel();
-    _refresh = Timer(refreshInterval, () {
+    final clockReadAfter = _clockReadAfter;
+    final delay = clockReadAfter == null
+        ? refreshInterval
+        : clockReadAfter - _monotonicNow();
+    // Browser timers can truncate sub-millisecond delays.
+    final pollDelay = delay.isNegative
+        ? Duration.zero
+        : clockReadAfter != null && delay.inMilliseconds == 0
+        ? const Duration(milliseconds: 1)
+        : delay;
+    _refresh = Timer(pollDelay, () {
       _refresh = null;
       // A direct/manual sync also uses the serial queue. Never add a backup
       // read behind it, or perform background reads while the tab is hidden.
@@ -846,6 +1263,7 @@ class WebSyncEngine {
     _socket = null;
     candidate = null;
     _commonDoc = null;
+    _pendingUndoStamp = null;
     _publicationCandidate = null;
     personView = null;
     _rg4Identity = null;
@@ -1159,19 +1577,21 @@ class WebSyncEngine {
       if (moved.isNotEmpty) action = _movedAction(action);
       await _storeLocalChange(
         targets,
-        () => queue.add(
-          action.delta,
-          undoGiftId: undoGiftId,
-          publishAfter: publishAfter,
-          giftPeople: action.giftPeople,
-          giftSourceSalts: {
-            for (final id in giftPeople.keys)
-              if (pv.giftRecord(id)?[kPublishSaltField] case final String salt)
-                id: salt,
-          },
-          newGifts: action.newGifts,
-          moves: action.moves,
-          commonV4: true,
+        () => _addLocalEntry(
+          action.copyWith(
+            undoGiftId: undoGiftId,
+            publishAfter: publishAfter == null
+                ? null
+                : editTime.add(publishAfter.difference(now())),
+            giftSourceSalts: {
+              for (final id in giftPeople.keys)
+                if (pv.giftRecord(id)?[kPublishSaltField]
+                    case final String salt)
+                  id: salt,
+            },
+          ),
+          before,
+          editedFields: delta,
         ),
       );
       _check(g);
@@ -1217,22 +1637,29 @@ class WebSyncEngine {
     )) {
       throw const WebOperationException('restrictedDocument');
     }
-    final inboxPerson = _inboxPerson(entry, common);
+    final target = _inboxPerson(entry, common);
+    final inboxPerson = writableSecretPeople.contains(target) ? target : null;
     await _storeLocalChange(
       targets,
-      () => queue.add(
-        delta,
-        inboxPerson: writableSecretPeople.contains(inboxPerson)
-            ? inboxPerson
-            : null,
-        undoGiftId: undoGiftId,
-        publishAfter: publishAfter,
-        giftPeople: giftPeople,
-        newGifts: {
-          for (final id
-              in delta.collections[Collections.gifts]?.keys ?? <String>[])
-            if (before.record(Collections.gifts, id) == null) id,
-        },
+      () => _addLocalEntry(
+        PendingEntry(
+          '',
+          inboxPerson == null
+              ? delta
+              : stampLegacyPrivateGiftEdit(delta, newScopeClock(inboxPerson)),
+          inboxPerson: inboxPerson,
+          undoGiftId: undoGiftId,
+          publishAfter: publishAfter == null
+              ? null
+              : editTime.add(publishAfter.difference(now())),
+          giftPeople: giftPeople,
+          newGifts: {
+            for (final id
+                in delta.collections[Collections.gifts]?.keys ?? <String>[])
+              if (before.record(Collections.gifts, id) == null) id,
+          },
+        ),
+        before,
       ),
     );
     _check(g);
@@ -1260,10 +1687,9 @@ class WebSyncEngine {
     _check(g);
     if (isCommonV4 && familyAccess != WebFamilyAccess.open) return false;
     // Register durably under the vault lock, without waiting for network I/O.
-    final undone = await _storeLocalChange(
-      [('undo', id)],
-      () => queue.undoGiftDelete(id, now()),
-    );
+    final undone = await _storeLocalChange([
+      ('undo', id),
+    ], () => queue.undoGiftDelete(id, editTime));
     _check(g);
     if (undone) {
       await _serial((g) async {
@@ -1308,7 +1734,8 @@ class WebSyncEngine {
         backupRefresh = false;
       } while (!_stopped &&
           isVisible() &&
-          (_syncAgain || _needsHelloSync(_helloDuringSync)));
+          (_syncAgain || _needsHelloSync(_helloDuringSync)) &&
+          (_clockReadAfter == null || _monotonicNow() >= _clockReadAfter!));
     });
     return _activeSync = result.whenComplete(() {
       _activeSync = null;
@@ -1329,18 +1756,33 @@ class WebSyncEngine {
           confirmed &&
           (commonStatus == null || commonStatus == RemoteCommonStatus.opened) &&
           (!_isCommonV4 || familyAccess == WebFamilyAccess.open);
-      _notBefore = null;
-      _serverNotBefore = null;
-      _networkBackoff = false;
-      _failures = 0;
-      _syncRetry?.cancel();
-      _syncRetry = null;
-      _flag(syncOffline: false);
+      if (confirmed && _clockHeld) {
+        await _serial((g) => _setClockHeld(g, false));
+      }
+      _clockReadAfter = null;
+      _clearSyncBackoff();
+    } on SyncUploadClockException {
+      if (_stopped) return;
+      // The confirmed read succeeded. Begin a clock wait without carrying
+      // any expired deadlines or failure counts from connection retries.
+      _clockReadAfter = _monotonicNow() + _clockReadInterval;
+      await _serial((g) => _setClockHeld(g, true));
+      _clearSyncBackoff();
     } catch (e) {
       // Record the deadline before releasing the serial queue to other reads.
       _scheduleSyncRetry(e);
       rethrow;
     }
+  }
+
+  void _clearSyncBackoff() {
+    _notBefore = null;
+    _serverNotBefore = null;
+    _networkBackoff = false;
+    _failures = 0;
+    _syncRetry?.cancel();
+    _syncRetry = null;
+    _flag(syncOffline: false);
   }
 
   bool get _canRefreshConditionally =>
@@ -1359,6 +1801,7 @@ class WebSyncEngine {
       !hasUnstoredChanges &&
       !hasFailedLocalSave &&
       !_needsWishRepair &&
+      !_clockHeld &&
       !_ownChangesUnconfirmed &&
       vault.pendingStoreWrite == null &&
       vault.opened.data[webPendingCheckpointField] == null;
@@ -1418,6 +1861,8 @@ class WebSyncEngine {
           _confirmedMigrationInventory = null;
           return false;
         }
+        await _checkUploadStamp(g, null, version: snap.version);
+        if (!isVisible()) return false;
         // Before cutover (RG 1/2): keep legacy inbox and fulfill pre-cutover
         // migration inventory / contribution requests if capability 4 is active.
         if (!_isCommonV4) {
@@ -1441,6 +1886,13 @@ class WebSyncEngine {
         if (upload == null) return true;
         final bytes = await upload.seal();
         _check(g);
+        if (!isVisible()) return false;
+        await _checkUploadStamp(
+          g,
+          upload.publication.maxStamp,
+          seen: _confirmedCommonStamp,
+          version: upload.version,
+        );
         if (!isVisible()) return false;
         final put = await transport.putCommon(
           upload.auth,
@@ -1518,7 +1970,10 @@ class WebSyncEngine {
         HlcClock(node: auth.deviceId, last: basis.maxStamp),
       );
       if (!identical(repaired, basis)) {
-        await queue.add(webDelta(basis, repaired), commonV4: _isCommonV4);
+        await _addLocalEntry(
+          PendingEntry('', webDelta(basis, repaired), commonV4: _isCommonV4),
+          basis,
+        );
         _check(g);
         admitted = await _candidate(g);
         _check(g);
@@ -1531,12 +1986,23 @@ class WebSyncEngine {
       return null;
     }
     final publication = _publicationCandidate!;
+    await _checkUploadStamp(
+      g,
+      publication.maxStamp,
+      seen: _confirmedCommonStamp,
+      version: remoteVersion,
+    );
+    await _setClockHeld(g, false);
     final entries = await queue.entries();
     _check(g);
     final sent = Map<String, PendingEntry>.unmodifiable({
       for (final entry in entries)
         if (admitted.contains(entry.id)) entry.id: entry,
     });
+    if (sent.values.any((entry) => entry.needsClockRepair)) {
+      // An edit may have been queued after the read that repairs stamps.
+      throw SyncUploadClockException(_uploadNow());
+    }
     final writerAuth = auth;
     final data = vault.opened.data;
     final rg4 = _isCommonV4;
@@ -1651,6 +2117,7 @@ class WebSyncEngine {
     // before a new GET can replace the only snapshot which contains them.
     final initial = vault.opened.data['snapshot'] as Map;
     final initialDoc = await savedCommon();
+    final initialScopes = secrets.opened;
     _check(g);
     final confirmationScope =
         sentCommon ??
@@ -1662,8 +2129,12 @@ class WebSyncEngine {
     };
     _check(g);
     if (!isVisible()) return null;
+    final cached = _lastSnapshot;
+    final validator = _clockHeld && cached?.version == version && !announced
+        ? version
+        : null;
     final got = prefetched == null
-        ? await transport.getList(auth)
+        ? await transport.getList(auth, ifNoneMatch: validator)
         : V2GetOk(prefetched);
     _check(g);
     if (!isVisible()) return null;
@@ -1671,13 +2142,17 @@ class WebSyncEngine {
       _disconnect();
       return null;
     }
-    if (got is! V2GetOk) {
+    final V2Snapshot s;
+    if (got is V2GetOk) {
+      s = got.snapshot;
+    } else if (got is V2GetNotModified && validator != null && cached != null) {
+      s = cached;
+    } else {
       throw const SyncTransportException(
         SyncFailure.protocol,
         'snapshot required',
       );
     }
-    final s = got.snapshot;
     if (minVersion != null && s.version < minVersion) {
       throw V2RollbackException(known: minVersion, served: s.version);
     }
@@ -1714,13 +2189,20 @@ class WebSyncEngine {
               paired: true,
             ),
           };
-      final entries = await queue.entries(expireUndoAt: now());
+      final entries = await queue.entries(expireUndoAt: _undoExpiryTime);
       _check(g);
+      final queuedIds = {for (final entry in entries) entry.id};
+      _unmeasuredEdits.removeWhere((id, _) => !queuedIds.contains(id));
       final blocked = await queue.blockedPeople();
       _check(g);
       blocked.addAll(observed);
       blocked.addAll(prepared.blocked);
-      final updates = <String, PendingEntry?>{};
+      final updates = _repairQueuedStamps(
+        entries,
+        prepared,
+        initialDoc,
+        initialScopes,
+      );
       for (final entry in entries) {
         final salts = {
           for (final id in entry.giftPeople.keys)
@@ -1729,7 +2211,7 @@ class WebSyncEngine {
               id: ?_savedGiftSalt(initialDoc, id),
         };
         if (salts.isNotEmpty) {
-          updates[entry.id] = entry.copyWith(
+          updates[entry.id] = (updates[entry.id] ?? entry).copyWith(
             giftSourceSalts: {...entry.giftSourceSalts, ...salts},
           );
         }
@@ -1808,6 +2290,7 @@ class WebSyncEngine {
             mine.commonFormat >= _desiredFormat
         ? (version: s.version, vaultCounter: vault.opened.counter)
         : null;
+    _lastSnapshot = s;
     return s;
   }
 
@@ -1825,6 +2308,7 @@ class WebSyncEngine {
     commonKeyringFull = prepared.keyringFull;
     _sealing = prepared.sealing;
     version = newVersion;
+    _confirmedCommonStamp = prepared.basis.maxStamp;
     view = prepared.view;
   }
 
@@ -2900,6 +3384,7 @@ class WebSyncEngine {
   void _clearRg4Projection() {
     candidate = null;
     _commonDoc = null;
+    _pendingUndoStamp = null;
     _publicationCandidate = null;
     _needsWishRepair = false;
     personView = null;
@@ -3173,7 +3658,7 @@ class WebSyncEngine {
       inventoryEntries.add(inventoryEntry);
       // Keep ambiguous or undoable sources in the signed inventory and wait
       // until their provenance and intent can be verified before sending data.
-      if (hasPerson && entry.publishAfter == null) {
+      if (hasPerson && entry.publishAfter == null && !entry.needsClockRepair) {
         queueSources[inventoryEntry.id] = entry;
       }
     }
@@ -3259,6 +3744,8 @@ class WebSyncEngine {
       );
       _check(g);
       try {
+        await _checkUploadStamp(g, null, version: snap.version);
+        if (!isVisible()) return false;
         final put = await transport.putMigrationInventory(
           auth,
           version: snap.version,
@@ -3320,6 +3807,16 @@ class WebSyncEngine {
       }
       final desc = req.source.descriptor;
       if (desc['listId'] != listId || desc['syncId'] != auth.syncId) continue;
+      final isWebQueue = desc['kind'] == 'webQueue';
+      final queued = queueSources[desc['id']];
+      if (isWebQueue &&
+          (queued == null ||
+              legacyMigrationDigest(
+                    currentInv.descriptor(webQueueInventoryEntry(queued)),
+                  ) !=
+                  req.source.sourceId)) {
+        continue;
+      }
       final request = <String, Object?>{
         'requestId': req.requestId,
         'requestedBy': req.requestedBy,
@@ -3334,41 +3831,34 @@ class WebSyncEngine {
       final journal = vault.opened.data[_webMigrationContributionField];
       final canResume =
           journal is Map &&
-          canonicalJsonOf(journal['request']) == canonicalJsonOf(request) &&
-          (desc['kind'] != 'webQueue' || queueSources.containsKey(desc['id']));
+          canonicalJsonOf(journal['request']) == canonicalJsonOf(request);
       if (canResume) {
         final sealed = LegacyContributionEnvelope.fromJson(journal['envelope']);
-        if (await _putLegacyContribution(g, snap, req, sealed)) return true;
+        final payload = await sealed.open(
+          expected: sealed.header,
+          record: myRecord,
+          commonSecret: commonSecret,
+        );
+        _check(g);
+        if (await _putLegacyContribution(g, snap, req, sealed, payload)) {
+          return true;
+        }
         continue;
       }
       LegacyContributionPayload? payload;
-      if (desc['kind'] == 'webQueue' && desc['id'] is String) {
-        final match = queueSources[desc['id'] as String];
-        if (match != null) {
-          LegacyInventoryEntry? invEntry;
-          for (final e in currentInv.entries) {
-            if (e.id == desc['id']) {
-              invEntry = e;
-              break;
-            }
-          }
-          if (invEntry != null &&
-              legacyMigrationDigest(currentInv.descriptor(invEntry)) ==
-                  req.source.sourceId) {
-            payload = LegacyContributionPayload(
-              descriptor: desc,
-              records: webQueueRecords(match),
-              provenance: [
-                {
-                  'kind': 'webQueue',
-                  'entryId': match.id,
-                  'personId': match.inboxPerson,
-                },
-              ],
-              seen: const {},
-            );
-          }
-        }
+      if (isWebQueue && queued != null) {
+        payload = LegacyContributionPayload(
+          descriptor: desc,
+          records: webQueueRecords(queued),
+          provenance: [
+            {
+              'kind': 'webQueue',
+              'entryId': queued.id,
+              'personId': queued.inboxPerson,
+            },
+          ],
+          seen: const {},
+        );
       } else if (desc['kind'] == 'inbox' &&
           desc['writer'] == auth.deviceId &&
           desc['writerRecord'] == myRecord.digest &&
@@ -3423,6 +3913,7 @@ class WebSyncEngine {
         }
       }
       if (payload == null) continue;
+      if (!await _canUploadContribution(g, snap.version, payload)) continue;
       final header = LegacyContributionHeader(
         listId: listId,
         syncId: auth.syncId,
@@ -3450,9 +3941,40 @@ class WebSyncEngine {
         },
       });
       _check(g);
-      if (await _putLegacyContribution(g, snap, req, sealed)) return true;
+      if (await _putLegacyContribution(g, snap, req, sealed, payload)) {
+        return true;
+      }
     }
     return false;
+  }
+
+  Future<bool> _canUploadContribution(
+    int g,
+    int version,
+    LegacyContributionPayload payload,
+  ) async {
+    final descriptor = payload.descriptor;
+    final webQueue = descriptor['kind'] == 'webQueue';
+    final doc = FamilyDoc.fromJson(
+      webQueue
+          ? Map<String, Object?>.from(payload.records['delta'] as Map)
+          : payload.records,
+    );
+    final seen = secrets.opened[descriptor['personId']]?.doc.maxStamp;
+    try {
+      await _checkUploadStamp(g, doc.maxStamp, seen: seen, version: version);
+      if (descriptor['revision'] case final int revision when !webQueue) {
+        await _checkUploadStamp(
+          g,
+          Hlc(millis: revision, counter: 0, node: auth.deviceId),
+          seen: seen,
+          version: version,
+        );
+      }
+      return true;
+    } on SyncUploadClockException {
+      return false;
+    }
   }
 
   Future<bool> _putLegacyContribution(
@@ -3460,8 +3982,11 @@ class WebSyncEngine {
     V2Snapshot snap,
     V2MigrationRequest request,
     LegacyContributionEnvelope envelope,
+    LegacyContributionPayload payload,
   ) async {
     try {
+      if (!await _canUploadContribution(g, snap.version, payload)) return false;
+      if (!isVisible()) return false;
       final result = await transport.putMigrationSource(
         auth,
         version: snap.version,
@@ -3566,7 +4091,11 @@ class WebSyncEngine {
   /// The newest stamp the public clock must follow: only the saved common and
   /// the public actions in the queue. Opened secrets, inbox changes and plans
   /// never enter it, so a private edit cannot move the next public stamp.
-  Hlc? get publicStamp => _commonDoc?.maxStamp;
+  Hlc? get publicStamp {
+    final visible = _commonDoc?.maxStamp;
+    final undo = _pendingUndoStamp;
+    return undo != null && (visible == null || undo > visible) ? undo : visible;
+  }
 
   /// A clock for public actions of this web (wishes, gifts...).
   HlcClock newPublicClock() => HlcClock(node: auth.deviceId, last: publicStamp);
@@ -3850,13 +4379,17 @@ class WebSyncEngine {
       _check(g);
       await _storeLocalChange(
         _localWriteTargets(scope, delta),
-        () => queue.add(
-          delta,
-          commonV4: true,
-          newPlans: {
-            for (final id in plans.keys)
-              if (scope.record(Collections.wishPlans, id) == null) id,
-          },
+        () => _addLocalEntry(
+          PendingEntry(
+            '',
+            delta,
+            commonV4: true,
+            newPlans: {
+              for (final id in plans.keys)
+                if (scope.record(Collections.wishPlans, id) == null) id,
+            },
+          ),
+          scope,
         ),
       );
       _check(g);
@@ -3892,14 +4425,18 @@ class WebSyncEngine {
     _check(g);
     await _storeLocalChange(
       _localWriteTargets(scope, delta),
-      () => queue.add(
-        delta,
-        kind: PendingKind.privateScope,
-        inboxPerson: personId,
-        newPlans: {
-          for (final id in plans.keys)
-            if (scope.record(ScopeCollections.wishPlans, id) == null) id,
-        },
+      () => _addLocalEntry(
+        PendingEntry(
+          '',
+          delta,
+          kind: PendingKind.privateScope,
+          inboxPerson: personId,
+          newPlans: {
+            for (final id in plans.keys)
+              if (scope.record(ScopeCollections.wishPlans, id) == null) id,
+          },
+        ),
+        scope,
       ),
     );
     _check(g);
@@ -4056,9 +4593,22 @@ class WebSyncEngine {
     int g,
     V2Snapshot snap,
     String person,
-    Uint8List? data,
-  ) async {
+    Uint8List? data, {
+    Hlc? stamp,
+    Hlc? seen,
+  }) async {
     try {
+      if (data != null) {
+        final revision = SealedSlot.parse(data).header.revision;
+        await _checkUploadStamp(g, stamp, seen: seen, version: snap.version);
+        await _checkUploadStamp(
+          g,
+          Hlc(millis: revision, counter: 0, node: auth.deviceId),
+          seen: seen,
+          version: snap.version,
+        );
+      }
+      if (!isVisible()) return null;
       final put = await transport.putWebSlot(
         auth,
         version: snap.version,
@@ -4071,6 +4621,9 @@ class WebSyncEngine {
       _check(g);
       if (put is V2WriteOk) _inboxHeld.remove(person);
       return put;
+    } on SyncUploadClockException {
+      _inboxClockHeld.add(person);
+      return null;
     } on SyncTransportException catch (e) {
       _check(g);
       if (const {
@@ -4081,7 +4634,7 @@ class WebSyncEngine {
       }.contains(e.failure)) {
         rethrow;
       }
-      _inboxHeld[person] = now().add(kWebInboxHold);
+      _inboxHeld[person] = _monotonicNow() + kWebInboxHold;
       onError?.call(e);
       return null;
     }
@@ -4106,9 +4659,10 @@ class WebSyncEngine {
     var acked = false;
     final people = {..._inbox.keys, ...history.keys, ...ownSlots}.toList()
       ..sort();
+    _inboxClockHeld.clear();
     for (final person in people) {
       final held = _inboxHeld[person];
-      final waitHeld = held != null && now().isBefore(held);
+      final waitHeld = held != null && _monotonicNow() < held;
       if (_commonDoc?.record(Collections.recipients, person)?.isDeleted ==
           true) {
         final common = confirmed ??= await savedCommon();
@@ -4140,6 +4694,7 @@ class WebSyncEngine {
       final remaining = <PendingEntry>[];
       final receipts = <String, Object>{};
       var discarded = 0;
+      var waitingForClock = false;
       for (final entry in all) {
         if (entry.publishAfter != null) continue;
         final gifts = _scopeBits(entry.delta, opened.doc.listId);
@@ -4185,10 +4740,17 @@ class WebSyncEngine {
           discarded++;
         } else {
           remaining.add(entry);
+          waitingForClock |= entry.needsClockRepair;
         }
       }
-      final waiting = all.any((e) => e.publishAfter != null);
-      final writable = writableSecretPeople.contains(person) && !waitHeld;
+      final waiting = all.any(
+        (e) => e.publishAfter != null || e.needsClockRepair,
+      );
+      if (waitingForClock) _inboxClockHeld.add(person);
+      final writable =
+          writableSecretPeople.contains(person) &&
+          !waitHeld &&
+          !waitingForClock;
       // Gifts and wish plans never share an inbox (security review, A1/B3):
       // a phone that cannot read plans rejects the whole inbox, so a plan
       // can never take gift edits with it. Gift changes go first; plans
@@ -4277,7 +4839,8 @@ class WebSyncEngine {
               h.ids.containsAll(build.included))
             SlotVersion(h.epoch, h.revision),
       ];
-      if (onServer && matching.isNotEmpty) {
+      var publishedRevision = 0;
+      if (onServer) {
         // A restart may remember an attempted replacement alongside the
         // old published inbox. Only the server's actual revision can match.
         final published = await transport.getSlot(
@@ -4295,11 +4858,13 @@ class WebSyncEngine {
             if (writer != null &&
                 slot.header.listId == listId &&
                 slot.header.personId == person &&
-                slot.header.writer == me &&
-                matching.contains(slot.header.version)) {
+                slot.header.writer == me) {
               final signed = await slot.verifySignature(writer.signingKey);
               _check(g);
-              if (signed) continue;
+              if (signed) {
+                if (matching.contains(slot.header.version)) continue;
+                publishedRevision = slot.header.revision;
+              }
             }
           } on ProtectedEnvelopeException {
             // Replace a slot whose revision cannot be read.
@@ -4310,6 +4875,41 @@ class WebSyncEngine {
       final key = secrets.sealingKeyFor(person);
       final policy = opened.authenticatedPolicy;
       if (key == null || policy == null) continue;
+      var seen = opened.doc.maxStamp;
+      final reliableNow = transport.serverNow ?? _uploadNow();
+      // The signed inbox can anchor a replacement when the browser is slow.
+      // A revision ahead of reliable time must still hold this inbox.
+      if (publishedRevision > (seen?.millis ?? 0) &&
+          publishedRevision <= reliableNow.millisecondsSinceEpoch) {
+        seen = Hlc(millis: publishedRevision, counter: 0, node: me);
+      }
+      final revision = max(
+        editTime.millisecondsSinceEpoch,
+        [
+              for (final record in past) record.revision,
+              _inboxRevision(person),
+              publishedRevision,
+            ].reduce(max) +
+            1,
+      );
+      final revisionStamp = Hlc(millis: revision, counter: 0, node: me);
+      try {
+        await _checkUploadStamp(
+          g,
+          build.doc.maxStamp,
+          seen: seen,
+          version: snap.version,
+        );
+        await _checkUploadStamp(
+          g,
+          revisionStamp,
+          seen: seen,
+          version: snap.version,
+        );
+      } on SyncUploadClockException {
+        _inboxClockHeld.add(person);
+        continue;
+      }
       final SealedSlot slot;
       try {
         slot = await SealedSlot.seal(
@@ -4317,14 +4917,7 @@ class WebSyncEngine {
             Map<String, Object?>.from(vault.opened.data['deviceKeys'] as Map),
           ),
           writer: me,
-          revision: max(
-            now().millisecondsSinceEpoch,
-            max(
-                  past.isEmpty ? 0 : past.map((h) => h.revision).reduce(max),
-                  _inboxRevision(person),
-                ) +
-                1,
-          ),
+          revision: revision,
           key: key,
           policy: policy,
           doc: build.doc,
@@ -4352,7 +4945,14 @@ class WebSyncEngine {
       await _saveInboxHistory(g, history);
       await _saveInboxRevision(g, person, slot.header.revision);
       _flag(uploading: true);
-      final put = await _putInbox(g, snap, person, slot.bytes);
+      final put = await _putInbox(
+        g,
+        snap,
+        person,
+        slot.bytes,
+        stamp: build.doc.maxStamp,
+        seen: seen,
+      );
       if (put == null) continue;
       if (put is V2WriteStale) {
         // This replacement definitely failed. Keep the earlier history,
@@ -4440,7 +5040,8 @@ class WebSyncEngine {
           },
         );
     _check(g);
-    final entries = commit?.entries ?? await queue.entries(expireUndoAt: now());
+    final entries =
+        commit?.entries ?? await queue.entries(expireUndoAt: _undoExpiryTime);
     _check(g);
     final nextStatus = commit?.prepared.status ?? status;
     final nextCommonStatus = commit == null
@@ -4640,7 +5241,7 @@ class WebSyncEngine {
     _uploading = (admitted.isNotEmpty || needsWishRepair) && !nextHeld;
     if (deadline != null) {
       _undoDeadline = Timer(
-        deadline.difference(now()),
+        deadline.difference(editTime),
         () => unawaited(requestSync()),
       );
     }
@@ -4714,7 +5315,8 @@ class WebSyncEngine {
       localPersonId: identity.localPersonId,
       rootHistory: commit?.prepared.identity.history ?? phonePeople,
     );
-    final entries = commit?.entries ?? await queue.entries(expireUndoAt: now());
+    final entries =
+        commit?.entries ?? await queue.entries(expireUndoAt: _undoExpiryTime);
     _check(g);
     if (commit == null && !identical(identity, _rg4Identity)) return const [];
     final canAcknowledgeCommon =
@@ -4739,6 +5341,7 @@ class WebSyncEngine {
     final receipts = <String, Object>{};
     final admitted = <String>[];
     final undoHiddenGiftIds = <String>{};
+    Hlc? pendingUndoStamp;
     var held = 0;
     DateTime? deadline;
     var asideCount = 0;
@@ -4853,6 +5456,11 @@ class WebSyncEngine {
         if (entry.isLegacyPrivate) held++;
         continue;
       }
+      if (entry.delta.maxStamp case final stamp? when waiting && !wasAside) {
+        if (pendingUndoStamp == null || stamp > pendingUndoStamp) {
+          pendingUndoStamp = stamp;
+        }
+      }
       if (!waiting) {
         if (!current.canWrite || nextHeld) {
           if (wasAside) asideCount++;
@@ -4965,6 +5573,7 @@ class WebSyncEngine {
     rejectedDevicePersonNames = List.unmodifiable(rejectedDeviceNames);
     personView = nextPersonView;
     _commonDoc = nextPersonView.doc;
+    _pendingUndoStamp = pendingUndoStamp;
     heldSecretCount = held;
     giftMoveConflictCount = conflicts;
     giftMovesWaitingForInbox = awaitingInbox;
@@ -4975,7 +5584,7 @@ class WebSyncEngine {
     _uploading = ownChangesUnconfirmed;
     if (deadline != null) {
       _undoDeadline = Timer(
-        deadline.difference(now()),
+        deadline.difference(editTime),
         () => unawaited(requestSync()),
       );
     }

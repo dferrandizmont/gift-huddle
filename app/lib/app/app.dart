@@ -10,6 +10,7 @@ import '../core/widgets/focus_ring.dart';
 import '../features/family/presentation/own_gifts_notice_listener.dart';
 import '../features/sync/presentation/surprise_notice.dart';
 import '../features/family/presentation/reopened_gift_delete_notice.dart';
+import '../features/groups/presentation/group_notice_listener.dart';
 import '../features/lock/presentation/lock_gate.dart';
 import '../features/recovery/presentation/recovery_file_listener.dart';
 import '../features/recovery/presentation/transferred_gate.dart';
@@ -30,10 +31,19 @@ import 'router.dart';
 
 /// Raíz de la app: tema «Tareas», idiomas, navegación y bloqueo.
 class RegalosApp extends ConsumerWidget {
-  const RegalosApp({super.key, this.webSession = false, this.versionCheck});
+  const RegalosApp({
+    super.key,
+    this.webSession = false,
+    this.insidePhone = false,
+    this.versionCheck,
+  });
 
   /// The outer web session owns covering, invitations and locking.
   final bool webSession;
+
+  /// [PhoneApp] puts the lock around the family, together with its own theme:
+  /// here there is no second gate.
+  final bool insidePhone;
 
   /// El aviso flotante de versión nueva de la web (el de la página entera).
   final WebVersionCheck? versionCheck;
@@ -44,6 +54,7 @@ class RegalosApp extends ConsumerWidget {
     final locale = ref.watch(localeProvider);
     final palette = appearance.accent.palette;
     final web = ref.watch(webAppProvider);
+    final navigatorKey = ref.watch(rootNavigationProvider).key;
     // `MaterialApp` crea su `MediaQuery` más abajo y el tema animado necesita
     // saber ya si hay que reducir el movimiento.
     final reduce = MediaQueryData.fromView(View.of(context)).disableAnimations;
@@ -70,7 +81,7 @@ class RegalosApp extends ConsumerWidget {
             )
           : AnimationStyle(
               duration: RegalosSprings.softDuration,
-              curve: const _NoOvershoot(),
+              curve: RegalosCurves.theme,
             ),
       routerConfig: ref.watch(routerProvider),
       // El filete del foco con teclado se pinta aquí, encima de todo (también
@@ -82,56 +93,53 @@ class RegalosApp extends ConsumerWidget {
         final navigator = child ?? const SizedBox();
         Widget notice(Widget content) => check == null
             ? content
-            : WebUpdateNoticeLayer(check: check, child: content);
-        final app = FocusRingOverlay(
-          child: notice(
-            WebOperationGuard(
-              child: webSession
-                  ? navigator
-                  : LockGate(
-                      child: TransferredGate(
-                        child: IncomingShareListener(
-                          navigatorKey: rootNavigatorKey,
-                          child: RecoveryFileListener(
-                            navigatorKey: rootNavigatorKey,
-                            child: PeerConnectedListener(
-                              navigatorKey: rootNavigatorKey,
-                              child: SelfPersonRequiredListener(
-                                navigatorKey: rootNavigatorKey,
-                                child: SurpriseNoticeListener(
-                                  navigatorKey: rootNavigatorKey,
-                                  child: OwnGiftsNoticeListener(
-                                    navigatorKey: rootNavigatorKey,
-                                    child: ReopenedGiftDeleteNotice(
-                                      child: isStoreReviewEnabled
-                                          ? ReviewOnPeopleReturn(
-                                              child: navigator,
-                                            )
-                                          : navigator,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
+            : WebUpdateNoticeLayer(
+                check: check,
+                routes: ref.watch(rootNavigationProvider).observer,
+                child: content,
+              );
+        final Widget listeners = TransferredGate(
+          child: IncomingShareListener(
+            navigatorKey: navigatorKey,
+            child: RecoveryFileListener(
+              navigatorKey: navigatorKey,
+              child: PeerConnectedListener(
+                navigatorKey: navigatorKey,
+                child: SelfPersonRequiredListener(
+                  navigatorKey: navigatorKey,
+                  child: SurpriseNoticeListener(
+                    navigatorKey: navigatorKey,
+                    child: OwnGiftsNoticeListener(
+                      navigatorKey: navigatorKey,
+                      child: ReopenedGiftDeleteNotice(
+                        child: isStoreReviewEnabled
+                            ? ReviewOnPeopleReturn(child: navigator)
+                            : navigator,
                       ),
                     ),
+                  ),
+                ),
+              ),
             ),
           ),
         );
+        final content = notice(
+          WebOperationGuard(
+            child: webSession
+                ? navigator
+                : insidePhone
+                ? LockedSnackBars(
+                    child: GroupNoticeListener(
+                      navigatorKey: navigatorKey,
+                      child: listeners,
+                    ),
+                  )
+                : LockGate(child: listeners),
+          ),
+        );
+        final app = insidePhone ? content : FocusRingOverlay(child: content);
         return web ? UiScale(child: app) : app;
       },
     );
   }
-}
-
-/// El muelle `soft` sin pasarse de largo: al fundir un tema con otro, el exceso
-/// dejaba en negativo la sombra del botón de añadir (aserción de Material).
-class _NoOvershoot extends Curve {
-  const _NoOvershoot();
-
-  @override
-  double transformInternal(double t) =>
-      RegalosCurves.soft.transform(t).clamp(0.0, 1.0);
 }

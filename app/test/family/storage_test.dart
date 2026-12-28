@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/features/family/data/family_scoped_storage.dart';
 import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/listable_storage_native.dart';
 import 'package:regalos/features/family/data/secure_wipe_native.dart';
@@ -45,16 +46,63 @@ void main() {
     expect(keychain.reads, {key: 6, otherKey: 2});
   });
 
+  test(
+    'scoped native caches and enumeration share the physical queue',
+    () async {
+      final keychain = FakeKeychain();
+      final physical = createSecretStore() as ListableSecretStore;
+      const aId = 'AAAAAAAAAAAAAAAAAAAAAA';
+      const bId = 'BBBBBBBBBBBBBBBBBBBBBQ';
+      const key = 'family.key';
+      final a = FamilyScopedSecretStore(physical, aId);
+      final b = FamilyScopedSecretStore(physical, bId);
+      await a.write(key, 'a');
+      await b.write(key, 'b');
+      expect(await a.read(key), 'a');
+      expect(await b.read(key), 'b');
+
+      final writing = Completer<void>();
+      final release = Completer<void>();
+      var enumerated = false;
+      keychain.beforeCall = (call) async {
+        if (call.method == 'write') {
+          writing.complete();
+          await release.future;
+        }
+        if (call.method == 'readAll') enumerated = true;
+      };
+      final write = a.write('family.identity', 'new');
+      await writing.future;
+      final keys = a.listKeys();
+      await Future<void>.delayed(Duration.zero);
+      expect(enumerated, isFalse);
+      release.complete();
+      await write;
+      expect(await keys, unorderedEquals([key, 'family.identity']));
+      expect(await b.listKeys(), [key]);
+      await a.delete(key);
+      expect(await a.read(key), isNull);
+      expect(await b.read(key), 'b');
+      expect(keychain.reads, {
+        'families.$aId.$key': 2,
+        'families.$bId.$key': 1,
+      });
+      await wipeSecureStorage();
+      expect(await b.read(key), isNull);
+      expect(await a.listKeys(), isEmpty);
+    },
+  );
+
   test('a listed key that read as missing is read again', () async {
     final keychain = FakeKeychain();
     final app = createSecretStore() as ListableSecretStore;
     const key = 'family.identity';
     const absent = 'family.generations';
     keychain.values[key] = 'aritz';
-    keychain.unread.add(key);
+    keychain.silent.add(key);
     expect(await app.read(key), isNull);
     expect(await app.read(absent), isNull);
-    keychain.unread.clear();
+    keychain.silent.clear();
     expect(await app.read(key), isNull, reason: 'a miss is remembered');
 
     expect(await app.listKeys(), [key]);
@@ -139,6 +187,24 @@ void main() {
     },
   );
 
+  test('case aliases on Windows cannot reach another physical root', () async {
+    final dir = await Directory.systemTemp.createTemp('regalos_storage_case');
+    addTearDown(() => dir.delete(recursive: true));
+    final disk = DirectoryFileStore(() async => dir);
+    final a = FamilyScopedFileStore(disk, 'aaaaaaaaaaaaaaaaaaaaaa');
+    final b = FamilyScopedFileStore(disk, 'AAAAAAAAAAAAAAAAAAAAAA');
+    const name = 'family.doc';
+    await a.writeAtomic(name, Uint8List.fromList([1]));
+    expect(await b.read(name), isNull);
+    expect(await b.readRevision(name, headerLength: 1), isNull);
+    await b.delete(name);
+    await expectLater(
+      b.writeAtomic(name, Uint8List(1)),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(await a.read(name), [1]);
+  }, skip: !Platform.isWindows);
+
   test('dos escritores, una lectura y un borrado del mismo fichero '
       'conservan el orden y no comparten el temporal', () async {
     final dir = await Directory.systemTemp.createTemp('regalos_storage_race');
@@ -199,7 +265,9 @@ void main() {
       () async => dir,
       excludeDirectory: true,
       excludeFromBackupHook: (path) async => marked.add(
-        path == dir.path ? 'directory' : path.split(Platform.pathSeparator).last,
+        path == dir.path
+            ? 'directory'
+            : path.split(Platform.pathSeparator).last,
       ),
     );
     await store.writeAtomic('family.doc', Uint8List.fromList([1, 2, 3]));

@@ -11,8 +11,12 @@ import 'package:regalos/core/platform/document_exchange.dart'
 import 'package:regalos/core/theme/regalos_tokens.dart';
 import 'package:regalos/core/widgets/confirm_dialog.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/generation_storage.dart'
+    show confirmedEraseFile;
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
+import 'package:regalos/features/settings/application/installation_erase.dart'
+    show ConfirmedEraseIncomplete;
 import 'package:regalos/features/settings/presentation/erase_all_dialog.dart';
 import 'package:regalos/features/settings/presentation/pin_verify_screen.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
@@ -36,14 +40,14 @@ import 'family_grid_test.dart' show expectNoRoundShapes;
 void main() {
   const tall = Size(390, 1500);
   const welcome = 'Te damos la bienvenida a Gift Huddle';
-  const hint = 'La lista, el PIN y los ajustes de este móvil.';
+  const hint = 'El grupo, el PIN y los ajustes de este móvil.';
   const serverNote =
-      'Antes, este móvil sale de la sincronización de la familia. Si no queda '
-      'otro móvil ni la web conectados, también se borra la copia cifrada para '
-      'sincronizar.';
+      'Antes, este móvil desconecta las webs que conectaste con él y sale de '
+      'la sincronización del grupo. Si no queda nadie más conectado, también '
+      'se borra la copia cifrada.';
   const stillListed = 'Se han borrado los datos de Gift Huddle de este móvil';
   const leaving =
-      'Saliendo de la familia antes de borrar. Puede tardar unos segundos.';
+      'Saliendo del grupo antes de borrar. Puede tardar unos segundos.';
 
   late Directory temp;
   setUpAll(() => temp = Directory.systemTemp.createTempSync('regalos_erase_'));
@@ -64,7 +68,10 @@ void main() {
     syncTimingProvider.overrideWithValue(kFastTiming),
   ];
 
-  final prepareV2 = Provider((ref) => () => ensureV2Family(ref));
+  final prepareV2 = Provider(
+    (ref) =>
+        () => ensureV2Family(ref),
+  );
 
   Future<void> seedSyncedSample(
     WidgetTester tester,
@@ -117,14 +124,38 @@ void main() {
       tester.widget<FilledButton>(find.byKey(kEraseAllConfirmKey)).onPressed !=
       null;
 
+  /// El diálogo gira hasta que acaba el borrado: con él abierto, la pantalla no
+  /// se queda quieta nunca.
+  Future<void> waitErased(WidgetTester tester) async {
+    for (var i = 0; i < 100; i++) {
+      if (find.byType(EraseAllDialog).evaluate().isEmpty) break;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.byType(EraseAllDialog), findsNothing);
+    await settle(tester);
+  }
+
   Future<void> confirm(WidgetTester tester) async {
     await typeWord(tester, 'BORRAR');
     await tester.tap(find.byKey(kEraseAllConfirmKey));
-    await settle(tester);
+    await waitErased(tester);
+  }
+
+  /// Espera a que acabe el barrido, que salta varias veces entre el disco de
+  /// verdad y la prueba.
+  Future<void> settleErase(WidgetTester tester, FakePhone phone) async {
+    for (var i = 0; i < 5; i++) {
+      if (!phone.files.files.containsKey(confirmedEraseFile)) return;
+      await settle(tester);
+    }
   }
 
   /// La app ha vuelto al primer uso y en este móvil no queda nada.
   Future<void> expectFirstUse(WidgetTester tester, FakePhone phone) async {
+    await settleErase(tester, phone);
     expect(find.text(welcome), findsOneWidget);
     expect(find.byType(EraseAllDialog), findsNothing);
     expect(find.text('Borrar todo'), findsNothing);
@@ -152,9 +183,28 @@ void main() {
 
   const webOpen =
       'La web que conectaste con este móvil podría seguir viendo la lista.'
-      '\n\nEn otro móvil de la familia, quita este móvil en «Móviles de la '
-      'familia». Después, en ese navegador, abre Ajustes y elige «Olvidar '
+      '\n\nEn otro móvil del grupo, quita este móvil en «Móviles del '
+      'grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar '
       'este ordenador».';
+
+  screenTest(
+    'si queda pendiente el borrado confirmado, se avisa de que falta terminar',
+    (tester, phone) async {
+      await seedSample(tester, phone);
+      await pumpRegalos(tester, phone);
+      await toLastStep(tester);
+      await confirm(tester);
+      expect(
+        find.text(
+          'No se ha podido terminar de borrar todo. Inténtalo otra vez.',
+        ),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+    size: tall,
+    overrides: [tempOverride, eraseAllProvider.overrideWith(_PendingErase.new)],
+  );
 
   for (final scale in [1.0, 2.0]) {
     screenTest(
@@ -167,7 +217,10 @@ void main() {
         await tapVisible(tester, find.text('Borrar todo'));
         await tapVisible(tester, find.text('Continuar'));
         await typeWord(tester, 'BORRAR');
-        await tapVisible(tester, find.byKey(kEraseAllConfirmKey));
+        await tester.ensureVisible(find.byKey(kEraseAllConfirmKey));
+        await tester.pump();
+        await tester.tap(find.byKey(kEraseAllConfirmKey));
+        await waitErased(tester);
         await settleSaved(tester);
         expect(find.text(welcome), findsOneWidget);
         expect(find.text(stillListed), findsOneWidget);
@@ -225,9 +278,7 @@ void main() {
       expect(find.text('¿Borrar todo?'), findsOneWidget);
       expect(find.textContaining('No se puede deshacer'), findsOneWidget);
       expect(
-        find.textContaining(
-          'Los demás móviles de tu familia conservan su copia',
-        ),
+        find.textContaining('Los demás móviles de tu grupo conservan su copia'),
         findsOneWidget,
       );
       expect(find.textContaining(serverNote), findsNothing);
@@ -298,10 +349,7 @@ void main() {
       // Antes de poder escribir BORRAR, el PIN.
       expect(find.byType(EraseAllDialog), findsNothing);
       expect(find.byType(PinVerifyScreen), findsOneWidget);
-      expect(
-        find.text('Escribe tu PIN para continuar.'),
-        findsOneWidget,
-      );
+      expect(find.text('Escribe tu PIN para continuar.'), findsOneWidget);
       expect(phone.biometrics.prompts, 0);
 
       // Uno incorrecto: avisa, sigue pidiéndolo y no se llega al último paso.
@@ -422,7 +470,7 @@ void main() {
         expect(server.calls['delete'], 1);
         expect(find.text(stillListed), findsOneWidget);
         expect(
-          find.textContaining('Puedes quitarlo desde otro móvil de la familia.'),
+          find.textContaining('Puedes quitarlo desde otro móvil del grupo.'),
           findsOneWidget,
         );
         expectNoRoundShapes(tester, find.byType(RegalosDialogSurface));
@@ -579,7 +627,8 @@ void main() {
       expect(confirmEnabled(tester), isTrue);
       expect(tester.takeException(), isNull);
       await tester.tap(find.byKey(kEraseAllConfirmKey));
-      await settle(tester);
+      await waitErased(tester);
+      await settleErase(tester, phone);
       expect((await familyState(tester, phone)).hasFamily, isFalse);
       expect(phone.secrets.values, isEmpty);
     },
@@ -614,4 +663,11 @@ class _WebStillOpenErase extends EraseAll {
     await super.erase();
     return EraseAllResult.webUnconfirmed;
   }
+}
+
+class _PendingErase extends EraseAll {
+  _PendingErase(super.ref);
+
+  @override
+  Future<EraseAllResult> erase() async => throw const ConfirmedEraseIncomplete();
 }

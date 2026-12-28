@@ -64,7 +64,7 @@ class DangerButton extends StatelessWidget {
         ),
       ),
       onPressed: onPressed,
-      child: Text(label),
+      child: Text(label, textAlign: TextAlign.center),
     );
     return SizedBox(width: double.infinity, child: button);
   }

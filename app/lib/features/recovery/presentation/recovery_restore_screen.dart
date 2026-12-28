@@ -17,7 +17,6 @@ import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/settings_icons.dart';
-import '../../settings/presentation/verify_owner.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
@@ -113,13 +112,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
   bool _running = false;
   bool _checksumFailed = false;
 
-  /// Cómo repetir la última petición (con las mismas palabras o el mismo QR);
-  /// vive solo en memoria y se suelta al terminar o cancelar.
-  Future<void> Function({required bool replace})? _lastInput;
-
-  /// Si lo siguiente que se envíe ya viene confirmado para sustituir la
-  /// familia de este móvil.
-  bool _replaceNext = false;
   String? _hint;
   int? _focused;
 
@@ -425,10 +417,9 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
     );
     if (text != null && mounted) {
       _wipe();
-      _lastInput = ({required bool replace}) => ref
-          .read(recoveryApplicationProvider.notifier)
-          .restoreQr(text, replaceExisting: replace);
-      await _run(() => _lastInput!(replace: _replaceNext));
+      await _run(
+        () => ref.read(recoveryApplicationProvider.notifier).restoreQr(text),
+      );
     }
   }
 
@@ -455,10 +446,9 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
     }
     FocusManager.instance.primaryFocus?.unfocus();
     _wipe();
-    _lastInput = ({required bool replace}) => ref
-        .read(recoveryApplicationProvider.notifier)
-        .restoreWords(words, replaceExisting: replace);
-    await _run(() => _lastInput!(replace: _replaceNext));
+    await _run(
+      () => ref.read(recoveryApplicationProvider.notifier).restoreWords(words),
+    );
   }
 
   Future<void> _retry() =>
@@ -520,8 +510,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
     final haptics = ref.read(hapticsProvider);
     if (problem == null) {
       haptics.success();
-      _lastInput = null;
-      _replaceNext = false;
     } else {
       haptics.error();
     }
@@ -530,56 +518,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
       _problem = problem;
       _stage = problem == null ? _Stage.done : _Stage.error;
     });
-    if (problem != null && recoveryProblemNeedsReplace(problem)) {
-      await _askReplace();
-    }
-  }
-
-  /// El código es de otra familia: se pregunta antes de sustituir la de este
-  /// móvil. Sin confirmar, se queda el aviso con sus botones.
-  Future<void> _askReplace() async {
-    final l10n = AppLocalizations.of(context);
-    final ok = await showRegalosConfirm(
-      context,
-      title: l10n.recoverReplaceTitle,
-      body: l10n.recoverReplaceBody,
-      confirmLabel: l10n.recoverReplaceConfirm,
-      cancelLabel: l10n.actionCancel,
-    );
-    if (!ok || !mounted) {
-      return;
-    }
-    // Sustituir la lista de este móvil pide el PIN o la huella.
-    try {
-      final allowed = await verifyOwner(
-        context,
-        ref,
-        title: l10n.recoverReplaceConfirm,
-        message: l10n.joinReplacePinPrompt,
-        biometricReason: l10n.joinReplaceBiometricReason,
-      );
-      if (!allowed || !mounted) {
-        return;
-      }
-    } on Object {
-      if (mounted) {
-        showRegalosSnackBar(
-          context,
-          SnackBar(content: Text(l10n.recoverAbandonFailed)),
-        );
-      }
-      return;
-    }
-    final again = _lastInput;
-    if (again != null) {
-      await _run(() => again(replace: true));
-    } else {
-      // Sin las palabras a mano (la recuperación venía de antes): se pide el
-      // código otra vez y esta vez va confirmado.
-      if (await _abandon()) {
-        _replaceNext = true;
-      }
-    }
   }
 
   /// Descarta la recuperación a medias de este móvil y vuelve a pedir las
@@ -600,9 +538,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
     if (!mounted) {
       return false;
     }
-    // Otro código es otra decisión: la sustitución confirmada no se arrastra.
-    _replaceNext = false;
-    _lastInput = null;
     if (widget.fileMode) {
       _fileSerial++;
       _reopenSerial = null;
@@ -704,8 +639,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
           return;
         }
       }
-      _replaceNext = false;
-      _lastInput = null;
       setState(() => _problem = null);
     }
     _fileReceived = selection.source == RecoveryFileSource.received;
@@ -850,9 +783,7 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
   /// «Recuperar la lista»: el mismo flujo que con las palabras, con la
   /// entropía del fichero abierto (que se conserva para reintentar).
   Future<void> _restoreFile() async {
-    _lastInput = ({required bool replace}) =>
-        _file.restore(replaceExisting: replace);
-    await _run(() => _lastInput!(replace: _replaceNext));
+    await _run(_file.restore);
   }
 
   Widget _fileBody(BuildContext context) {
@@ -1011,6 +942,13 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
             next.source == RecoveryFileSource.received &&
             !identical(previous, next)) {
           unawaited(_adoptSelection(next));
+        } else if (next == null &&
+            !_fileReleased &&
+            (_stage == _Stage.filePassword || _stage == _Stage.fileConfirm)) {
+          // The phone was locked: neither the file nor its password stay.
+          _fileSerial++;
+          _filePassword.clear();
+          setState(() => _stage = _Stage.filePick);
         }
       },
     );
@@ -1066,7 +1004,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
           ],
         );
         final other = recoveryProblemAllowsOtherCode(problem);
-        final replace = recoveryProblemNeedsReplace(problem);
         final retry = recoveryProblemAllowsRetry(problem);
         // En un móvil sin lista, un código que ya no existe no deja a nadie
         // atascado: se puede empezar una lista nueva.
@@ -1088,11 +1025,6 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
                       ? l10n.recoverFileOther
                       : l10n.recoverOtherCode,
                 ),
-              ),
-            if (replace)
-              FilledButton(
-                onPressed: _askReplace,
-                child: Text(l10n.recoverReplaceConfirm),
               ),
             if (retry)
               if (other)

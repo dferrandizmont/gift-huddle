@@ -8,11 +8,7 @@ import '../../../core/motion/unlock_cascade.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../l10n/app_localizations.dart';
-import '../../family/application/family_controller.dart';
-import '../../family/data/family_store.dart' show FamilyStoreUnavailable;
-import '../../recovery/application/recovery_hold.dart';
 import '../../review/application/review_providers.dart';
-import '../../sync/application/replace_join_hold.dart';
 import '../application/lock_controller.dart';
 import '../application/lock_gate_state.dart';
 import '../data/biometrics.dart';
@@ -21,10 +17,9 @@ import 'pin_setup_screen.dart';
 
 /// Envuelve la app y la tapa mientras haya que desbloquear.
 ///
-/// - Sin familia (primer arranque) no hay nada que proteger: no bloquea.
-/// - Con familia y sin PIN pide crearlo (se puede dejar para más tarde).
 /// - Con PIN, bloquea siempre en frío y al volver de más de 30 s en segundo
-///   plano.
+///   plano, también si falta la familia o no se puede leer.
+/// - Con familia y sin PIN pide crearlo (se puede dejar para más tarde).
 /// - En iOS tapa la app cuando queda inactiva, para el selector de apps.
 ///
 /// La app queda montada debajo, así que al desbloquear sigue donde estaba.
@@ -78,24 +73,10 @@ class _LockGateState extends ConsumerState<LockGate>
   /// Lo avisa la pantalla de bloqueo al acertar el PIN.
   void _onPinUnlocked() => _pinUnlocked = true;
 
-  late final ValueNotifier<bool> _hold = ref.read(recoveryHoldProvider);
-
-  /// «Sustituir y unirme» en marcha: sin familia un momento, pero bloqueada.
-  late final ValueNotifier<bool> _replacing = ref.read(replaceJoinHoldProvider);
-
-  /// La recuperación con el código retiene o suelta la entrada: se repinta.
-  void _onDeferralChanged() {
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _hold.addListener(_onDeferralChanged);
-    _replacing.addListener(_onDeferralChanged);
     if (isStoreReviewEnabled) {
       _reviewVisibility = ref.read(reviewVisibilityProvider);
     }
@@ -104,8 +85,6 @@ class _LockGateState extends ConsumerState<LockGate>
   @override
   void dispose() {
     _reviewVisibility?.isLockGateClear = false;
-    _hold.removeListener(_onDeferralChanged);
-    _replacing.removeListener(_onDeferralChanged);
     WidgetsBinding.instance.removeObserver(this);
     _revealTimer?.cancel();
     _safetyTimer?.cancel();
@@ -158,6 +137,7 @@ class _LockGateState extends ConsumerState<LockGate>
     if (!mounted) {
       return;
     }
+    // En el móvil, los de la app los quita ella ([LockedSnackBars]).
     ScaffoldMessenger.maybeOf(context)
       ?..clearSnackBars()
       ..removeCurrentSnackBar();
@@ -176,24 +156,23 @@ class _LockGateState extends ConsumerState<LockGate>
         refreshBiometricKind(ref, () => mounted);
       }
     });
-    final family = ref.watch(familyControllerProvider);
-    final lockAsync = ref.watch(lockControllerProvider);
-    final content = lockGateContent(
-      family: family,
-      lock: lockAsync,
-      recoveryHeld: _hold.value,
-      replacingFamily: _replacing.value,
-    );
+    final content = ref.watch(lockGateContentProvider);
     Widget? overlay = switch (content) {
       LockGateContent.none => null,
       LockGateContent.loading => const _Cover(named: false),
-      LockGateContent.error => _RetryCover(
-        message: AppLocalizations.of(context).lockLoadError,
-        onRetry: _retry,
-      ),
+      LockGateContent.error ||
+      LockGateContent.eraseIncomplete ||
       LockGateContent.familyUnavailable => _RetryCover(
-        message: AppLocalizations.of(context).recoveryFileProblemStorageTitle,
-        onRetry: _retry,
+        message: switch (content) {
+          LockGateContent.eraseIncomplete => AppLocalizations.of(
+            context,
+          ).eraseIncomplete,
+          LockGateContent.familyUnavailable => AppLocalizations.of(
+            context,
+          ).recoveryFileProblemStorageTitle,
+          _ => AppLocalizations.of(context).lockLoadError,
+        },
+        onRetry: ref.read(lockGateRetryProvider),
       ),
       LockGateContent.setup => PinSetupScreen(
         onPinChosen: ref.read(lockControllerProvider.notifier).setPin,
@@ -311,17 +290,6 @@ class _LockGateState extends ConsumerState<LockGate>
     );
   }
 
-  /// Both come from the same key store: what one could not read, the other may
-  /// have read wrong. The lock is always read again, so it asks for the PIN.
-  void _retry() {
-    ref.invalidate(lockControllerProvider);
-    final family = ref.read(familyControllerProvider);
-    if (family.error is FamilyStoreUnavailable ||
-        (family.hasError && !family.hasValue)) {
-      ref.invalidate(familyControllerProvider);
-    }
-  }
-
   void _startReveal() {
     if (!mounted || _leaving == null) {
       // Si por algún camino se quedó `_pending` a true sin fundido, se limpia.
@@ -427,6 +395,55 @@ class _LockGateState extends ConsumerState<LockGate>
       ..value = 1;
     _safetyTimer?.cancel();
     _safetyTimer = null;
+  }
+}
+
+/// Quita los avisos de la app al salir de ella o al bloquearse, cuando la
+/// puerta está fuera de su `MaterialApp` y no los alcanza.
+class LockedSnackBars extends ConsumerStatefulWidget {
+  /// Crea el vigilante, dentro de la app.
+  const LockedSnackBars({super.key, required this.child});
+
+  /// La app.
+  final Widget child;
+
+  @override
+  ConsumerState<LockedSnackBars> createState() => _LockedSnackBarsState();
+}
+
+class _LockedSnackBarsState extends ConsumerState<LockedSnackBars> {
+  late final AppLifecycleListener _lifecycle = AppLifecycleListener(
+    onHide: _clear,
+    onPause: _clear,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle;
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  void _clear() {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..clearSnackBars()
+      ..removeCurrentSnackBar();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(lockControllerProvider, (previous, next) {
+      if (next.value?.locked == true && previous?.value?.locked != true) {
+        _clear();
+      }
+    });
+    return widget.child;
   }
 }
 

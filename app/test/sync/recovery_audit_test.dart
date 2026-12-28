@@ -47,6 +47,7 @@ import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
+import '../helpers/confirmed_replace.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/host_person.dart';
 import '../helpers/legacy_family_fixture.dart';
@@ -191,6 +192,14 @@ void main() {
         .read(familyControllerProvider.notifier)
         .createFamily(deviceName: 'Aritz');
     await acceptRg4PrivacyNotice(p);
+  }
+
+  /// Leaves [name] pending in the active generation, as a cut would.
+  void mark(FakePhone p, String name) {
+    final identity = p.secrets.values.keys.singleWhere(
+      (key) => key.endsWith('family.syncV2'),
+    );
+    p.secrets.values[identity.replaceFirst('syncV2', name)] = 'true';
   }
 
   Future<void> edit(FakePhone p, int i) => p.container
@@ -359,7 +368,7 @@ void main() {
   }
 
   test(
-    'M2 missing maintenance transport clears removal and syncs normally',
+    'M2 missing maintenance transport keeps the removal and syncs normally',
     () async {
       var available = true;
       final p = await phone(recoveryAvailable: () => available);
@@ -373,7 +382,8 @@ void main() {
       p.container.invalidate(recoveryTransportProvider);
       sync.finishRecoveryClaim();
       await sync.syncNow();
-      expect(await store.recoveryRemovalPending(), isFalse);
+      // Nobody can answer for the code: it was asked for, so it is remembered.
+      expect(await store.recoveryRemovalPending(), isTrue);
       expect(p.container.read(syncControllerProvider).phase, SyncPhase.synced);
     },
   );
@@ -482,7 +492,7 @@ void main() {
     );
   }
 
-  test('B5 retired v1 copy is forgotten and never requested again', () async {
+  test('B5 retired v1 copy is forgotten without asking the server', () async {
     final v1 = _RetiredV1Transport();
     final p = await phone(v1: v1);
     await create(p);
@@ -510,7 +520,7 @@ void main() {
       () async => await store.readLegacyV1() == null,
       reason: 'retired v1 forgotten',
     );
-    expect(v1.requests, 1);
+    expect(v1.requests, 0);
     WidgetsBinding.instance.handleAppLifecycleStateChanged(
       AppLifecycleState.paused,
     );
@@ -518,7 +528,7 @@ void main() {
       AppLifecycleState.resumed,
     );
     await sync.syncNow();
-    expect(v1.requests, 1);
+    expect(v1.requests, 0);
   });
 
   test(
@@ -1304,7 +1314,10 @@ void main() {
                 )
               : null;
           await expectLater(
-            app.restoreQr(display.qrText),
+            resumeConfirmedReplace(
+              p.container,
+              RecoveryCode.fromQrText(display.qrText),
+            ),
             throwsA(isA<RecoveryApplicationException>()),
           );
           await p.container
@@ -1317,7 +1330,10 @@ void main() {
           );
           expect(p.container.read(recoveryStatusProvider).claimSent, isTrue);
         } else {
-          await app.restoreQr(display.qrText);
+          await resumeConfirmedReplace(
+            p.container,
+            RecoveryCode.fromQrText(display.qrText),
+          );
           expect(
             (await p.container.read(recoveryStoreProvider).readRestore())!
                 .phase,
@@ -1621,9 +1637,16 @@ void main() {
     final display = await p.container
         .read(recoveryApplicationProvider.notifier)
         .createCode();
+    // A restore that 1.0.16 could leave pending next to a family.
     await p.container
-        .read(recoveryApplicationProvider.notifier)
-        .restoreQr(RecoveryCode.generate().toQrText());
+        .read(recoveryStoreProvider)
+        .saveRestore(
+          RecoveryJournal(
+            operationId: 'BBBBBBBBBBBBBBBBBBBBBQ',
+            phase: RecoveryPhase.needsAttention,
+            data: const {},
+          ),
+        );
     await p.container.read(eraseAllProvider).eraseLocal();
     expect(
       p.files.files.keys.where(
@@ -1641,9 +1664,13 @@ void main() {
       isFalse,
     );
     await create(p);
+    await p.container.read(eraseAllProvider).eraseLocal();
+    p.restart(temp: temp);
+    p.container.read(syncControllerProvider);
+    await p.container.read(familyControllerProvider.future);
     await p.container
         .read(recoveryApplicationProvider.notifier)
-        .restoreQr(display.qrText, replaceExisting: true);
+        .restoreQr(display.qrText);
     expect(
       (await p.container.read(recoveryStoreProvider).readRestore())!.phase,
       RecoveryPhase.active,
@@ -1657,7 +1684,7 @@ void main() {
       await create(p);
       await p.container.read(recoveryApplicationProvider.notifier).createCode();
       final app = p.container.read(recoveryApplicationProvider.notifier);
-      await app.restoreQr(RecoveryCode.generate().toQrText());
+      await resumeConfirmedReplace(p.container, RecoveryCode.generate());
       expect(p.secrets.values['family.recoveryRestoring'], isNull);
       expect(
         (await p.container.read(recoveryStoreProvider).readRestore())!.phase,
@@ -1680,7 +1707,7 @@ void main() {
   );
 
   test(
-    'A1 empty phone abandons stuck journal, restores correct code twice',
+    'A1 empty phone abandons stuck journal and restores the correct code',
     () async {
       final original = await phone();
       await create(original);
@@ -1697,7 +1724,11 @@ void main() {
             .phase,
         RecoveryPhase.active,
       );
-      await app.restoreQr(display.qrText);
+      // Once is enough: now there is a family here.
+      await expectLater(
+        app.restoreQr(display.qrText),
+        throwsA(isA<RecoveryApplicationException>()),
+      );
       expect(
         (await empty.container.read(recoveryStoreProvider).readRestore())!
             .phase,
@@ -1709,6 +1740,210 @@ void main() {
       );
     },
   );
+
+  for (final (damage, breakJournal) in <(String, void Function(FakePhone))>[
+    ('without its key', (p) => p.secrets.values.remove(recoveryJournalKey)),
+    (
+      'damaged',
+      (p) => p.files.files[recoveryJournalFile] = Uint8List.fromList(
+        List.filled(40, 1),
+      ),
+    ),
+  ]) {
+    test('A2 unreadable journal ($damage) is kept, the family opens and only '
+        'recovery stops', () async {
+      final p = await phone();
+      await create(p);
+      final app0 = p.container.read(recoveryApplicationProvider.notifier);
+      await app0.createCode();
+      p.dispose();
+      final goodJournal = p.files.files[recoveryJournalFile]!;
+      final goodKey = p.secrets.values[recoveryJournalKey];
+      breakJournal(p);
+      p.secrets.values['family.recoveryRestoring'] = 'true';
+      final journal = p.files.files[recoveryJournalFile];
+      final key = p.secrets.values[recoveryJournalKey];
+      void untouched() {
+        expect(p.files.files[recoveryJournalFile], journal);
+        expect(p.secrets.values[recoveryJournalKey], key);
+        expect(p.secrets.values['family.recoveryRestoring'], 'true');
+      }
+
+      p.restart(temp: temp);
+      expect(
+        (await p.container.read(familyControllerProvider.future)).hasFamily,
+        isTrue,
+      );
+      untouched();
+      // The family keeps working and syncing.
+      await edit(p, 1);
+      await p.container.read(syncControllerProvider.notifier).syncNow();
+      expect(p.container.read(syncControllerProvider).phase, SyncPhase.synced);
+      untouched();
+
+      // Recovery does not, and nothing in it replaces the journal.
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      expect(await app.hasCodeDisplay(), isFalse);
+      for (final action in <Future<void> Function()>[
+        app.createCode,
+        app.rotateCode,
+        app.retireCode,
+        app.cancelMaintenance,
+        app.dismissFailure,
+        app.abandon,
+      ]) {
+        await expectLater(
+          action(),
+          throwsA(
+            isA<RecoveryApplicationException>().having(
+              (e) => e.code,
+              'code',
+              'local_or_unsupported_state',
+            ),
+          ),
+        );
+      }
+      await app.refresh();
+      expect(
+        p.container.read(recoveryStatusProvider).readiness,
+        RecoveryReadiness.needsAttention,
+      );
+      untouched();
+
+      p.restart(temp: temp);
+      final again = await p.container.read(familyControllerProvider.future);
+      expect(again.doc.record('recipients', 'p1'), isNotNull);
+      untouched();
+
+      // Once it can be read again, its mark rules again.
+      p.files.files[recoveryJournalFile] = goodJournal;
+      p.secrets.values[recoveryJournalKey] = goodKey!;
+      await p.container.read(recoveryStoreProvider).readRestore();
+      await expectLater(edit(p, 2), throwsStateError);
+    });
+
+    test('unreadable journal ($damage): trying again repairs it, says that the '
+        'code is lost and a new one takes its place', () async {
+      final p = await phone();
+      await create(p);
+      await p.container.read(recoveryApplicationProvider.notifier).createCode();
+      expect(w.recoveries.liveIds, hasLength(1));
+      final lost = w.recoveries.liveIds.single;
+      p.dispose();
+      breakJournal(p);
+      final journal = p.files.files[recoveryJournalFile];
+      p.restart(temp: temp);
+      await p.container.read(familyControllerProvider.future);
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      await app.retry();
+      expect(
+        p.container.read(recoveryStatusProvider).cause,
+        recoveryJournalReplaced,
+      );
+      expect(
+        p.files.files.values,
+        anyElement(orderedEquals(journal!)),
+        reason: 'its copy',
+      );
+      expect(w.recoveries.liveIds, [lost], reason: 'nothing else is touched');
+      await edit(p, 2);
+
+      await app.createCode();
+      expect(w.recoveries.liveIds, hasLength(1));
+      expect(w.recoveries.liveIds.single, isNot(lost));
+    });
+
+    test('unreadable journal ($damage): changing «Yo» does not stop sync in '
+        'silence, and the old code is retired', () async {
+      final p = await phone();
+      await create(p);
+      await p.container.read(recoveryApplicationProvider.notifier).createCode();
+      p.dispose();
+      breakJournal(p);
+      mark(p, 'recoveryPersonInvalidation');
+      p.restart(temp: temp);
+      await p.container.read(familyControllerProvider.future);
+      final sync = p.container.read(syncControllerProvider.notifier);
+      w.intercept = (r) async => r.method == 'DELETE'
+          ? throw const SyncTransportException(SyncFailure.network, 'offline')
+          : null;
+      await sync.syncNow();
+      // Told to the person: it used to stay idle, as if it were up to date.
+      expect(p.container.read(syncControllerProvider).phase, SyncPhase.offline);
+      expect(w.recoveries.liveIds, hasLength(1));
+      w.intercept = null;
+      await sync.syncNow();
+      expect(p.container.read(syncControllerProvider).phase, SyncPhase.synced);
+      expect(w.recoveries.liveIds, isEmpty);
+      expect(
+        await p.container
+            .read(familyStoreProvider)
+            .recoveryPersonInvalidationPending(),
+        isFalse,
+      );
+    });
+
+    test('unreadable journal ($damage): a pending «remove code» is not '
+        'forgotten', () async {
+      final p = await phone();
+      await create(p);
+      await p.container.read(recoveryApplicationProvider.notifier).createCode();
+      p.dispose();
+      breakJournal(p);
+      mark(p, 'recoveryRemovalPending');
+      p.restart(temp: temp);
+      await p.container.read(familyControllerProvider.future);
+      expect(
+        await p.container.read(familyStoreProvider).recoveryRemovalPending(),
+        isTrue,
+      );
+      await p.container.read(syncControllerProvider.notifier).syncNow();
+      expect(w.recoveries.liveIds, isEmpty);
+      expect(
+        await p.container.read(familyStoreProvider).recoveryRemovalPending(),
+        isFalse,
+      );
+    });
+  }
+
+  test('with a family here no code is claimed, whatever it is', () async {
+    final a = await phone();
+    await create(a);
+    final display = await a.container
+        .read(recoveryApplicationProvider.notifier)
+        .createCode();
+    final b = await phone();
+    await create(b);
+    final files = Map.of(b.files.files);
+    var requests = 0;
+    w.intercept = (r) async {
+      requests++;
+      return null;
+    };
+    final code = RecoveryCode.fromQrText(display.qrText);
+    for (final p in [a, b]) {
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      for (final restore in <Future<void> Function()>[
+        () => app.restoreWords(display.words.join(' ')),
+        () => app.restoreQr(display.qrText),
+        () => app.restoreCode(code),
+      ]) {
+        await expectLater(
+          restore(),
+          throwsA(
+            isA<RecoveryApplicationException>().having(
+              (e) => e.code,
+              'code',
+              'has_family',
+            ),
+          ),
+        );
+      }
+    }
+    expect(requests, 0);
+    expect(b.files.files, files);
+    expect(await b.container.read(recoveryStoreProvider).readRestore(), isNull);
+  });
 
   test('A2 a selector that reads as missing does not blame the code', () async {
     final a = await phone();
@@ -1735,90 +1970,32 @@ void main() {
     expect(recoveryProblemAllowsOtherCode(problem), isFalse);
   });
 
-  test('A2 unreadable journal is discarded before family startup', () async {
-    final p = await phone();
-    await create(p);
-    await p.container.read(recoveryApplicationProvider.notifier).createCode();
-    p.dispose();
-    p.secrets.values.remove(recoveryJournalKey);
-    p.secrets.values['family.recoveryRestoring'] = 'true';
-    p.restart(temp: temp);
-    expect(
-      (await p.container.read(familyControllerProvider.future)).hasFamily,
-      isTrue,
-    );
-    expect(await p.container.read(recoveryStoreProvider).readRestore(), isNull);
-    expect(p.files.files[recoveryJournalFile], isNull);
-    expect(p.secrets.values['family.recoveryRestoring'], isNull);
-    await edit(p, 1);
-  });
-
   test(
-    'M2 different v2 family requires explicit replacement before claim',
+    'B4 a v1 family is not replaced and the reader rejects invalid ids',
     () async {
-      final a = await phone();
-      await create(a);
-      final display = await a.container
-          .read(recoveryApplicationProvider.notifier)
-          .createCode();
-      final b = await phone();
-      await create(b);
-      await b.container.read(recoveryApplicationProvider.notifier).createCode();
-      final before =
-          (await b.container.read(familyStoreProvider).readSyncV2())!.syncId;
-      final app = b.container.read(recoveryApplicationProvider.notifier);
-      var claims = 0;
-      w.intercept = (r) async {
-        if (r.path.endsWith('/claim')) claims++;
-        return null;
-      };
-      await app.restoreQr(display.qrText);
-      expect(claims, 0);
-      expect(
-        b.container.read(recoveryStatusProvider).cause,
-        'different_family',
+      useLegacyFamilyFormat();
+      final p = await phone();
+      await create(p);
+      await expectLater(
+        p.container
+            .read(recoveryApplicationProvider.notifier)
+            .restoreQr(RecoveryCode.generate().toQrText()),
+        throwsA(
+          isA<RecoveryApplicationException>().having(
+            (e) => e.code,
+            'code',
+            'has_family',
+          ),
+        ),
       );
       expect(
-        (await b.container.read(familyStoreProvider).readSyncV2())!.syncId,
-        before,
-      );
-      await app.restoreQr(display.qrText, replaceExisting: true);
-      expect(claims, 1);
-      expect(
-        await b.container.read(generationStoreProvider).generationIds(),
-        contains(before),
-      );
-      expect((await app.rotateCode()).words, hasLength(24));
-      b.restart(temp: temp);
-      expect(
-        (await b.container.read(familyControllerProvider.future)).hasFamily,
-        isTrue,
+        () => p.container
+            .read(generationStoreProvider)
+            .recoveryReader('../escape'),
+        throwsFormatException,
       );
     },
   );
-
-  test('B4 v1 replacement error is typed and generation reader rejects invalid ids', () async {
-    useLegacyFamilyFormat();
-    final p = await phone();
-    await create(p);
-    await expectLater(
-      p.container
-          .read(recoveryApplicationProvider.notifier)
-          .restoreQr(RecoveryCode.generate().toQrText()),
-      throwsA(
-        isA<RecoveryApplicationException>().having(
-          (e) => e.code,
-          'code',
-          'existing_v1_family',
-        ),
-      ),
-    );
-    expect(
-      () =>
-          p.container.read(generationStoreProvider).recoveryReader('../escape'),
-      throwsFormatException,
-    );
-  });
 
   test(
     'M1 recovery maintenance network failure does not fail ordinary sync',

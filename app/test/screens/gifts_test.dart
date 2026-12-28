@@ -315,7 +315,7 @@ void main() {
     // borrado nada.
     expect(find.text('¿Eliminar «Patinete»?'), findsOneWidget);
     expect(
-      find.text('Se elimina también en los móviles de tu familia.'),
+      find.text('Se elimina también en los móviles de tu grupo.'),
       findsOneWidget,
     );
     expect(await giftByTitle(tester, phone, 'Patinete'), isNotNull);

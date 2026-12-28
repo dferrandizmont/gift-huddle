@@ -18,7 +18,7 @@ function cors(res: Response, expected: string | null = origin) {
   expect(res.headers.get("Cache-Control")).toBe("no-store, no-transform");
   expect(res.headers.get("Strict-Transport-Security")).toBe("max-age=31536000; includeSubDomains");
   expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
-  if (expected) expect(res.headers.get("Access-Control-Expose-Headers")).toBe("ETag, Retry-After");
+  if (expected) expect(res.headers.get("Access-Control-Expose-Headers")).toBe("ETag, Retry-After, Date");
 }
 
 describe("HTTP origins and retired v1", () => {

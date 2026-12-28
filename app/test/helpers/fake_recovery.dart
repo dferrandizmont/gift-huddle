@@ -166,28 +166,22 @@ class FakeRecovery extends RecoveryApplication {
   }
 
   @override
-  Future<void> restoreWords(
-    String words, {
-    bool replaceExisting = false,
-  }) async {
-    calls.add(replaceExisting ? 'words+replace' : 'words');
+  Future<void> restoreWords(String words) async {
+    calls.add('words');
     lastWords = words;
     await _restore();
   }
 
   @override
-  Future<void> restoreQr(String text, {bool replaceExisting = false}) async {
-    calls.add(replaceExisting ? 'qr+replace' : 'qr');
+  Future<void> restoreQr(String text) async {
+    calls.add('qr');
     lastQr = text;
     await _restore();
   }
 
   @override
-  Future<void> restoreCode(
-    RecoveryCode code, {
-    bool replaceExisting = false,
-  }) async {
-    calls.add(replaceExisting ? 'file+replace' : 'file');
+  Future<void> restoreCode(RecoveryCode code) async {
+    calls.add('file');
     lastCode = code;
     await _restore();
   }
