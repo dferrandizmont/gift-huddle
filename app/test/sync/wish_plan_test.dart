@@ -324,6 +324,45 @@ void main() {
     FamilyDoc full(FamilyDoc doc) =>
         doc.commonBoundary(format: 4, purpose: FamilyDocPurpose.sync);
 
+    test('converting a withdrawn reservation keeps its RG 4 schedule', () {
+      final view = family.viewOf(family.aritz);
+      final c = clockOf(family.nora.id, 100);
+      final scheduled = common.set(c, Collections.wishes, wishBike, {
+        'occasionId': 'reyes',
+      });
+      final claimed = scheduled.claimWish(
+        clockOf(family.aritz.id, 200),
+        view,
+        scheduled,
+        wishBike,
+        planId: 'p-bike',
+        commonFormat: true,
+      );
+      expect(claimed.error, isNull);
+      final removed = full(
+        claimed.scope.delete(c, Collections.wishes, wishBike),
+      );
+      final converted = removed.convertPlanToSurprise(
+        clockOf(family.aritz.id, 300),
+        view,
+        'p-bike',
+        common: removed,
+        year: 2027,
+        commonFormat: true,
+      );
+      expect(converted.error, isNull);
+      final result = full(converted.scope);
+      final gift = result.record(Collections.surprises, converted.giftId!)!;
+      expect(gift['year'], 2026);
+      expect(gift['occasionId'], 'reyes');
+      expect(result.record(Collections.wishes, wishBike)!.isDeleted, isTrue);
+      expect(result.record(Collections.wishPlans, 'p-bike')!.isDeleted, isTrue);
+      final merged = full(result.merge(claimed.scope));
+      expect(merged.record(Collections.wishes, wishBike)!.isDeleted, isTrue);
+      expect(merged.livePlans, isEmpty);
+      expect(merged.recordsIn(Collections.surprises).single.id, gift.id);
+    });
+
     test('fusiona por plan y campo, conserva HLC y deja el deseo intacto', () {
       final a = claimAs(family.aritz, emptyScope(), wishBike, planId: 'pa');
       final l = claimAs(family.leo, emptyScope(), wishBike, planId: 'pl');

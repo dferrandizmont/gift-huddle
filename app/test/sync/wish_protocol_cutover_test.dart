@@ -6,11 +6,15 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/exchange_file.dart';
 import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/wish_boundary.dart';
+import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/sync/application/common_v2_cutover.dart'
     show kCommonFormatLatest;
 import 'package:regalos/core/sync/pairing_v2.dart';
@@ -65,7 +69,119 @@ const _people = {'aritz', 'leo', 'nora'};
 Matcher get _outdated => throwsA(isA<PairingGuestOutdatedException>());
 Matcher get _mismatch => throwsA(isA<PairingV2VersionMismatchException>());
 
+// The 1.0.19 inbox plan allowlist from wish_plan.dart and protected_doc.dart.
+const _releasedInboxPlanFields = {
+  'recipientId',
+  'sourceWishId',
+  'claimantPersonId',
+  'title',
+  'size',
+  'url',
+  'giverId',
+  'status',
+  'plannedCents',
+  'actualCents',
+  'store',
+  'purchaseUrl',
+  'giverNote',
+  'deleted',
+};
+
+// The 1.0.19 RG 4 live-plan checks from WishBoundary and WishPlan.
+SyncRecord _readReleasedCommonPlan(FamilyDoc doc, String id) {
+  final plan = doc.record(Collections.wishPlans, id);
+  if (id.isEmpty ||
+      plan == null ||
+      plan.id != id ||
+      plan.isDeleted ||
+      const [
+        'recipientId',
+        'sourceWishId',
+        'claimantPersonId',
+      ].any((key) => plan[key] is! String || (plan[key] as String).isEmpty) ||
+      plan['title'] is! String ||
+      plan['status'] is! String) {
+    throw const EnvelopeFormatException('plan no válido');
+  }
+  return plan;
+}
+
 void main() {
+  test(
+    '1.0.19 can read and forward an RG 4 reservation with its schedule',
+    () async {
+      final family = await Family.create();
+      final wish = commonWithPeople(clockOf('aritz-phone', 100))
+          .set(clockOf('nora-phone', 200), Collections.wishes, 'wish', {
+            'recipientId': 'nora',
+            'authorPersonId': 'nora',
+            'suggested': false,
+            'title': 'Patinete',
+            'year': 2026,
+            'occasionId': 'reyes',
+          });
+      final key = await FamilyKey.generate();
+      final registry = family.viewOf(family.aritz);
+      final stamp = clockOf('aritz-phone', 300);
+      final legacy = FamilyDoc.empty(kListId)
+          .claimWish(stamp, registry, wish, 'wish', planId: 'legacy');
+      expect(legacy.error, isNull);
+      expect(
+        legacy.scope
+            .record(Collections.wishPlans, 'legacy')!
+            .fields
+            .keys
+            .every(_releasedInboxPlanFields.contains),
+        isTrue,
+      );
+
+      final rg4 = wish.claimWish(
+        stamp,
+        registry,
+        wish,
+        'wish',
+        planId: 'plan',
+        commonFormat: true,
+      );
+      expect(rg4.error, isNull);
+      const syncId = 'AAAAAAAAAAAAAAAAAAAAAA';
+      final bytes = await sealCommonEnvelopeV4Simple(
+        doc: rg4.scope,
+        syncId: syncId,
+        writer: 'aritz-phone',
+        revision: 1,
+        familyKey: key,
+        purpose: FamilyDocPurpose.sync,
+      );
+      final opened = await openCommonEnvelopeV4Simple(
+        bytes,
+        expectedListId: kListId,
+        expectedSyncId: syncId,
+        familyKey: key,
+        purpose: FamilyDocPurpose.sync,
+      );
+      final oldPlan = _readReleasedCommonPlan(opened.doc, 'plan');
+      expect(
+        oldPlan.fields.keys.every(_releasedInboxPlanFields.contains),
+        isFalse,
+      );
+      final forwarded = FamilyDoc.fromJson(
+        _rt(
+          opened.doc.set(stamp, Collections.wishPlans, 'plan', {
+            'status': 'bought',
+          }).toJson(),
+        ),
+      );
+      final read = WishPlan.fromCommonRecord(
+        _readReleasedCommonPlan(forwarded, 'plan'),
+        common: forwarded,
+      );
+      expect(read?.status, GiftStatus.bought);
+      expect(read?.reservedYear, 2026);
+      expect(read?.reservedOccasionId, 'reyes');
+    },
+  );
+
   // ----------------------------------------------- núcleo: oferta/respuesta
   group('capacidad en la oferta y la respuesta', () {
     late Phone aritz;

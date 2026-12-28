@@ -27,6 +27,7 @@ import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/wish_boundary.dart';
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
+import '../domain/sync_clock.dart';
 import 'common_v2.dart' show CommonKeyState, commonWriterResolver, kCommonRef;
 import 'surprise_migration.dart';
 import 'sync_v2_engine.dart';
@@ -515,6 +516,7 @@ class PairingV2Host {
               if (onSettled != null) await onSettled();
               pending = false;
             }
+            SyncUploadClockException.checkDoc(common, _local.node);
             _approvalUncertain = true;
             approved = await withPairingFormatError(
               _transport.approveInvite(
@@ -538,12 +540,14 @@ class PairingV2Host {
             rewritten = true;
             // El registro verificado y fusionado de este móvil, en su JSON
             // limpio; nunca lo que diga el servidor tal cual.
+            final declarations = (await _local.registry()).toJson();
+            SyncUploadClockException.checkDoc(common, _local.node);
             await _transport.putList(
               _authOf(_local),
               version: out.version,
               body: V2SnapshotUpload(
                 common: published.common,
-                registry: (await _local.registry()).toJson(),
+                registry: declarations,
                 keyPackages: published.keyPackages,
               ),
             );

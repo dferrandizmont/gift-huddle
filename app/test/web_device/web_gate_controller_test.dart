@@ -24,6 +24,22 @@ import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 import 'test_support.dart';
 import 'web_engine_support.dart';
 
+class _GatedVaultStore extends MemoryVaultStore {
+  Future<void> Function()? beforeTransaction;
+  Future<void> Function()? afterWrite;
+
+  @override
+  Future<void> transaction(VaultState Function(VaultState) update) async {
+    final before = beforeTransaction;
+    beforeTransaction = null;
+    if (before != null) await before();
+    await super.transaction(update);
+    final hook = afterWrite;
+    afterWrite = null;
+    await hook?.call();
+  }
+}
+
 void main() {
   late WebHarness h;
   late FakeLockHub locks;
@@ -44,7 +60,7 @@ void main() {
   }
 
   setUp(() async {
-    h = WebHarness();
+    h = WebHarness(store: _GatedVaultStore());
     await h.setup();
     h.engine.stop();
     h.vault.lock();
@@ -520,7 +536,11 @@ void main() {
     await gate.submitPin('123456');
     expect(
       gate.view,
-      isA<WebGateUnlock>().having((v) => v.connectionError, 'connection', false),
+      isA<WebGateUnlock>().having(
+        (v) => v.connectionError,
+        'connection',
+        false,
+      ),
     );
   });
 
@@ -673,6 +693,226 @@ void main() {
     await other.submitPin('123456');
     expect(gate.view, isA<WebGateUnlock>());
     expect(other.view, isA<WebGateOpen>());
+  });
+
+  test(
+    'takeover recovers a second save while the first PUT is in flight',
+    () async {
+      await gate.submitPin('123456');
+      final other = await secondTab(FakeSessionClock());
+      final first = gate.engine!;
+      final initialVersion = h.worker.versionOf(first.auth.syncId)!;
+      final before = first.candidate!;
+      final clock = HlcClock(node: first.auth.deviceId, last: before.maxStamp);
+      final firstEdit = before.set(clock, Collections.gifts, 'gift', {
+        'title': 'Libro',
+      });
+      await first.save(before, firstEdit);
+      final receiving = Completer<void>();
+      final release = Completer<void>();
+      h.worker.beforePut = (_) async {
+        h.worker.beforePut = null;
+        receiving.complete();
+        await release.future;
+      };
+      final sending = first.requestSync();
+      try {
+        await receiving.future;
+        final next = first.candidate!;
+        final saving = first.save(
+          next,
+          next.set(clock, Collections.gifts, 'gift', {'title': 'Telescopio'}),
+        );
+        expect(first.hasUnstoredChanges, isTrue);
+        await saving.timeout(const Duration(seconds: 2));
+        expect(first.hasUnstoredChanges, isFalse);
+        final stored = await first.vault.store.read();
+        expect(stored.current!.entries, hasLength(2));
+        expect(
+          jsonEncode(stored.current!.toJson()),
+          isNot(contains('Telescopio')),
+        );
+
+        await other.useHere();
+        cooldown();
+        await other.submitPin('123456');
+        expect(other.view, isA<WebGateOpen>());
+        expect(gate.view, isA<WebGateUnlock>());
+        expect(await other.engine!.queue.entries(), isEmpty);
+        expect(
+          (await h.remote()).record(Collections.gifts, 'gift')!['title'],
+          'Telescopio',
+        );
+      } finally {
+        release.complete();
+        await sending;
+      }
+      expect(
+        (await h.remote()).record(Collections.gifts, 'gift')!['title'],
+        'Telescopio',
+      );
+      expect(await other.engine!.queue.entries(), isEmpty);
+      expect(h.worker.versionOf(other.engine!.auth.syncId), initialVersion + 1);
+    },
+  );
+
+  test('takeover waits for the current local save to finish', () async {
+    await gate.submitPin('123456');
+    final first = gate.engine!;
+    final owner = locks.owner;
+    final other = await secondTab(FakeSessionClock());
+    final writing = Completer<void>();
+    final completed = Completer<void>();
+    final waiting = Completer<void>();
+    other.addListener(() {
+      if (other.view is WebGateTakeoverWait && !waiting.isCompleted) {
+        waiting.complete();
+      }
+    });
+    (h.store as _GatedVaultStore).afterWrite = () async {
+      writing.complete();
+      await completed.future;
+    };
+    final before = first.candidate!;
+    final clock = HlcClock(node: first.auth.deviceId, last: before.maxStamp);
+    final saved = first
+        .save(
+          before,
+          before.set(clock, Collections.gifts, 'gift', {'title': 'Telescopio'}),
+        )
+        .then<Object?>((_) => null, onError: (Object error) => error);
+    await writing.future;
+    await other.useHere();
+    cooldown();
+    final takeover = other.submitPin('123456');
+    try {
+      await waiting.future;
+      await Future<void>.delayed(Duration.zero);
+      expect(locks.owner, same(owner));
+      expect(first.hasUnstoredChanges, isTrue);
+    } finally {
+      completed.complete();
+      await takeover;
+    }
+    expect(await saved, isNull);
+    expect(other.view, isA<WebGateOpen>());
+    expect(
+      (await h.remote()).record(Collections.gifts, 'gift')!['title'],
+      'Telescopio',
+    );
+  });
+
+  test('takeover times out after the owner fails to save locally', () async {
+    await gate.submitPin('123456');
+    final first = gate.engine!;
+    final owner = locks.owner;
+    final time = FakeSessionClock();
+    final other = await secondTab(time);
+    await first.sync();
+    final writing = Completer<void>();
+    final fail = Completer<void>();
+    final waiting = Completer<void>();
+    other.addListener(() {
+      if (other.view is WebGateTakeoverWait && !waiting.isCompleted) {
+        waiting.complete();
+      }
+    });
+    (h.store as _GatedVaultStore).beforeTransaction = () async {
+      writing.complete();
+      await fail.future;
+      throw StateError('IndexedDB write failed');
+    };
+    final before = first.candidate!;
+    final clock = HlcClock(node: first.auth.deviceId, last: before.maxStamp);
+    final after = before.set(clock, Collections.gifts, 'gift', {
+      'title': 'Telescopio',
+    });
+    final saved = first
+        .save(before, after)
+        .then<Object?>((_) => null, onError: (Object error) => error);
+    await writing.future;
+    await other.useHere();
+    cooldown();
+    final takeover = other.submitPin('123456');
+    await waiting.future;
+    fail.complete();
+    try {
+      expect(await saved, isA<StateError>());
+      await Future<void>.delayed(Duration.zero);
+      expect(locks.owner, same(owner));
+      expect(gate.view, isA<WebGateOpen>());
+    } finally {
+      time.elapse(kWebTakeoverWait);
+      await takeover;
+    }
+    expect(locks.owner, same(owner));
+    expect(gate.view, isA<WebGateOpen>());
+    expect(
+      other.view,
+      isA<WebGateOtherTab>().having((v) => v.timedOut, 'timed out', true),
+    );
+
+    await first.save(before, after);
+    await other.useHere();
+    cooldown();
+    await other.submitPin('123456');
+    expect(other.view, isA<WebGateOpen>());
+    expect(
+      (await h.remote()).record(Collections.gifts, 'gift')!['title'],
+      'Telescopio',
+    );
+  });
+
+  test('takeover waits for an undo queued behind the vault lock', () async {
+    await gate.submitPin('123456');
+    final first = gate.engine!;
+    final owner = locks.owner;
+    final other = await secondTab(FakeSessionClock());
+    await first.sync();
+    final before = first.candidate!;
+    final clock = HlcClock(node: first.auth.deviceId, last: before.maxStamp);
+    await first.save(
+      before,
+      before.delete(clock, Collections.gifts, 'gift'),
+      undoGiftId: 'gift',
+      publishAfter: DateTime.now().add(const Duration(minutes: 1)),
+    );
+    final busy = Completer<void>();
+    final release = Completer<void>();
+    final blocking = first.vault.serial(() async {
+      busy.complete();
+      await release.future;
+    });
+    await busy.future;
+    final undo = first
+        .undoGiftDelete('gift')
+        .then<Object?>((result) => result, onError: (Object error) => error);
+    await other.useHere();
+    cooldown();
+    final waiting = Completer<void>();
+    other.addListener(() {
+      if (other.view is WebGateTakeoverWait && !waiting.isCompleted) {
+        waiting.complete();
+      }
+    });
+    final takeover = other.submitPin('123456');
+    try {
+      await waiting.future;
+      await Future<void>.delayed(Duration.zero);
+      expect(locks.owner, same(owner));
+      expect(first.hasUnstoredChanges, isTrue);
+    } finally {
+      release.complete();
+      await blocking;
+      await takeover;
+    }
+    expect(await undo, isTrue);
+    expect(other.view, isA<WebGateOpen>());
+    expect(await other.engine!.queue.entries(), isEmpty);
+    expect(
+      other.engine!.candidate!.record(Collections.gifts, 'gift')!.isDeleted,
+      isFalse,
+    );
   });
 
   test('takeover during PIN commit preserves the vault and queue', () async {

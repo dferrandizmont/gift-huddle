@@ -54,7 +54,6 @@ class FitText extends StatelessWidget {
   /// El factor (entre [minFactor] y 1) por el que hay que multiplicar el
   /// tamaño para que la palabra más larga de [text] quepa en [maxWidth], y si
   /// con él cabe de verdad.
-  @visibleForTesting
   static ({double factor, bool fits}) measure({
     required String text,
     required TextStyle effective,

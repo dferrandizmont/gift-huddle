@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
 import '../../../core/sync/envelope.dart';
+import 'sync_transport_common.dart';
 import 'sync_transport_v2.dart';
 
 /// Persist to the recovery journal before sending. No transport retries and no
@@ -50,6 +52,9 @@ class RecoveryResponse {
         : 'invalid_response';
   }
 
+  Duration? get retryAfter =>
+      SyncResponse(status, headers, Uint8List(0)).retryAfter;
+
   Map<String, Object?> toJson() => {
     'status': status,
     'body': body,
@@ -62,9 +67,12 @@ abstract interface class RecoveryTransport {
 }
 
 class RecoveryTransportException implements Exception {
-  const RecoveryTransportException(this.status, this.code);
+  const RecoveryTransportException(this.status, this.code, {this.retryAfter});
   final int status;
   final String code;
+
+  /// How long the service asks to wait, when it says so.
+  final Duration? retryAfter;
   bool get retryable =>
       code == 'invalid_response' ||
       status == 408 ||

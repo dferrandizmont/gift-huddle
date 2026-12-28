@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/widgets/browser_back_guard.dart';
 import '../../../core/format/money.dart';
 import '../../../core/platform/gifts_secure_scope.dart';
 import '../../../core/format/money_input.dart';
@@ -46,6 +47,7 @@ import '../../../core/widgets/sheet_parts.dart' show WarningBox;
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/deliveries.dart';
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
@@ -53,6 +55,7 @@ import '../../family/application/gift_logic.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/application/wish_service.dart';
 import '../../family/application/self_recipient_provider.dart';
+import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/giver_person_flow.dart';
 import '../../family/presentation/pending_gifts_sheet.dart';
@@ -61,9 +64,12 @@ import '../../family/presentation/protection_texts.dart';
 import '../../lock/application/lock_controller.dart';
 import '../../web_board/application/gift_editor_panel.dart';
 import '../../web_board/application/web_board.dart';
+import '../../sync/presentation/delete_reach.dart';
 import '../../web_device/application/web_app_provider.dart';
 import '../../web_device/application/web_device_providers.dart';
 import '../../web_device/application/web_pending_work.dart';
+import '../../web_device/presentation/web_operation_guard.dart'
+    show isLocalSaveFailure;
 import '../application/delivered_arm.dart';
 import '../application/person_completion.dart';
 import '../domain/store_from_url.dart';
@@ -71,6 +77,7 @@ import 'gift_actions.dart';
 import 'gift_link_actions.dart';
 import 'editor_footer_row.dart';
 import 'pending_gift_delete.dart';
+import 'revoked_notice.dart';
 import 'wish_editor.dart'
     show openWishEditor, openWishPlanEditor, showWishProblem;
 
@@ -807,6 +814,15 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       _originalDraft = _draft();
     }
     _initialSignature ??= _signature();
+    // Depender de «es la de arriba» avisa aquí cuando vuelve a serlo.
+    if (ModalRoute.isCurrentOf(context) == true && _returnPending) {
+      _returnPending = false;
+      _returnToPanel();
+    }
+    if (!widget.asPanel && _backGuard == null && ref.read(webAppProvider)) {
+      _backGuard = ref.read(browserBackGuardProvider);
+      _backGuard!.hold(_onBrowserBack);
+    }
     // Se toma ya: al desmontarse ya no hay por dónde buscarlo.
     _rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
     // Después de anotar cómo estaba al abrirse: lo traído cuenta como cambios.
@@ -947,18 +963,31 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     WidgetsBinding.instance.scheduleFrame();
   }
 
-  /// El panel ha reaparecido: con cambios sin guardar, el editor vuelve a él
-  /// (si no tiene otra cosa encima). Sin cambios se queda en su hoja.
+  /// El panel ha reaparecido: con cambios sin guardar, el editor vuelve a él.
+  /// Con otra cosa encima (un selector abierto) vuelve al cerrarse eso. Sin
+  /// cambios se queda en su hoja.
   void _returnToPanel() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          !_needsConfirm ||
-          ModalRoute.of(context)?.isCurrent != true) {
+      if (!mounted || !_needsConfirm) {
         return;
       }
+      if (ModalRoute.isCurrentOf(context) != true) {
+        _returnPending = true;
+        return;
+      }
+      _returnPending = false;
       widget.onReturnToPanel!(_snapshot());
     });
   }
+
+  BrowserBackGuard? _backGuard;
+
+  /// Atrás del navegador: como el de Android, cierra lo de arriba (un selector,
+  /// un diálogo o el propio editor, que pregunta antes).
+  void _onBrowserBack() => _rootNavigator?.maybePop();
+
+  /// El panel volvió con algo encima de esta hoja.
+  bool _returnPending = false;
 
   @override
   void deactivate() {
@@ -981,6 +1010,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
 
   @override
   void dispose() {
+    _backGuard?.release(_onBrowserBack);
     final returning = _returnRef;
     if (returning != null && returning.onHostBack == _returnToPanel) {
       returning.onHostBack = null;
@@ -1235,7 +1265,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         original.title != gift.title ||
         original.recipientId != gift.recipientId;
     if (titleChanged) {
-      final view = ref.read(familyViewProvider);
+      final view = ref.read(familyViewWithWishPlansProvider);
       final pairs = duplicatesOf(view, gift);
       if (pairs.isNotEmpty) {
         final pair = pairs.first;
@@ -1375,13 +1405,19 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         });
         unawaited(_errorReveal.show(_rejectedKey, fromTop: true));
       }
-    } on Object {
+    } on Object catch (error) {
       if (mounted) {
         setState(() => _busy = false);
         closeKeyboardIfShort(context);
         showRegalosSnackBar(
           context,
-          SnackBar(content: Text(l10n.giftSaveError)),
+          SnackBar(
+            content: Text(
+              isLocalSaveFailure(error)
+                  ? l10n.webLocalSaveFailed
+                  : l10n.giftSaveError,
+            ),
+          ),
         );
       }
     } finally {
@@ -1607,7 +1643,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       () => showRegalosConfirm(
         context,
         title: l10n.confirmDeleteTitle(gift.title),
-        body: l10n.confirmDeleteBody,
+        body: deleteReachesOthers(ref) ? l10n.confirmDeleteBody : '',
         confirmLabel: l10n.actionEliminate,
         cancelLabel: l10n.actionCancel,
       ),
@@ -1763,12 +1799,14 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     // Un diálogo con contenido de un regalo no sigue abierto con la
     // autorización incierta ni si el otro regalo que cita ya no se ve (también
     // al crear un regalo nuevo).
-    if (_dialogs.isNotEmpty &&
-        (uncertain ||
-            _dialogs.values.any(
-              (id) => id != null && !view.allGifts.any((g) => g.id == id),
-            ))) {
-      _closeDialogs();
+    if (_dialogs.isNotEmpty) {
+      final visible = ref.read(familyViewWithWishPlansProvider);
+      if (uncertain ||
+          _dialogs.values.any(
+            (id) => id != null && !visible.allGifts.any((g) => g.id == id),
+          )) {
+        _closeDialogs();
+      }
     }
     final gift = widget.gift;
     if (gift == null || _saved || _busy || _deleting || uncertain) {
@@ -1784,18 +1822,11 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
   }
 
   void _revokeAccess() {
-    final l10n = AppLocalizations.of(context);
-    final messenger = ScaffoldMessenger.of(context);
-    final style = regalosSnackBarStyle(context);
-    final notice = regalosSnackBar(
+    // Antes de vaciar los campos: si había cambios sin guardar, se dice.
+    final notice = revokedNotice(
       context,
-      SnackBar(
-        content: Text(
-          ref.read(webAppProvider)
-              ? l10n.giftNoLongerVisibleWeb
-              : l10n.giftNoLongerVisible,
-        ),
-      ),
+      web: ref.read(webAppProvider),
+      lost: _dirty,
       besideRail: SheetPane.anchorOf(context) != null,
     );
     for (final c in [
@@ -1827,9 +1858,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         Navigator.of(context).removeRoute(route);
       }
     }
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(notice, snackBarAnimationStyle: style);
+    notice();
   }
 
   @override
@@ -1840,6 +1869,10 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     // En la web, lo que habla del propio dispositivo dice «este ordenador».
     final web = ref.watch(webAppProvider);
     ref.listen(familyStateProvider, (_, _) => _scheduleAuthorizationCheck());
+    ref.listen(
+      familyViewWithWishPlansProvider,
+      (_, _) => _scheduleAuthorizationCheck(),
+    );
     ref.listen(
       authorizedProjectionProvider,
       (_, _) => _scheduleAuthorizationCheck(),
@@ -1980,7 +2013,27 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     final ownRestricted =
         ref.watch(ownGiftRequestStateProvider).value ==
         OwnGiftRequestState.protectionRestricted;
-    final occasionOptions = _occasionOptions(l10n, labels, occasions, t);
+    // Para qué año es, cuando no es este: la celebración que ya tiene el
+    // regalo que se edita o, si no, la próxima.
+    final today = clock.now();
+    String occasionLabel(Occasion o) {
+      final gift = widget.gift;
+      final own = gift != null && gift.occasionId == o.id
+          ? editionOf(gift, o)?.year
+          : null;
+      final year = own ?? nextDateOf(o, today)?.year ?? o.year;
+      return year == null || year == today.year
+          ? labels.of(o)
+          : l10n.occasionOfYear(labels.of(o), year);
+    }
+
+    final occasionOptions = _occasionOptions(
+      l10n,
+      labels,
+      occasions,
+      t,
+      labelOf: occasionLabel,
+    );
     const gap = SizedBox(height: 16);
 
     final dialog = widget.asDialog;
@@ -2040,7 +2093,10 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             key: _titleKey,
             controller: _title,
             focusNode: _titleFocus,
-            autofocus: _isNew && (!_choosing || _recipientId.isNotEmpty),
+            // Solo al abrir: tras un guardado que no sale, el campo que vuelve
+            // a montarse al subir la lista no reabre el teclado.
+            autofocus:
+                _isNew && !_tried && (!_choosing || _recipientId.isNotEmpty),
             textCapitalization: TextCapitalization.sentences,
             textInputAction: TextInputAction.next,
             decoration: InputDecoration(
@@ -2063,22 +2119,16 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             SwitchRow(
               key: const ValueKey<String>('gift-visible-switch'),
               title: l10n.giftVisibleSwitch(blockedName ?? ''),
-              hint: l10n.giftVisibleHint(blockedName ?? ''),
+              // Fijo, se dice por qué no cabe una sorpresa.
+              hint: widget.suggestVisible
+                  ? l10n.giftVisibleNoSurprise(blockedName ?? '')
+                  : l10n.giftVisibleHint(blockedName ?? ''),
               value: _visible,
               // Con el bloque cerrado no hay otra forma de guardar: fijo.
               onChanged: widget.suggestVisible
                   ? null
                   : (v) => setState(() => _visible = v),
             ),
-            if (widget.suggestVisible) ...[
-              SwitchRow(
-                key: const ValueKey<String>('gift-surprise-disabled'),
-                title: l10n.giftSurpriseSwitch,
-                hint: l10n.giftVisibleNoSurprise(blockedName ?? ''),
-                value: false,
-                onChanged: null,
-              ),
-            ],
             gap,
           ],
           if (!_choosing) ...[
@@ -2221,6 +2271,10 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                     focusNode: _actualFocus,
                     keyboardType: moneyKeyboard,
                     inputFormatters: moneyInputFormatters,
+                    // El aviso se quita en cuanto el importe vale.
+                    onChanged: (_) {
+                      if (_tried) setState(() {});
+                    },
                     decoration: InputDecoration(
                       labelText: l10n.giftFieldActualPrice,
                       suffixText: '€',
@@ -2314,6 +2368,9 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                         focusNode: _plannedFocus,
                         keyboardType: moneyKeyboard,
                         inputFormatters: moneyInputFormatters,
+                        onChanged: (_) {
+                          if (_tried) setState(() {});
+                        },
                         decoration: InputDecoration(
                           labelText: l10n.giftFieldPlanned,
                           suffixText: '€',
@@ -2741,14 +2798,15 @@ List<PickerOption<String>> _occasionOptions(
   AppLocalizations l10n,
   OccasionLabels labels,
   List<Occasion> occasions,
-  RegalosTokens t,
-) {
+  RegalosTokens t, {
+  String Function(Occasion)? labelOf,
+}) {
   final ordered = occasionsByNextDate(occasions, clock.now());
   PickerOption<String> option(Occasion o, String group) {
     final p = OccasionTheme.forOccasion(o).palette;
     return PickerOption(
       value: o.id,
-      label: labels.of(o),
+      label: labelOf?.call(o) ?? labels.of(o),
       group: group,
       leading: DecoratedBox(
         decoration: BoxDecoration(

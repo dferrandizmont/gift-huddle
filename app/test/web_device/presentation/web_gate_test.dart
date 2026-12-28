@@ -393,6 +393,33 @@ void main() {
       await unmount(tester);
     });
 
+    // F10 (1.0.18): un PIN o una frase demasiado cortos se borraban sin decir
+    // nada.
+    for (final short in ['1234', 'corta']) {
+      testWidgets('«$short» no se envía: dice qué hace falta y no borra', (
+        tester,
+      ) async {
+        final actions = FakeGateActions();
+        await pumpWeb(tester, _gate(const WebGateUnlock(), actions));
+        await tester.enterText(_fieldAt(0), short);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+
+        expect(actions.calls, isEmpty);
+        expect(find.text(l10nOf(tester).webGatePinRule), findsOneWidget);
+        expect(
+          tester.widget<TextField>(_fieldAt(0)).controller!.text,
+          short,
+        );
+
+        // Al escribir otra vez, el aviso se va.
+        await tester.enterText(_fieldAt(0), '${short}5');
+        await tester.pumpAndSettle();
+        expect(find.text(l10nOf(tester).webGatePinRule), findsNothing);
+        await unmount(tester);
+      });
+    }
+
     for (final takeover in [false, true]) {
       testWidgets('enviar borra el PIN y cierra la entrada (toma: $takeover)', (
         tester,
@@ -676,6 +703,7 @@ void main() {
       );
       final l10n = l10nOf(tester);
       expect(find.text(l10n.webGateOtherTabTimedOut), findsOneWidget);
+      expect(find.textContaining('guárdalos antes de cerrarla'), findsOneWidget);
       expect(find.text(l10n.webGateOtherTabBody), findsNothing);
       await unmount(tester);
     });

@@ -320,8 +320,11 @@ class MoveFamily {
 
   /// [phone] publishes its document merged with the service's.
   Future<void> push(V4Phone phone) async {
-    final merged = (await remote()).merge(phone.common);
-    transport.common = await _seal(merged, transport.version + 1);
+    await publish((await remote()).merge(phone.common));
+  }
+
+  Future<void> publish(FamilyDoc doc) async {
+    transport.common = await _seal(doc, transport.version + 1);
     transport.version++;
     await recordServed();
   }

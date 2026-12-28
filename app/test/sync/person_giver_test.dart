@@ -230,6 +230,90 @@ void main() {
       expect(after['householdPays'], isTrue);
     });
 
+    test('a giver rename keeps a remote payer change and its stamp', () async {
+      final original = manual('manual');
+      await ca.upsertGiver(original);
+      await cb.mergeRemote(common(a), fromNode: 'first-phone');
+      await cb.upsertGiver(manual('manual', pays: true), original: original);
+      final remote = giverRecord(common(b), original.id);
+      await ca.mergeRemote(common(b), fromNode: 'second-phone');
+      await ca.upsertGiver(
+        const Giver(
+          id: 'manual',
+          name: 'Leo',
+          colorIndex: 0,
+          householdPays: false,
+          archived: false,
+        ),
+        original: original,
+      );
+      final saved = giverRecord(common(a), original.id);
+      expect(saved['name'], 'Leo');
+      expect(saved.field('householdPays'), remote.field('householdPays'));
+      final before = common(a);
+      await ca.upsertGiver(original, original: original);
+      expect(common(a), same(before));
+    });
+
+    test(
+      'a stale edit keeps an explicit unlink and the retained name',
+      () async {
+        await ca.upsertGiver(manual('manual'));
+        await ca.linkGiver('manual', nora.id);
+        final original = Giver.fromRecord(giverRecord(common(a), 'manual'))!;
+        await cb.mergeRemote(common(a), fromNode: 'first-phone');
+        await cb.linkGiver('manual', leo.id, expectedPersonId: nora.id);
+        await cb.unlinkGiver('manual', expectedPersonId: leo.id);
+        final remote = giverRecord(common(b), 'manual');
+        await ca.mergeRemote(common(b), fromNode: 'second-phone');
+        await ca.upsertGiver(
+          Giver(
+            id: original.id,
+            name: original.name,
+            colorIndex: original.colorIndex,
+            householdPays: true,
+            archived: false,
+            recipientId: original.recipientId,
+          ),
+          original: original,
+        );
+        final saved = giverRecord(common(a), 'manual');
+        for (final field in [Giver.recipientIdField, 'name', 'colorIndex']) {
+          expect(saved.field(field), remote.field(field));
+        }
+        expect(saved['householdPays'], isTrue);
+      },
+    );
+
+    test('forms cannot update tombstoned people or givers', () async {
+      final giver = manual('manual');
+      await ca.upsertGiver(giver);
+      final opened = common(a);
+      final clock = HlcClock(node: 'second-phone', last: opened.maxStamp);
+      final remote = opened
+          .delete(clock, Collections.recipients, nora.id)
+          .delete(clock, Collections.givers, giver.id);
+      await ca.mergeRemote(remote, fromNode: 'second-phone');
+      final before = common(a);
+      expect(
+        await ca.upsertRecipient(
+          const Recipient(
+            id: 'nora',
+            name: 'Leo',
+            colorIndex: 0,
+            archived: false,
+          ),
+          original: nora,
+        ),
+        isFalse,
+      );
+      expect(
+        await ca.upsertGiver(manual('manual', pays: true), original: giver),
+        isFalse,
+      );
+      expect(common(a), same(before));
+    });
+
     test(
       'link and unlink reject stale confirmations after a remote relink',
       () async {

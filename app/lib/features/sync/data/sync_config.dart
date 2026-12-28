@@ -38,6 +38,7 @@ class SyncTiming {
       Duration(seconds: 30),
     ],
     this.watchStableAfter = const Duration(seconds: 30),
+    this.eraseRemoteTimeout = const Duration(seconds: 10),
     this.migrationPoll = const Duration(seconds: 20),
     this.capabilityWaitPoll = const Duration(minutes: 5),
     this.invitePoll = const Duration(seconds: 1),
@@ -76,6 +77,9 @@ class SyncTiming {
   /// opens and drops at once keeps the growing waits of [watchBackoff]: each
   /// new connection asks for a whole round.
   final Duration watchStableAfter;
+
+  /// Total time allowed for remote departure before erasing this phone.
+  final Duration eraseRemoteTimeout;
 
   /// Follow a pending migration if a version event is missed.
   final Duration migrationPoll;

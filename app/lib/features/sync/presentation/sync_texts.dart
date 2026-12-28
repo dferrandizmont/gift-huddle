@@ -34,6 +34,20 @@ String syncStatusText(
   }
 }
 
+/// «Sincronizado hace 3 min», para acompañar a un estado que no es «al día»
+/// (sin conexión); `null` si nunca se ha sincronizado. Nunca dice «ahora»:
+/// junto a «No se puede conectar» parecería que sí hay conexión.
+String? syncLastTimeText(AppLocalizations l10n, SyncStatus status) {
+  final at = status.lastSyncAt;
+  if (at == null) {
+    return null;
+  }
+  final now = clock.now();
+  return now.difference(at).inMinutes < 1
+      ? l10n.syncStatusSyncedRecently
+      : _ago(l10n, at, now);
+}
+
 String _ago(AppLocalizations l10n, DateTime? at, DateTime now) {
   if (at == null) {
     return l10n.syncStatusSyncedNow;
@@ -108,6 +122,12 @@ String? syncIssueText(AppLocalizations l10n, SyncStatus status) {
     case SyncIssue.unknown:
       return l10n.syncIssueUnknown;
   }
+}
+
+/// Lo que queda de una espera, como «1:05».
+String countdownText(Duration left) {
+  final seconds = left.isNegative ? 0 : (left.inMilliseconds + 999) ~/ 1000;
+  return '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
 }
 
 /// Espera máxima que anuncia el relay en `Retry-After`.

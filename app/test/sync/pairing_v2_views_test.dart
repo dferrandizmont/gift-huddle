@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -266,7 +267,9 @@ void main() {
       testWidgets('un segundo intento sin aceptar vuelve a enseñar el aviso', (
         tester,
       ) async {
-        final host = _FakeHost(const PairingV2HostState(PairingV2HostPhase.idle));
+        final host = _FakeHost(
+          const PairingV2HostState(PairingV2HostPhase.idle),
+        );
         await pump(tester, host);
         final l10n = l10nOf(tester);
         host.set(failed);
@@ -694,6 +697,32 @@ void main() {
         find.textContaining('se ha cancelado y ya no sirve'),
         findsOneWidget,
       );
+      await tester.tap(find.text('Volver a empezar'));
+      await tester.pump();
+      expect(host.calls, contains('choose'));
+    });
+
+    testWidgets('frenado por el servidor: cuenta atrás y, al acabar, volver a '
+        'empezar', (tester) async {
+      final host = _FakeHost(
+        PairingV2HostState(
+          PairingV2HostPhase.failed,
+          rateLimited: true,
+          retryAfter: const Duration(seconds: 60),
+          retryAt: clock.now().add(const Duration(seconds: 60)),
+        ),
+      );
+      await _pumpHost(tester, host);
+      expect(find.textContaining('Inténtalo de nuevo en 1:00'), findsOneWidget);
+      FilledButton restart() => tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Volver a empezar'),
+      );
+      expect(restart().onPressed, isNull);
+      await tester.pump(const Duration(seconds: 30));
+      expect(find.textContaining('Inténtalo de nuevo en 0:'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 31));
+      expect(find.text('Ya puedes volver a intentarlo.'), findsOneWidget);
+      expect(find.textContaining('Espera 1 minuto'), findsNothing);
       await tester.tap(find.text('Volver a empezar'));
       await tester.pump();
       expect(host.calls, contains('choose'));

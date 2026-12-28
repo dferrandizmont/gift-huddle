@@ -55,6 +55,9 @@ class Hlc implements Comparable<Hlc> {
   /// Creates a stamp. [counter] must be between 0 and [kMaxHlcCounter].
   const Hlc({required this.millis, required this.counter, required this.node});
 
+  /// Earliest wall time at which this stamp passes the drift limit.
+  int get eligibleAtMillis => millis - kMaxHlcDrift.inMilliseconds;
+
   /// Orders by millis, then counter, then node id.
   @override
   int compareTo(Hlc other) {
@@ -253,13 +256,7 @@ class HlcClock {
   /// a phone with the wrong date cannot push this one years ahead.
   void receive(Hlc remote) {
     final physical = clock.now().millisecondsSinceEpoch;
-    final limit = physical + kMaxHlcDrift.inMilliseconds;
-    if (remote.millis > limit) {
-      throw HlcDriftException(
-        remote: remote,
-        lead: Duration(milliseconds: remote.millis - physical),
-      );
-    }
+    checkDrift(remote, nowMillis: physical);
     final last = _last;
     var millis = max(physical, max(last.millis, remote.millis));
     int counter;
@@ -277,6 +274,16 @@ class HlcClock {
       counter = 0;
     }
     _last = Hlc(millis: millis, counter: counter, node: node);
+  }
+
+  /// Checks an authenticated stamp without moving any clock.
+  static void checkDrift(Hlc? stamp, {required int nowMillis}) {
+    if (stamp != null && nowMillis < stamp.eligibleAtMillis) {
+      throw HlcDriftException(
+        remote: stamp,
+        lead: Duration(milliseconds: stamp.millis - nowMillis),
+      );
+    }
   }
 
   /// A new random node id: ten characters of `[a-z0-9]`.

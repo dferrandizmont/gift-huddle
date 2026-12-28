@@ -209,6 +209,29 @@ void main() {
   });
 
   group('próximas ocasiones', () {
+    test('una fecha heredada cae en el último día de su mes', () {
+      final april = occ('abril', OccasionKind.custom, 4, 31);
+      expect(nextDateOf(april, DateTime(2026, 4, 30)), DateTime(2026, 4, 30));
+      expect(nextDateOf(april, DateTime(2026, 5, 1)), DateTime(2027, 4, 30));
+      final february = occ('febrero', OccasionKind.custom, 2, 31);
+      expect(nextDateOf(february, DateTime(2027, 1, 1)), DateTime(2027, 2, 28));
+      expect(nextDateOf(february, DateTime(2028, 1, 1)), DateTime(2028, 2, 29));
+    });
+
+    test('una fecha pasada conserva su día y mes válidos', () {
+      final april = occ(
+        'abril',
+        OccasionKind.custom,
+        4,
+        31,
+        recurring: false,
+        year: 2026,
+      );
+      final may = DateTime(2026, 5, 1);
+      expect(nextDateOf(april, may), isNull);
+      expect(occasionDayMonth(april, may), (month: 4, day: 30));
+    });
+
     final now = DateTime(2026, 11, 9);
     final list = [
       occ('reyes', OccasionKind.kings, 1, 6),

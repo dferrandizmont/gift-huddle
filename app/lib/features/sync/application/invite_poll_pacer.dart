@@ -15,6 +15,8 @@
 import 'dart:collection';
 import 'dart:math';
 
+import 'package:clock/clock.dart';
+
 /// Peticiones a una misma invitación en cualquier ventana de 60 s. Por debajo
 /// de las 30 del Worker para dejar margen a las sueltas (responder, el
 /// checkpoint).
@@ -35,8 +37,38 @@ const Duration kInvitePollMaxWait = Duration(seconds: 60);
 
 /// Un reloj monótono: el tiempo transcurrido desde que se creó.
 Duration Function() monotonicElapsed() {
-  final watch = Stopwatch()..start();
+  final watch = clock.stopwatch()..start();
   return () => watch.elapsed;
+}
+
+/// A server pause shared by all mobile guest invitations on this installation.
+class InviteRetryPause {
+  InviteRetryPause({
+    required int? savedUntilMillis,
+    required this._save,
+  }) {
+    if (savedUntilMillis == null) return;
+    final left = Duration(
+      milliseconds: savedUntilMillis - clock.now().millisecondsSinceEpoch,
+    );
+    if (left > Duration.zero && left <= kInvitePollMaxWait) _until = left;
+  }
+
+  final Future<void> Function(int) _save;
+  final Stopwatch _elapsed = clock.stopwatch()..start();
+  Duration _until = Duration.zero;
+
+  Duration get remaining {
+    final left = _until - _elapsed.elapsed;
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  Future<void> extend(Duration wait) async {
+    if (wait > kInvitePollMaxWait) wait = kInvitePollMaxWait;
+    if (wait <= remaining) return;
+    _until = _elapsed.elapsed + wait;
+    await _save(clock.now().add(wait).millisecondsSinceEpoch);
+  }
 }
 
 /// Decide cuánto esperar antes del siguiente sondeo de una invitación.

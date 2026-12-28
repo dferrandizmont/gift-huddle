@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/fit_text.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../lock/data/pin_vault.dart';
@@ -70,7 +71,7 @@ class _PinVerifyScreenState extends State<PinVerifyScreen> {
     }
     switch (check) {
       case PinOk():
-        Navigator.of(context).pop(true);
+        closeRoute(ModalRoute.of(context), true);
       case PinWrong(:final attemptsLeft, :final waitUntil):
         setState(() {
           _busy = false;

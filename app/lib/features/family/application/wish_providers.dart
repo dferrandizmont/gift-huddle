@@ -1,4 +1,3 @@
-import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
@@ -7,6 +6,7 @@ import '../../../core/sync/wish_plan.dart';
 import '../../web_device/application/web_app_provider.dart';
 import '../../web_device/data/web_family_store.dart';
 import '../data/family_store.dart' show familyStoreProvider;
+import 'edition_providers.dart';
 import 'family_controller.dart';
 import '../domain/family_errors.dart' show DevicePersonOwner;
 import 'family_providers.dart';
@@ -243,23 +243,27 @@ final wishPlanRowByPlanProvider =
 /// Un plan visto como un regalo, para pintarlo en la lista de la web (en el
 /// móvil la proyección ya lo trae): copia lo que coge del deseo y lo privado
 /// del plan. Nunca se guarda como regalo.
-Gift wishPlanAsGift(WishPlan plan, {Wish? wish, required int year}) => Gift(
-  id: plan.planId,
-  recipientId: plan.recipientId,
-  title: plan.title,
-  giverId: plan.giverId,
-  occasionId: wish?.occasionId,
-  status: plan.status,
-  rawStatus: plan.status.name,
-  plannedCents: plan.plannedCents,
-  actualCents: plan.actualCents,
-  store: plan.store,
-  url: plan.purchaseUrl ?? plan.url,
-  note: plan.giverNote,
-  size: plan.size,
-  surprise: false,
-  year: wish?.year ?? year,
-);
+Gift wishPlanAsGift(WishPlan plan, {Wish? wish, required int year}) {
+  final schedule = plan.scheduleFor(wish, year);
+  return Gift(
+    id: plan.planId,
+    recipientId: plan.recipientId,
+    title: plan.title,
+    giverId: plan.giverId,
+    occasionId: schedule.occasionId,
+    status: plan.status,
+    rawStatus: plan.status.name,
+    plannedCents: plan.plannedCents,
+    actualCents: plan.actualCents,
+    store: plan.store,
+    url: plan.purchaseUrl ?? plan.url,
+    note: plan.giverNote,
+    size: plan.size,
+    surprise: false,
+    year: schedule.year,
+    times: plan.times,
+  );
+}
 
 /// Solo la web: los planes vivos que ve su motor, por id de deseo. En el móvil
 /// (que los lleva en su proyección, [projectedPlansByWishProvider]) siempre
@@ -279,18 +283,22 @@ final webWishPlansProvider = Provider<Map<String, List<WishPlan>>>((ref) {
   return plans;
 });
 
-/// Solo la web: los planes de [person] vistos como regalos, para pintarlos en
-/// la lista, la ocasión, el buscador y el presupuesto (en el móvil la
-/// proyección ya los trae entre sus regalos).
-final webPlanGiftsProvider = Provider.family<List<Gift>, String>((ref, person) {
+/// Solo la web: los planes de [person] de cualquier celebración.
+final allWebPlanGiftsProvider = Provider.family<List<Gift>, String>((
+  ref,
+  person,
+) {
   if (ref.watch(familyStoreProvider) is! WebFamilyStore) return const <Gift>[];
-  final year = clock.now().year;
+  final year = ref.watch(editionTodayProvider).year;
   return [
     for (final row in ref.watch(wishPlanStateRowsProvider(person)))
       for (final plan in row.plans)
         wishPlanAsGift(plan, wish: row.wish, year: year),
   ];
 });
+
+/// Los planes de la web que corresponden a las listas actuales.
+final webPlanGiftsProvider = editionWebPlansProvider;
 
 /// El plan que está detrás del regalo [giftId] (un plan visto como regalo en
 /// el móvil), o null si es un regalo normal. Solo hay planes en un móvil que

@@ -5,12 +5,14 @@ import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/features/sync/application/family_devices.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/web_device/application/web_secrets.dart';
 
+import '../sync/protected_harness.dart' show Family, clockOf, commonWithPeople;
 import '../sync/v2_harness.dart';
 import 'web_engine_support.dart';
 
@@ -41,6 +43,120 @@ Future<void> protectNora(WebHarness h) async {
 }
 
 void main() {
+  test(
+    'C1: legacy public gift visibility follows the protection table',
+    () async {
+      final family = await Family.create();
+      final clock = clockOf(family.aritz.id, 1000);
+      final common = commonWithPeople(clock);
+      const disabled = PolicyState(hideOwnGifts: false, rev: 2);
+      const enabled = PolicyState(hideOwnGifts: true, rev: 3);
+      final publishedOff = writePublishedPolicy(
+        common,
+        clock,
+        'nora',
+        disabled,
+      );
+      final publishedOn = writePublishedPolicy(common, clock, 'nora', enabled);
+      final broken = publishedOff.delete(clock, Collections.policies, 'nora');
+      final offSlot = await SealedSlot.seal(
+        writerKeys: family.aritz.keys,
+        writer: family.aritz.id,
+        revision: 1,
+        key: family.key,
+        policy: disabled,
+        doc: FamilyDoc.empty(common.listId),
+      );
+      final slots = await family.setOf([offSlot]);
+      Future<OpenedScope?> open(SlotSet slots) => openScope(
+        personId: 'nora',
+        slots: slots,
+        keyring: family.authorizedKeyring,
+        view: family.view,
+      );
+      final opened = (await open(slots))!;
+      final noAuthenticatedPolicy = (await open(SlotSet.empty))!;
+      void check(
+        String label, {
+        required bool hide,
+        FamilyDoc? doc,
+        bool own = false,
+        bool noView = false,
+        bool hasKey = false,
+        bool hasRef = false,
+        bool unverified = false,
+        SlotSet? verified,
+        OpenedScope? scope,
+      }) {
+        expect(
+          hideLegacyPublicGift(
+            personId: 'nora',
+            common: doc ?? common,
+            screenHiddenPeople: own ? {'nora'} : const {},
+            view: noView ? null : family.view,
+            hasKey: hasKey,
+            hasSnapshotSlot: hasRef,
+            hasUnverifiedSlot: unverified,
+            slots: verified ?? SlotSet.empty,
+            scope: scope,
+          ),
+          hide,
+          reason: label,
+        );
+      }
+
+      check('no evidence without a verified view', hide: false, noView: true);
+      check('screen-hidden person', hide: true, own: true, noView: true);
+      check('public off without authentication', hide: true, doc: publishedOff);
+      check('key without a slot', hide: true, hasKey: true);
+      check(
+        'manifest without a verified view',
+        hide: true,
+        noView: true,
+        hasRef: true,
+      );
+      check('only excluded references', hide: false, hasRef: true);
+      check(
+        'scope without an authenticated policy',
+        hide: true,
+        hasKey: true,
+        scope: noAuthenticatedPolicy,
+      );
+      check(
+        'authenticated and readable deactivation',
+        hide: false,
+        doc: publishedOff,
+        hasKey: true,
+        hasRef: true,
+        verified: slots,
+        scope: opened,
+      );
+      check(
+        'newer request to enable protection',
+        hide: true,
+        doc: publishedOn,
+        verified: slots,
+        scope: opened,
+      );
+      check(
+        'policy tombstone despite authenticated deactivation',
+        hide: true,
+        doc: broken,
+        verified: slots,
+        scope: opened,
+      );
+      check(
+        'unverified relevant reference despite readable deactivation',
+        hide: true,
+        doc: publishedOff,
+        hasRef: true,
+        unverified: true,
+        verified: slots,
+        scope: opened,
+      );
+    },
+  );
+
   test('la web de Aritz ve el secreto de Nora, lo cambia, lo crea y lo borra '
       'a través del móvil de Aritz', () async {
     final h = WebHarness(webPerson: 'aritz');

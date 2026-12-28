@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/settings_icons.dart';
 import '../../../l10n/app_localizations.dart';
 import '../application/web_app_provider.dart';
 import '../application/web_device_providers.dart';
@@ -137,6 +138,16 @@ class WebStatusStrip extends ConsumerWidget {
         const WebSecretsNotice(),
         if (!state.needsVoucher) ...[
           SetAsideNotice(count: state.setAsideChanges),
+          SetAsideNotice(
+            count: state.giftMovesWaitingForInbox,
+            message: l10n.webGiftMoveWaiting(state.giftMovesWaitingForInbox),
+            icon: SettingsIcons.phone,
+          ),
+          SetAsideNotice(
+            count: state.giftMoveConflictCount,
+            message: l10n.webGiftMoveConflict(state.giftMoveConflictCount),
+            icon: SettingsIcons.info,
+          ),
           SetAsideNotice(
             count: state.rejectedSecretRecipientDeletes,
             message: l10n.webRecipientDeleteRejected,

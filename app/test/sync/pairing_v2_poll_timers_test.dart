@@ -2,7 +2,10 @@
 // preguntan a 1-2 s (aquí, con tiempos cortos) y se paran en el acto al
 // cancelar, al volver a empezar y al cerrar.
 import 'dart:async';
+import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:regalos/core/sync/model.dart';
@@ -11,7 +14,9 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/fake_sync_server.dart';
 import '../helpers/host_person.dart';
@@ -22,6 +27,8 @@ import 'sync_harness.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  const firstInvite = 'AAAAAAAAAAAAAAAAAAAAAA';
+  const secondInvite = 'BBBBBBBBBBBBBBBBBBBBBA';
 
   late FakeSyncServer v1;
   late FakeWorkerV2 worker;
@@ -29,18 +36,24 @@ void main() {
 
   /// If set, the next `/result` request waits for it.
   Completer<void>? holdResult;
+  SyncResponse Function()? offerResponse;
 
   setUp(() {
     v1 = FakeSyncServer();
     worker = FakeWorkerV2();
     requests.clear();
     holdResult = null;
+    offerResponse = null;
   });
 
   SyncV2Transport counting() => SyncV2Client(
     base: Uri.parse('https://sync.test'),
     sendRequest: (method, uri, {body, headers = const {}}) async {
       requests.add('$method ${uri.path}');
+      if (method == 'GET' && uri.path.endsWith('/offer')) {
+        final response = offerResponse;
+        if (response != null) return response();
+      }
       final hold = holdResult;
       if (hold != null && uri.path.endsWith('/result')) {
         holdResult = null;
@@ -90,6 +103,97 @@ void main() {
 
   int invitePolls(String inviteId) =>
       requests.where((r) => r.endsWith('/invites/$inviteId')).length;
+
+  FakePhone offerPhone(SharedPreferences prefs) {
+    final p = FakePhone(
+      prefs: prefs,
+      extraOverrides: [
+        syncV2TransportProvider.overrideWithValue(counting()),
+        syncTimingProvider.overrideWithValue(manual),
+      ],
+    );
+    addTearDown(p.dispose);
+    return p;
+  }
+
+  test(
+    'an offer pause applies to another link and survives reopening the app',
+    () async {
+      final prefs = await mockPrefs();
+      final offers = <String>[];
+      offerResponse = () {
+        offers.add(requests.last);
+        return offers.length == 1
+            ? SyncResponse(429, {'retry-after': '40'}, Uint8List(0))
+            : SyncResponse(404, const {}, Uint8List(0));
+      };
+
+      fakeAsync((time) {
+        final p = offerPhone(prefs);
+        final deadline = clock.now().add(const Duration(seconds: 40));
+        PairingV2GuestController guest() =>
+            p.container.read(pairingV2GuestProvider.notifier);
+        PairingV2GuestState state() => p.container.read(pairingV2GuestProvider);
+
+        unawaited(guest().begin(firstInvite));
+        time.flushMicrotasks();
+        expect(state().phase, PairingV2GuestPhase.opening);
+        expect(state().retryAt, deadline);
+        expect(guest().polling, isTrue);
+
+        time.elapse(const Duration(seconds: 10));
+        unawaited(guest().begin(secondInvite));
+        time.flushMicrotasks();
+        expect(offers, ['GET /v2/invites/$firstInvite/offer']);
+        expect(state().retryAt, deadline);
+
+        p.restart();
+        unawaited(guest().begin(secondInvite));
+        time.flushMicrotasks();
+        expect(
+          state().retryAt?.millisecondsSinceEpoch,
+          deadline.millisecondsSinceEpoch,
+        );
+        time.elapse(const Duration(milliseconds: 29999));
+        expect(offers, hasLength(1));
+        time.elapse(const Duration(milliseconds: 1));
+        expect(offers, [
+          'GET /v2/invites/$firstInvite/offer',
+          'GET /v2/invites/$secondInvite/offer',
+        ]);
+        expect(state().retryAt, isNull);
+        expect(state().phase, PairingV2GuestPhase.gone);
+      }, initialTime: DateTime.utc(2026, 12, 27));
+    },
+  );
+
+  test('an offer without Retry-After backs off and can be cancelled', () async {
+    final prefs = await mockPrefs();
+    offerResponse = () => SyncResponse(429, const {}, Uint8List(0));
+    fakeAsync((time) {
+      final p = offerPhone(prefs);
+      final guest = p.container.read(pairingV2GuestProvider.notifier);
+      PairingV2GuestState state() => p.container.read(pairingV2GuestProvider);
+      int offers() => requests.where((r) => r.endsWith('/offer')).length;
+      unawaited(guest.begin(firstInvite));
+      time.flushMicrotasks();
+      expect(state().phase, PairingV2GuestPhase.opening);
+      expect(state().retryAt, isNotNull);
+      final firstDelay = state().retryAt!.difference(clock.now());
+      expect(firstDelay.inMilliseconds, inInclusiveRange(2000, 2500));
+      time.elapse(firstDelay);
+      expect(offers(), 2);
+      final secondDelay = state().retryAt!.difference(clock.now());
+      expect(secondDelay.inMilliseconds, inInclusiveRange(4000, 5000));
+
+      guest.cancel();
+      expect(state().phase, PairingV2GuestPhase.cancelled);
+      expect(state().retryAt, isNull);
+      expect(guest.polling, isFalse);
+      time.elapse(const Duration(seconds: 60));
+      expect(offers(), 2);
+    });
+  });
 
   test(
     'guest withdrawal takes the phone from the code screen to cancelled',

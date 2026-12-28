@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,6 +14,7 @@ import '../../../core/sync/protected_doc.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../core/widgets/stroke_icon.dart';
@@ -119,57 +122,106 @@ class ProtectionRow extends ConsumerWidget {
                 bottom: BorderSide(color: t.separator),
               ),
             ),
-            child: Row(
-              children: [
-                ExcludeSemantics(
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: t.soft,
-                      borderRadius: RegalosShape.chip,
-                    ),
-                    child: StrokeIcon(
-                      SettingsIcons.lock,
-                      size: 20,
-                      color: t.textOnSoft,
-                      strokeWidth: 1.9,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        l10n.protectionRowTitle,
-                        style: t.styles.rowTitle.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      Text(l10n.protectionRowHint(name), style: t.styles.meta),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                ValueSwitcher(
-                  alignment: Alignment.centerRight,
-                  child: Text(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final titleStyle = t.styles.rowTitle.copyWith(
+                  fontWeight: FontWeight.w600,
+                );
+                final statusStyle = t.styles.metaStrong.copyWith(color: t.text);
+                final base = DefaultTextStyle.of(context).style;
+                double widest(String text, TextStyle style) {
+                  var width = 0.0;
+                  for (final word in text.split(RegExp(r'\s+'))) {
+                    final painter = TextPainter(
+                      text: TextSpan(text: word, style: base.merge(style)),
+                      textDirection: Directionality.of(context),
+                      textScaler: MediaQuery.textScalerOf(context),
+                      maxLines: 1,
+                    )..layout();
+                    width = math.max(width, painter.width);
+                    painter.dispose();
+                  }
+                  return width;
+                }
+
+                // El estado, a la derecha; si con él no le queda sitio a la
+                // palabra más larga (letra grande), baja debajo de la ayuda.
+                // Los estados son frases cortas: se miden enteras.
+                final statusPainter = TextPainter(
+                  text: TextSpan(text: status, style: base.merge(statusStyle)),
+                  textDirection: Directionality.of(context),
+                  textScaler: MediaQuery.textScalerOf(context),
+                  maxLines: 1,
+                )..layout();
+                final statusWidth = statusPainter.width;
+                statusPainter.dispose();
+                // Candado, huecos y flecha.
+                const around = 36 + 12 + 8 + 4 + 24;
+                final needed = math.max(
+                  widest(l10n.protectionRowTitle, titleStyle),
+                  widest(l10n.protectionRowHint(name), t.styles.meta),
+                );
+                final stacked =
+                    box.maxWidth - around - statusWidth <
+                    math.max(needed, box.maxWidth * 0.35);
+                final statusText = ValueSwitcher(
+                  alignment: stacked
+                      ? AlignmentDirectional.centerStart
+                      : Alignment.centerRight,
+                  child: FitText(
                     status,
                     key: ValueKey<String>(status),
-                    style: t.styles.metaStrong.copyWith(color: t.text),
+                    style: statusStyle,
                   ),
-                ),
-                const SizedBox(width: 4),
-                StrokeIcon(
-                  AppIcons.chevronRight,
-                  color: t.textSecondary,
-                  strokeWidth: 1.9,
-                ),
-              ],
+                );
+                return Row(
+                  children: [
+                    ExcludeSemantics(
+                      child: Container(
+                        width: 36,
+                        height: 36,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: t.soft,
+                          borderRadius: RegalosShape.chip,
+                        ),
+                        child: StrokeIcon(
+                          SettingsIcons.lock,
+                          size: 20,
+                          color: t.textOnSoft,
+                          strokeWidth: 1.9,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          FitText(l10n.protectionRowTitle, style: titleStyle),
+                          FitText(
+                            l10n.protectionRowHint(name),
+                            style: t.styles.meta,
+                          ),
+                          if (stacked)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: statusText,
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (!stacked) ...[const SizedBox(width: 8), statusText],
+                    const SizedBox(width: 4),
+                    StrokeIcon(
+                      AppIcons.chevronRight,
+                      color: t.textSecondary,
+                      strokeWidth: 1.9,
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ),

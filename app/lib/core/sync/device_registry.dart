@@ -1705,6 +1705,16 @@ class DeviceRegistry {
       // aprobación (la interfaz debe avisar antes de revocarlo).
       selfApproved: common4 ? selfMember : mine.seq == 1 || selfVouched,
       approvedByActive: common4 ? selfMember : selfVouched,
+      admittedByActiveMobile:
+          common4 &&
+          vouchedBy(
+            {
+              for (final id in active)
+                if (current[id]!.kind == DeviceKind.mobile) id,
+            },
+            mine,
+            byNode: true,
+          ),
       approvedBySamePersonMobile:
           mine.personId != null &&
           (vouched[mine.digest] ?? const <String>{}).any((d) {
@@ -1772,6 +1782,7 @@ class RegistryView {
     required this._cleanFor,
     required this._linkedSigningKeys,
     required this.approvedByActive,
+    required this.admittedByActiveMobile,
     required this.approvedBySamePersonMobile,
   });
 
@@ -1886,6 +1897,9 @@ class RegistryView {
   /// buena una primera ficha sin más: es lo que exigen los deseos (ADR 0010).
   /// En RG 4 equivale a [selfApproved].
   final bool approvedByActive;
+
+  /// An active mobile vouched for this RG 4 device's signing identity.
+  final bool admittedByActiveMobile;
 
   /// Si la ficha actual de este dispositivo la avaló un móvil activo que era
   /// de su misma persona cuando avaló (las webs, ADR 0009).

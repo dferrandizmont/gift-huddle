@@ -96,6 +96,14 @@ class V2ResolutionActions {
             if (local == null) {
               throw SyncNotReadyException(_ref.read(syncControllerProvider));
             }
+            final state = await local.readState();
+            if (state.health?.departedDevices.contains(deviceId) != true ||
+                (await localView(local)).revoked.contains(deviceId)) {
+              return const device_actions.RemovalPreview(
+                selfWouldWait: false,
+                orphans: [],
+              );
+            }
             return device_actions.previewRemoval(
               local: local,
               deviceId: deviceId,
@@ -109,6 +117,15 @@ class V2ResolutionActions {
   Future<RegistryChange?> completeDeparture(
     String deviceId, {
     bool selfWaitAccepted = false,
+  }) => _ref
+      .read(syncControllerProvider.notifier)
+      .serializeDeviceRemoval(
+        () => _completeDeparture(deviceId, selfWaitAccepted: selfWaitAccepted),
+      );
+
+  Future<RegistryChange?> _completeDeparture(
+    String deviceId, {
+    required bool selfWaitAccepted,
   }) async {
     try {
       final preparation = await _withinLock(() async {

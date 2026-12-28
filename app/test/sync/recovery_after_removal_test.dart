@@ -60,6 +60,7 @@ class _Worker extends RecoveryWorker {
   /// What was asked to save a copy, whatever the answer.
   int asked = 0;
   bool noCopies = false;
+  bool limitReads = false;
   static final _noMoreToday = RecoveryResponse(
     429,
     body: {'error': 'rate_limited'},
@@ -75,24 +76,21 @@ class _Worker extends RecoveryWorker {
     Map<String, String> headers = const {},
   }) async {
     requests.add('$method ${uri.pathSegments.skip(3).join('/')}');
-    final answer = await super.syncSend(
-      method,
-      uri,
-      body: body,
-      headers: headers,
-    );
-    if (uri.path.endsWith('/revoke') && answer.status == 200) {
-      recoveries.revoke(
-        uri.pathSegments[2],
-        (body! as Map)['deviceId'] as String,
-      );
-    }
-    return answer;
+    return super.syncSend(method, uri, body: body, headers: headers);
   }
 
   @override
   Future<RecoveryResponse> send(RecoveryRequest request) async {
     requests.add('${request.method} copy');
+    if (limitReads &&
+        request.method == 'GET' &&
+        request.path.startsWith('/v2/recoveries/')) {
+      return RecoveryResponse(
+        429,
+        body: {'error': 'rate_limited'},
+        headers: {'retry-after': '60'},
+      );
+    }
     // A change of code is a copy too for the real server. It does not name the
     // phone, so here it is refused once any of them has none left.
     if (request.path.endsWith('/rotation') &&
@@ -682,11 +680,107 @@ void main() {
       ),
     );
     expect(recoveryProblemOf(status(a).cause), RecoveryProblem.tooMany);
+    expect(status(a).retryAt, isNotNull);
+    expect(status(a).postponed, isFalse);
     // Trying again the same day gives the same reason.
     await app(a).retry();
     expect(recoveryProblemOf(status(a).cause), RecoveryProblem.tooMany);
+    final asked = w.requests.where((r) => r == 'POST copy').length;
+    await expectLater(
+      app(a).rotateCode(),
+      throwsA(
+        isA<RecoveryApplicationException>().having(
+          recoveryProblemOfException,
+          'what Continue says',
+          RecoveryProblem.tooMany,
+        ),
+      ),
+    );
+    expect(w.requests.where((r) => r == 'POST copy').length, asked);
     await lose(a);
     expect((await restore(paper)).container, isNotNull);
+  });
+
+  test('the last phone merges before leaving with a recovery code', () async {
+    final a = await founder(CommonKeyMode.simple);
+    final paper = await code(a);
+    final b = await phone();
+    await connect(a, b);
+    await sync(a).waitForCurrentSync();
+    await sync(a).suspendForRecovery();
+    await gift(b, 'Last change');
+    await sync(b).syncNow();
+    await sync(b).leaveFamily();
+    Future<Object?> lastChange() async =>
+        (await store(a).load())!.doc.record(Collections.gifts, 'Last change');
+    expect(await lastChange(), isNull);
+    expect(
+      await a.container.read(recoveryDepartureNoticeProvider.future),
+      isNull,
+    );
+
+    await sync(a).leaveFamily();
+    expect(await lastChange(), isNotNull);
+    final syncId = w.deviceSids.values.first;
+    expect(w.worker.hasList(syncId), isFalse);
+    expect(
+      await a.container.read(recoveryDepartureNoticeProvider.future),
+      syncId,
+    );
+    a.restart(temp: temp);
+    expect(
+      await a.container.read(recoveryDepartureNoticeProvider.future),
+      syncId,
+    );
+    await app(a).dismissDepartureNotice(syncId);
+    expect(
+      await a.container.read(recoveryDepartureNoticeProvider.future),
+      isNull,
+    );
+    final restoring = await phone();
+    await app(restoring).restoreQr(paper.qrText);
+    expect(status(restoring).cause, 'not_found');
+  });
+
+  test('a restore that has to wait says until when', () async {
+    final a = await founder(CommonKeyMode.simple);
+    final paper = await code(a);
+    final n = await phone();
+    w.limitReads = true;
+    await expectLater(
+      app(n).restoreQr(paper.qrText),
+      throwsA(
+        isA<RecoveryApplicationException>()
+            .having((e) => e.code, 'code', 'rate_limited')
+            .having((e) => e.retryAt, 'retryAt', isNotNull),
+      ),
+    );
+    expect(status(n).retryAt, isNotNull);
+
+    // The code is deleted and the phone goes on by itself: trying again says
+    // so instead of saying that the list is back.
+    await app(a).retireCode();
+    w.limitReads = false;
+    await n.container
+        .read(v2FamilyLockProvider)
+        .run(() => n.container.read(recoveryControllerProvider)!.resume());
+    expect(await n.container.read(recoveryStoreProvider).readRestore(), isNull);
+    await app(n).retry();
+    expect(status(n).readiness, RecoveryReadiness.needsAttention);
+    expect(status(n).cause, 'not_found');
+    expect(await store(n).load(), isNull);
+  });
+
+  test('a deleted code does not leave onboarding blocked', () async {
+    final a = await founder(CommonKeyMode.simple);
+    final paper = await code(a);
+    await app(a).retireCode();
+    final newPhone = await phone();
+    await app(newPhone).restoreQr(paper.qrText);
+    expect(status(newPhone).cause, 'not_found');
+    expect(status(newPhone).hasPendingRestore, isFalse);
+    await family(newPhone).createFamily(deviceName: 'Leo');
+    expect((await store(newPhone).load())!.identity.deviceName, 'Leo');
   });
 
   test(

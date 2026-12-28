@@ -26,6 +26,7 @@ import '../../family/data/family_store.dart' show FamilyStoreException;
 import '../../family/data/surprise_migration_journal.dart';
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
+import '../domain/sync_clock.dart';
 import 'common_v2.dart';
 import 'common_v2_cutover.dart';
 import 'legacy_surprise_sources.dart';
@@ -46,11 +47,19 @@ abstract interface class SurpriseMigrationLocal implements SyncV2Local {
     FamilyDoc original,
   );
 
+  /// Merge the converted union using only the authenticated remote clock.
+  Future<void> mergeFullCommon(
+    FamilyDoc doc, {
+    required FamilyDoc authenticatedRemote,
+    required String fromNode,
+  });
+
   /// Installs the result of conversion without merging original legacy rows
   /// back into the ordinary gifts collection.
   Future<bool> installFullCommon(
     FamilyDoc doc, {
     required FamilyDoc replacing,
+    required FamilyDoc authenticatedRemote,
     required String fromNode,
     required Future<void> Function() beforeInstall,
   });
@@ -65,6 +74,7 @@ abstract interface class SurpriseMigrationProjectionLocal {
 
 abstract interface class RecoveryMigrationLocal {
   Future<SlotSet> readRecoveryMigrationSlots();
+  List<LegacyOpenedSource> get recoveryOpenedSlots;
 }
 
 enum SurpriseMigrationStatus {
@@ -72,7 +82,13 @@ enum SurpriseMigrationStatus {
   noticeRequired,
   waiting,
   waitingForCapabilities,
-  capacity,
+  waitingForEvidence,
+  capacity;
+
+  bool get isWaiting =>
+      this == waiting ||
+      this == waitingForCapabilities ||
+      this == waitingForEvidence;
 }
 
 /// Successful conservation in this session, keyed by the retained slot rows.
@@ -169,7 +185,10 @@ bool needsWebCommonHandoff(
             d.deviceId == writer && d.role == 'web' && d.approvedBy == view.me,
       ) ||
       registry.vouches.any((vouch) {
-        final signingKey = registry.recordByDigest(vouch.byRecord)?.keys.signing;
+        final signingKey = registry
+            .recordByDigest(vouch.byRecord)
+            ?.keys
+            .signing;
         return vouch.deviceId == writer &&
             vouch.by == view.me &&
             registry.recordByDigest(vouch.recordDigest)?.kind ==
@@ -238,6 +257,8 @@ bool _capacityError(Object error) =>
 Future<T> _readMigrationSource<T>(Future<T> Function() read) async {
   try {
     return await read();
+  } on EnvelopeTooLargeException {
+    rethrow;
   } on Exception {
     throw const FormatException('Unreadable local migration source');
   }
@@ -246,18 +267,49 @@ Future<T> _readMigrationSource<T>(Future<T> Function() read) async {
 typedef _Observation = ({
   MigrationSourceKey key,
   String person,
+  String writer,
+  int rowVersion,
+  int receivedAt,
+  _ObservationWriter origin,
   String docHash,
   bool hasInlineSlot,
   List<(String, String)> tombstones,
 });
 
+typedef _ObservationWriter = (
+  Object?,
+  Object?,
+  Object?,
+  Object?,
+  Object?,
+  Object?,
+  Object?,
+);
+
+_ObservationWriter _observationWriter(Map<String, Object?> source) => (
+  source['listId'],
+  source['syncId'],
+  source['personId'],
+  source['writer'],
+  source['writerRecord'],
+  source['epoch'],
+  source['kid'],
+);
+
 final _observationPrefix = utf8.encode('{"active":');
 final _bytesToJson = utf8.decoder.fuse(json.decoder);
+
+bool _isObservation(Uint8List bytes) =>
+    bytes.length >= _observationPrefix.length &&
+    constantTimeEquals(
+      Uint8List.sublistView(bytes, 0, _observationPrefix.length),
+      _observationPrefix,
+    );
 
 class _Observations {
   final byKey = <MigrationSourceKey, _Observation>{};
   final bySource = <String, _Observation>{};
-  final byDoc = <(String, String), _Observation>{};
+  final byDoc = <(String, String), List<_Observation>>{};
 
   static Future<_Observations> read(
     SurpriseMigrationJournal journal,
@@ -275,13 +327,7 @@ class _Observations {
       final bytes = entry.value;
       // Both versions of our canonical receipt start with "active".
       // Ordinary scope, overflow and common documents have no receipt.
-      if (bytes.length < _observationPrefix.length ||
-          !constantTimeEquals(
-            Uint8List.sublistView(bytes, 0, _observationPrefix.length),
-            _observationPrefix,
-          )) {
-        continue;
-      }
+      if (!_isObservation(bytes)) continue;
       final json = _jsonMap(_bytesToJson.convert(bytes));
       final ref = V2MigrationSourceRef.fromDescriptor(
         _jsonMap(json['descriptor']),
@@ -289,6 +335,7 @@ class _Observations {
       if (_key(ref) != entry.key ||
           ref.descriptor['kind'] != 'slot' ||
           ref.descriptor['personId'] is! String ||
+          ref.descriptor['writer'] is! String ||
           json['at'] is! int ||
           json['rowVersion'] is! int ||
           json['observerRecord'] is! String) {
@@ -300,8 +347,12 @@ class _Observations {
       final observation = (
         key: entry.key,
         person: person,
+        writer: ref.descriptor['writer'] as String,
+        rowVersion: json['rowVersion'] as int,
+        receivedAt: json['at'] as int,
+        origin: _observationWriter(ref.descriptor),
         docHash: legacyMigrationDigest(rawDoc),
-        hasInlineSlot: json['slot'] != null,
+        hasInlineSlot: json['slot'] is String,
         tombstones: [
           for (final collection in doc.collections.entries)
             for (final record in collection.value.values)
@@ -310,7 +361,9 @@ class _Observations {
       );
       index.byKey[entry.key] = observation;
       index.bySource.putIfAbsent(entry.key.sourceId, () => observation);
-      index.byDoc.putIfAbsent((person, observation.docHash), () => observation);
+      index.byDoc
+          .putIfAbsent((person, observation.docHash), () => [])
+          .add(observation);
     }
     return index;
   }
@@ -519,7 +572,7 @@ class SurpriseMigration {
 
   Future<SurpriseMigrationStatus> prepare(
     FamilyDoc common, {
-    (Iterable<SealedSlot>, SlotSet)? legacySlots,
+    Iterable<SealedSlot>? legacySlots,
     SurpriseMigrationConservation? conservation,
     bool deferConservation = false,
   }) async {
@@ -537,9 +590,15 @@ class SurpriseMigration {
         waiting = SurpriseMigrationStatus.waitingForCapabilities;
       }
       if (!approved) return waiting;
-      if (legacySlots case (final fresh, final stored)) {
-        if (await _observeLegacySlots(fresh, stored, journal)) {
-          journal = await _readMigrationSource(local.readMigrationJournal);
+      journal = await _recoverObservationSpace(journal);
+      var observationFull = false;
+      if (legacySlots != null) {
+        try {
+          if (await _observeLegacySlots(legacySlots, journal)) {
+            journal = await _readMigrationSource(local.readMigrationJournal);
+          }
+        } on EnvelopeTooLargeException {
+          observationFull = true;
         }
       }
       if (!privacyAccepted) {
@@ -554,13 +613,17 @@ class SurpriseMigration {
       }
       final conserveOnly =
           waiting == SurpriseMigrationStatus.waitingForCapabilities;
-      if (conserveOnly && deferConservation) return waiting;
+      if (conserveOnly && deferConservation && !observationFull) return waiting;
       conservation?.invalidate();
       final result = await _prepare(
         common,
         journal,
         conserveOnly: conserveOnly,
         conservation: conserveOnly ? conservation : null,
+        confirmedSlots: {
+          for (final slot in legacySlots ?? const <SealedSlot>[])
+            (slot.header.personId, slot.header.writer): slot,
+        },
       );
       if (result == SurpriseMigrationStatus.waitingForCapabilities) {
         conservation?._retiredSlots = _retiredSlots;
@@ -650,6 +713,7 @@ class SurpriseMigration {
     SurpriseMigrationJournal journal, {
     required bool conserveOnly,
     required SurpriseMigrationConservation? conservation,
+    required Map<(String, String), SealedSlot> confirmedSlots,
   }) async {
     final manifest = _read(
       await transport.getMigration(auth, version: snapshot.version),
@@ -673,6 +737,28 @@ class SurpriseMigration {
       (slot) => !manifested.contains((slot.key, slot.version)),
     )) {
       return SurpriseMigrationStatus.waiting;
+    }
+    final requestIds = {
+      for (final request in manifest.requests)
+        if (request.assignedTo == _me) request.requestId,
+    };
+    final obsoleteContributions = {
+      for (final attempt in journal.attempts.values)
+        if (attempt.kind == MigrationAttemptKind.contribution &&
+            !requestIds.any((id) => attempt.id.startsWith('contribution/$id/')))
+          attempt.id,
+    };
+    if (obsoleteContributions.isNotEmpty ||
+        journal.attempts.values.any(
+          (attempt) =>
+              attempt.kind == MigrationAttemptKind.cutover &&
+              attempt.version < snapshot.version,
+        )) {
+      await local.updateMigrationJournal((j) {
+        j.discardObsoleteContributions(obsoleteContributions);
+        j.discardOlderCuts(snapshot.version);
+      });
+      journal = await _readMigrationSource(local.readMigrationJournal);
     }
     final ownRemote = manifest.inventories
         .where((row) => row.signed.inventory.owner == _me)
@@ -765,6 +851,15 @@ class SurpriseMigration {
       // The digest identifies the exact slot across successive manifests.
       // Reuse a verified local copy when only the list version has changed.
       Uint8List? bytes = journal.sealedSource(key);
+      final confirmed = confirmedSlots[(d['personId'], d['writer'])];
+      if (bytes == null &&
+          confirmed != null &&
+          confirmed.header.revision == row.source.revision) {
+        final candidate = confirmed.bytes;
+        if (await _work(candidate, sha256Hex) == row.source.sha256) {
+          bytes = candidate;
+        }
+      }
       if (bytes == null && row.available) {
         final got = await transport.getSlot(
           auth,
@@ -775,20 +870,20 @@ class SurpriseMigration {
         if (got is V2SlotStale) throw const SurpriseMigrationRetry();
         if (got is V2SlotOk &&
             got.version == snapshot.version &&
-            got.slotVersion == row.version) {
+            got.slotVersion == row.version &&
+            await _work(got.data, sha256Hex) == row.source.sha256) {
           bytes = got.data;
         }
       }
-      if (bytes != null && await _work(bytes, sha256Hex) == row.source.sha256) {
+      if (bytes != null) {
+        rawSlots[row.source.sourceId] = bytes;
+        // A retired row can still be the only sealed copy without a receipt.
         if (journal.sealedSource(key) == null &&
             observations.byKey[key]?.hasInlineSlot != true &&
             !journal.hasAcknowledgement(key)) {
           unpublishedCache[key] = bytes;
         }
-      } else {
-        bytes = null;
       }
-      if (bytes != null) rawSlots[row.source.sourceId] = bytes;
       rows.add(_slotRow(row, bytes: bytes));
     }
     final ring = await local.readKeyring();
@@ -946,6 +1041,7 @@ class SurpriseMigration {
     required[localCommonRef.sourceId] = localCommonRef;
     final conversion = await _convert(opened.values, required.values);
     final covered = await _covered(conversion, conversion.doc, required.keys);
+    var awaitingEvidence = true;
     var complete = true;
     for (final source in required.values) {
       final existing = requests[source.sourceId];
@@ -969,6 +1065,13 @@ class SurpriseMigration {
         continue;
       }
       complete = false;
+      awaitingEvidence &=
+          opened[source.sourceId]?.proven == true &&
+          opened[source.sourceId]?.web == null &&
+          conversion.decisions[source.sourceId]?.any(
+                (decision) => decision.outcome == LegacyRecordOutcome.ambiguous,
+              ) ==
+              true;
       final d = source.descriptor;
       final writer = d['owner'] ?? d['writer'];
       // Prefer the original owner. An unanswered request to that owner
@@ -1017,14 +1120,18 @@ class SurpriseMigration {
             .hasPendingMigrationUndo()) {
       return SurpriseMigrationStatus.waiting;
     }
-    if (!complete ||
-        !_active.every(inventories.containsKey) ||
+    if (!_active.every(inventories.containsKey) ||
         snapshot.devices.any(
           (d) => !d.revoked && d.commonFormat < kCommonEnvelopeV4Version,
         ) ||
         view.pending.isNotEmpty ||
         view.members.any((id) => !_active.contains(id))) {
       return SurpriseMigrationStatus.waiting;
+    }
+    if (!complete) {
+      return awaitingEvidence && !assignedRequest
+          ? SurpriseMigrationStatus.waitingForEvidence
+          : SurpriseMigrationStatus.waiting;
     }
     try {
       await _cut(journal, required, opened, conversion);
@@ -1212,39 +1319,94 @@ class SurpriseMigration {
     );
   }
 
-  /// Save a receipt even before acceptance, when the legacy round is
-  /// actually able to open the authenticated published row.
-  Future<void> observeLegacySlots(
-    Iterable<SealedSlot> fresh,
-    SlotSet stored,
-  ) async {
+  final _observedLegacySlots = <SealedSlot>{};
+
+  /// Whether this round preserved the exact published slot for the cut.
+  bool observedLegacySlot(SealedSlot slot) =>
+      _observedLegacySlots.contains(slot);
+
+  /// Save receipts for exact snapshot rows, including before acceptance.
+  Future<void> observeLegacySlots(Iterable<SealedSlot> confirmed) async {
     if (!approved) return;
-    await _observeLegacySlots(
-      fresh,
-      stored,
+    final journal = await _recoverObservationSpace(
       await local.readMigrationJournal(),
     );
+    await _observeLegacySlots(confirmed, journal);
+  }
+
+  /// Older journals can be full after the current row has dropped a tombstone.
+  Future<SurpriseMigrationJournal> _recoverObservationSpace(
+    SurpriseMigrationJournal journal,
+  ) async {
+    if (journal.remainingPendingBytes >= 2 * kSlotPlainBytes) return journal;
+    final index = await _Observations.read(journal, run);
+    final groups = <(_ObservationWriter, String), List<_Observation>>{};
+    for (final observation in index.byKey.values) {
+      if (!view.selfEntitled(observation.person)) continue;
+      groups
+          .putIfAbsent((observation.origin, observation.docHash), () => [])
+          .add(observation);
+    }
+    final current = {
+      for (final row in snapshot.slots)
+        (row.personId, row.deviceId, row.version),
+    };
+    final pinned = journal.pinnedSources;
+    final discard = <MigrationSourceKey>{};
+    for (final group in groups.values) {
+      if (group.length < 2) continue;
+      group.sort((a, b) => b.rowVersion.compareTo(a.rowVersion));
+      final newest = group.first;
+      final older = group
+          .skip(1)
+          .where(
+            (observation) =>
+                observation.rowVersion < newest.rowVersion &&
+                observation.receivedAt < newest.receivedAt &&
+                observation.key.revision < newest.key.revision &&
+                !pinned.contains(observation.key) &&
+                !current.contains((
+                  observation.person,
+                  observation.writer,
+                  observation.rowVersion,
+                )),
+          );
+      if (older.isEmpty) continue;
+      final receipt = await _observationJson(journal, newest);
+      final raw = journal.sealedSource(newest.key);
+      if (raw == null && receipt['slot'] is! String) continue;
+      final row = V2MigrationRow(
+        source: V2MigrationSourceRef.fromDescriptor(
+          _jsonMap(receipt['descriptor']),
+        ),
+        version: newest.rowVersion,
+        available: false,
+      );
+      if (await _fromObservation(row, receipt, rawSlot: raw) != null) {
+        discard.addAll(older.map((observation) => observation.key));
+      }
+    }
+    if (discard.isEmpty) return journal;
+    await local.updateMigrationJournal(
+      (j) => j.discardSupersededObservations(discard),
+    );
+    return _readMigrationSource(local.readMigrationJournal);
   }
 
   Future<bool> _observeLegacySlots(
-    Iterable<SealedSlot> fresh,
-    SlotSet stored,
+    Iterable<SealedSlot> confirmed,
     SurpriseMigrationJournal journal,
   ) async {
     final parsed = {
-      for (final slot in fresh)
+      for (final slot in confirmed)
         '${slot.header.personId}/${slot.header.writer}': slot,
     };
     final state = await local.readState();
-    final byId = <String, (V2MigrationRow, Uint8List)>{};
+    final byId = <String, (V2MigrationRow, SealedSlot)>{};
     for (final ref in snapshot.slots) {
       final writer = view.entitled(ref.deviceId, ref.personId);
       if (writer == null || !_active.contains(ref.deviceId)) continue;
-      final slot =
-          parsed[ref.key] ??
-          (state.slotVersions[ref.key] == ref.version
-              ? stored.slotOf(ref.personId, ref.deviceId)
-              : null);
+      final slot = parsed[ref.key];
       if (slot == null) continue;
       final h = slot.header;
       final floor = state.minSlotRevisions[ref.key];
@@ -1262,14 +1424,22 @@ class SurpriseMigration {
         'sha256': await _work(slot.bytes, sha256Hex),
       });
       final key = _key(descriptor);
-      if (journal.hasOriginal(key) || journal.hasAcknowledgement(key)) continue;
+      final original = journal.original(key);
+      if (journal.hasAcknowledgement(key) ||
+          (original != null &&
+              _isObservation(original) &&
+              journal.remainingPendingBytes >= 2 * slot.bytes.length)) {
+        _observedLegacySlots.add(slot);
+        continue;
+      }
+      if (original != null && !_isObservation(original)) continue;
       byId[descriptor.sourceId] = (
         V2MigrationRow(
           source: descriptor,
           version: ref.version,
           available: true,
         ),
-        slot.bytes,
+        slot,
       );
     }
     if (byId.isEmpty) return false;
@@ -1277,31 +1447,57 @@ class SurpriseMigration {
       view: view,
       actorId: _me,
       keyring: await local.readKeyring(),
-      rows: byId.values.map((entry) => _slotRow(entry.$1, bytes: entry.$2)),
+      rows: byId.values.map(
+        (entry) => _slotRow(entry.$1, bytes: entry.$2.bytes),
+      ),
     );
-    return _saveObservations(journal, [
+    final observed = [
       for (final entry in byId.entries)
         if (opened[entry.key]?.source case final result? when result.proven)
           (entry.value.$1, result, entry.value.$2),
+    ];
+    final saved = await _saveObservations(journal, [
+      for (final (row, source, slot) in observed) (row, source, slot.bytes),
     ]);
+    _observedLegacySlots.addAll(observed.map((entry) => entry.$3));
+    return saved;
   }
 
   Future<bool> _saveObservations(
     SurpriseMigrationJournal journal,
-    Iterable<(V2MigrationRow, LegacyOpenedSource, Uint8List)> observed, {
-    Map<MigrationSourceKey, Uint8List> sealedSources = const {},
+    List<(V2MigrationRow, LegacyOpenedSource, Uint8List)> observed, {
+    Map<MigrationSourceKey, Uint8List>? sealedSources,
   }) async {
     final pending =
         <MigrationSourceKey, (V2MigrationRow, LegacyOpenedSource)>{};
-    final sealed = {...sealedSources};
+    final sealed = sealedSources ?? <MigrationSourceKey, Uint8List>{};
+    final replacements = <(V2MigrationRow, FamilyDoc)>[];
     for (final (row, read, bytes) in observed) {
       final key = _key(row.source);
-      if (journal.hasOriginal(key) || journal.hasAcknowledgement(key)) continue;
+      final original = journal.original(key);
+      if (original != null && !_isObservation(original)) continue;
+      if (journal.hasAcknowledgement(key)) continue;
+      if (row.available &&
+          (original == null ||
+              journal.remainingPendingBytes < 2 * bytes.length)) {
+        replacements.add((row, read.doc));
+      }
+      if (original != null) continue;
       pending[key] = (row, read);
       if (journal.sealedSource(key) == null) sealed[key] = bytes;
     }
-    if (pending.isEmpty && sealed.isEmpty) return false;
-    final originals = await _work(
+    if (pending.isEmpty && sealed.isEmpty && replacements.isEmpty) return false;
+    final old = journal.originals;
+    // The receipt behind the published inventory stays while there is room:
+    // swapping it for a newer one publishes the inventory after every upload.
+    final kept = journal.remainingPendingBytes >= 2 * kSlotPlainBytes
+        ? _inventoryOrigins(journal)
+        : const <String?>{};
+    final pinned = {
+      ...journal.pinnedSources,
+      ...old.keys.where((key) => kept.contains(key.sourceId)),
+    };
+    final (originals, superseded) = await _work(
       (
         pending,
         sealed,
@@ -1311,9 +1507,44 @@ class SurpriseMigration {
         _etag,
         _active.toList()..sort(),
         view.self.recordDigest,
+        replacements,
+        {
+          for (final entry in old.entries)
+            if (replacements.isNotEmpty &&
+                !pinned.contains(entry.key) &&
+                _isObservation(entry.value))
+              entry.key: (
+                entry.value,
+                journal.sealedSource(entry.key)?.length ?? 0,
+              ),
+        },
       ),
       (input) {
         var budget = input.$3;
+        final latest = {
+          for (final (row, doc) in input.$9)
+            _observationWriter(row.source.descriptor): (row, doc),
+        };
+        final superseded = <MigrationSourceKey>{};
+        for (final entry in input.$10.entries) {
+          final (bytes, sealedLength) = entry.value;
+          final receipt = _jsonMap(_bytesToJson.convert(bytes));
+          final descriptor = _jsonMap(receipt['descriptor']);
+          final replacement = latest[_observationWriter(descriptor)];
+          if (replacement == null ||
+              receipt['at'] is! int ||
+              (receipt['at'] as int) >= input.$5 ||
+              receipt['rowVersion'] is! int ||
+              (receipt['rowVersion'] as int) >= replacement.$1.version! ||
+              entry.key.revision >= replacement.$1.source.revision ||
+              !replacement.$2.covers(
+                FamilyDoc.fromJson(_jsonMap(receipt['doc'])),
+              )) {
+            continue;
+          }
+          superseded.add(entry.key);
+          budget += bytes.length + sealedLength;
+        }
         void charge(int bytes) {
           budget -= bytes;
           if (budget < 0) {
@@ -1350,10 +1581,12 @@ class SurpriseMigration {
           charge(bytes.length);
           originals[entry.key] = bytes;
         }
-        return originals;
+        return (originals, superseded);
       },
     );
+    if (originals.isEmpty && sealed.isEmpty && superseded.isEmpty) return false;
     await local.updateMigrationJournal((j) {
+      j.discardSupersededObservations(superseded);
       sealed.forEach(j.retainVerifiedSealedSource);
       originals.forEach(j.retainEncodedOriginal);
     });
@@ -1369,18 +1602,31 @@ class SurpriseMigration {
     final observer = contributor?.deviceId ?? _me;
     final signing = contributor?.keys.signing ?? view.self.signingKey;
     final at = json['at'];
+    final observedVersion = json['rowVersion'];
+    final descriptor = row.source.descriptor;
     if (at is! int ||
-        at > snapshot.version ||
         json['etag'] != '"$at"' ||
+        observedVersion is! int ||
         row.version == null ||
-        row.version! > at ||
-        (row.retirementVersion != null && at >= row.retirementVersion!) ||
-        row.source.descriptor['kind'] != 'slot' ||
+        descriptor['kind'] != 'slot' ||
+        descriptor['listId'] != _listId ||
+        descriptor['syncId'] != auth.syncId ||
         json['observerRecord'] == null ||
         json['active'] is! List) {
       return null;
     }
     final slot = _slotRow(row);
+    if (!legacyReceiptChronology(
+      current: _anchor,
+      view: view,
+      writer: slot.identity.writer,
+      receivedAt: at,
+      observedVersion: observedVersion,
+      currentRowVersion: slot.version,
+      retirementVersion: row.retirementVersion,
+    )) {
+      return null;
+    }
     final currentView = contributor == null
         ? view
         : await registry.viewFor(
@@ -1414,9 +1660,8 @@ class SurpriseMigration {
         !active.contains(observer) ||
         !active.contains(slot.identity.writer) ||
         !before.selfEntitled(slot.identity.personId) ||
-        writer?.recordDigest != slot.identity.writerRecord ||
-        (row.retirementVersion != null &&
-            !view.explicitlyRevoked.contains(slot.identity.writer))) {
+        slot.identity.epoch > before.epoch ||
+        writer?.recordDigest != slot.identity.writerRecord) {
       return null;
     }
     final proof = await _work(
@@ -1426,16 +1671,31 @@ class SurpriseMigration {
         row.source.sha256,
         writer!.signingKey,
         json['doc'],
+        slot.identity,
+        _listId,
       ),
       (input) async {
         final bytes = input.$1 ?? decodeBase64Url(input.$2 as String);
         if (sha256Hex(bytes) != input.$3) return null;
         final sealed = SealedSlot.parse(bytes);
+        final h = sealed.header;
+        final expected = input.$6;
+        if (h.listId != input.$7 ||
+            h.personId != expected.personId ||
+            h.writer != expected.writer ||
+            h.epoch != expected.epoch ||
+            h.kid != expected.kid ||
+            h.revision != expected.revision) {
+          return null;
+        }
         if (!await sealed.verifySignature(input.$4)) return null;
         return (sealed.header.policy, FamilyDoc.fromJson(_jsonMap(input.$5)));
       },
     );
-    if (proof == null) return null;
+    if (proof == null ||
+        !legacyScopeContentsMatch(proof.$2, slot.identity.personId)) {
+      return null;
+    }
     return LegacyOpenedSource(
       sourceId: row.source.sourceId,
       syncId: auth.syncId,
@@ -1444,7 +1704,7 @@ class SurpriseMigration {
       slot: slot.identity,
       personId: slot.identity.personId,
       policy: proof.$1,
-      rowVersion: slot.version,
+      rowVersion: observedVersion,
       seen: _readMarks(json['seen']),
       writerPersonId: writer.personId,
       planInboxSeen: _readMarks(json['ps']),
@@ -1621,17 +1881,41 @@ class SurpriseMigration {
     final secret = await _secret(forSending: true);
     if (secret == null) return;
     conservation?._checkPacing();
+    final seen = SyncUploadClockException.seenStamp(
+      await local.common(),
+      local.node,
+    );
     final key = _key(request.source);
     final id = 'contribution/${request.requestId}/${secret.kid ?? 'simple'}';
     final previous = journal.attempts[id];
     final LegacyContributionEnvelope envelope;
+    final Hlc? stamp;
     if (previous != null) {
-      envelope = await _work(
-        previous.bytes,
-        (bytes) =>
-            LegacyContributionEnvelope.fromJson(_bytesToJson.convert(bytes)),
+      (envelope, stamp) = await _work(
+        (
+          previous.bytes,
+          _contributionHeader(request, secret.mode, secret.kid),
+          registry.recordByDigest(view.self.recordDigest)!,
+          secret.bytes,
+        ),
+        (input) async {
+          final saved = LegacyContributionEnvelope.fromJson(
+            _bytesToJson.convert(input.$1),
+          );
+          final opened = await saved.open(
+            expected: input.$2,
+            record: input.$3,
+            commonSecret: input.$4,
+          );
+          return (saved, FamilyDoc.fromJson(opened.records).maxStamp);
+        },
       );
     } else {
+      stamp = await _work(
+        payload.records,
+        (records) => FamilyDoc.fromJson(records).maxStamp,
+      );
+      SyncUploadClockException.check(stamp, seen: seen);
       final serialized = await _work(
         (
           _contributionHeader(request, secret.mode, secret.kid),
@@ -1673,13 +1957,16 @@ class SurpriseMigration {
       });
     }
     await _checkContributionVersion();
-    Future<V2MigrationResult<V2MigrationReceipt>> publish() =>
-        transport.putMigrationSource(
-          auth,
-          version: snapshot.version,
-          request: request,
-          envelope: envelope,
-        );
+    Future<V2MigrationResult<V2MigrationReceipt>> publish() {
+      SyncUploadClockException.check(stamp, seen: seen);
+      return transport.putMigrationSource(
+        auth,
+        version: snapshot.version,
+        request: request,
+        envelope: envelope,
+      );
+    }
+
     final result = await (conservation?._write(publish) ?? publish());
     if (result is V2MigrationOk<V2MigrationReceipt>) {
       await local.updateMigrationJournal(
@@ -1838,13 +2125,9 @@ class SurpriseMigration {
             final originRef = V2MigrationSourceRef.fromDescriptor(
               _jsonMap(observed['descriptor']),
             );
-            final writer = originRef.descriptor['writer'];
             final rowVersion = observed['rowVersion'];
             if (originRef.sourceId == origin &&
                 originRef.descriptor['kind'] == 'slot' &&
-                writer is String &&
-                _active.contains(writer) &&
-                !view.revoked.contains(writer) &&
                 rowVersion is int) {
               original = _slotRow(
                 V2MigrationRow(
@@ -2111,10 +2394,44 @@ class SurpriseMigration {
     SurpriseMigrationJournal journal,
   ) async {
     final hash = await _work(doc, _docHash);
-    final observation = observations.byDoc[(person, hash)];
+    final observation = _preferObservations(
+      observations.byDoc[(person, hash)] ?? const [],
+      journal,
+    ).firstOrNull;
     return observation == null
         ? null
         : _receiptFromObservation(journal, observation);
+  }
+
+  static Set<String?> _inventoryOrigins(SurpriseMigrationJournal journal) => {
+    for (final entry
+        in journal.inventory?.inventory.entries ??
+            const <LegacyInventoryEntry>[])
+      entry.originSourceId,
+  };
+
+  List<_Observation> _preferObservations(
+    Iterable<_Observation> candidates,
+    SurpriseMigrationJournal journal,
+  ) {
+    final previous = _inventoryOrigins(journal);
+    final versions = {for (final row in snapshot.slots) row.key: row.version};
+    int rank(_Observation observation) {
+      if (!_active.contains(observation.writer) ||
+          view.revoked.contains(observation.writer)) {
+        return view.explicitlyRevoked.contains(observation.writer) ? 3 : 4;
+      }
+      if (previous.contains(observation.key.sourceId)) return 0;
+      return versions['${observation.person}/${observation.writer}'] ==
+              observation.rowVersion
+          ? 1
+          : 2;
+    }
+
+    return candidates.toList()..sort((a, b) {
+      final order = rank(a).compareTo(rank(b));
+      return order != 0 ? order : a.key.sourceId.compareTo(b.key.sourceId);
+    });
   }
 
   final _receipts = <MigrationSourceKey, Future<LegacyAdoptionReceipt>>{};
@@ -2256,20 +2573,49 @@ class SurpriseMigration {
       }
     }
     if (confirmed == null) {
-      for (final observation in observations.byKey.values) {
+      final coveredTombstones = <(String, String, String)>{};
+      final coveredDocs = <String, FamilyDoc>{};
+      for (final observation in _preferObservations(
+        observations.byKey.values,
+        journal,
+      )) {
         final person = observation.person;
         if (!view.selfEntitled(person)) continue;
         final current = stored[person]?.scope;
-        final lostTombstone = observation.tombstones.any(
+        final lostTombstones = observation.tombstones.where(
           (entry) => current?.record(entry.$1, entry.$2)?.isDeleted != true,
         );
-        if (!lostTombstone) continue;
-        final doc = await _work(
-          journal.original(observation.key)!,
-          (bytes) => FamilyDoc.fromJson(
+        if (lostTombstones.isEmpty) continue;
+        final (doc, live) = await _work(journal.original(observation.key)!, (
+          bytes,
+        ) {
+          final doc = FamilyDoc.fromJson(
             _jsonMap(_jsonMap(_bytesToJson.convert(bytes))['doc']),
-          ),
+          );
+          final live = FamilyDoc(
+            listId: doc.listId,
+            collections: {
+              for (final collection in doc.collections.entries)
+                if (collection.value.values.any((record) => !record.isDeleted))
+                  collection.key: {
+                    for (final record in collection.value.values)
+                      if (!record.isDeleted) record.id: record,
+                  },
+            },
+          );
+          return (doc, live);
+        });
+        final covered =
+            coveredDocs[person] ?? current ?? FamilyDoc.empty(doc.listId);
+        final tombstones = lostTombstones.map(
+          (entry) => (person, entry.$1, entry.$2),
         );
+        if (tombstones.every(coveredTombstones.contains) &&
+            covered.covers(live)) {
+          continue;
+        }
+        coveredTombstones.addAll(tombstones);
+        coveredDocs[person] = covered.merge(doc);
         result.add(
           await _localSource(
             person,
@@ -2477,6 +2823,7 @@ class SurpriseMigration {
       remember: false,
       mode: mode,
     );
+    SyncUploadClockException.checkDoc(reopened.doc, local.node);
     if ((await _covered(conversion, reopened.doc, required.keys)).length !=
         required.length) {
       throw const EnvelopeAuthException(
@@ -2509,6 +2856,7 @@ class SurpriseMigration {
         );
       });
     }
+    SyncUploadClockException.checkDoc(reopened.doc, local.node);
     final result = await transport.putList(
       auth,
       version: snapshot.version,
@@ -2544,6 +2892,7 @@ class SurpriseMigration {
     int? coverage,
     bool forceReseal = false,
   }) async {
+    SyncUploadClockException.checkDoc(doc, local.node);
     final Uint8List bytes;
     final List<Map<String, Object?>> packages;
     if (mode == CommonKeyMode.simple) {
@@ -2798,6 +3147,7 @@ class SurpriseMigration {
     required Future<T> Function<T>(Future<T> Function()) withinLock,
     bool handoffWebCommon = false,
   }) async {
+    HlcClock.checkDrift(remote.doc.maxStamp, nowMillis: _now);
     var journal = await local.readMigrationJournal();
     final legacy =
         !journal.fullInstalled &&
@@ -2883,6 +3233,9 @@ class SurpriseMigration {
       [
         for (final entry in commonSources.entries)
           _commonSource(entry.value, entry.key),
+        if (local case final RecoveryMigrationLocal recovery when readOnly)
+          for (final source in recovery.recoveryOpenedSlots)
+            if (view.selfEntitled(source.personId!)) source,
         for (final entry in evidence.entries)
           if (entry.value.source case final source?
               when refs[entry.key] == null ||
@@ -3040,6 +3393,7 @@ class SurpriseMigration {
       final installed = await local.installFullCommon(
         next,
         replacing: current,
+        authenticatedRemote: remote.doc,
         fromNode: remote.header.writer,
         beforeInstall: recordCoverage,
       );
@@ -3055,7 +3409,13 @@ class SurpriseMigration {
       await recordCoverage();
     }
     await local.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
-    if (!legacy) await local.mergeCommon(next, fromNode: remote.header.writer);
+    if (!legacy) {
+      await local.mergeFullCommon(
+        next,
+        authenticatedRemote: remote.doc,
+        fromNode: remote.header.writer,
+      );
+    }
     if (!readOnly) {
       final acknowledged = {
         ...confirmedSources.keys,
@@ -3160,9 +3520,7 @@ class SurpriseMigration {
     // remaining audience, even when the service already disabled access.
     if (_fullHealth().departedDevices.isNotEmpty &&
         remote.header.mode == CommonKeyMode.epoch) {
-      return _settled(
-        _fullOutcome(syncedDoc: installed, confirmed: confirmed),
-      );
+      return _settled(_fullOutcome(syncedDoc: installed, confirmed: confirmed));
     }
     Future<V2SyncOutcome> failed(Object error, StackTrace stack) async {
       if (_capacityError(error)) {
@@ -3189,6 +3547,7 @@ class SurpriseMigration {
 
     final String id;
     final V2SnapshotUpload upload;
+    final FamilyDoc uploaded;
     try {
       final key = _key(await _commonRef(installed));
       final retired = state.revokedWebCredentials.toList()..sort();
@@ -3213,6 +3572,8 @@ class SurpriseMigration {
         remember: false,
         mode: remote.header.mode,
       );
+      uploaded = check.doc;
+      SyncUploadClockException.checkDoc(uploaded, local.node);
       if (!await _work((
         check.doc,
         installed,
@@ -3255,6 +3616,7 @@ class SurpriseMigration {
     return () async {
       final V2WriteResult result;
       try {
+        SyncUploadClockException.checkDoc(uploaded, local.node);
         result = await transport.putList(
           auth,
           version: snapshot.version,

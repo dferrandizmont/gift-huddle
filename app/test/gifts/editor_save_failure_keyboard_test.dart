@@ -377,7 +377,6 @@ void main() {
         ),
         keyboardClosed: closed,
       );
-      expect(find.text('Cometa'), findsOneWidget);
       final save = tester.widget<FilledButton>(
         find.descendant(
           of: editor,
@@ -385,6 +384,17 @@ void main() {
         ),
       );
       expect(save.onPressed, isNotNull);
+      // Al volver arriba, lo escrito sigue y el teclado no se reabre solo.
+      await tester.scrollUntilVisible(
+        find.text('Cometa'),
+        -60,
+        scrollable: find
+            .descendant(of: editor, matching: find.byType(Scrollable))
+            .first,
+      );
+      await settle(tester);
+      expect(find.text('Cometa'), findsOneWidget);
+      expect(tester.testTextInput.isVisible, !closed);
     },
     size: _phone,
     overrides: [

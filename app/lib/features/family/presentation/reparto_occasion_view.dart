@@ -37,6 +37,7 @@ import '../../gifts/presentation/gift_editor_screen.dart';
 import '../../gifts/presentation/pending_gift_delete.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
+import '../application/gift_logic.dart';
 import '../application/gifts_notice.dart';
 import '../application/wish_service.dart';
 import '../../gifts/presentation/wish_editor.dart' show wishProblemText;
@@ -513,7 +514,11 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
         canAdd: !hidden,
         // Sin regalos a la vista y con algo por leer.
         unreadText: reading.pending && cards[i].item.gifts.isEmpty
-            ? giftsSlotText(l10n, reading)
+            ? giftsSlotText(
+                l10n,
+                reading,
+                reconnect: ref.watch(giftsReconnectProvider),
+              )
             : null,
         occasion: occasion,
         occasionTitle: title,
@@ -753,10 +758,7 @@ class _Band extends StatelessWidget {
     final t = RegalosTokens.of(context);
     final now = clock.now();
     final day = occasionDayMonth(occasion, now);
-    final next = nextDateOf(occasion, now);
-    final days = next
-        ?.difference(DateTime(now.year, now.month, now.day))
-        .inDays;
+    final days = daysUntil(occasion, now);
     final colors = _bandColors(t, theme);
     final toBuy = gifts.where((g) => !g.status.isBoughtOrLater).length;
     final dateText = longDayMonth(day.month, day.day, l10n.localeName);
@@ -1186,10 +1188,8 @@ class _RecipientCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    var cents = 0;
-    for (final g in gifts) {
-      cents += g.actualCents ?? g.plannedCents ?? 0;
-    }
+    final cents = totalsOf(gifts).expectedCents;
+    final hasPrice = gifts.any((g) => g.hasPrice);
     // Con letra grande el nombre y el resumen no caben lado a lado: el resumen
     // baja debajo del nombre, para que el nombre no se quede en dos letras.
     final large = isLargeText(context);
@@ -1197,7 +1197,7 @@ class _RecipientCard extends StatelessWidget {
         ? (unreadText!.isEmpty ? '\u00A0' : unreadText!)
         : gifts.isEmpty
         ? l10n.repartoOccasionNothingIn(occasionTitle)
-        : '${gifts.length} · ${cents > 0 ? formatCents(cents, l10n.localeName) : l10n.familyNoPrice}';
+        : '${gifts.length} · ${hasPrice ? formatCents(cents, l10n.localeName) : l10n.familyNoPrice}';
     final Widget name = RepartoAnchor(
       stage: stage,
       id: repartoNameAnchor(recipient.id),

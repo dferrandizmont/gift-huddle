@@ -28,6 +28,7 @@ import '../../family/application/family_actions.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/application/hidden_gifts.dart';
 import '../../family/domain/delete_impact.dart';
 import '../../family/domain/family_errors.dart';
 import '../../family/domain/next_occasion.dart';
@@ -36,6 +37,8 @@ import '../../family/presentation/giver_person_flow.dart';
 import '../../family/presentation/giver_sheet.dart';
 import '../../family/presentation/occasion_sheet.dart';
 import '../../family/presentation/person_sheet.dart';
+import '../../gifts/presentation/revoked_notice.dart';
+import '../../sync/presentation/delete_reach.dart';
 import '../../sync/application/sync_v2_engine.dart' show V2RevokedException;
 import '../../web_device/application/web_sync_engine.dart'
     show WebOperationException;
@@ -121,8 +124,8 @@ class ManageScreen extends ConsumerWidget {
   /// Texto del botón de añadir.
   final String addLabel;
 
-  /// Abre el alta.
-  final VoidCallback onAdd;
+  /// Abre el alta; sin él no se ofrece añadir.
+  final VoidCallback? onAdd;
 
   /// Todas las filas; las archivadas no se pintan aquí.
   final List<ManageEntry> entries;
@@ -167,18 +170,19 @@ class ManageScreen extends ConsumerWidget {
         deleted: deleted,
         onDeletedGone: deletedGone,
       ),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-        // En el móvil, a todo el ancho con los márgenes de la lista; con
-        // dos paneles, compacto y a la izquierda, a 16 como el título y
-        // los filetes.
-        child: panes || embedded
-            ? Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: addButton,
-              )
-            : addButton,
-      ),
+      if (onAdd != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          // En el móvil, a todo el ancho con los márgenes de la lista; con
+          // dos paneles, compacto y a la izquierda, a 16 como el título y
+          // los filetes.
+          child: panes || embedded
+              ? Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: addButton,
+                )
+              : addButton,
+        ),
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
         child: Text(l10n.manageArchiveHint, style: t.styles.meta),
@@ -421,7 +425,8 @@ class ManagePeopleScreen extends ConsumerWidget {
       embedded: embedded,
       title: l10n.navPeople,
       addLabel: l10n.obPeopleAdd,
-      onAdd: list.onAdd,
+      // Quitado este móvil de la familia, no se añaden personas.
+      onAdd: ref.watch(giftsHiddenByRemovalProvider) ? null : list.onAdd,
       entries: list.entries,
     );
   }
@@ -453,7 +458,12 @@ ManageList managePeopleEntries(BuildContext context, WidgetRef ref) {
       defaultColorIndex: full.recipients.length,
     );
     if (result != null) {
-      await saveRecipient(ref, l10n, result);
+      final gone = context.mounted
+          ? recordGoneNotice(context, person?.name ?? result.name)
+          : null;
+      if (!await saveRecipient(ref, l10n, result, original: person)) {
+        gone?.call();
+      }
     }
   }
 
@@ -540,7 +550,10 @@ ManageList manageGiversEntries(BuildContext context, WidgetRef ref) {
       defaultColorIndex: full.allGivers.length,
     );
     if (result != null) {
-      await controller.upsertGiver(result);
+      final gone = context.mounted
+          ? recordGoneNotice(context, giverNameFor(l10n, giver ?? result))
+          : null;
+      if (!await saveGiver(ref, result, original: giver)) gone?.call();
     }
   }
 
@@ -782,8 +795,13 @@ Future<void> _confirmImpactDelete(
     final confirmed = await showRegalosDialog<DeleteImpact>(
       context,
       avoidKeyboard: false,
-      builder: (dialogContext) =>
-          _ImpactDialog(title: title, shown: shown, body: body, l10n: l10n),
+      builder: (dialogContext) => _ImpactDialog(
+        title: title,
+        shown: shown,
+        body: body,
+        l10n: l10n,
+        reachesOthers: deleteReachesOthers(ref),
+      ),
     );
     open = false;
     subscription.close();
@@ -843,7 +861,11 @@ class _ImpactDialog extends StatelessWidget {
     required this.shown,
     required this.body,
     required this.l10n,
+    required this.reachesOthers,
   });
+
+  /// Ver [deleteReachesOthers].
+  final bool reachesOthers;
 
   final String title;
   final ValueNotifier<({DeleteImpact? impact, bool changed})> shown;
@@ -864,7 +886,10 @@ class _ImpactDialog extends StatelessWidget {
               : [
                   if (state.changed) l10n.deleteImpactChanged,
                   ...body(impact).where((part) => part.isNotEmpty),
-                  l10n.deleteIrreversible,
+                  if (reachesOthers)
+                    l10n.deleteIrreversible
+                  else
+                    l10n.deleteCannotUndo,
                 ].join(' ');
           return Column(
             mainAxisSize: MainAxisSize.min,
@@ -924,7 +949,10 @@ Future<void> _confirmDelete(
     title: title,
     body: [
       ...body.where((part) => part.isNotEmpty),
-      l10n.deleteIrreversible,
+      if (deleteReachesOthers(ref))
+        l10n.deleteIrreversible
+      else
+        l10n.deleteCannotUndo,
     ].join(' '),
     confirmLabel: l10n.actionEliminate,
     cancelLabel: l10n.actionCancel,

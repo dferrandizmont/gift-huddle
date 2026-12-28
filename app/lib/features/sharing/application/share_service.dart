@@ -90,7 +90,10 @@ class ShareService {
     final floor = await _readSupportedFloor();
     final epoch = await _usesEpochExchange(floor);
     final local = await AppSyncV2Local.load(_ref);
-    if (await syncServiceRevoked(_ref)) {
+    if (await syncServiceRevoked(
+      _ref,
+      inheritedSharedList: identity.inheritedSharedList,
+    )) {
       throw const ExchangeNotAllowedException(
         'este móvil ya no es de la familia',
       );

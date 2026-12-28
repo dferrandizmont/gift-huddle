@@ -7,6 +7,7 @@ import '../../../core/motion/sheet_motion.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart'
     show regalosDialogPrimaryStyle;
 import '../../../core/widgets/sheet_parts.dart';
@@ -226,11 +227,11 @@ class _SurpriseNoticeSheetState extends ConsumerState<SurpriseNoticeSheet>
       _busy = true;
       _failed = false;
     });
-    final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
     void close() {
-      if (_closed || !navigator.mounted) return;
+      if (_closed) return;
       _closed = true;
-      navigator.pop(true);
+      closeRoute(route, true);
     }
 
     final saving = ref

@@ -79,7 +79,7 @@ async function setup(...guests: Actor[]) {
     return json(res);
   };
   await ok(await request("PUT", "", host, { ...snapshot, deviceId: host.device }), 201);
-  const approve = async (guest: Actor) => {
+  const approve = async (guest: Actor, withCheckpoint = false) => {
     const invite = await call("POST", path + "/invites", { key: host.key, body: { offer: { v: 2, host: { d: host.device }, c: b64u(rand(32)) } } });
     expect(invite.status).toBe(201);
     const { inviteId } = await json<{ inviteId: string }>(invite);
@@ -90,7 +90,13 @@ async function setup(...guests: Actor[]) {
       answer, serviceCredentialVerifier: b64u(await sha256(decodeB64Url(guest.key, 32)!)),
     } })).status).toBe(201);
     expect((await request("POST", scoped + "/reveal", host, { reveal: { v: 2, n: b64u(rand(32)) } })).status).toBe(200);
-    await ok(await request("POST", scoped + "/approve", host, { package: { c: "opaque" }, role: guest.web ? "web" : "device" }));
+    const checkpointHash = async (part: string, text: string) =>
+      b64u(await sha256(utf8.encode(`gift-huddle-pairing-checkpoint-${part}-v1\0${text}`)));
+    const checkpoint = withCheckpoint ? {
+      common: await checkpointHash("common", common),
+      registry: await checkpointHash("registry", canonicalJson(registry)),
+    } : undefined;
+    await ok(await request("POST", scoped + "/approve", host, { package: { c: "opaque" }, role: guest.web ? "web" : "device", checkpoint }));
     return publicPath;
   };
   for (const guest of guests) {
@@ -137,7 +143,22 @@ async function fails(res: Response, status: number, code: string) {
 }
 
 describe("legacy migration", () => {
-  it("can cut after approved invitations expire without installation acknowledgements", async () => {
+  it("reports self-departure only to the credential that completed it", async () => {
+    const departing = await actor("nora", "nora");
+    const removed = await actor("leo", "leo");
+    const h = await setup(departing, removed);
+    await h.ok(await h.request("POST", "/revoke", departing, { deviceId: departing.device }));
+    await h.ok(await h.request("POST", "/revoke", h.host, { deviceId: removed.device }));
+
+    const receipt = await h.request("GET", "/migration", departing);
+    expect(receipt.headers.get("X-GH-Self-Departure")).toBe("1");
+    await fails(receipt, 403, "revoked");
+    const refused = await h.request("GET", "/migration", removed);
+    expect(refused.headers.get("X-GH-Self-Departure")).toBe("0");
+    await fails(refused, 403, "revoked");
+  });
+
+  it.each([false, true])("can cut after approved invitations expire without acknowledgements (checkpoint: %s)", async (withCheckpoint) => {
     const installed = await actor("nora", "nora");
     const uncollected = await actor("leo", "leo");
     const h = await setup();
@@ -146,13 +167,20 @@ describe("legacy migration", () => {
       h.registry.vouches.push(await declaration(h.host, guest));
     }
     await h.ok(await h.request("PUT", "", h.host, h.snapshot));
-    const collected = await h.approve(installed);
-    await h.approve(uncollected);
+    const collected = await h.approve(installed, withCheckpoint);
+    const incomplete = await h.approve(uncollected, withCheckpoint);
     await h.announce();
     const before = h.version;
     await h.announce(uncollected);
     expect(h.version).toBe(before);
     expect((await call("GET", collected + "/result", { key: installed.key })).status).toBe(200);
+    if (withCheckpoint) {
+      expect((await call("GET", incomplete + "/result", { key: uncollected.key })).status).toBe(200);
+      await h.announce(uncollected);
+      expect(h.version).toBe(before);
+      const downloaded = await call("GET", collected + "/checkpoint", { key: installed.key });
+      expect(downloaded.status).toBe(200);
+    }
     await fails(await h.cut(), 409, "common_format_unannounced");
 
     const ns = env.LISTS_V2.jurisdiction("eu");

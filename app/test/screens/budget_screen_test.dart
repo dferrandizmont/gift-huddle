@@ -56,6 +56,54 @@ String _fieldText(WidgetTester tester, Finder field) =>
 void main() {
   const tall = Size(390, 2200);
 
+  screenTest('el precio real del regalo decidido no se vuelve a descontar', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await tester.runAsync(() async {
+      final c = familyOf(phone);
+      await c.upsertOccasion(
+        const Occasion(
+          id: 'fiesta',
+          kind: OccasionKind.custom,
+          rawKind: 'custom',
+          name: 'Fiesta',
+          month: 12,
+          day: 1,
+          recurring: true,
+          archived: false,
+          budgetCents: 10000,
+        ),
+      );
+      await c.upsertGift(
+        const Gift(
+          id: 'paid',
+          recipientId: 'nora',
+          giverId: 'us',
+          occasionId: 'fiesta',
+          title: 'Libro',
+          status: GiftStatus.decided,
+          rawStatus: 'decided',
+          plannedCents: 4000,
+          actualCents: 3500,
+          surprise: false,
+          year: 2026,
+        ),
+      );
+    });
+    await pumpRegalos(tester, phone);
+    await _openBudget(tester, phone);
+    final budget = _budgeted(phone);
+    expect(budget.spentCents, 3500);
+    expect(budget.pendingCents, 0);
+    expect(budget.leftIfBoughtCents, 6500);
+    expect(
+      find.bySemanticsLabel(eur('Si compras lo que falta, te quedarás con 65 €')),
+      findsOneWidget,
+    );
+  }, size: tall);
+
   screenTest(
     'sin presupuesto: «Sin presupuesto», Queda sin cifra y un acceso para '
     'ponerlo; nunca «de 0 €» ni «Te pasas»',

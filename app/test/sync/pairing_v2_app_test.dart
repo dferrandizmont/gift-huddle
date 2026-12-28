@@ -1834,25 +1834,13 @@ void main() {
   test('ataque (hallazgo 2): una lista v2 borrada no deja a los móviles sin '
       'salida: estrenan generación y pueden volver a invitar', () async {
     final (a, b) = await pairedV2();
-    final storeA = a.container.read(familyStoreProvider);
     final storeB = b.container.read(familyStoreProvider);
     final old = (await storeB.readSyncV2())!.syncId;
     final oldKey = b.container
         .read(familyControllerProvider.notifier)
         .familyKey;
-    // Alguien (el último móvil, o la caducidad) borra la lista del servidor.
-    final idA = (await storeA.readSyncV2())!;
-    final keysA = (await a.container.read(deviceKeysStoreProvider).read())!;
-    final authA = V2Auth(
-      syncId: idA.syncId,
-      deviceId: idA.deviceId,
-      credential: keysA.serviceCredential,
-    );
-    final client = worker.client();
-    expect(
-      await client.deleteList(authA, version: worker.versionOf(old)!),
-      isA<V2WriteOk>(),
-    );
+    worker.expireListForTesting(old);
+    expect(worker.hasList(old), isFalse);
     // B lo ve al sincronizar: syncId, clave y registro nuevos, sin subir nada.
     await b.container.read(syncControllerProvider.notifier).syncNow();
     final fresh = (await storeB.readSyncV2())!;
@@ -1905,14 +1893,14 @@ void main() {
 
   test('«Borrar todo» relee tras un 412 y sale si entró otro móvil', () async {
     String? stoppedPath;
+    var joined = false;
     final steps = <(String, int)>[];
     final transport = SyncV2Client(
       base: Uri.parse('https://sync.test'),
       openSocket: worker.socket,
       sendRequest: (method, uri, {body, headers = const {}}) async {
-        if (method == 'DELETE' &&
-            uri.path == stoppedPath &&
-            steps.length == 1) {
+        if (method == 'DELETE' && uri.path == stoppedPath && !joined) {
+          joined = true;
           worker.addCredentialForTesting(
             uri.pathSegments.last,
             'nora-phone',
@@ -1947,7 +1935,13 @@ void main() {
 
     await a.container.read(eraseAllProvider).eraseServerCopy();
 
-    expect(steps, [('GET', 200), ('DELETE', 412), ('GET', 200), ('POST', 200)]);
+    expect(steps, [
+      ('GET', 200),
+      ('GET', 200),
+      ('DELETE', 412),
+      ('GET', 200),
+      ('POST', 200),
+    ]);
     expect(worker.hasList(old.syncId), isTrue);
     expect(worker.devicesOf(old.syncId), {
       old.deviceId: true,

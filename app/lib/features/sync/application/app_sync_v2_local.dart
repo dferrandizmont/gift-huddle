@@ -325,9 +325,23 @@ class AppSyncV2Local
       .hasPendingMigrationUndoWithinLock();
 
   @override
+  Future<void> mergeFullCommon(
+    FamilyDoc doc, {
+    required FamilyDoc authenticatedRemote,
+    required String fromNode,
+  }) => _ref
+      .read(familyControllerProvider.notifier)
+      .mergeCommonWithinLock(
+        doc,
+        authenticatedRemote: authenticatedRemote,
+        fromNode: fromNode,
+      );
+
+  @override
   Future<bool> installFullCommon(
     FamilyDoc doc, {
     required FamilyDoc replacing,
+    required FamilyDoc authenticatedRemote,
     required String fromNode,
     required Future<void> Function() beforeInstall,
   }) => _ref
@@ -335,6 +349,7 @@ class AppSyncV2Local
       .installMigratedCommonWithinLock(
         doc,
         replacing: replacing,
+        authenticatedRemote: authenticatedRemote,
         fromNode: fromNode,
         beforeInstall: beforeInstall,
       );

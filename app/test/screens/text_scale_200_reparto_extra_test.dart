@@ -120,7 +120,7 @@ void main() {
       await tester.tap(find.text('Reparto').last);
       await settle(tester);
       await tester.scrollUntilVisible(
-        find.text('Total'),
+        find.text('Total estimado'),
         200,
         scrollable: _vertical,
       );

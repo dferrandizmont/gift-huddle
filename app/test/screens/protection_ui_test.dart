@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
@@ -323,6 +324,57 @@ void main() {
   const tall = Size(390, 1500);
 
   group('hoja de protección', () {
+    for (final (width, scale) in const [(320.0, 2.0), (390.0, 3.1)]) {
+      screenTest(
+        'la fila no parte palabras con letra grande (${width.round()}, x$scale)',
+        (tester, phone) async {
+          await seedSample(tester, phone);
+          await pumpRegalos(tester, phone);
+          await tester.scrollUntilVisible(
+            find.text('Nora'),
+            80,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await settle(tester);
+          await tester.tap(find.text('Nora').first);
+          await settle(tester);
+          await tester.tap(
+            find.byTooltip('Editar persona').hitTestable().first,
+            warnIfMissed: false,
+          );
+          await settle(tester);
+          final title = find.text('Regalos en secreto');
+          await tester.scrollUntilVisible(
+            title,
+            200,
+            scrollable: find.byType(Scrollable).hitTestable().last,
+          );
+          await settle(tester);
+          for (final text in [
+            title,
+            find.text('Desactivados'),
+            find.textContaining('no vea sus regalos'),
+          ]) {
+            final paragraph = tester.renderObject<RenderParagraph>(
+              find.descendant(
+                of: text,
+                matching: find.byType(RichText),
+                matchRoot: true,
+              ),
+            );
+            expect(
+              paragraph.getMinIntrinsicWidth(double.infinity),
+              lessThanOrEqualTo(paragraph.size.width + 0.5),
+              reason: paragraph.text.toPlainText(),
+            );
+          }
+        },
+        size: Size(width, 844),
+        textScale: scale,
+        overrides: _overrides(),
+      );
+    }
+
     screenTest(
       'sin proteger: explica, pide, confirma y desactiva con confirmación',
       (tester, phone) async {
@@ -914,7 +966,7 @@ void main() {
           find.byKey(const ValueKey<String>('secret-block:nora')),
           findsOneWidget,
         );
-        await tapText(tester, 'Reyes');
+        await tapText(tester, 'Reyes 2027');
         expect(
           find.byKey(const ValueKey<String>('secret-block:nora')),
           findsOneWidget,

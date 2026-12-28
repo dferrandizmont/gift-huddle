@@ -39,6 +39,20 @@ class JoinInvitePresence {
   /// sin ninguna que la recoja ([closeAll]).
   final _routes = <Object, Route<dynamic>>{};
 
+  /// Lo que hace cada pantalla abierta con un enlace que llega ([offer]).
+  final _takers = <Object, bool Function(String)>{};
+
+  /// Ofrece a la pantalla de unirse que se ve el enlace que acaba de llegar:
+  /// lo coge si está en el formulario o su invitación ya no sirve.
+  bool offer(String inviteId) {
+    for (final entry in _takers.entries) {
+      if (_routes[entry.key]?.isCurrent == true && entry.value(inviteId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool get isActive => _owners.isNotEmpty;
 
   /// Quita de [navigator] las pantallas de unirse que sigan abiertas (las
@@ -225,6 +239,7 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
   void dispose() {
     _presence._owners.remove(this);
     _presence._routes.remove(this);
+    _presence._takers.remove(this);
     _link.dispose();
     _name.dispose();
     super.dispose();
@@ -284,6 +299,7 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
     super.initState();
     _presence = ref.read(joinInvitePresenceProvider);
     _presence._owners.add(this);
+    _presence._takers[this] = _takeLink;
     final initial = widget.initialInvite;
     // Con el nombre ya escrito o aceptado (bienvenida, lector de QR) se abre la
     // invitación sin más. Con un enlace que llega solo (App Link) no: antes la
@@ -295,6 +311,27 @@ class _JoinInviteScreenState extends ConsumerState<JoinInviteScreen> {
       _v2Invite = _inviteIdOf(initial);
       _v2Name = deviceNameToSend(ref, widget.deviceName);
     }
+  }
+
+  /// Un enlace nuevo con esta pantalla abierta: si la invitación de antes ha
+  /// caducado o ha fallado (o aún no se ha pedido ninguna), se rellena el
+  /// formulario con él, sin tener que salir. A media entrada no se toca nada.
+  bool _takeLink(String inviteId) {
+    if (!mounted || !ref.read(pairingV2AvailableProvider)) return false;
+    if (_v2Invite != null &&
+        !const {
+          PairingV2GuestPhase.gone,
+          PairingV2GuestPhase.failed,
+          PairingV2GuestPhase.cancelled,
+        }.contains(ref.read(pairingV2GuestProvider).phase)) {
+      return false;
+    }
+    setState(() {
+      _link.text = inviteId;
+      _v2Invite = null;
+      _v2Error = null;
+    });
+    return true;
   }
 
   String? _inviteIdOf(String text) {

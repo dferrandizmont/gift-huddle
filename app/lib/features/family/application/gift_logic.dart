@@ -96,13 +96,20 @@ class GiftFilter {
     bool clearStatus = false,
     bool? needsBuy,
     bool? needsWrap,
-  }) => GiftFilter(
-    occasionId: clearOccasion ? null : (occasionId ?? this.occasionId),
-    giverId: clearGiver ? null : (giverId ?? this.giverId),
-    status: clearStatus ? null : (status ?? this.status),
-    needsBuy: needsBuy ?? this.needsBuy,
-    needsWrap: needsWrap ?? this.needsWrap,
-  );
+  }) {
+    final selectStatus = !clearStatus && status != null;
+    final selectBuy = !selectStatus && needsBuy == true;
+    final selectWrap = !selectStatus && !selectBuy && needsWrap == true;
+    return GiftFilter(
+      occasionId: clearOccasion ? null : (occasionId ?? this.occasionId),
+      giverId: clearGiver ? null : (giverId ?? this.giverId),
+      status: clearStatus || selectBuy || selectWrap
+          ? null
+          : status ?? this.status,
+      needsBuy: !selectStatus && !selectWrap && (needsBuy ?? this.needsBuy),
+      needsWrap: !selectStatus && !selectBuy && (needsWrap ?? this.needsWrap),
+    );
+  }
 }
 
 /// Los pares de regalos casi iguales en que entra [candidate] si se guarda.
@@ -173,11 +180,9 @@ int? daysUntil(Occasion occasion, DateTime now) {
 
 /// Cuánto gasta y prevé la casa en un grupo de regalos.
 BudgetTotals totalsOf(Iterable<Gift> gifts) {
-  var planned = 0;
-  var spent = 0;
+  var totals = const BudgetTotals();
   for (final gift in gifts) {
-    planned += gift.plannedCents ?? 0;
-    spent += gift.spentCents;
+    totals += gift.costTotals;
   }
-  return BudgetTotals(plannedCents: planned, spentCents: spent);
+  return totals;
 }

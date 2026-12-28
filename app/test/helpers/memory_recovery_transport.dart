@@ -54,6 +54,13 @@ class MemoryRecoveryTransport implements RecoveryTransport {
     }
   }
 
+  void retireList(String sid) {
+    for (final deviceId in _devices[sid]?.keys ?? const <String>[]) {
+      revoke(sid, deviceId);
+    }
+    _devices.remove(sid);
+  }
+
   RecoveryResponse _response(int status, [Object? body, int? revision]) =>
       RecoveryResponse(
         status,
@@ -557,8 +564,12 @@ class MemoryRecoveryTransport implements RecoveryTransport {
         'readVerifier',
         'capsule',
       });
-      if (_rows.values.any((e) => e.sid == sid && e.rotation != null)) {
-        _fail(409, 'recovery_operation_conflict');
+      // One candidate per list; a new attempt replaces its own.
+      if (_rows.entries.any(
+        (e) =>
+            e.key != rid && e.value.sid == sid && e.value.rotation != null,
+      )) {
+        _fail(409, 'recovery_exists');
       }
       final nextId = _bytes32(body['newRecoveryId']);
       final readVerifier = _bytes32(body['readVerifier']);
@@ -567,6 +578,10 @@ class MemoryRecoveryTransport implements RecoveryTransport {
       }
       final capsule = _capsule(body['capsule'], nextId, 1);
       _charge(sid, history: 4, allocate: nextId);
+      if (row.rotation != null) {
+        _closeRotation(row.rotation!, 'recovery_rotation_cancelled');
+        row.rotation = null;
+      }
       final response = _response(201, _ack(nextId, 1, operation: op), 1);
       _rows[nextId] = _Row(sid, principal.deviceId, readVerifier, capsule, 1)
         ..candidate = true;

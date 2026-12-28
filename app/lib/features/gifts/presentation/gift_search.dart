@@ -73,6 +73,10 @@ class GiftSearchField extends StatelessWidget {
         hintStyle: textStyle.copyWith(color: t.textSecondary),
         // Con la letra al doble el aviso baja de línea en vez de cortarse.
         hintMaxLines: dense ? 1 : 2,
+        // Con algo escrito, el aviso ya no guarda su alto: con letra grande
+        // dejaba el campo de dos líneas, con el texto arriba y la lupa y la
+        // cruz en medio.
+        maintainHintSize: false,
         isDense: true,
         filled: true,
         fillColor: t.field,

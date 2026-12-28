@@ -11,6 +11,7 @@ import '../../../core/sync/recovery_locator.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/recovery_store.dart';
 import '../data/recovery_transport.dart';
+import '../data/sync_transport.dart' show SyncFailure, SyncTransportException;
 import '../data/sync_transport_v2.dart';
 import 'recovery_controller.dart';
 import 'recovery_engine.dart';
@@ -34,6 +35,7 @@ class RecoveryStatus {
     this.canDismissFailure = false,
     this.canCancel = true,
     this.postponed = false,
+    this.retryAt,
   });
   final RecoveryReadiness readiness;
   final String? cause;
@@ -50,9 +52,9 @@ class RecoveryStatus {
   /// by itself, and one the family needs is not to be cancelled.
   final bool canCancel;
 
-  /// The server takes no more copies for now, and the one it has does not open
-  /// what the family has published since its keys changed.
+  /// The current copy lacks keys and its daily update limit has been reached.
   final bool postponed;
+  final DateTime? retryAt;
   bool get hasPendingRestore => phase != null && phase != RecoveryPhase.active;
 }
 
@@ -111,20 +113,44 @@ class RecoveryMaintenance {
   static bool _isUpdate(Map<String, Object?>? pending) =>
       pending?['kind'] == RecoveryMaintenanceKind.update.name;
 
+  static bool _awaitingRotation(Map<String, Object?>? pending) =>
+      pending?['kind'] == RecoveryMaintenanceKind.rotate.name &&
+      (pending?['intent'] as Map?)?['phase'] == 'awaitConfirmation';
+
+  /// Whether new words waiting for the person already carry this phone's keys.
+  /// The copy of the old words may lack them, or may not say which it has (an
+  /// earlier version, a restored phone): that alone does not undo the change.
+  Future<bool> _rotationHasKeys(Map<String, Object?>? pending) async =>
+      _awaitingRotation(pending) &&
+      await exporter.coversKeys(sid, (pending!['intent'] as Map)['keys']) !=
+          false;
+
   /// Null unless the family has keys that its copy lacks: then, the least to
   /// wait before trying again. Until that copy is saved, the code alone may
   /// not open the list.
   Future<Duration?> missingKeysRetry() async {
     final pending = await store.readMaintenance(sid);
-    if (pending != null && !_isUpdate(pending)) return null;
+    if (pending != null && !_isUpdate(pending) && !_awaitingRotation(pending)) {
+      return null;
+    }
     final material = await store.readMaterial(sid);
     if (material == null ||
         material['retired'] == true ||
-        await family.recoveryDirty() == null ||
-        await exporter.coversKeys(sid, material['keys']) != false) {
+        await exporter.coversKeys(sid, material['keys']) != false ||
+        await _rotationHasKeys(pending)) {
       return null;
     }
-    return pending == null ? _mergeWait(material) : _wait(pending);
+    return _isUpdate(pending) ? _wait(pending) : _mergeWait(material);
+  }
+
+  Future<Duration?> publicationRetry() async {
+    final pending = await store.readMaintenance(sid);
+    if (!const {'create', 'rotate'}.contains(pending?['kind'])) return null;
+    final intent = pending!['intent'] as Map;
+    if (intent['cause'] != null || intent['phase'] == 'awaitConfirmation') {
+      return null;
+    }
+    return _wait(pending);
   }
 
   /// See [_mergeKeysAfter].
@@ -149,8 +175,34 @@ class RecoveryMaintenance {
     final pending = await store.readMaintenance(sid);
     final material = await store.readMaterial(sid);
     if (pending != null) {
-      final cause = (pending['intent'] as Map)['cause'] as String?;
+      final intent = pending['intent'] as Map;
+      final cause = intent['cause'] as String?;
       if (!_isUpdate(pending)) {
+        final wait = _wait(pending);
+        if (wait > Duration.zero) {
+          return RecoveryStatus(
+            RecoveryReadiness.updatePending,
+            cause: 'rate_limited',
+            retryAt: DateTime.fromMillisecondsSinceEpoch(
+              intent['retryAt'] as int,
+            ),
+          );
+        }
+        if (intent['phase'] == 'awaitConfirmation') {
+          return const RecoveryStatus(
+            RecoveryReadiness.confirmationPending,
+            cause: 'rotation_confirmation_required',
+          );
+        }
+        if (intent['phase'] == 'cleanup' &&
+            intent['closeCause'] == null &&
+            cause == null) {
+          return const RecoveryStatus(
+            RecoveryReadiness.updatePending,
+            cause: 'cancellation_pending',
+            canCancel: false,
+          );
+        }
         return RecoveryStatus(
           cause == null
               ? RecoveryReadiness.updatePending
@@ -159,13 +211,14 @@ class RecoveryMaintenance {
         );
       }
       final ready = await _ready(material);
+      final failure = cause ?? await store.readFailure(sid);
       return RecoveryStatus(
-        cause != null
+        failure != null
             ? RecoveryReadiness.needsAttention
             : ready && material?['wordsConfirmed'] == true
             ? RecoveryReadiness.prepared
             : RecoveryReadiness.updatePending,
-        cause: cause,
+        cause: failure,
         canCancel: cause != null && ready,
         postponed: !ready && _wait(pending) > _longWait,
       );
@@ -274,7 +327,9 @@ class RecoveryMaintenance {
       return;
     }
     if (record['kind'] == RecoveryMaintenanceKind.rotate.name &&
-        intent['request'] != null) {
+        intent['request'] != null &&
+        (intent['requiresConfirmation'] != true ||
+            intent['confirmed'] == true)) {
       // A lost commit response must not restore obsolete material and discard
       // the only delivery of an already active code. Listing is read-only; if
       // it fails the exact intent and its withheld words remain retryable.
@@ -320,8 +375,22 @@ class RecoveryMaintenance {
         ...intent,
         'phase': 'cleanup',
         'closeCause': null,
+        'retryAt': null,
+        'cause': null,
       });
-      await resume();
+      try {
+        await resume();
+      } on RecoveryTransportException catch (error) {
+        if (!error.retryable) rethrow;
+      } on SyncTransportException catch (error) {
+        if (!const {
+          SyncFailure.network,
+          SyncFailure.server,
+          SyncFailure.rateLimited,
+        }.contains(error.failure)) {
+          rethrow;
+        }
+      }
       return;
     }
     await store.closeMaintenance(sid, null);
@@ -374,6 +443,7 @@ class RecoveryMaintenance {
     await store.prepareMaintenance(sid, kind, {
       'phase': 'capture',
       'source': sid,
+      if (kind == RecoveryMaintenanceKind.rotate) 'requiresConfirmation': true,
       'operationId': encodeBase64Url(secureRandomBytes(16)),
       'entropy': code == null
           ? material!['entropy']
@@ -396,8 +466,8 @@ class RecoveryMaintenance {
   /// other changes come back with the list, so they wait their turn and leave
   /// room for the changes of keys in the server's daily limit.
   Future<void> maintain({bool localEditsPending = false}) async {
-    final pending = await store.readMaintenance(sid);
-    final material = await store.readMaterial(sid);
+    var pending = await store.readMaintenance(sid);
+    var material = await store.readMaterial(sid);
     if (material == null || material['retired'] == true) {
       if (pending != null) {
         await resume(localEditsPending: localEditsPending);
@@ -409,6 +479,30 @@ class RecoveryMaintenance {
         (await family.recoveryBlockers()).person) {
       if (pending?['kind'] == RecoveryMaintenanceKind.retire.name) {
         return resume();
+      }
+      final rotation = pending?['intent'] as Map?;
+      if (pending?['kind'] == RecoveryMaintenanceKind.rotate.name &&
+          const {'commit', 'finish'}.contains(rotation?['phase'])) {
+        // A lost commit response can leave the replacement active.
+        final candidate = RecoveryCode(
+          decodeBase64Url(rotation!['entropy'] as String),
+        );
+        final candidateId = (await deriveRecoveryLocator(candidate)).recoveryId;
+        final rows = await _listRecoveries();
+        final active = rows
+            .where(
+              (row) =>
+                  row.deviceId == auth.deviceId &&
+                  row.recoveryId == candidateId,
+            )
+            .firstOrNull;
+        if (active != null) {
+          material = {
+            ...material,
+            'entropy': rotation['entropy'],
+            'recoveryId': candidateId,
+          };
+        }
       }
       final code = RecoveryCode(decodeBase64Url(material['entropy'] as String));
       final locator = await deriveRecoveryLocator(code);
@@ -438,6 +532,23 @@ class RecoveryMaintenance {
       await resume();
       return;
     }
+    final coversKeys = await exporter.coversKeys(sid, material['keys']);
+    if (_awaitingRotation(pending)) {
+      if (coversKeys != false || await _rotationHasKeys(pending)) {
+        final rows = await _listRecoveries();
+        final current = rows
+            .where((row) => row.deviceId == auth.deviceId)
+            .firstOrNull;
+        if (current?.recoveryId == material['recoveryId'] &&
+            current?.revision == material['revision'] &&
+            current?.state == RecoveryMetadataState.rotationPending) {
+          return;
+        }
+      }
+      // The PUT that refreshes the active copy cancels any remote candidate.
+      await store.closeMaintenance(sid, 'recovery_rotation_cancelled');
+      pending = null;
+    }
     if (pending != null) {
       if (_isUpdate(pending) && _wait(pending) > Duration.zero) return;
       return resume(
@@ -448,9 +559,8 @@ class RecoveryMaintenance {
     if (localEditsPending) return;
     final floor = await family.readCommonFormatFloor();
     final formatAdvanced = floor > (material['commonFormatFloor'] as int? ?? 2);
-    if (formatAdvanced || await family.recoveryDirty() != null) {
-      final missingKeys =
-          await exporter.coversKeys(sid, material['keys']) == false;
+    final missingKeys = coversKeys == false;
+    if (formatAdvanced || missingKeys || await family.recoveryDirty() != null) {
       if (missingKeys && _mergeWait(material) > Duration.zero) return;
       if (!formatAdvanced && !missingKeys) {
         final since = [
@@ -491,6 +601,13 @@ class RecoveryMaintenance {
     }
   }
 
+  int _retryAt(RecoveryResponse response) {
+    final seconds = int.tryParse(response.headers['retry-after'] ?? '');
+    return now()
+        .add(Duration(seconds: (seconds ?? 60).clamp(1, 86400)))
+        .millisecondsSinceEpoch;
+  }
+
   Future<void> resume({bool localEditsPending = false}) async {
     for (var step = 0; step < 8; step++) {
       final record = await store.readMaintenance(sid);
@@ -499,6 +616,7 @@ class RecoveryMaintenance {
         record['kind'] as String,
       );
       var intent = Map<String, Object?>.from(record['intent'] as Map);
+      if (intent['phase'] != 'cleanup' && _wait(record) > Duration.zero) return;
       Future<void> advance(Map<String, Object?> fields) async {
         intent = {...intent, ...fields}..remove('cause');
         await store.advanceMaintenance(sid, record, intent);
@@ -592,14 +710,10 @@ class RecoveryMaintenance {
             });
           case 'send':
             final r = await _send(RecoveryRequest.fromJson(intent['request']));
-            if (kind == RecoveryMaintenanceKind.update && r.status == 429) {
-              // Not accepted. The next try captures the keys of that moment.
-              final seconds = int.tryParse(r.headers['retry-after'] ?? '');
+            if (kind != RecoveryMaintenanceKind.retire && r.status == 429) {
               await advance({
-                'phase': 'capture',
-                'retryAt': now()
-                    .add(Duration(seconds: (seconds ?? 60).clamp(1, 86400)))
-                    .millisecondsSinceEpoch,
+                if (kind == RecoveryMaintenanceKind.update) 'phase': 'capture',
+                'retryAt': _retryAt(r),
               });
               return;
             }
@@ -713,10 +827,43 @@ class RecoveryMaintenance {
             }
             await advance({
               'phase': kind == RecoveryMaintenanceKind.rotate
-                  ? 'commit'
+                  ? 'awaitConfirmation'
                   : 'finish',
+              if (kind == RecoveryMaintenanceKind.rotate)
+                'requiresConfirmation': true,
             });
+          case 'awaitConfirmation':
+            return;
           case 'commit':
+            if (intent['confirmed'] != true) {
+              // Older builds could have sent a commit before showing the code.
+              final rows = await _listRecoveries();
+              final current = rows
+                  .where((row) => row.deviceId == auth.deviceId)
+                  .firstOrNull;
+              if (current?.recoveryId == locator.recoveryId) {
+                await advance({
+                  'phase': 'finish',
+                  'revision': current!.revision,
+                });
+              } else if (current?.recoveryId == old!['recoveryId'] &&
+                  current!.state == RecoveryMetadataState.rotationPending) {
+                await advance({
+                  'phase': 'awaitConfirmation',
+                  'requiresConfirmation': true,
+                });
+              } else {
+                await store.closeMaintenance(
+                  sid,
+                  // With no copy left, the old words open nothing either.
+                  current == null
+                      ? 'recovery_retired'
+                      : 'recovery_rotation_cancelled',
+                  retired: current == null,
+                );
+              }
+              continue;
+            }
             final r = await _send(
               RecoveryRequest(
                 'POST',
@@ -725,6 +872,10 @@ class RecoveryMaintenance {
                 body: const {'v': 2},
               ),
             );
+            if (r.status == 429) {
+              await advance({'retryAt': _retryAt(r)});
+              return;
+            }
             _expect(r, {200});
             await advance({'phase': 'finish', 'commitReceipt': r.toJson()});
           case 'finish':
@@ -744,7 +895,7 @@ class RecoveryMaintenance {
               },
               if (kind == RecoveryMaintenanceKind.create ||
                   kind == RecoveryMaintenanceKind.rotate)
-                'wordsConfirmed': false,
+                'wordsConfirmed': intent['confirmed'] == true,
             });
             await family.clearRecoveryDirty(intent['dirty'] as String?);
             return;

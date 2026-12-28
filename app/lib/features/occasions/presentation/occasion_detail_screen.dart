@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -30,6 +32,7 @@ import '../../../core/widgets/desktop_add_gift_button.dart';
 import '../../../core/widgets/gift_status_l10n.dart';
 import '../../../core/widgets/gift_status_map.dart';
 import '../../../core/widgets/person_avatar.dart';
+import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/status_checkbox.dart';
@@ -40,7 +43,16 @@ import '../../../core/widgets/tabler_icons.dart';
 import 'occasion_expand_route.dart';
 import 'occasion_garland.dart';
 import '../../../core/widgets/stroke_icon.dart';
+import '../../../core/layout/window_class.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../deliveries/presentation/content_fade.dart';
+import '../../deliveries/presentation/delivery_review_sheet.dart';
+import '../../deliveries/presentation/delivery_actions.dart';
+import '../../deliveries/presentation/delivery_widgets.dart';
+import '../../deliveries/presentation/edition_widgets.dart';
+import '../../deliveries/presentation/fold_section.dart';
+import '../../deliveries/presentation/gift_line.dart';
+import '../../family/application/deliveries.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
@@ -58,7 +70,9 @@ import '../../gifts/presentation/gift_actions.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
 import '../../gifts/presentation/wish_editor.dart';
 import '../../gifts/presentation/wish_plan_note.dart';
+import 'budget_sheet.dart';
 import '../../settings/presentation/occasion_scope.dart';
+import '../application/occasion_add_action.dart';
 
 /// El tema de una ocasión: el de su tipo (Papá Noel, Tió, Reyes, cumpleaños,
 /// Año Nuevo Chino, boda...) o, en una ocasión «Otra», el de su color y su
@@ -113,7 +127,8 @@ class _Body extends ConsumerStatefulWidget {
   ConsumerState<_Body> createState() => _BodyState();
 }
 
-class _BodyState extends ConsumerState<_Body> {
+class _BodyState extends ConsumerState<_Body>
+    with SingleTickerProviderStateMixin {
   String get occasionId => widget.occasionId;
   bool get fromPeople => widget.fromPeople;
 
@@ -123,21 +138,49 @@ class _BodyState extends ConsumerState<_Body> {
   // Para saber si lo que cambia en las filas llegó de otro móvil.
   int _seenRemote = 0;
 
+  // La celebración que se mira; `null`, la que toca ahora.
+  int? _year;
+
+  // El regalo que se acaba de apuntar desde aquí.
+  String? _added;
+
+  // Lo que va bajo los años entra con un fundido al cambiar de año.
+  late final ContentFade _yearFade;
+
+  // El atajo del teclado apunta lo mismo que el botón.
+  late final OccasionAddAction _addAction;
+
+  @override
+  void initState() {
+    super.initState();
+    _yearFade = ContentFade(this);
+    _addAction = ref.read(occasionAddActionProvider);
+  }
+
   @override
   void dispose() {
+    _addAction.clear(this);
     _highlight.dispose();
+    _yearFade.dispose();
     super.dispose();
   }
+
+  // La página, por debajo del hueco de los avisos: lo que se abre desde aquí
+  // lo lee de este contexto, no del de la pantalla.
+  final GlobalKey _page = GlobalKey();
+
+  BuildContext get _below => _page.currentContext ?? context;
 
   /// Abre el editor y, al volver, ilumina la fila guardada.
   Future<void> _openEditor({Gift? gift, String? recipientId}) async {
     final saved = await openGiftEditor(
-      context,
+      _below,
       gift: gift,
       occasionId: occasionId,
       recipientId: recipientId,
     );
     if (saved != null && mounted) {
+      if (gift == null) setState(() => _added = saved);
       _highlight.highlight(saved);
     }
   }
@@ -177,6 +220,7 @@ class _BodyState extends ConsumerState<_Body> {
     // compras pendientes».
     final reading = ref.watch(giftsNoticeProvider);
     if (occasion == null) {
+      _addAction.clear(this);
       return Scaffold(
         body: SafeArea(
           child: ContentWidth(
@@ -198,23 +242,63 @@ class _BodyState extends ConsumerState<_Body> {
     final people = view.recipients;
     final peopleById = view.recipientsById;
     final givers = view.giversById;
+    // Cada celebración tiene sus regalos: la de ahora (la última durante un
+    // mes, después la siguiente) y las que se quieran mirar.
+    final current =
+        currentEditionYear(occasion, now) ?? occasion.year ?? now.year;
+    final years = {
+      current,
+      ...ref.watch(occasionYearsProvider(occasion.id)),
+    }.toList()..sort((a, b) => b.compareTo(a));
+    var year = years.contains(_year) ? _year! : current;
+    // Apuntado desde una celebración ya pasada, el regalo es de la
+    // siguiente: en cuanto llega, la página va al año en que ha quedado.
+    final added = _added;
+    if (added != null) {
+      bool has(int y) => ref
+          .watch(editionGiftsProvider((occasionId: occasionId, year: y)))
+          .any((g) => g.id == added);
+      final found = has(year) ? year : years.where(has).firstOrNull;
+      if (found != null) {
+        _added = null;
+        if (found != year) _year = year = found;
+      }
+    }
+    final EditionKey edition = (occasionId: occasion.id, year: year);
+    final arrived = editionHasArrived(edition, occasion, now);
+    final isNext = nextDateOf(occasion, now)?.year == year;
+    // Un regalo nuevo es para la celebración que viene: solo se ofrece en ella
+    // y en la que acaba de pasar (desde ahí se salta a la que viene). En una
+    // de otro año quedaría guardado en otra.
+    final offersAdd = year == current || isNext;
+    final editionGifts = [
+      for (final g in ref.watch(editionGiftsProvider(edition)))
+        if (peopleById.containsKey(g.recipientId)) g,
+    ];
+    final mine = [
+      for (final g in editionGifts)
+        if (g.status != GiftStatus.delivered) g,
+    ];
+    // Con entregados hay un plegado al final: se le deja sitio sobre el aviso.
+    final hasDelivered = mine.length < editionGifts.length;
+    final done = [
+      for (final g in editionGifts)
+        if (g.status == GiftStatus.delivered) g,
+    ];
+    // Lo que quedó sin entregar de celebraciones anteriores, a la vista en la
+    // de ahora.
+    final pendingBefore = year != current
+        ? const <Gift>[]
+        : [
+            for (final p in people)
+              for (final g
+                  in ref.watch(personListsProvider(p.id)).pendingBefore)
+                if (g.occasionId == occasion.id) g,
+          ];
     // Quien lo ha cogido de un deseo, por regalo (la lista de la persona dice
-    // lo mismo): en la web los planes no están entre los regalos de la vista y
-    // se añaden desde su motor.
+    // lo mismo).
     final reader = ref.watch(wishReaderProvider);
     final fullPeople = full.allRecipientsById;
-    final lockedNow = ref.watch(lockedPeopleProvider);
-    final mine = [
-      for (final g in [
-        ...view.gifts,
-        for (final p in people)
-          if (!lockedNow.contains(p.id))
-            ...ref.watch(webPlanGiftsProvider(p.id)),
-      ])
-        if (g.occasionId == occasion.id &&
-            peopleById.containsKey(g.recipientId))
-          g,
-    ];
     final planNotes = <String, _PlanNote>{};
     for (final p in people) {
       final rows = ref.watch(wishPlanRowByPlanProvider(p.id));
@@ -233,6 +317,13 @@ class _BodyState extends ConsumerState<_Body> {
     final birthdayPerson = occasion.kind == OccasionKind.birthday
         ? peopleById[occasion.recipientId]
         : null;
+    _addAction.show(
+      this,
+      occasion.id,
+      noAdding || !offersAdd
+          ? null
+          : () => _openEditor(recipientId: birthdayPerson?.id),
+    );
 
     // Las tres entregas de Navidad, por orden del calendario de la fiesta.
     final group = isChristmasKind(occasion)
@@ -245,6 +336,19 @@ class _BodyState extends ConsumerState<_Body> {
             ),
           ))
         : <Occasion>[];
+
+    // El reparto entre las entregas de esta misma Navidad: Reyes cae en el año
+    // siguiente al del Tió y Papá Noel.
+    final season = occasion.month == 1 ? year - 1 : year;
+    final groupGifts = [
+      for (final o in group)
+        ...ref.watch(
+          editionGiftsProvider((
+            occasionId: o.id,
+            year: o.month == 1 ? season + 1 : season,
+          )),
+        ),
+    ];
 
     final toWrap = mine.where(needsWrapping).length;
     final toArrive = mine.where((g) => g.status == GiftStatus.bought).length;
@@ -260,7 +364,8 @@ class _BodyState extends ConsumerState<_Body> {
       for (final p in people)
         p.id: [
           for (final e in ref.watch(wishEntriesProvider(p.id)))
-            if (e.wish.occasionId == occasion.id &&
+            if (!arrived &&
+                e.wish.occasionId == occasion.id &&
                 (e.actions.isOwner || e.actions.plans.isEmpty))
               e,
         ],
@@ -273,7 +378,11 @@ class _BodyState extends ConsumerState<_Body> {
     // Con los regalos ocultos tampoco: se dice una vez y ya está; solo se
     // quedan los deseos, si los hay.
     final bare =
-        mine.isEmpty && !hasWishes && (lockedPeople.isEmpty || noAdding);
+        mine.isEmpty &&
+        done.isEmpty &&
+        pendingBefore.isEmpty &&
+        !hasWishes &&
+        (lockedPeople.isEmpty || noAdding);
 
     // Pendiente de comprar, agrupado por tienda (sin tienda, al final).
     final byStore = <String, List<Gift>>{};
@@ -288,15 +397,24 @@ class _BodyState extends ConsumerState<_Body> {
         return a.toLowerCase().compareTo(b.toLowerCase());
       });
 
-    final dayMonth = occasionDayMonth(occasion, now);
-    final dateText = longDayMonth(dayMonth.month, dayMonth.day, locale);
+    // La fecha es la de la celebración que se mira (la del Año Nuevo Chino
+    // cambia cada año, y la que acaba de pasar no es la que viene).
+    final celebrated = celebrationIn(occasion, year);
+    final dayMonth = celebrated == null
+        ? occasionDayMonth(occasion, now)
+        : (month: celebrated.month, day: celebrated.day);
+    // De otro año, con el año.
+    final dateText = year == now.year || celebrated == null
+        ? longDayMonth(dayMonth.month, dayMonth.day, locale)
+        : fullDate(celebrated, locale);
     final subtitle = birthdayPerson == null
         ? dateText
         : [
             dateText,
             [
               birthdayPerson.name,
-              ?ageText(l10n, birthdayPerson, now),
+              // Los que cumple en esa celebración, no los de hoy.
+              ?ageText(l10n, birthdayPerson, celebrated ?? now),
             ].join(', '),
           ].join(' · ');
 
@@ -364,9 +482,21 @@ class _BodyState extends ConsumerState<_Body> {
       sweep: false,
       child: row,
     );
+    // Quién lo compra: quien cogió el deseo o, si no es «Nosotros», quien
+    // regala.
+    _PlanNote? buyer(Gift g) {
+      final note = planNotes[g.id];
+      if (note != null) return note;
+      final giver = view.resolveGiver(g.giverId);
+      return giver == null || isDefaultUsGiver(giver)
+          ? null
+          : _PlanNote(l10n.occasionBuyer(giverNameFor(l10n, giver)), false);
+    }
+
     Widget buyRow(Gift g) => _BuyRow(
       gift: g,
       person: peopleById[g.recipientId]?.name ?? '',
+      buyer: buyer(g),
       onOpen: () => _openEditor(gift: g),
     );
     Widget ideaRow(Gift g) => _IdeaRow(
@@ -380,7 +510,7 @@ class _BodyState extends ConsumerState<_Body> {
     WidgetBuilder leavingRow(Gift g, Widget row) =>
         (_) => _entrance(0, giftFx(g, row));
 
-    Scaffold scaffold({required bool flying}) {
+    Widget scaffold({required bool flying}) {
       // Se llama una vez por fotograma de estado (`flying` cambia al acabar el
       // viaje): los bloques conservan su orden.
       order = 0;
@@ -392,6 +522,40 @@ class _BodyState extends ConsumerState<_Body> {
       final ideaRows = <AnimatedRowItem>[];
       final buyExits = <String, WidgetBuilder>{};
       final ideaExits = <String, WidgetBuilder>{};
+      // Lo de una celebración que ya ha llegado: por llegar, por entregar y lo
+      // que quedó de antes.
+      final arriveRows = <AnimatedRowItem>[];
+      final giveRows = <AnimatedRowItem>[];
+      final oldRows = <AnimatedRowItem>[];
+      final bottom = <Widget>[];
+      String nameOf(Gift g) => peopleById[g.recipientId]?.name ?? '';
+      Widget line(Gift g) => GiftLine(
+        gift: g,
+        person: nameOf(g),
+        onOpen: () => _openEditor(gift: g),
+      );
+      AnimatedRowItem lineItem(Gift g) =>
+          AnimatedRowItem(id: g.id, child: giftFx(g, line(g)));
+      Widget sectionTitle(String text, int count) => SectionHeader(
+        title: text,
+        trailing: l10n.giftCount(count),
+        bordered: false,
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+      );
+      void sectionOf(
+        List<AnimatedRowItem> rows,
+        String id,
+        String title,
+        List<Gift> gifts,
+      ) {
+        if (gifts.isEmpty) return;
+        rows
+          ..add(
+            AnimatedRowItem(id: id, child: sectionTitle(title, gifts.length)),
+          )
+          ..addAll(gifts.map(lineItem));
+      }
+
       top.add(
         OccasionExpandReveal(
           child: ScreenHeader(
@@ -411,16 +575,29 @@ class _BodyState extends ConsumerState<_Body> {
               fromPeople ? l10n.navPeople : l10n.navOccasions,
             ),
             actions: [
-              if (panes && !noAdding)
+              if (panes && !noAdding && offersAdd)
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
                   child: DesktopAddGiftButton(
                     key: const ValueKey<String>('add-gift-header'),
+                    // Como en la ficha de una persona: con la letra de
+                    // accesibilidad en una tablet, solo el «+».
+                    compact:
+                        MediaQuery.textScalerOf(context).scale(16) > 32 &&
+                        MediaQuery.sizeOf(context).width <
+                            RegalosBreakpoints.desktop,
                     onPressed: () =>
                         _openEditor(recipientId: birthdayPerson?.id),
                   ),
                 ),
               editButton,
+              if (ref
+                  .watch(deliveryReviewProvider)
+                  .any((s) => s.occasion.id == occasion.id))
+                _OccasionMenu(
+                  onReview: () =>
+                      openDeliveryReview(_below, occasionId: occasion.id),
+                ),
             ],
           ),
         ),
@@ -437,32 +614,56 @@ class _BodyState extends ConsumerState<_Body> {
           )
         else if (t.ornament != null)
           head(OccasionExpandReveal(child: _Ornament(tokens: t))),
-        head(
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: days == null
-                ? Text(l10n.occasionPassed, style: t.styles.body)
-                : CountdownCard(
-                    days: days,
-                    title: countdownTitleFor(l10n, occasion, days, peopleById),
-                    date: l10n.todayShort(now),
-                    size: occasion.kind == OccasionKind.birthday
-                        ? CountdownSize.large
-                        : CountdownSize.medium,
-                    flight: expand?.flight,
-                  ),
+        if (years.length > 1)
+          head(
+            EditionYearSelector(
+              years: years,
+              selected: year,
+              onChanged: (value) {
+                _yearFade.run(context);
+                setState(() {
+                  _year = value;
+                  _added = null;
+                });
+              },
+            ),
           ),
-        ),
+      ]);
+      // Hasta aquí (la cabecera y los años) no cambia con el año.
+      final kept = top.length;
+      top.addAll([
+        if (days == null || isNext)
+          head(
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: days == null
+                  ? Text(l10n.occasionPassed, style: t.styles.body)
+                  : CountdownCard(
+                      days: days,
+                      title: countdownTitleFor(
+                        l10n,
+                        occasion,
+                        days,
+                        peopleById,
+                      ),
+                      date: l10n.todayShort(now),
+                      size: occasion.kind == OccasionKind.birthday
+                          ? CountdownSize.large
+                          : CountdownSize.medium,
+                      flight: expand?.flight,
+                    ),
+            ),
+          ),
         if (bare || noAdding)
           block(
             _NoGiftsBlock(
               // En el móvil ya está el «+» flotante.
-              onAdd: panes && !noAdding
+              onAdd: panes && !noAdding && offersAdd
                   ? () => _openEditor(recipientId: birthdayPerson?.id)
                   : null,
             ),
           )
-        else
+        else if (!arrived)
           block(
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
@@ -519,8 +720,101 @@ class _BodyState extends ConsumerState<_Body> {
                     ),
             ),
           ),
+        if (!noAdding && !reading.pending)
+          block(
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: EditionBudgetCard(
+                totals: ref.watch(editionTotalsProvider(edition)),
+                onEdit: () => _editBudget(
+                  occasion,
+                  edition,
+                  ref.read(editionTotalsProvider(edition)).budgetCents,
+                ),
+              ),
+            ),
+          ),
       ]);
-      if (!bare) {
+      if (arrived && !bare && !noAdding) {
+        sectionOf(
+          arriveRows,
+          'arrive-header',
+          l10n.sectionToArrive,
+          mine.where((g) => g.status == GiftStatus.bought).toList(),
+        );
+        sectionOf(
+          giveRows,
+          'give-header',
+          l10n.sectionToGive,
+          mine.where((g) => g.status.index > GiftStatus.bought.index).toList(),
+        );
+        if (ref
+            .watch(deliveryReviewProvider)
+            .any((s) => s.occasion.id == occasion.id)) {
+          top.add(
+            block(
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: FilledButton(
+                  key: const ValueKey<String>('occasion-review'),
+                  onPressed: () =>
+                      openDeliveryReview(_below, occasionId: occasion.id),
+                  child: Text(
+                    l10n.deliveryReviewAction,
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+      }
+      if (pendingBefore.isNotEmpty && !noAdding) {
+        final from = {
+          for (final g in pendingBefore) editionOf(g, occasion)?.year,
+        };
+        sectionOf(
+          oldRows,
+          'old-header',
+          from.length == 1 && from.single != null
+              ? l10n.pendingBeforeYear(from.single!)
+              : l10n.pendingBefore,
+          pendingBefore,
+        );
+      }
+      if (!noAdding) {
+        final notBought = arrived
+            ? mine.where((g) => !g.status.isBoughtOrLater).toList()
+            : const <Gift>[];
+        if (notBought.isNotEmpty) {
+          bottom.add(
+            FoldSection(
+              key: const ValueKey<String>('fold-not-bought'),
+              label: l10n.sectionNotBought(notBought.length),
+              quiet: fromRemote,
+              rows: [for (final g in notBought) lineItem(g)],
+            ),
+          );
+        }
+        // Siempre montada: así, al entregar el primero, también se ilumina.
+        if (done.isNotEmpty || mine.isNotEmpty) {
+          bottom.add(
+            Offstage(
+              offstage: done.isEmpty,
+              child: FoldSection(
+                key: const ValueKey<String>('fold-delivered'),
+                label: l10n.deliveredFold(done.length),
+                quiet: fromRemote,
+                rows: [for (final g in done) lineItem(g)],
+              ),
+            ),
+          );
+        }
+        if (arrived) {
+          bottom.add(ReceivedByPerson(people: people, gifts: editionGifts));
+        }
+      }
+      if (!bare && !arrived) {
         top.addAll([
           block(
             SectionHeader(
@@ -593,7 +887,7 @@ class _BodyState extends ConsumerState<_Body> {
                   notes: planNotes,
                   locked: locked.contains(p.id),
                   group: group,
-                  allGifts: view.gifts,
+                  allGifts: groupGifts,
                   givers: givers,
                   highlight: _highlight,
                   fromRemote: fromRemote,
@@ -709,35 +1003,62 @@ class _BodyState extends ConsumerState<_Body> {
         ),
       );
       final slivers = <Widget>[
-        fixed(top),
-        SliverAnimatedRows(
-          key: const ValueKey('people-rows'),
-          quiet: fromRemote,
-          rows: peopleRows,
-          highlight: _highlight,
-          semanticIndexOffset: counted(peopleRows.length),
-        ),
-        fixed(middle),
-        SliverAnimatedRows(
-          key: const ValueKey('buy-rows'),
-          quiet: fromRemote,
-          exitChildren: buyExits,
-          rows: buyRows,
-          semanticIndexOffset: counted(buyRows.length),
-        ),
-        SliverAnimatedRows(
-          key: const ValueKey('idea-rows'),
-          quiet: fromRemote,
-          exitChildren: ideaExits,
-          rows: ideaRows,
-          semanticIndexOffset: counted(ideaRows.length),
+        fixed(top.sublist(0, kept)),
+        // Lo de cada año entra con un fundido.
+        SliverFadeTransition(
+          opacity: _yearFade.opacity,
+          sliver: SliverMainAxisGroup(
+            slivers: [
+              fixed(top.sublist(kept)),
+              for (final (key, rows) in [
+                ('arrive-rows', arriveRows),
+                ('give-rows', giveRows),
+              ])
+                SliverAnimatedRows(
+                  key: ValueKey(key),
+                  quiet: fromRemote,
+                  rows: rows,
+                  semanticIndexOffset: counted(rows.length),
+                ),
+              SliverAnimatedRows(
+                key: const ValueKey('people-rows'),
+                quiet: fromRemote,
+                rows: peopleRows,
+                highlight: _highlight,
+                semanticIndexOffset: counted(peopleRows.length),
+              ),
+              fixed(middle),
+              SliverAnimatedRows(
+                key: const ValueKey('buy-rows'),
+                quiet: fromRemote,
+                exitChildren: buyExits,
+                rows: buyRows,
+                semanticIndexOffset: counted(buyRows.length),
+              ),
+              SliverAnimatedRows(
+                key: const ValueKey('idea-rows'),
+                quiet: fromRemote,
+                exitChildren: ideaExits,
+                rows: ideaRows,
+                semanticIndexOffset: counted(ideaRows.length),
+              ),
+              SliverAnimatedRows(
+                key: const ValueKey('old-rows'),
+                quiet: fromRemote,
+                rows: oldRows,
+                semanticIndexOffset: counted(oldRows.length),
+              ),
+              fixed(bottom),
+            ],
+          ),
         ),
       ];
-      return Scaffold(
+      final hasFab = !(flying || panes || noAdding) && offersAdd;
+      final page = Scaffold(
         // Mientras el detalle crece, el fondo lo pone el vuelo.
         backgroundColor: flying ? Colors.transparent : null,
         // El «+» se queda a 16 del borde derecho de la columna, no del panel.
-        floatingActionButton: flying || panes || noAdding
+        floatingActionButton: !hasFab
             ? null
             : ContentFloatingButton(
                 maxWidth: columnWidth,
@@ -769,13 +1090,22 @@ class _BodyState extends ConsumerState<_Body> {
                 // Sin barra inferior (tableta, web) la barra del sistema no deja
                 // sitio: el último elemento acabaría debajo.
                 padding: EdgeInsets.only(
-                  bottom: 96 + MediaQuery.paddingOf(context).bottom,
+                  bottom:
+                      (hasFab && hasDelivered
+                          ? deliveryNoticeRoom(context)
+                          : 96) +
+                      MediaQuery.paddingOf(context).bottom,
                 ),
                 slivers: slivers,
               ),
             ),
           ),
         ),
+      );
+      // Los avisos suben sobre el «+» en vez de taparlo.
+      return SnackBarClearance(
+        bottom: hasFab ? SnackBarClearance.overFab : 0,
+        child: KeyedSubtree(key: _page, child: page),
       );
     }
 
@@ -786,6 +1116,40 @@ class _BodyState extends ConsumerState<_Body> {
       valueListenable: expand.flying,
       builder: (context, flying, _) => scaffold(flying: flying),
     );
+  }
+
+  /// El límite es de la celebración que se mira.
+  Future<void> _editBudget(
+    Occasion occasion,
+    EditionKey edition,
+    int? cents,
+  ) async {
+    final l10n = AppLocalizations.of(context);
+    final shown = occasion.copyWith(budgetCents: cents);
+    final name = occasionWithYear(
+      l10n,
+      ref.read(familyFullViewProvider).recipientsById,
+      occasion,
+      edition.year,
+    );
+    final service = ref.read(deliveryServiceProvider);
+    final choice = await showBudgetSheet(
+      context,
+      occasion: shown,
+      nameOf: (_) => name,
+      budgetOf: (_) => cents,
+    );
+    if (choice == null) return;
+    try {
+      await service.setBudget(edition, choice.cents);
+    } on Object {
+      if (mounted) {
+        showRegalosSnackBar(
+          _below,
+          SnackBar(content: Text(l10n.deliveryFailed)),
+        );
+      }
+    }
   }
 
   Future<void> _edit(BuildContext context, Occasion occasion) async {
@@ -801,6 +1165,30 @@ class _BodyState extends ConsumerState<_Body> {
           .read(familyControllerProvider.notifier)
           .upsertOccasion(result, original: occasion);
     }
+  }
+}
+
+/// El menú de la cabecera: revisar las entregas de esta ocasión.
+class _OccasionMenu extends StatelessWidget {
+  const _OccasionMenu({required this.onReview});
+
+  final VoidCallback onReview;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    return PopupMenuButton<void>(
+      key: const ValueKey<String>('occasion-menu'),
+      tooltip: l10n.occasionMore,
+      icon: StrokeIcon(AppIcons.moreHorizontal, size: 22, color: t.text),
+      itemBuilder: (_) => [
+        PopupMenuItem<void>(
+          onTap: onReview,
+          child: Text(l10n.deliveryReviewAction),
+        ),
+      ],
+    );
   }
 }
 
@@ -956,16 +1344,34 @@ class _SummaryTiles extends StatelessWidget {
       ),
     );
 
+    // Lo que necesita cada contador crece con la letra: su dibujo y su
+    // rótulo sin partir palabras. Cuatro en fila, dos y dos o uno por línea.
+    final tileWidth = 70 + 80 * MediaQuery.textScalerOf(context).scale(14) / 14;
+    Widget column(List<Widget> items) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < items.length; i++) ...[
+          if (i > 0) const SizedBox(height: 10),
+          items[i],
+        ],
+      ],
+    );
     return LayoutBuilder(
-      builder: (context, box) => box.maxWidth >= 600
-          ? row(tiles)
-          : Column(
-              children: [
-                row(tiles.sublist(0, 2)),
-                const SizedBox(height: 10),
-                row(tiles.sublist(2)),
-              ],
-            ),
+      builder: (context, box) {
+        if (box.maxWidth >= math.max(600, 4 * tileWidth)) {
+          return row(tiles);
+        }
+        if (box.maxWidth < 2 * tileWidth) {
+          return column(tiles);
+        }
+        return Column(
+          children: [
+            row(tiles.sublist(0, 2)),
+            const SizedBox(height: 10),
+            row(tiles.sublist(2)),
+          ],
+        );
+      },
     );
   }
 }
@@ -1121,7 +1527,11 @@ class _PersonBlock extends ConsumerWidget {
                       : unread
                       ? [
                           if (freeWishes > 0) l10n.wishCount(freeWishes),
-                          giftsSlotText(l10n, reading),
+                          giftsSlotText(
+                            l10n,
+                            reading,
+                            reconnect: ref.watch(giftsReconnectProvider),
+                          ),
                         ].where((part) => part.isNotEmpty).join(' · ')
                       : giftsAndWishesText(l10n, gifts.length, freeWishes),
                   style: t.styles.meta,
@@ -1348,10 +1758,14 @@ class _BuyRow extends ConsumerWidget {
     required this.gift,
     required this.person,
     required this.onOpen,
+    this.buyer,
   });
 
   final Gift gift;
   final String person;
+
+  /// La línea de debajo del regalo: quién lo compra. Sin ella, la casa.
+  final _PlanNote? buyer;
   final VoidCallback onOpen;
 
   @override
@@ -1363,43 +1777,68 @@ class _BuyRow extends ConsumerWidget {
     // termina de barrer), el aviso con «Deshacer» y la fila se pliega.
     void buy() => advanceGiftStatus(context, ref, gift);
     final status = shownGiftStatus(ref, gift).visualStatus;
+    // El plan de un deseo que cogió otra persona se ve y no se toca.
+    final editable = canChangeGiftStatus(ref, gift);
+    final VoidCallback? pick = editable
+        ? () => showGiftStatusPicker(context, ref, gift)
+        : null;
 
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
       padding: const EdgeInsets.only(left: 4, right: 16),
       child: Row(
         children: [
-          Semantics(
-            container: true,
-            button: true,
-            label: l10n.occasionMarkBought(gift.title),
-            excludeSemantics: true,
-            onTap: buy,
-            child: SizedBox.square(
-              dimension: 44,
-              child: InkResponse(
-                onTap: buy,
-                customBorder: const CircleBorder(),
-                child: Center(
-                  child: StatusHoverTip(
-                    status: status,
-                    child: AnimatedStatusGlyph(status: status, size: 24),
+          if (!editable)
+            StatusCheckbox(status: status, itemName: gift.title)
+          else
+            Semantics(
+              container: true,
+              button: true,
+              label: l10n.occasionMarkBought(gift.title),
+              excludeSemantics: true,
+              onTap: buy,
+              child: SizedBox.square(
+                dimension: 44,
+                child: InkResponse(
+                  onTap: buy,
+                  customBorder: const CircleBorder(),
+                  child: Center(
+                    child: StatusHoverTip(
+                      status: status,
+                      child: AnimatedStatusGlyph(status: status, size: 24),
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
           Expanded(
             child: LongPressAfter(
               duration: kStatusLongPress,
-              onLongPress: () => showGiftStatusPicker(context, ref, gift),
+              onLongPress: pick,
               child: InkWell(
                 onTap: onOpen,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Row(
                     children: [
-                      Expanded(child: Text(gift.title, style: t.styles.body)),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(gift.title, style: t.styles.body),
+                            if (buyer case final _PlanNote note)
+                              Text(
+                                note.text,
+                                key: ValueKey<String>(
+                                  'occasion-buyer-${gift.id}',
+                                ),
+                                style: note.warning
+                                    ? t.styles.metaWarning
+                                    : t.styles.meta,
+                              ),
+                          ],
+                        ),
+                      ),
                       const SizedBox(width: 8),
                       Text(person, style: t.styles.meta),
                     ],
@@ -1430,6 +1869,10 @@ class _IdeaRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = RegalosTokens.of(context);
+    final editable = canChangeGiftStatus(ref, gift);
+    final VoidCallback? pick = editable
+        ? () => showGiftStatusPicker(context, ref, gift)
+        : null;
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
       padding: const EdgeInsets.only(left: 4, right: 16),
@@ -1438,13 +1881,15 @@ class _IdeaRow extends ConsumerWidget {
           StatusCheckbox(
             status: shownGiftStatus(ref, gift).visualStatus,
             itemName: gift.title,
-            onTap: () => advanceGiftStatus(context, ref, gift),
-            onLongPress: () => showGiftStatusPicker(context, ref, gift),
+            onTap: editable
+                ? () => advanceGiftStatus(context, ref, gift)
+                : null,
+            onLongPress: pick,
           ),
           Expanded(
             child: LongPressAfter(
               duration: kStatusLongPress,
-              onLongPress: () => showGiftStatusPicker(context, ref, gift),
+              onLongPress: pick,
               child: InkWell(
                 onTap: onOpen,
                 child: Padding(

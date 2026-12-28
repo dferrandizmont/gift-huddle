@@ -60,6 +60,9 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
   bool _wrong = false;
   RecoveryProblem? _problem;
 
+  /// Cuándo se levanta el límite del servidor, si lo ha dicho.
+  DateTime? _retryAt;
+
   /// Si la copia cifrada aún no está confirmada en el servidor: no hay
   /// palabras que enseñar todavía, solo un progreso y «Reintentar».
   bool _pending = false;
@@ -67,6 +70,10 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
   /// Si hay palabras guardadas de una creación cortada, sin enseñar todavía:
   /// solo se consumen después de pasar el PIN o la huella.
   bool _hasDisplay = false;
+
+  /// Si el cambio de código se canceló mientras se comprobaban las palabras
+  /// nuevas: ya no valen y no hay nada que seguir comprobando.
+  bool _cancelled = false;
 
   @override
   void initState() {
@@ -176,6 +183,10 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
         setState(() {
           _busy = false;
           _problem = problem == RecoveryProblem.notReady ? null : problem;
+          _retryAt = e.retryAt;
+          if (problem == RecoveryProblem.rotationCancelled) {
+            _pending = false;
+          }
         });
       }
       return;
@@ -256,6 +267,7 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
           // La copia aún no está lista: se enseña el progreso, no las palabras.
           _pending = problem == RecoveryProblem.notReady;
           _problem = _pending ? null : problem;
+          _retryAt = e.retryAt;
         });
       }
     } on Object {
@@ -296,10 +308,15 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
           .confirmCreatedCode(display);
     } on RecoveryApplicationException catch (e) {
       if (mounted) {
-        setState(() {
-          _busy = false;
-          _problem = recoveryProblemOfException(e);
-        });
+        final problem = recoveryProblemOfException(e);
+        if (problem == RecoveryProblem.rotationCancelled) {
+          _showCancelled();
+        } else {
+          setState(() {
+            _busy = false;
+            _problem = problem;
+          });
+        }
       }
       return;
     } on Object {
@@ -329,6 +346,39 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
     });
   }
 
+  /// El cambio se canceló: se sueltan las palabras nuevas, que ya no valen,
+  /// y se dice qué pasa con el código de antes.
+  void _showCancelled() {
+    ref.read(hapticsProvider).error();
+    unawaited(_secure(false));
+    for (final controller in _answers) {
+      controller.clear();
+    }
+    setState(() {
+      _busy = false;
+      _wrong = false;
+      _showQr = false;
+      _problem = null;
+      _display = null;
+      _cancelled = true;
+      _go(_Step.done);
+    });
+  }
+
+  /// «Entendido» tras un cambio cancelado: descarta el aviso y sale.
+  Future<void> _understood() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(recoveryApplicationProvider.notifier).dismissFailure();
+    } on Object {
+      // El aviso sigue en la pantalla del código, con su «Entendido».
+    }
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
   /// «Guardar en un fichero»: guardar con el selector y releer el destino
   /// comprueba el código, igual que las tres palabras.
   Future<void> _saveToFile() async {
@@ -336,7 +386,12 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
     if (display == null || _busy) return;
     final checked = await Navigator.of(context).push<bool>(
       MaterialPageRoute<bool>(
-        builder: (_) => RecoveryFileSaveScreen(display: display),
+        builder: (_) => RecoveryFileSaveScreen(
+          display: display,
+          onRotationCancelled: () {
+            if (mounted) _showCancelled();
+          },
+        ),
       ),
     );
     if (checked == true && mounted) {
@@ -401,6 +456,7 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
           rotate: widget.rotate,
           problem: _problem,
           pending: _pending,
+          retryAt: _retryAt ?? status.retryAt,
         );
         footer = FilledButton(
           onPressed: _busy ? null : _start,
@@ -518,12 +574,20 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
           ],
         );
       case _Step.done:
-        body = _Done(status: status);
+        body = _Done(status: status, cancelled: _cancelled);
         footer = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (attention)
+            if (_cancelled ||
+                attention &&
+                    recoveryProblemOf(status.cause) ==
+                        RecoveryProblem.rotationCancelled)
+              FilledButton(
+                onPressed: _busy ? null : () => unawaited(_understood()),
+                child: Text(l10n.actionUnderstood),
+              )
+            else if (attention)
               FilledButton(
                 onPressed: () => unawaited(
                   ref
@@ -540,7 +604,7 @@ class _RecoveryCreateScreenState extends ConsumerState<RecoveryCreateScreen> {
               )
             else
               const SizedBox.shrink(),
-            if (!prepared)
+            if (!prepared && !_cancelled)
               TextButton(
                 onPressed: () => Navigator.of(context).pop(),
                 child: Text(l10n.recoveryCloseLater),
@@ -643,11 +707,13 @@ class _Intro extends StatelessWidget {
     required this.rotate,
     required this.problem,
     required this.pending,
+    required this.retryAt,
   });
 
   final bool rotate;
   final RecoveryProblem? problem;
   final bool pending;
+  final DateTime? retryAt;
 
   @override
   Widget build(BuildContext context) {
@@ -708,7 +774,7 @@ class _Intro extends StatelessWidget {
               liveRegion: true,
               child: RecoveryCard(
                 title: recoveryProblemTitle(l10n, problem!),
-                body: recoveryProblemBody(l10n, problem!),
+                body: recoveryProblemBody(l10n, problem!, retryAt: retryAt),
               ),
             ),
           ],
@@ -719,15 +785,20 @@ class _Intro extends StatelessWidget {
 }
 
 class _Done extends StatelessWidget {
-  const _Done({required this.status});
+  const _Done({required this.status, required this.cancelled});
 
   final RecoveryStatus status;
+
+  /// Si el cambio se canceló antes de confirmar las palabras nuevas.
+  final bool cancelled;
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final prepared = status.readiness == RecoveryReadiness.prepared;
-    final attention = status.readiness == RecoveryReadiness.needsAttention;
+    final attention =
+        cancelled || status.readiness == RecoveryReadiness.needsAttention;
+    final prepared =
+        !cancelled && status.readiness == RecoveryReadiness.prepared;
     final Widget lead = prepared
         ? const RecoverySuccessMark(size: 56)
         : attention
@@ -737,16 +808,26 @@ class _Done extends StatelessWidget {
             height: 56,
             child: Center(child: RecoverySpinner(size: 28)),
           );
-    final problem = attention ? recoveryProblemOf(status.cause) : null;
+    final problem = cancelled
+        ? RecoveryProblem.rotationCancelled
+        : attention
+        ? recoveryProblemOf(status.cause)
+        : null;
+    final kept = problem == RecoveryProblem.rotationCancelled;
     final title = prepared
         ? l10n.recoveryDonePreparedTitle
+        : kept
+        ? recoveryProblemTitle(l10n, problem!)
         : attention
         ? l10n.recoveryAttentionTitle
         : l10n.recoveryPendingTitle;
     final body = prepared
         ? l10n.recoveryDonePreparedBody
+        : kept
+        ? recoveryProblemBody(l10n, problem!)
         : attention
-        ? '${recoveryProblemTitle(l10n, problem!)}. ${recoveryProblemBody(l10n, problem)}'
+        ? '${recoveryProblemTitle(l10n, problem!)}. '
+              '${recoveryProblemBody(l10n, problem, retryAt: status.retryAt)}'
         : l10n.recoveryDonePendingBody;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

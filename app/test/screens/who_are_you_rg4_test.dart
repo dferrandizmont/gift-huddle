@@ -2,11 +2,20 @@
 // familia y, tras el corte, la hoja única para quien no es de nadie. Los
 // nombres de muestra son Aritz, Nora y Leo.
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' show Provider;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/app/router.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/generation_store.dart'
+    show generationStoreProvider;
+import 'package:regalos/features/family/presentation/gifts_pending.dart'
+    show giftsReconnectProvider;
 import 'package:regalos/features/family/application/self_recipient_provider.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/onboarding/presentation/onboarding_screen.dart';
+import 'package:regalos/features/sync/application/pairing_v2_controller.dart'
+    show ensureV2Family;
 
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
@@ -239,6 +248,71 @@ void main() {
       );
       expect(choice.fixed, isTrue);
     }, asksSelfPerson: true);
+
+    screenTest(
+      'con solo historial local pregunta quién eres, no pide reconectar, y '
+      'después se ven los regalos normales',
+      (tester, phone) async {
+        await driveAsync(tester, () async {
+          final family = familyOf(phone);
+          await commitOnboarding(
+            family,
+            OnboardingDraft(people: [_aritz, _nora])..selfPersonId = 'nora',
+            deviceName: 'Móvil',
+            region: 'ES',
+          );
+          await family.upsertGift(
+            const Gift(
+              id: 'kite',
+              recipientId: 'aritz',
+              title: 'Cometa',
+              status: GiftStatus.idea,
+              rawStatus: 'idea',
+              surprise: false,
+              year: 2026,
+            ),
+          );
+          // La identidad de sincronización que tenía antes del reinicio.
+          final prepare = Provider((ref) => () => ensureV2Family(ref));
+          await phone.container.read(prepare)();
+          // Compartida con otro móvil: al reiniciar no se sigue como solo suya.
+          await family.markPaired(peerName: 'Aritz');
+          // Lo que dejaba el reinicio local de una versión anterior: la lista
+          // en una generación nueva, sin nadie asignado.
+          await phone.container
+              .read(generationStoreProvider)
+              .startLocalGeneration();
+          phone.restart();
+          await phone.container.read(familyControllerProvider.future);
+        });
+        await _skipLock(tester, phone);
+        await pumpRegalos(tester, phone);
+        await _waitForSheet(tester);
+
+        expect(
+          (await familyState(tester, phone)).identity!.inheritedSharedList,
+          isTrue,
+        );
+        expect(find.text('¿Quién eres tú?'), findsOneWidget);
+        expect(phone.container.read(giftsReconnectProvider), isFalse);
+        expect(find.text('Vuelve a conectar este móvil'), findsNothing);
+
+        await tester.tap(find.text('Nora').last);
+        await settle(tester);
+        await tester.tap(
+          find.byKey(const ValueKey<String>('selfPersonRequiredNext')),
+        );
+        await settleSaved(tester);
+        await _waitForSheet(tester);
+        expect(find.text('¿Quién eres tú?'), findsNothing);
+        expect(phone.container.read(giftsReconnectProvider), isFalse);
+        expect(find.text('Vuelve a conectar este móvil'), findsNothing);
+        phone.container.read(routerProvider).go('/people/aritz');
+        await settle(tester);
+        expect(find.text('Cometa'), findsWidgets);
+      },
+      asksSelfPerson: true,
+    );
 
     screenTest('con persona ya asignada no se pregunta nada', (
       tester,

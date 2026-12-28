@@ -195,7 +195,7 @@ void main() {
     }
 
     await choose('Para quién', 'Aritz');
-    await choose('Ocasión', 'Cumpleaños de Aritz');
+    await choose('Ocasión', 'Cumpleaños de Aritz 2027');
     expect(
       find.bySemanticsLabel(RegExp(r'^Ocasión, Cumpleaños de Aritz')),
       findsOneWidget,
@@ -208,7 +208,7 @@ void main() {
     );
 
     // Una ocasión que no es de nadie se queda al cambiar.
-    await choose('Ocasión', 'Reyes');
+    await choose('Ocasión', 'Reyes 2027');
     await choose('Para quién', 'Aritz');
     expect(find.bySemanticsLabel(RegExp(r'^Ocasión, Reyes')), findsOneWidget);
   });

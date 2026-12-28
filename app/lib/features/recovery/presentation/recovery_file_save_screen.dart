@@ -15,6 +15,7 @@ import '../../sync/application/recovery_providers.dart';
 import 'recovery_file_parts.dart';
 import 'recovery_file_problem.dart';
 import 'recovery_parts.dart';
+import 'recovery_problem.dart';
 
 /// «Guardar en un fichero» (ADR 0008): se abre desde la pantalla de las
 /// palabras, con el código de esa entrega ([display]). Explica qué es el
@@ -27,7 +28,15 @@ import 'recovery_parts.dart';
 /// esta pantalla y el fichero sellado se suelta al cerrarla.
 class RecoveryFileSaveScreen extends ConsumerStatefulWidget {
   /// Crea la pantalla.
-  const RecoveryFileSaveScreen({super.key, required this.display});
+  const RecoveryFileSaveScreen({
+    super.key,
+    required this.display,
+    this.onRotationCancelled,
+  });
+
+  /// Si al comprobar el fichero resulta que el cambio de código se canceló:
+  /// la pantalla se cierra y quien la abrió lo dice.
+  final VoidCallback? onRotationCancelled;
 
   /// El código que enseñó la pantalla de las palabras.
   final RecoveryCodeDisplay display;
@@ -163,7 +172,15 @@ class _RecoveryFileSaveScreenState
       }
     } on Object catch (e) {
       final problem = recoveryFileProblemOf(e);
-      if (mounted && problem != null) {
+      final onCancelled = widget.onRotationCancelled;
+      if (mounted &&
+          onCancelled != null &&
+          problem?.inner == RecoveryProblem.rotationCancelled) {
+        // Con estas palabras ya no hay nada que guardar.
+        _flow.cancel();
+        Navigator.of(context).pop(false);
+        onCancelled();
+      } else if (mounted && problem != null) {
         ref.read(hapticsProvider).error();
         setState(() => _problem = problem);
       }

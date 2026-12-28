@@ -4,6 +4,10 @@
 // catalán e inglés; claro y oscuro; móvil y escritorio; letra grande.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/app/root_navigator.dart';
+import 'package:regalos/core/theme/accent_palette.dart';
+import 'package:regalos/core/theme/app_theme.dart';
+import 'package:regalos/l10n/app_localizations.dart';
 import 'package:regalos/features/web_device/application/web_version_check.dart';
 import 'package:regalos/features/web_device/presentation/web_update_notice.dart';
 
@@ -94,6 +98,41 @@ Offset _rise(WidgetTester tester) {
 }
 
 void main() {
+  // F11 (1.0.18): el aviso tapaba «Guardar» de la hoja del editor.
+  testWidgets('with a sheet or a dialog open it waits, and comes back after', (
+    tester,
+  ) async {
+    final rig = _Rig();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: rootNavigatorKey,
+        navigatorObservers: [rootNavigatorObserver],
+        theme: buildTheme(AccentId.lavender.palette, Brightness.light),
+        locale: const Locale('es'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        builder: (context, child) =>
+            WebUpdateNoticeLayer(check: rig.check, child: child!),
+        home: const Scaffold(),
+      ),
+    );
+    await rig.publishNewVersion(tester);
+    await tester.pumpAndSettle();
+    expect(find.text(_text), findsOneWidget);
+
+    showModalBottomSheet<void>(
+      context: rootNavigatorKey.currentContext!,
+      builder: (_) => const SizedBox(height: 300),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(_text), findsNothing);
+
+    rootNavigatorKey.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(find.text(_text), findsOneWidget);
+    await _unmount(tester, rig);
+  });
+
   testWidgets('nothing on screen until there is a new version', (tester) async {
     final rig = await _mount(tester);
     rig.check.start();

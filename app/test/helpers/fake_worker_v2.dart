@@ -30,6 +30,9 @@ import '../web_device/fake_guard_server.dart';
 class FakeWorkerV2 {
   final guard = FakeGuardServer(now: clock.now);
   final Map<String, _List> _lists = {};
+
+  /// As the Workers before the header, that never say who asked.
+  bool silentDepartures = false;
   final Map<String, String> _invites = {}; // inviteId → syncId
   final Random _random = Random(7);
   final _recoveryRetiredVerifiers = <String>{};
@@ -139,6 +142,8 @@ class FakeWorkerV2 {
 
   /// Si la lista existe y no se ha borrado.
   bool hasList(String syncId) => !(_lists[syncId]?.deleted ?? true);
+
+  void expireListForTesting(String syncId) => _lists[syncId]!._retireList();
 
   /// Los slots guardados de una lista (`persona/móvil` → versión).
   Map<String, int> slotVersions(String syncId) => {
@@ -535,11 +540,19 @@ class FakeWorkerV2 {
     final auth = list.active(verifier);
     if (auth == null) {
       // As `migrationAuthError`: only these routes say that it was revoked.
-      return p.length > 4 &&
-              p[4].startsWith('migration') &&
-              list.denied.contains(verifier)
-          ? _err(403, 'revoked')
-          : _err(401, 'unauthorized');
+      if (p.length > 4 &&
+          p[4].startsWith('migration') &&
+          list.denied.contains(verifier)) {
+        final response = _err(403, 'revoked');
+        if (silentDepartures) return response;
+        return SyncResponse(response.status, {
+          ...response.headers,
+          'x-gh-self-departure': list.selfDepartures.contains(verifier)
+              ? '1'
+              : '0',
+        }, response.body);
+      }
+      return _err(401, 'unauthorized');
     }
     if (auth.role == 'web' &&
         !(method == 'GET' &&
@@ -608,7 +621,11 @@ class FakeWorkerV2 {
         }
         return list.readSlot(h['if-match'], p[5], p[6]);
       case 'revoke':
-        return list.revoke(body['deviceId'], h['if-match']);
+        return list.revoke(
+          body['deviceId'],
+          h['if-match'],
+          caller: auth.deviceId,
+        );
       case 'capability':
         return list.capability(auth, body);
       case 'ws':
@@ -837,6 +854,8 @@ class _Invite {
 }
 
 class _List {
+  final selfDepartures = <String>{};
+
   _List(this.server, this.syncId);
 
   final FakeWorkerV2 server;
@@ -1261,8 +1280,17 @@ class _List {
             (control['exclusions'] as Map).containsKey(auth.deviceId))) {
       return FakeWorkerV2._err(409, 'renewal_close_pending');
     }
-    deleted = true;
+    if (control == null &&
+        credentials.any((c) => !c.revoked && c.deviceId != auth.deviceId)) {
+      return FakeWorkerV2._err(409, 'devices_active');
+    }
     version++;
+    _retireList();
+    return FakeWorkerV2._r(204);
+  }
+
+  void _retireList() {
+    deleted = true;
     common = '';
     registry = null;
     packages = const [];
@@ -1275,7 +1303,6 @@ class _List {
         ..close();
     }
     sockets.clear();
-    return FakeWorkerV2._r(204);
   }
 
   /// Tope de slots ahora: `kMaxSlotsPerList` si todos los móviles activos
@@ -1329,7 +1356,11 @@ class _List {
 
   /// Sin [match], incondicional; con él, `412` si no es la versión exacta
   /// (B2).
-  SyncResponse revoke(Object? deviceId, [String? match]) {
+  SyncResponse revoke(
+    Object? deviceId,
+    String? match, {
+    required String caller,
+  }) {
     if (match != null) {
       final failed = _pre(match);
       if (failed != null) return failed;
@@ -1341,6 +1372,7 @@ class _List {
       for (final c in server.guard.credentials.values) {
         if (c.syncId == syncId && c.deviceId == deviceId) c.revoked = true;
       }
+      if (target.deviceId == caller) selfDepartures.add(target.verifier!);
       denied.add(target.verifier!);
       target
         ..verifier = null
@@ -1350,6 +1382,14 @@ class _List {
         slots.removeWhere((k, _) => k.endsWith('/$deviceId'));
       }
       version++;
+      if (credentials.every((c) => c.revoked)) {
+        _retireList();
+        return FakeWorkerV2._r(
+          200,
+          {'version': version},
+          {'ETag': FakeWorkerV2._etag(version)},
+        );
+      }
       if (renewal != null) {
         renewal!['needsRevalidation'] = true;
         renewal!['preparation'] = null;

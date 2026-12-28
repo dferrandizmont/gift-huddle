@@ -21,6 +21,7 @@ import '../../../core/widgets/status_checkbox.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/domain/occasion_edition.dart';
 import '../../family/application/common_v4_notices.dart'
     show visiblePendingSecretGiftIdsProvider;
 import '../../family/presentation/family_texts.dart';
@@ -113,20 +114,20 @@ class BoardLanesLayout {
 /// tocarla se abre encima) y, si aún no caben, el tablero se desplaza en
 /// horizontal con un degradado en el borde.
 ///
-/// Con [occasionId], solo los regalos de esa ocasión. Al marcar un regalo (la
-/// casilla), la fila viaja a su carril nuevo.
+/// Con [edition], solo los regalos de esa celebración. Al marcar un regalo
+/// (la casilla), la fila viaja a su carril nuevo.
 class BoardLanesView extends ConsumerStatefulWidget {
   /// Crea los carriles.
   const BoardLanesView({
     super.key,
-    this.occasionId,
+    this.edition,
     this.personId,
     this.subtitle = BoardRowSubtitle.all,
     required this.onAdd,
   });
 
-  /// La ocasión de la que se enseñan los regalos, o `null` para todos.
-  final String? occasionId;
+  /// La celebración de la que se enseñan los regalos, o `null` para todos.
+  final EditionKey? edition;
 
   /// La persona de la que se enseñan los regalos, o `null` para todas.
   final String? personId;
@@ -278,7 +279,12 @@ class _BoardLanesViewState extends ConsumerState<BoardLanesView> {
 
   @override
   Widget build(BuildContext context) {
-    final all = ref.watch(boardLanesProvider(widget.occasionId));
+    final edition = widget.edition;
+    final all = ref.watch(
+      edition == null
+          ? boardLanesProvider(null)
+          : boardEditionLanesProvider(edition),
+    );
     final personId = widget.personId;
     // Con una persona elegida, la segunda línea dice solo la ocasión.
     final subtitle = personId != null && widget.subtitle == BoardRowSubtitle.all
@@ -503,9 +509,8 @@ class _FoldedReady extends StatelessWidget {
               d.data.gift.status != BoardLane.ready.status,
           onAcceptWithDetails: (d) => onDrop(d.data, d.offset),
           builder: (context, candidates, rejected) => AnimatedContainer(
-            duration: RegalosMotion.of(
-              context,
-            ).duration(RegalosSprings.snapDuration),
+            duration: RegalosMotion.of(context)
+                .duration(RegalosSprings.snapDuration),
             curve: RegalosMotion.of(context).curve(RegalosCurves.snap),
             decoration: BoxDecoration(
               color: candidates.isNotEmpty ? t.soft : t.surface,
@@ -1249,6 +1254,8 @@ class BoardGiftRow extends ConsumerWidget {
                 move(gift, to),
     };
     final shown = shownGiftStatus(ref, gift);
+    // El plan de un deseo que cogió otra persona se ve y no se toca.
+    final editable = canChangeGiftStatus(ref, gift);
     final titleStyle = t.styles.cardTitle;
     final priceStyle = t.styles.price;
     final lineStyle = t.styles.caption.copyWith(fontWeight: FontWeight.w400);
@@ -1304,7 +1311,9 @@ class BoardGiftRow extends ConsumerWidget {
                                   status: shown.visualStatus,
                                   itemName: gift.title,
                                   glyphSize: glyph,
-                                  onTap: floating
+                                  onTap: !editable
+                                      ? null
+                                      : floating
                                       ? () {}
                                       : () {
                                           // El segundo de un doble clic no
@@ -1325,7 +1334,7 @@ class BoardGiftRow extends ConsumerWidget {
                                           }
                                           advanceGiftStatus(context, ref, gift);
                                         },
-                                  onLongPress: floating
+                                  onLongPress: floating || !editable
                                       ? null
                                       : () => showGiftStatusPicker(
                                           context,

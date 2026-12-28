@@ -110,6 +110,7 @@ void main() {
     policy: on1,
     doc: doc,
     nowMillis: now,
+    confirmedOwnSlot: slots.slotOf(opened.personId, phone.id),
   );
 
   Future<SlotSet> withSlot(SlotSet slots, SealedSlot slot) async =>
@@ -558,6 +559,7 @@ void main() {
           doc: doc,
           opened: opened,
           view: family.viewOf(family.aritz),
+          confirmedOwn: opened.parts[family.aritz.id],
         );
         expect(identical(compact, doc), isTrue);
       },
@@ -584,6 +586,7 @@ void main() {
         doc: doc,
         opened: opened,
         view: family.viewOf(family.aritz),
+        confirmedOwn: null,
       );
       expect(identical(out, doc), isTrue);
     });
@@ -609,6 +612,7 @@ void main() {
             doc: doc,
             opened: real,
             view: family.viewOf(family.aritz),
+            confirmedOwn: real.parts[family.aritz.id],
           ).record(ScopeCollections.wishPlans, 'p0'),
           isNull,
         );
@@ -626,6 +630,7 @@ void main() {
           doc: doc,
           opened: frozen,
           view: family.viewOf(family.aritz),
+          confirmedOwn: real.parts[family.aritz.id],
         );
         expect(identical(out, doc), isTrue);
         expect(out.record(ScopeCollections.wishPlans, 'p0')!.isDeleted, isTrue);

@@ -571,6 +571,261 @@ void main() {
     });
   });
 
+  group('edición de fichas y fechas', () {
+    test(
+      'un cambio de color conserva el cumpleaños y la relación remotos',
+      () async {
+        final c = ctl(phone.container);
+        await c.createFamily(deviceName: 'Aritz');
+        await c.upsertRecipient(aritz);
+        await c.ensureBirthdayOccasions();
+        final opened = await ready(phone.container);
+        final remoteClock = HlcClock(node: 'nora', last: opened.doc.maxStamp);
+        final remote = opened.doc
+            .set(remoteClock, Collections.recipients, aritz.id, {
+              'birthMonth': 2,
+              'birthDay': 29,
+              'birthYear': null,
+              'relation': 'Primo',
+            })
+            .set(remoteClock, Collections.occasions, 'birthday-aritz', {
+              'month': 2,
+              'day': 29,
+              'year': null,
+              'recurring': true,
+            });
+        await c.mergeRemote(remote, fromNode: 'nora');
+        await c.upsertRecipient(
+          const Recipient(
+            id: 'aritz',
+            name: 'Aritz',
+            colorIndex: 2,
+            archived: false,
+            birthMonth: 3,
+            birthDay: 14,
+          ),
+          original: aritz,
+        );
+        final saved = (await ready(phone.container)).doc;
+        final person = saved.record(Collections.recipients, aritz.id)!;
+        final remotePerson = remote.record(Collections.recipients, aritz.id)!;
+        expect(person['colorIndex'], 2);
+        for (final field in [
+          'birthMonth',
+          'birthDay',
+          'birthYear',
+          'relation',
+        ]) {
+          expect(person.field(field), remotePerson.field(field));
+        }
+        expect(
+          saved.record(Collections.occasions, 'birthday-aritz')!.fields,
+          remote.record(Collections.occasions, 'birthday-aritz')!.fields,
+        );
+
+        final before = (await ready(phone.container)).doc;
+        await c.upsertRecipient(aritz, original: aritz);
+        expect((await ready(phone.container)).doc, same(before));
+      },
+    );
+
+    test('quitar la relación y la fecha guarda nulos explícitos', () async {
+      const original = Recipient(
+        id: 'aritz',
+        name: 'Aritz',
+        colorIndex: 0,
+        archived: false,
+        birthMonth: 2,
+        birthDay: 29,
+        relation: 'Primo',
+      );
+      final c = ctl(phone.container);
+      await c.createFamily(deviceName: 'Aritz');
+      await c.upsertRecipient(original);
+      await c.ensureBirthdayOccasions();
+      final before = (await ready(phone.container)).doc;
+      await c.upsertRecipient(
+        const Recipient(
+          id: 'aritz',
+          name: 'Aritz',
+          colorIndex: 0,
+          archived: false,
+        ),
+        original: original,
+      );
+      final saved = await ready(phone.container);
+      final record = saved.doc.record(Collections.recipients, aritz.id)!;
+      final stamp = record.field('birthMonth')!.stamp;
+      for (final field in ['birthMonth', 'birthDay', 'birthYear']) {
+        expect(record.field(field), FieldValue(value: null, stamp: stamp));
+      }
+      expect(record.field('relation'), isNotNull);
+      expect(record['relation'], isNull);
+      expect(
+        saved.doc.record(Collections.occasions, 'birthday-aritz')!.fields,
+        before.record(Collections.occasions, 'birthday-aritz')!.fields,
+      );
+    });
+
+    test('renombrar no escribe la fecha de la ocasión de cumpleaños', () async {
+      final c = ctl(phone.container);
+      await c.createFamily(deviceName: 'Aritz');
+      await c.upsertRecipient(aritz);
+      await c.ensureBirthdayOccasions();
+      final opened = await ready(phone.container);
+      final remote = opened.doc.set(
+        HlcClock(node: 'nora', last: opened.doc.maxStamp),
+        Collections.occasions,
+        'birthday-aritz',
+        {'month': 4, 'day': 15},
+      );
+      await c.mergeRemote(remote, fromNode: 'nora');
+      await c.upsertRecipient(
+        const Recipient(
+          id: 'aritz',
+          name: 'Leo',
+          colorIndex: 0,
+          archived: false,
+          birthMonth: 3,
+          birthDay: 14,
+        ),
+        original: aritz,
+      );
+      expect(
+        (await ready(phone.container)).doc
+            .record(Collections.occasions, 'birthday-aritz')!
+            .fields,
+        remote.record(Collections.occasions, 'birthday-aritz')!.fields,
+      );
+    });
+
+    test(
+      'la primera fecha de cumpleaños comparte el sello con su nueva ocasión',
+      () async {
+        final c = ctl(phone.container);
+        await c.createFamily(deviceName: 'Aritz');
+        await c.upsertRecipient(aritz, createBirthdayOccasion: true);
+        final doc = (await ready(phone.container)).doc;
+        final person = doc.record(Collections.recipients, aritz.id)!;
+        final birthday = doc.record(Collections.occasions, 'birthday-aritz')!;
+        expect((birthday['month'], birthday['day']), (3, 14));
+        expect(
+          person.field('birthMonth')!.stamp,
+          birthday.field('month')!.stamp,
+        );
+        expect(person.field('birthYear')!.stamp, birthday.field('year')!.stamp);
+      },
+    );
+
+    test(
+      'las fechas completas de ocasión y cumpleaños ganan en ambos órdenes',
+      () async {
+        Occasion occasion(
+          int month,
+          int day, {
+          int? year = 2027,
+          bool recurring = false,
+        }) => Occasion(
+          id: 'party',
+          kind: OccasionKind.custom,
+          rawKind: 'custom',
+          name: 'Fiesta',
+          month: month,
+          day: day,
+          year: year,
+          recurring: recurring,
+          archived: false,
+          budgetCents: 10000,
+        );
+        Recipient person(int month, int day, {int? year}) => Recipient(
+          id: aritz.id,
+          name: aritz.name,
+          colorIndex: 0,
+          archived: false,
+          birthMonth: month,
+          birthDay: day,
+          birthYear: year,
+        );
+        final a = ctl(phone.container);
+        final other = FakePhone();
+        addTearDown(other.dispose);
+        final b = ctl(other.container);
+        final original = occasion(1, 15);
+        final originalPerson = person(1, 15);
+        await a.createFamily(deviceName: 'Aritz');
+        await a.upsertOccasion(original);
+        await a.upsertRecipient(originalPerson);
+        await a.ensureBirthdayOccasions();
+        final base = (await ready(phone.container)).doc;
+        await b.installV2(
+          listId: base.listId,
+          node: 'nora',
+          key: a.familyKey!,
+          doc: base,
+          deviceName: 'Nora',
+        );
+        await a.upsertOccasion(occasion(2, 15), original: original);
+        await a.upsertRecipient(person(2, 15), original: originalPerson);
+        await b.upsertOccasion(
+          occasion(1, 31, year: null, recurring: true),
+          original: original,
+        );
+        await b.upsertRecipient(
+          person(1, 31, year: 2015),
+          original: originalPerson,
+        );
+        final da = (await ready(phone.container)).doc;
+        final db = (await ready(other.container)).doc;
+
+        void verify(String collection, String id, List<String> fields) {
+          List<Object?> values(SyncRecord record) => [
+            for (final field in fields) record[field],
+          ];
+          final ra = da.record(collection, id)!;
+          final rb = db.record(collection, id)!;
+          final winner =
+              ra.field(fields.first)!.stamp > rb.field(fields.first)!.stamp
+              ? ra
+              : rb;
+          for (final merged in [da.merge(db), db.merge(da)]) {
+            final record = merged.record(collection, id)!;
+            expect(values(record), values(winner));
+            expect(fields.map((field) => record.field(field)!.stamp).toSet(), {
+              winner.field(fields.first)!.stamp,
+            });
+          }
+        }
+
+        const date = ['month', 'day', 'year', 'recurring'];
+        verify(Collections.occasions, original.id, date);
+        verify(Collections.occasions, 'birthday-aritz', date);
+        verify(Collections.recipients, aritz.id, [
+          'birthMonth',
+          'birthDay',
+          'birthYear',
+        ]);
+        for (final doc in [da, db]) {
+          expect(
+            doc
+                .record(Collections.recipients, aritz.id)!
+                .field('birthMonth')!
+                .stamp,
+            doc
+                .record(Collections.occasions, 'birthday-aritz')!
+                .field('month')!
+                .stamp,
+          );
+        }
+        expect(
+          da
+              .merge(db)
+              .record(Collections.occasions, original.id)!['budgetCents'],
+          10000,
+        );
+      },
+    );
+  });
+
   group('providers derivados', () {
     setUp(() async {
       final projection = phone.container.listen(personViewProvider, (_, _) {});

@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../l10n/app_localizations.dart';
@@ -100,6 +101,14 @@ class GiftRow extends StatelessWidget {
   /// El ancho de la columna del estado.
   static const double statusColumn = 120;
 
+  /// Si en [width] caben las columnas que piden [from]: con letra grande
+  /// (más de 1,3) piden en proporción más, o quien regala y el estado se
+  /// quedaban en «Sens…» y «De…».
+  static bool fitsColumns(BuildContext context, double width, double from) {
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    return width >= from * math.max(1.0, scale / 1.3);
+  }
+
   /// El importe de [price] sin lo previsto: «49,99 €» de «49,99 € (previsto
   /// 55 €)».
   static String _amount(String price) {
@@ -125,7 +134,8 @@ class GiftRow extends StatelessWidget {
       return _build(context, columns: false);
     }
     return LayoutBuilder(
-      builder: (context, box) => _build(context, columns: box.maxWidth >= from),
+      builder: (context, box) =>
+          _build(context, columns: fitsColumns(context, box.maxWidth, from)),
     );
   }
 

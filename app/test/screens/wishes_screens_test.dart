@@ -1295,7 +1295,20 @@ void main() {
           await _openNoraWithPlans(tester, phone, ['p1', 'p2']);
           await _reveal(tester, find.text('Libro de volcanes'));
           expect(find.text('Libro de volcanes'), findsOneWidget);
-          await tester.ensureVisible(find.text('Bicicleta roja').first);
+          // Con la letra grande la otra fila ya quedó por arriba.
+          for (var i = 0; i < 12; i++) {
+            if (find.text('Bicicleta roja').evaluate().isNotEmpty) break;
+            await tester.drag(
+              find.byType(Scrollable).last,
+              const Offset(0, 120),
+            );
+            await settle(tester);
+          }
+          // Al medio de la lista, para que la barra de abajo no la tape.
+          await Scrollable.ensureVisible(
+            tester.element(find.text('Bicicleta roja').first),
+            alignment: 0.4,
+          );
           await settle(tester);
           await tester.tap(find.text('Bicicleta roja').first);
           await settle(tester);
@@ -1549,6 +1562,14 @@ void main() {
                 ]
               : const [],
         ),
+        // La web de verdad saca estos regalos de su almacén; aquí es de memoria.
+        allWebPlanGiftsProvider.overrideWith(
+          (ref, person) => [
+            for (final row in ref.watch(wishPlanStateRowsProvider(person)))
+              for (final plan in row.plans)
+                wishPlanAsGift(plan, wish: row.wish, year: 2026),
+          ],
+        ),
       ],
     );
 
@@ -1590,7 +1611,8 @@ void main() {
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await tapText(tester, 'Ocasiones');
-        await tapText(tester, 'Reyes');
+        await tapText(tester, 'Reyes 2027');
+        await _reveal(tester, find.text('Libro de volcanes'));
         expect(find.text('Libro de volcanes'), findsOneWidget);
         expect(find.text('Deseo'), findsOneWidget);
         await tester.tap(find.text('Libro de volcanes'));
@@ -2094,7 +2116,8 @@ void main() {
         expect(visible, lessThan(giver));
         expect(
           find.text(
-            'Nora lo verá como un deseo más. Solo Nora podrá cambiarlo.',
+            'Al activarlo, Nora lo verá como un deseo de su lista y podrá '
+            'editarlo o quitarlo.',
           ),
           findsOneWidget,
         );
@@ -2461,8 +2484,15 @@ void main() {
         await tapText(tester, 'Ocasiones');
         // Reyes: 6 regalos de muestra y un deseo.
         expect(find.textContaining('6 regalos · 1 deseo'), findsOneWidget);
-        await tapText(tester, 'Reyes');
-        expect(find.text('2 regalos · 1 deseo'), findsOneWidget);
+        await tapText(tester, 'Reyes 2027');
+        // El entregado va aparte, plegado: la sección cuenta lo que queda.
+        await tester.scrollUntilVisible(
+          find.text('1 regalo · 1 deseo'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await settle(tester);
+        expect(find.text('1 regalo · 1 deseo'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
       overrides: _overrides(
@@ -3338,7 +3368,7 @@ void main() {
         await tester.tap(
           find.descendant(
             of: find.byType(BottomSheet),
-            matching: find.text('Reyes'),
+            matching: find.text('Reyes 2027'),
           ),
         );
         await settle(tester);
@@ -3407,7 +3437,7 @@ void main() {
         await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
         await tapText(tester, 'Ocasiones');
-        await tapText(tester, 'Reyes');
+        await tapText(tester, 'Reyes 2027');
         await tester.tap(find.byTooltip('Añadir regalo'));
         await settle(tester);
         expect(find.text('Nuevo deseo'), findsNothing);
@@ -3441,7 +3471,7 @@ void main() {
         });
         await pumpRegalos(tester, phone);
         await tapText(tester, 'Ocasiones');
-        await tapText(tester, 'Reyes');
+        await tapText(tester, 'Reyes 2027');
         await tester.tap(find.byTooltip('Añadir regalo'));
         await settle(tester);
         expect(find.byType(GiftEditorScreen), findsNothing);
@@ -3866,11 +3896,11 @@ void main() {
                 .value,
             isTrue,
           );
-          // La sorpresa, apagada y con su motivo.
-          final surprise = find.byKey(
-            const ValueKey<String>('gift-surprise-disabled'),
+          // Sin interruptor muerto de sorpresa: el motivo, bajo el que queda.
+          expect(
+            find.byKey(const ValueKey<String>('gift-surprise-disabled')),
+            findsNothing,
           );
-          expect(surprise, findsOneWidget);
           expect(
             find.text(
               'Desde este móvil no se puede guardar una sorpresa para Nora: '
@@ -3878,17 +3908,7 @@ void main() {
             ),
             findsOneWidget,
           );
-          expect(
-            tester
-                .widget<RegalosSwitch>(
-                  find.descendant(
-                    of: surprise,
-                    matching: find.byType(RegalosSwitch),
-                  ),
-                )
-                .onChanged,
-            isNull,
-          );
+          expect(find.text('Es una sorpresa'), findsNothing);
 
           await tester.enterText(find.byType(TextField).first, 'Patines');
           await tester.tap(find.text('Guardar'));

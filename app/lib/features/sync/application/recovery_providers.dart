@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/recovery.dart';
@@ -17,6 +18,7 @@ import '../data/recovery_transport.dart';
 import '../data/sync_config.dart';
 import '../data/sync_transport_common.dart';
 import '../data/sync_transport_v2.dart';
+import '../domain/sync_status.dart';
 import 'app_sync_v2_local.dart';
 import 'identity_rules_provider.dart' show identityRulesProvider;
 import 'family_snapshot.dart';
@@ -150,9 +152,14 @@ Future<RecoveryMaintenance?> recoveryMaintenanceWithinLock(
 }
 
 class RecoveryApplicationException implements Exception {
-  const RecoveryApplicationException(this.code, {this.retryable = false});
+  const RecoveryApplicationException(
+    this.code, {
+    this.retryable = false,
+    this.retryAt,
+  });
   final String code;
   final bool retryable;
+  final DateTime? retryAt;
 }
 
 /// Check under the family lock before changing family or pairing credentials.
@@ -203,10 +210,15 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     );
   }
 
-  void _failure(RecoveryReadiness readiness, String cause) {
+  void _failure(
+    RecoveryReadiness readiness,
+    String cause, {
+    DateTime? retryAt,
+  }) {
     state = RecoveryStatus(
       readiness,
       cause: cause,
+      retryAt: retryAt,
       phase: state.phase,
       claimSent: state.claimSent,
       installationTransferred:
@@ -241,13 +253,20 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
         SyncFailure.server,
         SyncFailure.rateLimited,
       }.contains(e.failure);
+      final wait = e.retryAfter;
+      final retryAt = wait == null ? null : clock.now().add(wait);
       _failure(
         retryable
             ? RecoveryReadiness.updatePending
             : RecoveryReadiness.needsAttention,
         e.failure.name,
+        retryAt: retryAt,
       );
-      throw RecoveryApplicationException(e.failure.name, retryable: retryable);
+      throw RecoveryApplicationException(
+        e.failure.name,
+        retryable: retryable,
+        retryAt: retryAt,
+      );
     } on V2TransferredException {
       _failure(RecoveryReadiness.transferred, 'transferred');
       throw const RecoveryApplicationException('transferred');
@@ -276,6 +295,8 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       throw const RecoveryApplicationException('invalid_code_or_capsule');
     } on RecoveryTransportException catch (e) {
       final retryable = e.retryable;
+      final wait = e.retryAfter;
+      final retryAt = wait == null ? null : clock.now().add(wait);
       _failure(
         e.code == 'credential_replaced'
             ? RecoveryReadiness.transferred
@@ -283,8 +304,13 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
             ? RecoveryReadiness.updatePending
             : RecoveryReadiness.needsAttention,
         e.code,
+        retryAt: retryAt,
       );
-      throw RecoveryApplicationException(e.code, retryable: retryable);
+      throw RecoveryApplicationException(
+        e.code,
+        retryable: retryable,
+        retryAt: retryAt,
+      );
     } on RecoveryApplicationException {
       rethrow;
     } on Object {
@@ -301,95 +327,132 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
         ref.read(recoveryReaderProvider) == null) {
       throw const RecoveryApplicationException('not_configured');
     }
-    final unfinished = await _finishNewCode();
+    final snapshot = await familySnapshot(ref);
+    if (snapshot.identity?.inheritedSharedList == true &&
+        await syncServiceRevoked(ref, inheritedSharedList: true)) {
+      throw const RecoveryApplicationException('revoked');
+    }
+    final unfinished = await _finishNewCode(reopenRotation: rotate);
     if (unfinished != null) return unfinished;
     final code = RecoveryCode.generate();
-    await familySnapshot(ref);
     final lock = ref.read(v2FamilyLockProvider);
-    final (local, engine, maintenance) = await lock.run(() async {
-      final family = ref.read(familyStoreProvider);
-      if (await family.readCommonFormatFloor() == kCommonEnvelopeV4Version) {
-        // Before noting anything: nothing is sent until the person has
-        // accepted how the surprises are kept.
-        await _requireNotice(await ensureV2FamilyWithinLock(ref));
-      }
-      var existingIdentity = await family.readSyncV2();
-      if (existingIdentity == null) {
-        // Before noting the new code, that would be left half done.
-        await family.confirmMissingV2();
-        existingIdentity = await family.readSyncV2();
-      }
-      if (existingIdentity != null) {
-        final journal = ref.read(recoveryStoreProvider);
-        var pending = await journal.readMaintenance(existingIdentity.syncId);
-        if (pending?['kind'] == RecoveryMaintenanceKind.update.name) {
-          // The app started it by itself: it ends before the new code.
-          await (await recoveryMaintenanceWithinLock(ref))?.resume();
-          pending = await journal.readMaintenance(existingIdentity.syncId);
+    var queued = false;
+    try {
+      final (local, engine, maintenance) = await lock.run(() async {
+        final family = ref.read(familyStoreProvider);
+        if (await family.readCommonFormatFloor() == kCommonEnvelopeV4Version) {
+          // Before noting anything: nothing is sent until the person has
+          // accepted how the surprises are kept.
+          await _requireNotice(await ensureV2FamilyWithinLock(ref));
         }
-        if (pending != null) {
-          throw const RecoveryApplicationException('operation_pending');
+        var existingIdentity = await family.readSyncV2();
+        if (existingIdentity == null) {
+          // Before noting the new code, that would be left half done.
+          await family.confirmMissingV2();
+          existingIdentity = await family.readSyncV2();
         }
-        final material = await journal.readMaterial(existingIdentity.syncId);
-        final configured = material != null && material['retired'] != true;
-        if (rotate && !configured) {
+        if (existingIdentity != null) {
+          final journal = ref.read(recoveryStoreProvider);
+          var pending = await journal.readMaintenance(existingIdentity.syncId);
+          if (pending?['kind'] == RecoveryMaintenanceKind.update.name) {
+            // The app started it by itself: it ends before the new code.
+            await (await recoveryMaintenanceWithinLock(ref))?.resume();
+            pending = await journal.readMaintenance(existingIdentity.syncId);
+          }
+          if (rotate && pending == null) {
+            // The old words stay in use until the new ones are confirmed, so
+            // their copy gets the family's present keys first.
+            final maintenance = await recoveryMaintenanceWithinLock(ref);
+            if (await maintenance?.missingKeysRetry() == Duration.zero) {
+              await maintenance!.maintain();
+              pending = await journal.readMaintenance(existingIdentity.syncId);
+            }
+            // That copy can have to wait: then so does the change.
+            if (await maintenance?.missingKeysRetry() != null) {
+              throw const RecoveryApplicationException('operation_pending');
+            }
+          }
+          if (pending != null) {
+            throw const RecoveryApplicationException('operation_pending');
+          }
+          final material = await journal.readMaterial(existingIdentity.syncId);
+          final configured = material != null && material['retired'] != true;
+          if (rotate && !configured) {
+            throw const RecoveryApplicationException('not_configured');
+          }
+          if (!rotate && configured) {
+            throw const RecoveryApplicationException('already_configured');
+          }
+        }
+        // One owner of the non-reentrant lock, including v1 migration.
+        if (await family.readRecoverySetup() != null) {
+          throw const RecoveryApplicationException('setup_pending');
+        }
+        await family.prepareRecoveryCode(
+          encodeBase64Url(code.entropy),
+          rotate: rotate,
+        );
+        queued = true;
+        await family.setRecoveryActivationPending(true);
+        final local = await ensureV2FamilyWithinLock(ref);
+        await ref.read(generationStoreProvider).adoptCurrent();
+        await family.enableRemoteSync();
+        final maintenance = (await recoveryMaintenanceWithinLock(ref))!;
+        await maintenance.queueNewCode(code, rotate: rotate);
+        await family.clearRecoverySetup();
+        final transport = ref.read(syncV2TransportProvider);
+        if (transport == null) {
           throw const RecoveryApplicationException('not_configured');
         }
-        if (!rotate && configured) {
-          throw const RecoveryApplicationException('already_configured');
+        final engine = SyncV2Engine(
+          transport: transport,
+          local: local,
+          withinRoundLock: lock.run,
+        );
+        try {
+          await engine.ensureCreated();
+        } on SyncTransportException catch (error) {
+          if (error.failure == SyncFailure.rateLimited) {
+            await ref
+                .read(syncControllerProvider.notifier)
+                .recordCreationRateLimit(local.identity, error);
+          }
+          rethrow;
         }
+        return (local, engine, maintenance);
+      });
+      try {
+        await engine.sync();
+      } finally {
+        if (ref.mounted) ref.invalidate(identityRulesProvider);
       }
-      // One owner of the non-reentrant lock, including v1 migration.
-      if (await family.readRecoverySetup() != null) {
-        throw const RecoveryApplicationException('setup_pending');
-      }
-      await family.prepareRecoveryCode(
-        encodeBase64Url(code.entropy),
-        rotate: rotate,
-      );
-      await family.setRecoveryActivationPending(true);
-      final local = await ensureV2FamilyWithinLock(ref);
-      await ref.read(generationStoreProvider).adoptCurrent();
-      await family.enableRemoteSync();
-      final maintenance = (await recoveryMaintenanceWithinLock(ref))!;
-      await maintenance.queueNewCode(code, rotate: rotate);
-      await family.clearRecoverySetup();
-      final transport = ref.read(syncV2TransportProvider);
-      if (transport == null) {
-        throw const RecoveryApplicationException('not_configured');
-      }
-      final engine = SyncV2Engine(
-        transport: transport,
-        local: local,
-        withinRoundLock: lock.run,
-      );
-      await engine.ensureCreated();
-      return (local, engine, maintenance);
-    });
-    try {
-      await engine.sync();
-    } finally {
-      if (ref.mounted) ref.invalidate(identityRulesProvider);
-    }
-    await lock.run(() async {
-      await local.assertSyncWritable();
-      final family = ref.read(familyStoreProvider);
-      await family.setRecoveryActivationPending(false);
-      await maintenance.resume();
-      state = await maintenance.status();
-      if (state.readiness != RecoveryReadiness.confirmationPending) {
+      await lock.run(() async {
+        await local.assertSyncWritable();
+        final family = ref.read(familyStoreProvider);
+        await family.setRecoveryActivationPending(false);
+        await maintenance.resume();
+        state = await maintenance.status();
+        if (state.readiness != RecoveryReadiness.confirmationPending) {
+          throw RecoveryApplicationException(
+            state.cause ?? 'publication_pending',
+            retryable: state.readiness == RecoveryReadiness.updatePending,
+          );
+        }
+      });
+      final display = await takeCreatedCode();
+      if (display == null) {
         throw RecoveryApplicationException(
           state.cause ?? 'publication_pending',
-          retryable: state.readiness == RecoveryReadiness.updatePending,
         );
       }
-    });
-    unawaited(ref.read(syncControllerProvider.notifier).resumeAfterPairing());
-    final display = await takeCreatedCode();
-    if (display == null) {
-      throw RecoveryApplicationException(state.cause ?? 'publication_pending');
+      return display;
+    } finally {
+      if (queued && ref.mounted) {
+        unawaited(
+          ref.read(syncControllerProvider.notifier).resumeAfterPairing(),
+        );
+      }
     }
-    return display;
   });
 
   /// A list is not created until the person has accepted how the surprises are
@@ -406,7 +469,9 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
 
   /// A code whose creation or change was cut short is finished instead of
   /// starting another one. Null if there is none.
-  Future<RecoveryCodeDisplay?> _finishNewCode() async {
+  Future<RecoveryCodeDisplay?> _finishNewCode({
+    required bool reopenRotation,
+  }) async {
     final family = ref.read(familyStoreProvider);
     final identity = await family.readSyncV2();
     if (identity == null) return null;
@@ -427,14 +492,32 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       }
       await ref.read(syncControllerProvider.notifier).syncNow();
       await refresh();
-      if (await halfDone()) {
-        throw RecoveryApplicationException(
-          state.cause ?? 'publication_pending',
-          retryable: true,
-        );
-      }
+      final display = reopenRotation
+          ? await _takeCreatedCode(reopenRotation: true)
+          : await takeCreatedCode();
+      if (display != null) return display;
+      if (await family.recoveryActivationPending()) _checkCreationRateLimit();
+      throw RecoveryApplicationException(
+        state.cause ??
+            (state.readiness == RecoveryReadiness.prepared
+                ? 'already_configured'
+                : 'publication_pending'),
+        retryable: state.readiness == RecoveryReadiness.updatePending,
+      );
     }
     return await hasCodeDisplay() ? takeCreatedCode() : null;
+  }
+
+  void _checkCreationRateLimit() {
+    final sync = ref.read(syncControllerProvider);
+    if (sync.issue != SyncIssue.rateLimited) return;
+    const code = 'rateLimited';
+    _failure(RecoveryReadiness.updatePending, code, retryAt: sync.retryAt);
+    throw RecoveryApplicationException(
+      code,
+      retryable: true,
+      retryAt: sync.retryAt,
+    );
   }
 
   /// Probe before requesting PIN/biometrics; leaves the delivery untouched.
@@ -446,14 +529,23 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
   }
 
   /// Consume only after the user has passed PIN/biometric verification.
-  Future<RecoveryCodeDisplay?> takeCreatedCode() async {
+  Future<RecoveryCodeDisplay?> takeCreatedCode() => _takeCreatedCode();
+
+  Future<RecoveryCodeDisplay?> _takeCreatedCode({
+    bool reopenRotation = false,
+  }) async {
     if (!ref.read(recoverySupportedProvider)) return null;
     final wordlist = await loadRecoveryWordlist();
-    final identity = await ref.read(familyStoreProvider).readSyncV2();
-    if (identity == null) return null;
-    final entropy = await ref
-        .read(recoveryStoreProvider)
-        .takeCodeDisplay(identity.syncId);
+    final entropy = await ref.read(v2FamilyLockProvider).run(() async {
+      final family = ref.read(familyStoreProvider);
+      final identity = await family.readSyncV2();
+      if (identity == null || (await family.recoveryBlockers()).person) {
+        return null;
+      }
+      return ref
+          .read(recoveryStoreProvider)
+          .takeCodeDisplay(identity.syncId, reopenRotation: reopenRotation);
+    });
     if (entropy == null) return null;
     final code = RecoveryCode(decodeBase64Url(entropy));
     await refresh();
@@ -468,6 +560,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
     () => _confirmCurrent(
       RecoveryCode.fromQrText(display.qrText),
       staleCode: 'operation_pending',
+      fromDisplay: true,
     ),
   );
 
@@ -484,33 +577,62 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
   Future<void> _confirmCurrent(
     RecoveryCode code, {
     required String staleCode,
-  }) => ref.read(v2FamilyLockProvider).run(() async {
-    final family = ref.read(familyStoreProvider);
-    final identity = await family.readSyncV2();
-    if (identity == null) {
-      throw const RecoveryApplicationException('not_configured');
-    }
-    if ((await family.recoveryBlockers()).person) {
-      throw const RecoveryApplicationException('person_changed');
-    }
-    final self = await family.readSelfRecipient();
+    bool fromDisplay = false,
+  }) async {
+    var committingRotation = false;
     try {
-      await ref
-          .read(recoveryStoreProvider)
-          .confirmCode(
+      await ref.read(v2FamilyLockProvider).run(() async {
+        final family = ref.read(familyStoreProvider);
+        final identity = await family.readSyncV2();
+        if (identity == null) {
+          throw const RecoveryApplicationException('not_configured');
+        }
+        if ((await family.recoveryBlockers()).person) {
+          throw const RecoveryApplicationException('person_changed');
+        }
+        final self = await family.readSelfRecipient();
+        final recovery = ref.read(recoveryStoreProvider);
+        try {
+          committingRotation = await recovery.confirmCode(
             identity.syncId,
             encodeBase64Url(code.entropy),
             checkPerson: true,
             personId: self,
+            fromDisplay: fromDisplay,
           );
-    } on StateError catch (e) {
-      if (e.message == 'transferred') rethrow;
-      throw RecoveryApplicationException(
-        e.message == 'person changed' ? 'person_changed' : staleCode,
-      );
+        } on StateError catch (e) {
+          if (e.message == 'transferred') rethrow;
+          if (e.message != 'person changed' &&
+              fromDisplay &&
+              await recovery.readFailure(identity.syncId) ==
+                  'recovery_rotation_cancelled') {
+            throw const RecoveryApplicationException(
+              'recovery_rotation_cancelled',
+            );
+          }
+          throw RecoveryApplicationException(
+            e.message == 'person changed' ? 'person_changed' : staleCode,
+          );
+        }
+        if (committingRotation) {
+          final maintenance = (await recoveryMaintenanceWithinLock(ref))!;
+          await maintenance.resume();
+          state = await maintenance.status();
+          if (state.cause case final cause?) {
+            throw RecoveryApplicationException(
+              cause,
+              retryable: state.readiness == RecoveryReadiness.updatePending,
+            );
+          }
+        }
+        await _refresh();
+      });
+    } finally {
+      if (committingRotation && ref.mounted) {
+        unawaited(ref.read(syncControllerProvider.notifier).syncNow());
+      }
     }
-    await _refresh();
-  });
+  }
 
   /// Advisory for the removal dialog. Includes web credentials. The operation
   /// rechecks the server under CAS. Falls back to known local access offline;
@@ -608,6 +730,9 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       await _clearCancelledRemoval();
       state = await maintenance.status();
     });
+    if (state.cause == 'cancellation_pending') {
+      unawaited(ref.read(syncControllerProvider.notifier).syncNow());
+    }
   });
 
   /// Dismiss a closed maintenance failure (see [RecoveryStatus.canDismissFailure]).
@@ -624,6 +749,11 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       await _refresh();
     });
   });
+
+  Future<void> dismissDepartureNotice(String sid) async {
+    await ref.read(recoveryStoreProvider).dismissDepartureWithRecovery(sid);
+    if (ref.mounted) ref.invalidate(recoveryDepartureNoticeProvider);
+  }
 
   Future<void> _clearCancelledRemoval() async {
     final family = ref.read(familyStoreProvider);
@@ -661,6 +791,9 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       claimSent: state.claimSent,
       installationTransferred: transferred,
       canDismissFailure: state.canDismissFailure,
+      canCancel: state.canCancel,
+      postponed: state.postponed,
+      retryAt: state.retryAt,
     );
     final journal = await ref.read(recoveryStoreProvider).readRestore();
     if (!ref.mounted) return;
@@ -789,6 +922,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
         installationTransferred: state.installationTransferred,
         canCancel: state.canCancel,
         postponed: state.postponed,
+        retryAt: state.retryAt,
       );
     }
   }
@@ -803,10 +937,21 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
           .read(v2FamilyLockProvider)
           .run(() => controller.retryIncomplete());
       await _afterRestore(result);
+    } else if (journal == null &&
+        await ref.read(familyStoreProvider).load() == null) {
+      // Going on by itself found that the code is gone and dropped the
+      // restore: this phone is empty, so there is nothing to sync.
+      state = const RecoveryStatus(
+        RecoveryReadiness.needsAttention,
+        cause: 'not_found',
+      );
     } else {
       await ref.read(syncControllerProvider.notifier).syncNow();
       final failed = state.cause;
       await refresh();
+      if (await ref.read(familyStoreProvider).recoveryActivationPending()) {
+        _checkCreationRateLimit();
+      }
       // The upkeep has just told why it could not go on, and what is saved
       // does not say it: it is still the reason why nothing has moved.
       if (ref.mounted &&
@@ -819,6 +964,7 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
           installationTransferred: state.installationTransferred,
           canCancel: state.canCancel,
           postponed: state.postponed,
+          retryAt: state.retryAt,
         );
       }
     }
@@ -833,6 +979,12 @@ class RecoveryApplication extends Notifier<RecoveryStatus> {
       unawaited(ref.read(syncControllerProvider.notifier).resumeAfterPairing());
     }
     await refresh();
+    if (journal.isUnavailableCodeOnEmptyPhone && ref.mounted) {
+      state = const RecoveryStatus(
+        RecoveryReadiness.needsAttention,
+        cause: 'not_found',
+      );
+    }
   }
 }
 
@@ -843,3 +995,12 @@ final recoveryApplicationProvider =
 final recoveryStatusProvider = Provider<RecoveryStatus>(
   (ref) => ref.watch(recoveryApplicationProvider),
 );
+
+/// The previous generation lost its remote code when this phone left.
+final recoveryDepartureNoticeProvider = FutureProvider<String?>((ref) async {
+  if (!ref.watch(recoverySupportedProvider)) return null;
+  final store = ref.watch(familyStoreProvider);
+  final recovery = ref.watch(recoveryStoreProvider);
+  final departed = await recovery.readDepartureWithRecovery();
+  return departed == (await store.readSyncV2())?.syncId ? null : departed;
+});

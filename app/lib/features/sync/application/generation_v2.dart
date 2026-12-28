@@ -53,10 +53,12 @@ Future<bool> rotateServiceCredential(Ref ref, {List<int>? used}) async {
 /// v2. [continueFamily] conserva la identidad RG 4 al retirar solo la copia
 /// remota. [useSimpleCommonKey] permite publicar la nueva generación RG 4
 /// con su propia clave tras borrar la copia asociada al código de recuperación.
+/// [keepLegacySecrets] controls whether the older format may reopen scopes.
 Future<void> startNewGenerationV2(
   Ref ref, {
   bool continueFamily = false,
   bool useSimpleCommonKey = false,
+  bool keepLegacySecrets = true,
 }) async {
   final store = ref.read(familyStoreProvider);
   final current = await store.readSyncV2();
@@ -77,7 +79,9 @@ Future<void> startNewGenerationV2(
   // para los dos caminos: `startLocalGeneration` y el reinicio de
   // [finishPendingV2]. Un reinicio que se reanuda tras un cierre no tiene
   // plan y no restaura nada (como antes: vuelve al conectar otro móvil).
-  final plan = await family.planAloneRestoreWithinLock();
+  final plan = keepLegacySecrets
+      ? await family.planAloneRestoreWithinLock()
+      : null;
   if (await generations.activeSyncId() != null) {
     await family.switchStoredGenerationWithinLock(
       generations.startLocalGeneration,
@@ -93,9 +97,11 @@ Future<void> startNewGenerationV2(
   // QA 1.0.6, M1: solo, sigue viendo y editando las sorpresas de los demás
   // que ya tenía; las de su persona no vuelven. De mejor esfuerzo (B3): con
   // la generación ya estrenada, un fallo aquí no hace fallar a quien llama.
-  try {
-    await family.restoreOthersSecretsWhenAloneWithinLock(plan);
-  } on Object {
-    // Vuelve al conectar otro móvil.
+  if (plan != null) {
+    try {
+      await family.restoreOthersSecretsWhenAloneWithinLock(plan);
+    } on Object {
+      // Vuelve al conectar otro móvil.
+    }
   }
 }

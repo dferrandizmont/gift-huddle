@@ -47,6 +47,7 @@ import '../application/gifts_notice.dart';
 import '../application/wish_service.dart';
 import '../../gifts/presentation/wish_editor.dart' show wishProblemText;
 import 'family_texts.dart';
+import '../application/gift_logic.dart';
 import 'gifts_pending.dart';
 import 'giver_person_flow.dart';
 import 'giver_picker.dart';
@@ -1379,15 +1380,9 @@ class _SheetContentState extends ConsumerState<_SheetContent> {
         giver == null && live.isEmpty && widget.giftIds.isNotEmpty;
     final counted = live;
 
-    var planned = 0;
-    var spent = 0;
-    for (final g in counted) {
-      planned += g.plannedCents ?? 0;
-      spent += g.spentCents;
-    }
-    final cents = spent > 0 ? spent : planned;
-    final price = cents > 0
-        ? formatCents(cents, l10n.localeName)
+    // El total estimado, como en la celda: un 0 € es un precio.
+    final price = counted.any((g) => g.hasPrice)
+        ? formatCents(totalsOf(counted).expectedCents, l10n.localeName)
         : l10n.familyNoPrice;
 
     // Sin ningún regalo a la vista y con algo por leer, la hoja no dice que

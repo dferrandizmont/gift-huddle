@@ -120,6 +120,13 @@ final class SyncVersionEvent extends SyncEvent {
   final int version;
 }
 
+/// The current list version when the Worker accepts a v2 socket.
+final class SyncHelloEvent extends SyncEvent {
+  const SyncHelloEvent(this.version);
+
+  final int version;
+}
+
 /// `{"type":"join-request"}`: alguien pidió entrar con una invitación.
 final class SyncJoinRequestEvent extends SyncEvent {
   /// Crea el evento.

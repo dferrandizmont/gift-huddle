@@ -87,6 +87,26 @@ void main() {
     await tester.pump();
     expect(fake.log, ['medium+160']);
     await settle(tester);
+    // La fila se ha recogido en «Entregados»; al desplegarlo, el visto está
+    // entero.
+    final fold = find.byKey(const ValueKey<String>('fold-delivered'));
+    await tester.scrollUntilVisible(
+      fold,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await settle(tester);
+    // El aviso con «Deshacer» tapa el final de la lista: se retira.
+    ScaffoldMessenger.of(tester.element(fold)).removeCurrentSnackBar();
+    await settle(tester);
+    await tester.tap(fold);
+    await settle(tester);
+    await tester.scrollUntilVisible(
+      find.text(title),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await settle(tester);
     final p = glyphOf(tester, title);
     expect(p.grow, closeTo(1, 0.001));
     expect(p.check, 1);

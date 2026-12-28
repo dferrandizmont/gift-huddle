@@ -21,7 +21,9 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/sync/envelope.dart' show newFamiliesStartInCommonV4;
 import '../../../core/sync/model.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/filter_pill.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../core/widgets/person_avatar.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/stroke_icon.dart';
@@ -285,7 +287,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
               onPinChosen: (pin) async {
                 await lock.setPin(pin);
                 if (pinContext.mounted) {
-                  Navigator.of(pinContext).pop(true);
+                  closeRoute(ModalRoute.of(pinContext), true);
                 }
               },
               onSkip: () => Navigator.of(pinContext).pop(false),
@@ -657,7 +659,9 @@ class _WelcomeStep extends ConsumerWidget {
             index: 0,
             child: Semantics(
               header: true,
-              child: Text(
+              // Con la letra muy grande se encoge lo justo para no partir
+              // «bienvenida».
+              child: FitText(
                 l10n.obWelcomeTitle,
                 style: t.styles.screenTitle.copyWith(
                   fontSize: 28,

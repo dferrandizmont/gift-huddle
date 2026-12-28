@@ -33,15 +33,17 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.bySemanticsLabel('Reyes. 6 de enero · Faltan 58 días · 6 regalos'),
+      find.bySemanticsLabel(
+        'Reyes 2027. 6 de enero · Faltan 58 días · 6 regalos',
+      ),
       findsOneWidget,
     );
     // El primero es el Tió (el más cercano).
     expect(
       tester.getTopLeft(find.text('Tió')).dy,
-      lessThan(tester.getTopLeft(find.text('Reyes')).dy),
+      lessThan(tester.getTopLeft(find.text('Reyes 2027')).dy),
     );
-    expect(find.text('Cumpleaños de Nora'), findsOneWidget);
+    expect(find.text('Cumpleaños de Nora 2027'), findsOneWidget);
   }, size: tall);
 
   screenTest(
@@ -50,12 +52,12 @@ void main() {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       await openOccasions(tester);
-      await tapText(tester, 'Reyes');
+      await tapText(tester, 'Reyes 2027');
 
       expect(find.text('58'), findsOneWidget);
       expect(find.text('días para Reyes'), findsOneWidget);
       expect(find.text('Hoy, 9 de noviembre'), findsOneWidget);
-      expect(find.text('6 de enero'), findsOneWidget);
+      expect(find.text('6 de enero de 2027'), findsOneWidget);
       expect(find.bySemanticsLabel('0 por envolver'), findsOneWidget);
       expect(find.bySemanticsLabel('2 por llegar'), findsOneWidget);
 
@@ -127,7 +129,8 @@ void main() {
     phone.container.read(routerProvider).go('/occasions/birthday-nora');
     await settle(tester);
     expect(find.text('Cumpleaños de Nora'), findsOneWidget);
-    expect(find.text('12 de junio · Nora, 4 años'), findsOneWidget);
+    // La edad es la que cumple en esa celebración, no la de hoy.
+    expect(find.text('12 de junio de 2027 · Nora, 5 años'), findsOneWidget);
     expect(find.text('215'), findsOneWidget);
     expect(find.text('días para el cumpleaños de Nora'), findsOneWidget);
     // Sin regalos, una sola frase (y el «+» flotante), sin contadores vacíos.
@@ -146,7 +149,7 @@ void main() {
     expect(
       find.descendant(
         of: dropdowns.at(2),
-        matching: find.text('Cumpleaños de Nora'),
+        matching: find.text('Cumpleaños de Nora 2027'),
       ),
       findsOneWidget,
     );
@@ -229,7 +232,7 @@ void main() {
       expect(first.height, 24);
       expect(first.iconSize, 18);
 
-      await tapText(tester, 'Reyes');
+      await tapText(tester, 'Reyes 2027');
       expect(find.byType(OccasionGarland), findsOneWidget);
       final header = tester.widget<OccasionGarland>(
         find.byType(OccasionGarland),

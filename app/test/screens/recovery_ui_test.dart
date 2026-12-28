@@ -446,6 +446,64 @@ void main() {
       expect(find.widgetWithText(FilledButton, 'Listo'), findsOneWidget);
     });
 
+    const cancelled = 'No se ha cambiado el código';
+    const cancelledBody =
+        'Las palabras nuevas que viste ya no valen, ni el fichero que hayas '
+        'guardado con ellas. Las anteriores siguen abriendo la lista. Puedes '
+        'repetir el cambio cuando quieras.';
+
+    recoveryTest(
+      'un cambio cancelado dice que valen las palabras anteriores',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openRecoveryRow(tester);
+        expect(find.text(cancelled), findsOneWidget);
+        expect(find.text(cancelledBody), findsOneWidget);
+        expect(find.text('Hay que revisar el código'), findsNothing);
+        expect(find.textContaining('Algo no ha salido bien'), findsNothing);
+        expect(find.text('Reintentar'), findsNothing);
+        await tapVisible(tester, find.text('Entendido'));
+        expect(fake.calls, contains('dismiss'));
+      },
+      initial: const RecoveryStatus(
+        RecoveryReadiness.needsAttention,
+        cause: 'recovery_rotation_cancelled',
+        canDismissFailure: true,
+      ),
+    );
+
+    recoveryTest(
+      'confirmar las palabras de un cambio cancelado dice que ya no valen',
+      (tester, phone) async {
+        fake.confirmError = const RecoveryApplicationException(
+          'recovery_rotation_cancelled',
+        );
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openRecoveryRow(tester);
+        await tapVisible(tester, find.text('Cambiar el código'));
+        await tapText(tester, 'Continuar');
+        await tapText(tester, 'Ya las he guardado');
+        final asked = askedNumbers(tester);
+        for (var i = 0; i < 3; i++) {
+          await typeWord(tester, i, display.words[asked[i] - 1]);
+        }
+        await tapText(tester, 'Comprobar');
+        expect(find.text(cancelled), findsOneWidget);
+        expect(find.text(cancelledBody), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
+        expect(find.text('Comprobar'), findsNothing);
+        expect(find.text('Reintentar'), findsNothing);
+        expect(find.text('Cerrar y seguir luego'), findsNothing);
+        await tapText(tester, 'Entendido');
+        expect(fake.calls, contains('dismiss'));
+        expect(find.text('Comprobar'), findsNothing);
+        expect(find.text(cancelled), findsNothing);
+      },
+      initial: const RecoveryStatus(RecoveryReadiness.prepared),
+    );
+
     recoveryTest('si la copia necesita atención lo dice y deja reintentar', (
       tester,
       phone,

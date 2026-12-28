@@ -94,18 +94,6 @@ void main() {
     final oldFile = await flow.prepare(old);
     await flow.share(oldFile, fileName: 'a.gifthuddle', text: 'x');
     final next = await app.rotateCode();
-    exchange.picked = exchange.shared.single;
-    final staleCheck = await flow.pickForCheck();
-    await expectLater(
-      flow.confirmCheck(staleCheck!),
-      throwsA(
-        isA<RecoveryApplicationException>().having(
-          (e) => e.code,
-          'code',
-          'not_current_code',
-        ),
-      ),
-    );
     expect(
       p.container.read(recoveryStatusProvider).readiness,
       RecoveryReadiness.confirmationPending,
@@ -117,6 +105,18 @@ void main() {
     expect(
       p.container.read(recoveryStatusProvider).readiness,
       RecoveryReadiness.prepared,
+    );
+    exchange.picked = exchange.shared.first;
+    final staleCheck = await flow.pickForCheck();
+    await expectLater(
+      flow.confirmCheck(staleCheck!),
+      throwsA(
+        isA<RecoveryApplicationException>().having(
+          (e) => e.code,
+          'code',
+          'not_current_code',
+        ),
+      ),
     );
   });
 

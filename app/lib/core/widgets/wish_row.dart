@@ -394,7 +394,9 @@ class _WishRowState extends State<WishRow> {
       child: LayoutBuilder(
         builder: (context, box) {
           final from = widget.columnsFrom;
-          final columns = from != null && box.maxWidth >= from;
+          final columns =
+              from != null &&
+              GiftRow.fitsColumns(context, box.maxWidth, from);
           return Row(
             children: [
               // El hueco de la casilla de estado: aquí solo una marca

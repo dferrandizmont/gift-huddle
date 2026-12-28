@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -18,16 +19,29 @@ import '../application/family_controller.dart';
 import '../application/gifts_notice.dart';
 import '../application/person_view_provider.dart';
 import '../application/protection_providers.dart'
-    show authorizedProjectionProvider;
+    show GiftsReadState, authorizedProjectionProvider, giftsReadStateProvider;
+
+/// Si lo que falta por leer pide volver a conectar este móvil: no es «sin
+/// regalos» ni «no disponible», y tiene su propia salida.
+final giftsReconnectProvider = Provider.autoDispose<bool>(
+  (ref) =>
+      ref.watch(giftsNoticeProvider) == GiftsNotice.unavailable &&
+      ref.watch(giftsReadStateProvider) == GiftsReadState.reconnectRequired,
+);
 
 /// Lo que va en el sitio de la cifra de regalos de una fila: nada mientras se
 /// espera y, después, «Actualizando…» o «No disponible».
-String giftsSlotText(AppLocalizations l10n, GiftsNotice notice) =>
-    switch (notice) {
-      GiftsNotice.ready || GiftsNotice.holding => '',
-      GiftsNotice.updating => l10n.giftsUpdatingShort,
-      GiftsNotice.unavailable => l10n.giftsUnavailableShort,
-    };
+/// Con [reconnect] ([giftsReconnectProvider]), que falta reconectar.
+String giftsSlotText(
+  AppLocalizations l10n,
+  GiftsNotice notice, {
+  bool reconnect = false,
+}) => switch (notice) {
+  GiftsNotice.ready || GiftsNotice.holding => '',
+  GiftsNotice.updating => l10n.giftsUpdatingShort,
+  GiftsNotice.unavailable =>
+    reconnect ? l10n.giftsReconnectShort : l10n.giftsUnavailableShort,
+};
 
 /// Una cifra de regalos que no se puede dar por buena: con [hidden] guarda su
 /// sitio sin pintarse ni leerse, y al volver nace de nuevo (no rueda desde el
@@ -70,6 +84,7 @@ class GiftsPending extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final notice = ref.watch(giftsNoticeProvider);
+    final reconnect = ref.watch(giftsReconnectProvider);
     final t = RegalosTokens.of(context);
     final Widget content = switch (notice) {
       // La frase guarda su línea; el hueco centrado lo mide quien lo pone.
@@ -79,7 +94,9 @@ class GiftsPending extends ConsumerWidget {
             : const SizedBox.shrink(),
       GiftsNotice.updating => _Updating(inline: inline),
       GiftsNotice.unavailable =>
-        inline ? const GiftsUnavailableNote() : const _Unavailable(),
+        inline
+            ? const GiftsUnavailableNote()
+            : (reconnect ? const _Reconnect() : const _Unavailable()),
     };
     final faded = AnimatedSwitcher(
       duration: RegalosMotion.fade,
@@ -170,6 +187,43 @@ class _Unavailable extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    return _Blocked(
+      title: l10n.giftsUnavailableTitle,
+      body: l10n.giftsUnavailableBody,
+      action: const _Retry(),
+    );
+  }
+}
+
+/// La lista heredada espera a que este móvil vuelva a conectarse.
+class _Reconnect extends StatelessWidget {
+  const _Reconnect();
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return _Blocked(
+      title: l10n.giftsReconnectTitle,
+      body: l10n.giftsReconnectBody,
+      action: const _ReconnectButton(),
+    );
+  }
+}
+
+/// El hueco centrado de una lista que no se puede enseñar.
+class _Blocked extends StatelessWidget {
+  const _Blocked({
+    required this.title,
+    required this.body,
+    required this.action,
+  });
+
+  final String title;
+  final String body;
+  final Widget action;
+
+  @override
+  Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -200,7 +254,7 @@ class _Unavailable extends StatelessWidget {
             child: Column(
               children: [
                 Text(
-                  l10n.giftsUnavailableTitle,
+                  title,
                   textAlign: TextAlign.center,
                   style: t.styles.rowTitle.copyWith(
                     fontWeight: FontWeight.w600,
@@ -208,7 +262,7 @@ class _Unavailable extends StatelessWidget {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  l10n.giftsUnavailableBody,
+                  body,
                   textAlign: TextAlign.center,
                   style: t.styles.body.copyWith(color: t.textSecondary),
                 ),
@@ -217,7 +271,7 @@ class _Unavailable extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 20),
-        const _Retry(),
+        action,
       ],
     );
   }
@@ -238,6 +292,7 @@ class GiftsUnavailableNote extends ConsumerWidget {
       return const SizedBox.shrink();
     }
     final l10n = AppLocalizations.of(context);
+    final reconnect = ref.watch(giftsReconnectProvider);
     return Padding(
       padding: padding,
       child: Semantics(
@@ -248,11 +303,36 @@ class GiftsUnavailableNote extends ConsumerWidget {
           width: double.infinity,
           child: SoftNote(
             icon: SettingsIcons.cloudOff,
-            text: '${l10n.giftsUnavailableTitle}. ${l10n.giftsUnavailableBody}',
-            action: const _Retry(),
+            text: reconnect
+                ? '${l10n.giftsReconnectTitle}. ${l10n.giftsReconnectBody}'
+                : '${l10n.giftsUnavailableTitle}. '
+                      '${l10n.giftsUnavailableBody}',
+            action: reconnect ? const _ReconnectButton() : const _Retry(),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Lleva a conectar este móvil otra vez.
+class _ReconnectButton extends StatelessWidget {
+  const _ReconnectButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    return OutlinedButton(
+      key: const ValueKey<String>('gifts-reconnect'),
+      onPressed: () => unawaited(context.push('/join')),
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        foregroundColor: t.text,
+        side: BorderSide(color: t.controlBorder),
+        shape: const RoundedRectangleBorder(borderRadius: RegalosShape.button),
+      ),
+      child: Text(l10n.giftsReconnectAction, textAlign: TextAlign.center),
     );
   }
 }

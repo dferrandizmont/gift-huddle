@@ -1,9 +1,10 @@
-import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
+import '../../family/application/edition_providers.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
+import '../../family/domain/occasion_edition.dart';
 
 /// Los carriles del tablero: lo que le falta a cada regalo
 /// (la guía de diseño de escritorio, A). Salen de los estados que ya
@@ -79,34 +80,35 @@ BoardGroups groupIntoLanes(
   return groups;
 }
 
-/// Los regalos de las personas activas (sin archivadas), de todos los años.
-final boardGiftsProvider = Provider<List<Gift>>((ref) {
-  final view = ref.watch(familyViewProvider);
-  final active = {for (final r in view.recipients) r.id};
-  return [
-    for (final gift in view.gifts)
-      if (active.contains(gift.recipientId)) gift,
-    // La web no proyecta los deseos cogidos como regalos: sus planes (W5) se
-    // pintan desde las filas de su motor, como en la lista estrecha. En el
-    // móvil la proyección ya los trae y esto está vacío.
-    for (final id in active) ...ref.watch(webPlanGiftsProvider(id)),
-  ];
-});
+/// Los regalos de trabajo y las entregas que siguen en las listas actuales.
+final boardGiftsProvider = Provider<List<Gift>>(
+  (ref) => ref.watch(familyViewWithWishPlansProvider).gifts,
+);
 
-/// Los carriles del tablero. Con una ocasión ([occasionId]), solo sus regalos.
-final boardLanesProvider = Provider.family<BoardGroups, String?>((
+/// Los carriles del tablero «Hoy», con todos los regalos. El parámetro es
+/// siempre nulo: los de una celebración son [boardEditionLanesProvider].
+final boardLanesProvider = Provider.family<BoardGroups, String?>(
+  (ref, _) => groupIntoLanes(
+    ref.watch(boardGiftsProvider),
+    ref.watch(occasionsProvider),
+    ref.watch(editionTodayProvider),
+  ),
+);
+
+/// Los carriles de una celebración: solo los regalos de [edition], no todos
+/// los de su ocasión.
+final boardEditionLanesProvider = Provider.family<BoardGroups, EditionKey>((
   ref,
-  occasionId,
+  edition,
 ) {
-  final gifts = ref.watch(boardGiftsProvider);
-  final occasions = ref.watch(occasionsProvider);
+  final ids = {for (final g in ref.watch(editionGiftsProvider(edition))) g.id};
   return groupIntoLanes(
     [
-      for (final gift in gifts)
-        if (occasionId == null || gift.occasionId == occasionId) gift,
+      for (final gift in ref.watch(boardGiftsProvider))
+        if (ids.contains(gift.id)) gift,
     ],
-    occasions,
-    clock.now(),
+    ref.watch(occasionsProvider),
+    ref.watch(editionTodayProvider),
   );
 });
 
@@ -160,7 +162,7 @@ final boardOccasionCountProvider = Provider.family<BoardCount, String>(
 int centsOf(Iterable<Gift> gifts) {
   var cents = 0;
   for (final gift in gifts) {
-    cents += gift.actualCents ?? gift.plannedCents ?? 0;
+    cents += gift.expectedCents;
   }
   return cents;
 }

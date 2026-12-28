@@ -117,6 +117,47 @@ void main() {
     expect(await h.queue.entries(), isEmpty);
   });
 
+  test('a rename queued during a read wins over linked giver repair', () async {
+    final stale = h.phone.doc.set(h.phone.clock, Collections.givers, 'giver', {
+      'name': 'Nora',
+      'colorIndex': 9,
+      'householdPays': true,
+      'archived': false,
+      Giver.recipientIdField: 'aritz',
+    });
+    await h.publish(doc: stale);
+    late final WebSyncEngine engine;
+    var queued = false;
+    Future<void>? saving;
+    engine = WebSyncEngine(
+      transport: h.client,
+      vault: h.vault,
+      queue: h.queue,
+      commonV2Ready: false,
+      onChanged: () {
+        final before = engine.candidate;
+        if (queued || before == null) return;
+        queued = true;
+        final clock = HlcClock(
+          node: engine.auth.deviceId,
+          last: before.maxStamp,
+        );
+        saving = engine.save(
+          before,
+          before
+              .set(clock, Collections.recipients, 'aritz', {'name': 'Aritz 2'})
+              .set(clock, Collections.givers, 'giver', {'name': 'Aritz 2'}),
+        );
+      },
+    );
+    addTearDown(engine.stop);
+    await engine.sync();
+    await saving;
+    final remote = await h.remote();
+    expect(remote.record(Collections.recipients, 'aritz')!['name'], 'Aritz 2');
+    expect(remote.record(Collections.givers, 'giver')!['name'], 'Aritz 2');
+  });
+
   test('a live socket gets only one backup read per 60 idle seconds', () async {
     await _withFakeTimers((time) async {
       final notices = StreamController<SyncEvent>();
@@ -175,6 +216,7 @@ void main() {
         queue: h.queue,
         commonV2Ready: false,
         now: time.now,
+        monotonicNow: () => time.time.elapsed,
       );
       Future<void> drop() async {
         sockets.last.add(const SyncOpenEvent());
@@ -365,6 +407,312 @@ void main() {
       await time.elapse(Duration.zero);
     });
   });
+
+  for (final covered in [false, true]) {
+    test('hello during the opening read (already covered: $covered)', () async {
+      await _withFakeTimers((time) async {
+        final notices = StreamController<SyncEvent>();
+        final openingRead = Completer<SyncResponse>();
+        var reads = 0;
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: (method, uri, {body, headers = const {}}) async {
+              if (method == 'GET' && uri.path == '/v2/lists/$kV2Sync') {
+                switch (++reads) {
+                  case 1:
+                    return snapshot;
+                  case 2:
+                    return openingRead.future;
+                }
+              }
+              return h.worker.send(method, uri, body: body, headers: headers);
+            },
+            openSocket: (_, _) => notices.stream,
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          commonV2Ready: false,
+          now: time.now,
+        );
+        addTearDown(engine.stop);
+        await engine.start();
+        final initial = engine.version;
+        expect(reads, 1);
+
+        // Outside the fake clock: sealing waits on real work.
+        Future<void> publishGift(String id, String title) => time.outer.run(
+          () => h.publish(
+            doc: h.phone.doc.set(h.phone.clock, Collections.gifts, id, {
+              'recipientId': 'nora',
+              'title': title,
+              'status': 'idea',
+              'surprise': false,
+              'year': 2026,
+            }),
+          ),
+        );
+        await publishGift('changed', 'Libro');
+        Future<SyncResponse> snapshotNow() => time.outer.run(
+          () => h.worker.send(
+            'GET',
+            h.client.base.resolve('/v2/lists/$kV2Sync'),
+            headers: {'Authorization': engine.auth.bearer},
+          ),
+        );
+        final firstWrite = await snapshotNow();
+        await publishGift('latest', 'Bufanda');
+        final latest = h.worker.versionOf(kV2Sync)!;
+        expect(latest, initial + 2);
+
+        notices.add(const SyncOpenEvent());
+        await time.elapse(Duration.zero);
+        expect(reads, 2);
+        notices
+          ..add(SyncHelloEvent(latest))
+          ..add(SyncHelloEvent(latest - 1));
+        await time.elapse(Duration.zero);
+        expect(reads, 2);
+        openingRead.complete(covered ? await snapshotNow() : firstWrite);
+        await time.elapse(Duration.zero);
+        expect(engine.version, latest);
+        expect(
+          Gift.fromRecord(
+            engine.candidate!.record(Collections.gifts, 'latest')!,
+          )?.title,
+          'Bufanda',
+        );
+        expect(reads, covered ? 2 : 3);
+
+        notices
+          ..add(SyncHelloEvent(latest))
+          ..add(SyncHelloEvent(latest - 1));
+        await time.elapse(Duration.zero);
+        expect(reads, covered ? 2 : 3);
+        engine.stop();
+        await notices.close();
+      });
+    });
+  }
+
+  for (final greeting in ['current', 'newer', 'missing']) {
+    test('unlock sync with a $greeting greeting', () async {
+      await _withFakeTimers((time) async {
+        final notices = StreamController<SyncEvent>();
+        var reads = 0;
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: (method, uri, {body, headers = const {}}) {
+              if (method == 'GET' && uri.path == '/v2/lists/$kV2Sync') reads++;
+              return h.worker.send(method, uri, body: body, headers: headers);
+            },
+            openSocket: (_, _) => notices.stream,
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          commonV2Ready: false,
+          now: time.now,
+        );
+        addTearDown(engine.stop);
+        // Outside the fake clock: the worker answers on a real timer.
+        await time.outer.run(engine.sync);
+        final initial = engine.version;
+        expect(initial, greaterThan(0));
+        expect(reads, 1);
+
+        if (greeting != 'current') {
+          await time.outer.run(
+            () => h.publish(
+              doc: h.phone.doc.set(
+                h.phone.clock,
+                Collections.gifts,
+                'startup-change',
+                {
+                  'recipientId': 'nora',
+                  'title': 'Libro',
+                  'status': 'idea',
+                  'year': 2026,
+                  'surprise': false,
+                },
+              ),
+            ),
+          );
+          expect(h.worker.versionOf(kV2Sync), greaterThan(initial));
+        }
+        await engine.start(afterUnlock: true);
+        notices.add(const SyncOpenEvent());
+        await time.elapse(Duration.zero);
+        expect(reads, 1);
+
+        if (greeting != 'missing') {
+          notices.add(SyncHelloEvent(h.worker.versionOf(kV2Sync)!));
+          await time.elapse(Duration.zero);
+          expect(reads, greeting == 'current' ? 1 : 2);
+        }
+        await time.elapse(const Duration(seconds: 3));
+        expect(reads, greeting == 'current' ? 1 : 2);
+        expect(engine.version, h.worker.versionOf(kV2Sync));
+        if (greeting != 'current') {
+          expect(
+            engine.candidate!.record(
+              Collections.gifts,
+              'startup-change',
+            )?['title'],
+            'Libro',
+          );
+        }
+        engine.stop();
+        await notices.close();
+      });
+    });
+  }
+
+  test(
+    'unlock startup still reads after a hidden preflight skipped its GET',
+    () async {
+      final notices = StreamController<SyncEvent>.broadcast();
+      var visible = false;
+      var reads = 0;
+      final engine = WebSyncEngine(
+        transport: SyncV2Client(
+          base: h.client.base,
+          sendRequest: (method, uri, {body, headers = const {}}) async {
+            reads++;
+            return snapshot;
+          },
+          openSocket: (_, _) => notices.stream,
+        ),
+        vault: h.vault,
+        queue: h.queue,
+        commonV2Ready: false,
+        isVisible: () => visible,
+      );
+      addTearDown(() async {
+        engine.stop();
+        await notices.close();
+      });
+      await engine.sync();
+      expect(reads, 0);
+      visible = true;
+      await engine.start(afterUnlock: true);
+      expect(reads, 1);
+      expect(engine.status, WebSyncStatus.confirmed);
+    },
+  );
+
+  test(
+    'unlock recovery honors backoff after an initial read failure',
+    () async {
+      await _withFakeTimers((time) async {
+        final notices = StreamController<SyncEvent>();
+        var reads = 0;
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: (method, uri, {body, headers = const {}}) async {
+              switch (++reads) {
+                case 1:
+                  throw const SyncTransportException(
+                    SyncFailure.network,
+                    'cut',
+                  );
+                case 2:
+                  throw const SyncTransportException(
+                    SyncFailure.rateLimited,
+                    'wait',
+                    retryAfter: Duration(seconds: 12),
+                  );
+                default:
+                  return snapshot;
+              }
+            },
+            openSocket: (_, _) => notices.stream,
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          commonV2Ready: false,
+          now: time.now,
+        );
+        addTearDown(engine.stop);
+        await expectLater(
+          engine.sync(),
+          throwsA(isA<SyncTransportException>()),
+        );
+        expect(engine.version, 0);
+        await engine.start(afterUnlock: true);
+        expect(reads, 1);
+        notices.add(const SyncOpenEvent());
+        await time.elapse(Duration.zero);
+        expect(reads, 2);
+        notices.add(SyncHelloEvent(h.worker.versionOf(kV2Sync)!));
+        await time.elapse(const Duration(seconds: 11));
+        expect(reads, 2);
+        await time.elapse(const Duration(seconds: 1));
+        expect(reads, 3);
+        expect(engine.status, WebSyncStatus.confirmed);
+        engine.stop();
+        await notices.close();
+      });
+    },
+  );
+
+  test(
+    'short greetings keep backoff and socket stability uses elapsed time',
+    () async {
+      await _withFakeTimers((time) async {
+        final sockets = <StreamController<SyncEvent>>[];
+        var wallOffset = Duration.zero;
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: (_, _, {body, headers = const {}}) async => snapshot,
+            openSocket: (_, _) {
+              final socket = StreamController<SyncEvent>();
+              sockets.add(socket);
+              return socket.stream;
+            },
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          commonV2Ready: false,
+          now: () => time.now().add(wallOffset),
+          monotonicNow: () => time.time.elapsed,
+        );
+        addTearDown(engine.stop);
+        await engine.start();
+
+        for (final seconds in [1, 2, 5, 15, 30]) {
+          final opened = sockets.length;
+          sockets.last
+            ..add(const SyncOpenEvent())
+            ..add(SyncHelloEvent(engine.version));
+          await time.elapse(const Duration(milliseconds: 500));
+          wallOffset += const Duration(hours: 1);
+          await sockets.last.close();
+          await time.elapse(Duration.zero);
+          await time.elapse(Duration(seconds: seconds, milliseconds: -1));
+          expect(sockets, hasLength(opened));
+          await time.elapse(const Duration(milliseconds: 1));
+          expect(sockets, hasLength(opened + 1));
+        }
+
+        sockets.last
+          ..add(const SyncOpenEvent())
+          ..add(SyncHelloEvent(engine.version));
+        await time.elapse(Duration.zero);
+        await time.elapse(const Duration(seconds: 30));
+        wallOffset = const Duration(days: -1);
+        await sockets.last.close();
+        await time.elapse(Duration.zero);
+        expect(sockets, hasLength(6));
+        await time.elapse(const Duration(seconds: 1));
+        expect(sockets, hasLength(7));
+        engine.stop();
+        await sockets.last.close();
+      });
+    },
+  );
 
   test(
     'socket reopening clears network backoff and resets sync failures',
@@ -975,7 +1323,11 @@ void main() {
           .read(familyControllerProvider)
           .value!
           .doc
-          .record(Collections.gifts, 'gift')!['title'],
+          .record(Collections.gifts, 'gift'),
+      isNull,
+    );
+    expect(
+      (await h.remote()).record(Collections.gifts, 'gift')?['title'],
       'Bufanda',
     );
     expect((await h.queue.entries()).single.setAside, isTrue);
@@ -1254,6 +1606,98 @@ void main() {
     expect(h.worker.slotVersions(kV2Sync), isEmpty);
   });
 
+  test('a second save is durable while the first PUT is in flight', () async {
+    final before = h.engine.candidate!;
+    await h.engine.save(before, edit(before, 'nora'));
+    final arrived = Completer<void>();
+    final release = Completer<void>();
+    h.worker.beforePut = (_) async {
+      arrived.complete();
+      await release.future;
+    };
+    final sending = h.engine.sync();
+    await arrived.future;
+    final next = h.engine.candidate!;
+    final saving = h.engine.save(next, edit(next, 'nora', id: 'second'));
+    try {
+      await saving.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => fail('The local save waited for the pending PUT'),
+      );
+      expect(await h.queue.entries(), hasLength(2));
+    } finally {
+      h.worker.beforePut = null;
+      release.complete();
+      await sending;
+      await saving;
+    }
+  });
+
+  test('requests during a read share a single follow-up read', () async {
+    final arrived = Completer<void>();
+    final release = Completer<void>();
+    var reads = 0;
+    final engine = WebSyncEngine(
+      transport: SyncV2Client(
+        base: h.client.base,
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          if (method == 'GET' &&
+              uri.path == '/v2/lists/$kV2Sync' &&
+              ++reads == 1) {
+            arrived.complete();
+            await release.future;
+          }
+          return h.worker.send(method, uri, body: body, headers: headers);
+        },
+      ),
+      vault: h.vault,
+      queue: h.queue,
+      commonV2Ready: false,
+    );
+    addTearDown(engine.stop);
+    final first = engine.sync();
+    await arrived.future;
+    final rest = List.generate(5, (_) => engine.requestSync());
+    release.complete();
+    await Future.wait([first, ...rest]);
+    expect(reads, 2);
+  });
+
+  test('stopping clears confirmed status with the projection', () async {
+    await h.engine.sync();
+    expect(h.engine.status, WebSyncStatus.confirmed);
+    h.engine.stop();
+    expect(h.engine.status, isNot(WebSyncStatus.confirmed));
+    expect(h.engine.candidate, isNull);
+  });
+
+  test('a failed local write can be distinguished and retried', () async {
+    final before = h.engine.candidate!;
+    h.store.beforeWrite = () => throw StateError('Storage unavailable');
+    try {
+      final saving = h.engine.save(before, edit(before, 'nora'));
+      expect(h.engine.hasUnstoredChanges, isTrue);
+      await expectLater(
+        saving,
+        throwsA(
+          isA<WebOperationException>().having(
+            (e) => e.operation,
+            'operation',
+            'localSaveFailed',
+          ),
+        ),
+      );
+      expect(h.engine.hasUnstoredChanges, isFalse);
+      expect(await h.queue.entries(), isEmpty);
+    } finally {
+      h.store.beforeWrite = null;
+    }
+    await h.engine.save(before, edit(before, 'nora'));
+    await h.engine.sync();
+    expect(await h.queue.entries(), isEmpty);
+    expect(h.worker.calls['PUT common'], 1);
+  });
+
   for (final tombstone in [false, true]) {
     test(
       'policy false or tombstone blocks an entire action ($tombstone)',
@@ -1289,8 +1733,12 @@ void main() {
   }
 
   test('before RG 4, moving a gift to a blocked person or away from one is refused, never queued', () async {
-    Future<void> refused(String person, String blocked) => expectLater(
-      h.engine.save(h.engine.candidate!, edit(h.engine.candidate!, person)),
+    Future<void> refused(
+      FamilyDoc before,
+      String person,
+      String blocked,
+    ) => expectLater(
+      h.engine.save(before, edit(before, person)),
       throwsA(
         isA<ProtectedPersonException>()
             .having((e) => e.personId, 'person', blocked)
@@ -1308,7 +1756,8 @@ void main() {
       }),
     );
     await h.engine.sync();
-    await refused('leo', 'leo');
+    final beforeProtection = h.engine.candidate!;
+    await refused(beforeProtection, 'leo', 'leo');
     // Now the old person is blocked; moving out must not launder its contents.
     await h.publish(
       doc: h.phone.doc.set(h.phone.clock, Collections.policies, 'nora', {
@@ -1316,11 +1765,15 @@ void main() {
       }),
     );
     await h.engine.sync();
-    await refused('aritz', 'nora');
+    await refused(beforeProtection, 'aritz', 'nora');
     expect(await h.queue.entries(), isEmpty);
     expect(h.engine.setAsideCount, 0);
     expect(
-      h.engine.candidate!.record(Collections.gifts, 'gift')!['recipientId'],
+      h.engine.candidate!.record(Collections.gifts, 'gift'),
+      isNull,
+    );
+    expect(
+      (await h.remote()).record(Collections.gifts, 'gift')?['recipientId'],
       'nora',
     );
   });

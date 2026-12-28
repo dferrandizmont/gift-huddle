@@ -15,6 +15,7 @@ import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/pointer_surface.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/deliveries.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/domain/next_occasion.dart';
@@ -330,10 +331,23 @@ typedef _CardTexts = ({
   String semantics,
 });
 
+/// El recuento de la próxima celebración de [occasion], que es de lo que habla
+/// su tarjeta.
+BoardCount _nextCount(WidgetRef ref, Occasion occasion, DateTime now) {
+  final year = nextDateOf(occasion, now)?.year ?? occasion.year;
+  return year == null
+      ? ref.watch(boardOccasionCountProvider(occasion.id))
+      : countOf(
+          ref.watch(
+            editionGiftsProvider((occasionId: occasion.id, year: year)),
+          ),
+        );
+}
+
 _CardTexts _cardTexts(WidgetRef ref, AppLocalizations l10n, Occasion occasion) {
   final people = ref.watch(familyFullViewProvider).recipientsById;
-  final count = ref.watch(boardOccasionCountProvider(occasion.id));
   final now = clock.now();
+  final count = _nextCount(ref, occasion, now);
   final days = daysUntil(occasion, now);
   final date = nextDateOf(occasion, now);
   final dateText = date == null
@@ -343,7 +357,12 @@ _CardTexts _cardTexts(WidgetRef ref, AppLocalizations l10n, Occasion occasion) {
   final detail = empty
       ? l10n.boardNoGiftsYet
       : l10n.occasionGiftsBoughtShort(count.bought, count.total);
-  final title = OccasionLabels(l10n, people).of(occasion);
+  final name = OccasionLabels(l10n, people).of(occasion);
+  final year = date?.year ?? occasion.year;
+  // El año, solo cuando no es este.
+  final title = year == null || year == now.year
+      ? name
+      : l10n.occasionOfYear(name, year);
   return (
     title: title,
     days: days,
@@ -392,7 +411,7 @@ class BoardOccasionCard extends ConsumerWidget {
         ? OccasionTheme.forOccasion(occasion).palette
         : t.accent;
     final colors = boardColorsOf(t, palette);
-    final count = ref.watch(boardOccasionCountProvider(occasion.id));
+    final count = _nextCount(ref, occasion, clock.now());
     final texts = _cardTexts(ref, l10n, occasion);
     final empty = count.total == 0;
     final fraction = empty ? 0.0 : count.bought / count.total;

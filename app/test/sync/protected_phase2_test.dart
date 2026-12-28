@@ -78,6 +78,7 @@ void main() {
     policy: policy,
     doc: doc,
     nowMillis: now,
+    confirmedOwnSlot: slots.slotOf(opened.personId, phone.id),
   );
 
   Future<SlotSet> withSlot(
@@ -1523,6 +1524,7 @@ void main() {
           doc: opened.doc,
           opened: opened,
           view: view,
+          confirmedOwn: opened.parts[family.aritz.id],
         ).record(Collections.gifts, 's0')!.isDeleted,
         isTrue,
       );
@@ -1531,11 +1533,13 @@ void main() {
         ['aritz-phone', 'leo-phone'],
       );
       // Con todos al día sí se compacta.
+      final withoutFrozen = await openAs(family.aritz, slots);
       expect(
         compactScope(
-          doc: (await openAs(family.aritz, slots)).doc,
-          opened: await openAs(family.aritz, slots),
+          doc: withoutFrozen.doc,
+          opened: withoutFrozen,
           view: family.view,
+          confirmedOwn: withoutFrozen.parts[family.aritz.id],
         ).record(Collections.gifts, 's0'),
         isNull,
       );

@@ -62,6 +62,9 @@ class WebSessionController {
     this.onHidden,
     this.onOnline,
     this.secretsOpen,
+    this.pendingLocalSaves,
+    this.hasFailedLocalSave,
+    this.pendingVaultWork,
   }) : clock = clock ?? RealSessionClock(),
        state = hasIdentity
            ? WebSessionState.bloqueada
@@ -72,12 +75,23 @@ class WebSessionController {
     _takeovers = platform.takeoverRequests.listen((isPending) async {
       final lease = _lease;
       if (lease != null && await isPending() && identical(lease, _lease)) {
-        lock();
+        while (identical(lease, _lease)) {
+          final saving = pendingLocalSaves?.call();
+          if (saving == null) {
+            if (hasFailedLocalSave?.call() != true) lock();
+            return;
+          }
+          await saving;
+          if (!await isPending()) return;
+        }
       }
     });
   }
   final SessionPlatform platform;
   final Future<void> Function()? prepareStore;
+  final Future<void>? Function()? pendingLocalSaves;
+  final bool Function()? hasFailedLocalSave;
+  final Future<void>? Function()? pendingVaultWork;
   Future<void>? _preparingStore;
   Future<void>? _releasingLease;
   final void Function()? onStateChanged;
@@ -145,7 +159,8 @@ class WebSessionController {
     if (_lease == null) throw StateError('Vault store lease unavailable');
     final work = action();
     final completion = _preparingStore = work.then<void>(
-      (_) {}, onError: (Object _) {},
+      (_) {},
+      onError: (Object _) {},
     );
     try {
       return await work;
@@ -398,9 +413,11 @@ class WebSessionController {
           _lease = null;
           if (lease != null) {
             final preparing = _preparingStore;
-            _releasingLease = preparing == null
+            final writing = pendingVaultWork?.call();
+            final pending = [?preparing, ?writing];
+            _releasingLease = pending.isEmpty
                 ? lease.release()
-                : preparing
+                : Future.wait(pending)
                       .whenComplete(lease.release)
                       .then<void>((_) {}, onError: (Object _) {});
             unawaited(_releasingLease);

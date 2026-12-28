@@ -659,10 +659,6 @@ LegacyOpenedSource? _readReceipt(
   final row = receipt.row;
   final identity = row.identity;
   final before = receipt.historicalView;
-  final retirement = currentRow?.retirementVersion;
-  final currentlyActive = current.activeDevices.contains(identity.writer);
-  // When the row has expired, the authenticated snapshots still establish
-  // the order if the writer was active at reception and is now revoked.
   if (anchor.listId != current.listId ||
       anchor.syncId != current.syncId ||
       anchor.etag.isEmpty ||
@@ -670,8 +666,6 @@ LegacyOpenedSource? _readReceipt(
       (anchor.version == current.version && anchor.etag != current.etag) ||
       before.listId != current.listId ||
       row.isInbox ||
-      row.version < 0 ||
-      row.version > anchor.version ||
       identity.personId != entry.personId ||
       identity.epoch > before.epoch ||
       receipt.observer != actor.deviceId ||
@@ -683,17 +677,15 @@ LegacyOpenedSource? _readReceipt(
       !before.selfEntitled(entry.personId) ||
       before.entitled(identity.writer, entry.personId)?.recordDigest !=
           identity.writerRecord ||
-      (currentRow != null &&
-          (currentRow.version < 0 || currentRow.version > current.version)) ||
-      (retirement != null &&
-          (currentlyActive ||
-              retirement <= anchor.version ||
-              retirement <= currentRow!.version ||
-              retirement > current.version)) ||
-      ((!currentlyActive || view.revoked.contains(identity.writer)) &&
-          (!view.explicitlyRevoked.contains(identity.writer) ||
-              currentlyActive ||
-              anchor.version >= current.version)) ||
+      !legacyReceiptChronology(
+        current: current,
+        view: view,
+        writer: identity.writer,
+        receivedAt: anchor.version,
+        observedVersion: row.version,
+        currentRowVersion: currentRow?.version,
+        retirementVersion: currentRow?.retirementVersion,
+      ) ||
       receipt.copySha256 != sha256Hex(utf8.encode(entry.doc.canonicalJson()))) {
     return null;
   }
@@ -707,6 +699,35 @@ LegacyOpenedSource? _readReceipt(
     rowVersion: row.version,
     seen: Map.unmodifiable(receipt.seen),
   );
+}
+
+/// A vanished row can still have a receipt from before signed retirement.
+bool legacyReceiptChronology({
+  required LegacySnapshotAnchor current,
+  required RegistryView view,
+  required String writer,
+  required int receivedAt,
+  required int observedVersion,
+  int? currentRowVersion,
+  int? retirementVersion,
+}) {
+  if (observedVersion < 0 ||
+      observedVersion > receivedAt ||
+      receivedAt > current.version ||
+      (currentRowVersion != null &&
+          (currentRowVersion < observedVersion ||
+              currentRowVersion > current.version))) {
+    return false;
+  }
+  if (current.activeDevices.contains(writer)) {
+    return retirementVersion == null && !view.revoked.contains(writer);
+  }
+  return view.explicitlyRevoked.contains(writer) &&
+      receivedAt < current.version &&
+      (retirementVersion == null ||
+          (receivedAt < retirementVersion &&
+              (currentRowVersion ?? observedVersion) < retirementVersion &&
+              retirementVersion <= current.version));
 }
 
 LegacyOpenedSource _adopt(String id, LegacyOpenedSource copy) =>

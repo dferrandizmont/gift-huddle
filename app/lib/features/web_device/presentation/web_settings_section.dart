@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/section_header.dart';
@@ -256,7 +257,7 @@ class _WebChangePinSheetState extends State<WebChangePinSheet> {
     }
     switch (result) {
       case WebPinChangeResult.changed:
-        Navigator.of(context).pop(true);
+        closeRoute(ModalRoute.of(context), true);
       case WebPinChangeResult.wrongCurrent:
         setState(() {
           _busy = false;

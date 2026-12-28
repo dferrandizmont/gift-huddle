@@ -6,11 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/format/money_input.dart';
 import '../../../core/sync/model.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/error_reveal.dart';
 import '../../../core/widgets/picker_field.dart';
 import '../../../core/widgets/sheet_frame.dart';
 import '../../../l10n/app_localizations.dart';
-import '../../family/application/family_controller.dart';
+import '../../family/application/deliveries.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/presentation/family_texts.dart';
@@ -61,21 +62,34 @@ Future<void> editOccasionBudget(
     l10n,
     container.read(familyFullViewProvider).recipientsById,
   );
+  // El límite es el de la celebración de ahora de cada ocasión.
+  final now = clock.now();
+  EditionKey editionFor(String id) {
+    final o = view.occasionsById[id];
+    return (
+      occasionId: id,
+      year: (o == null ? null : currentEditionYear(o, now)) ?? now.year,
+    );
+  }
+
+  int? centsOf(String id) =>
+      container.read(editionTotalsProvider(editionFor(id))).budgetCents;
+  Occasion withLimit(Occasion o) => o.copyWith(budgetCents: centsOf(o.id));
+  final service = container.read(deliveryServiceProvider);
   final choice = await showBudgetSheet(
     context,
     occasion: occasion == null
         ? null
-        : view.occasionsById[occasion.id] ?? occasion,
-    choices: occasion == null ? _occasionsToChoose(view) : const [],
+        : withLimit(view.occasionsById[occasion.id] ?? occasion),
+    choices: occasion == null
+        ? [for (final o in _occasionsToChoose(view)) withLimit(o)]
+        : const [],
     nameOf: (o) =>
         o.id == occasion?.id ? (title ?? labels.of(o)) : labels.of(o),
-    budgetOf: (id) =>
-        container.read(familyViewProvider).occasionsById[id]?.budgetCents,
+    budgetOf: centsOf,
   );
   if (choice != null) {
-    await container
-        .read(familyControllerProvider.notifier)
-        .setOccasionBudget(choice.occasionId, choice.cents);
+    await service.setBudget(editionFor(choice.occasionId), choice.cents);
   }
 }
 
@@ -157,14 +171,14 @@ class _BudgetSheetState extends State<_BudgetSheet> {
     if (!value.valid || id == null) {
       setState(() => _tried = true);
       // Sin ocasión no hay aviso que enseñar.
-      unawaited(_errorReveal.show(_amountKey));
+      unawaited(_errorReveal.show(_amountKey, focus: _focus));
       return;
     }
     if (value.cents == _originalCents) {
-      Navigator.of(context).pop();
+      closeRoute(ModalRoute.of(context));
       return;
     }
-    Navigator.of(context).pop((occasionId: id, cents: value.cents));
+    closeRoute(ModalRoute.of(context), (occasionId: id, cents: value.cents));
   }
 
   @override

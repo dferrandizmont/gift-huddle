@@ -90,7 +90,53 @@ Map<String, Object?> _reservation(V2Auth auth, {List<String>? participants}) =>
       'inventoryCommitment': encodeBase64Url(_cred(9)),
     });
 
+// The published 1.0.16–1.0.19 reader, retained for wire compatibility.
+SyncEvent? _parsePublishedV2Event(String message) {
+  try {
+    final json = jsonDecode(message);
+    if (json is Map && json['type'] == 'version') {
+      final v = json['version'];
+      return v is int && v >= 0 ? SyncVersionEvent(v) : null;
+    }
+  } on FormatException {
+    return null;
+  }
+  return null;
+}
+
 void main() {
+  test(
+    'v2 hello is distinct from a change and is ignored by published readers',
+    () {
+      const greeting = '{"type":"hello","version":11}';
+      const notification = '{"type":"version","version":12}';
+      expect(
+        parseSyncEventV2(greeting),
+        isA<SyncHelloEvent>().having((event) => event.version, 'version', 11),
+      );
+      expect(_parsePublishedV2Event(greeting), isNull);
+      expect(
+        _parsePublishedV2Event(notification),
+        isA<SyncVersionEvent>().having((event) => event.version, 'version', 12),
+      );
+      expect(
+        parseSyncEventV2(notification),
+        isA<SyncVersionEvent>().having((event) => event.version, 'version', 12),
+      );
+
+      for (final message in [
+        '{"type":"hello","version":-1}',
+        '{"type":"hello","version":11.5}',
+        '{"type":"hello","version":"11"}',
+        '{"type":"hello"}',
+        '{"type":"future","version":11}',
+        '[',
+      ]) {
+        expect(parseSyncEventV2(message), isNull, reason: message);
+      }
+    },
+  );
+
   late FakeWorkerV2 worker;
   late SyncV2Client client;
   final aritz = _auth('aritz-phone', 1);

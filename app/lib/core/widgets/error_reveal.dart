@@ -30,8 +30,14 @@ class ErrorReveal {
   ScrollCacheExtent? get listCacheExtent => _used ? _cacheExtent : null;
 
   /// Lleva la vista hasta [target] (el campo con su aviso). Lo mínimo desde
-  /// donde está; con [fromTop], lo más cerca posible del principio.
-  Future<void> show(GlobalKey target, {bool fromTop = false}) async {
+  /// donde está; con [fromTop], lo más cerca posible del principio. Con
+  /// [focus], el cursor (o el foco del botón) se queda en lo que hay que
+  /// corregir.
+  Future<void> show(
+    GlobalKey target, {
+    bool fromTop = false,
+    FocusNode? focus,
+  }) async {
     _used = true;
     _target = target;
     _fromTop = fromTop;
@@ -43,6 +49,8 @@ class ErrorReveal {
       if (target.currentContext != null) break;
     }
     _apply();
+    // Sin contexto, la hoja ya se ha cerrado y su nodo no se toca.
+    if (target.currentContext != null) focus?.requestFocus();
   }
 
   void _clear() => _target = null;

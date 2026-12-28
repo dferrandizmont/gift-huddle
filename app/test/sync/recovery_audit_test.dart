@@ -199,6 +199,45 @@ void main() {
         Recipient(id: 'p$i', name: 'Leo', colorIndex: 0, archived: false),
       );
 
+  test(
+    'a creation quota stays distinguishable on retry and delays the PUT',
+    () async {
+      final p = await phone();
+      await create(p);
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      final sync = p.container.read(syncControllerProvider.notifier);
+      final now = DateTime.now();
+      const wait = Duration(hours: 1);
+      var attempts = 0;
+      w.interceptSync = (method, uri) async {
+        if (method == 'PUT' && uri.pathSegments.length == 3) {
+          attempts++;
+          return SyncResponse(429, {
+            'retry-after': wait.inSeconds.toString(),
+          }, Uint8List.fromList(utf8.encode('{"error":"rate_limited"}')));
+        }
+        return null;
+      };
+
+      await withClock(Clock.fixed(now), () async {
+        final quota = isA<RecoveryApplicationException>()
+            .having((error) => error.code, 'code', 'rateLimited')
+            .having((error) => error.retryAt, 'retryAt', now.add(wait));
+        await expectLater(app.createCode(), throwsA(quota));
+        await sync.waitForCurrentSync();
+        await expectLater(app.createCode(), throwsA(quota));
+        await expectLater(app.retry(), throwsA(quota));
+        expect(attempts, 1);
+      });
+
+      w.interceptSync = null;
+      await withClock(Clock.fixed(now.add(wait)), () async {
+        expect((await app.createCode()).words, hasLength(24));
+      });
+      expect(w.worker.createdLists, 1);
+    },
+  );
+
   test('creates a recovery code on cold start with a tombstone', () async {
     final p = await phone();
     await create(p);
@@ -1403,32 +1442,37 @@ void main() {
     expect((await app.createCode()).words, hasLength(24));
   });
 
-  test('BAJA-1 provider cancellation preserves first display of committed rotation', () async {
-    final p = await phone();
-    await create(p);
-    final app = p.container.read(recoveryApplicationProvider.notifier);
-    final oldDisplay = await app.createCode();
-    await p.container
-        .read(syncControllerProvider.notifier)
-        .suspendForRecovery();
-    w.intercept = (r) async {
-      if (!r.path.endsWith('/commit')) return null;
-      expect((await w.recoveries.send(r)).status, 200);
-      throw const SyncTransportException(SyncFailure.network, 'lost response');
-    };
-    await expectLater(
-      app.rotateCode(),
-      throwsA(isA<RecoveryApplicationException>()),
-    );
-    await app.cancelMaintenance();
-    expect(
-      p.container.read(recoveryStatusProvider).readiness,
-      RecoveryReadiness.confirmationPending,
-    );
-    expect(await app.hasCodeDisplay(), isTrue);
-    expect((await app.takeCreatedCode())!.qrText, isNot(oldDisplay.qrText));
-    expect(await app.hasCodeDisplay(), isFalse);
-  });
+  test(
+    'BAJA-1 provider cancellation preserves a confirmed and committed rotation',
+    () async {
+      final p = await phone();
+      await create(p);
+      final app = p.container.read(recoveryApplicationProvider.notifier);
+      await app.createCode();
+      await p.container
+          .read(syncControllerProvider.notifier)
+          .suspendForRecovery();
+      w.intercept = (r) async {
+        if (!r.path.endsWith('/commit')) return null;
+        expect((await w.recoveries.send(r)).status, 200);
+        throw const SyncTransportException(
+          SyncFailure.network,
+          'lost response',
+        );
+      };
+      final next = await app.rotateCode();
+      await expectLater(
+        app.confirmCreatedCode(next),
+        throwsA(isA<RecoveryApplicationException>()),
+      );
+      await app.cancelMaintenance();
+      expect(
+        p.container.read(recoveryStatusProvider).readiness,
+        RecoveryReadiness.prepared,
+      );
+      expect(await app.hasCodeDisplay(), isFalse);
+    },
+  );
 
   test('MEDIA-2 display probe does not consume pending words', () async {
     final p = await phone();

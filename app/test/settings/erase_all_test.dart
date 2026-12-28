@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -843,7 +844,7 @@ void main() {
     expect(transport.requests, ['GET']);
     expect(await store.readLegacyV1(), isNotNull);
     expect((await store.readSyncV2())!.syncId, id);
-    expect(statusOf(p).phase, SyncPhase.disabled);
+    expect(statusOf(p).phase, SyncPhase.removed);
 
     transport.responseBody = '{"error":"gone"}';
     await controller.stopSyncing();
@@ -970,6 +971,105 @@ void main() {
     await eraser.eraseLocal();
     await expectFirstUse(p);
   });
+
+  test('confirmed erase leaves without sending a pending tombstone', () async {
+    final p = await newPhone(
+      transport: server.connect(),
+      timing: const SyncTiming(debounce: Duration(hours: 1)),
+    );
+    await fill(p, paired: true);
+    final sync = p.container.read(syncControllerProvider.notifier);
+    await sync.waitForCurrentSync();
+    final syncId = await SyncKeys.syncId(familyOf(p).familyKey!);
+    final puts = server.calls['put'];
+
+    await familyOf(p).deleteGift('g1');
+    expect(
+      (await familyOf(p).future).doc.record(Collections.gifts, 'g1')!.isDeleted,
+      isTrue,
+    );
+    expect(await eraserOf(p).erase(), EraseAllResult.complete);
+    expect(server.calls['put'], puts);
+    expect(server.calls['delete'], 1);
+    expect(server.hasList(syncId), isFalse);
+    await expectFirstUse(p);
+  });
+
+  for (final duringSync in [false, true]) {
+    test('erase ignores a late snapshot (during sync: $duringSync)', () async {
+      final worker = FakeWorkerV2();
+      final snapshotRequested = Completer<void>();
+      final releaseSnapshot = Completer<void>();
+      addTearDown(() {
+        if (!releaseSnapshot.isCompleted) releaseSnapshot.complete();
+      });
+      String? blockedPath;
+      final client = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        openSocket: worker.socket,
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          final response = await worker.send(
+            method,
+            uri,
+            body: body,
+            headers: headers,
+          );
+          if (method == 'GET' && uri.path == blockedPath) {
+            if (!snapshotRequested.isCompleted) snapshotRequested.complete();
+            await releaseSnapshot.future;
+          }
+          return response;
+        },
+      );
+      final p = await newPhone(
+        transport: server.connect(),
+        v2Transport: client,
+        timing: const SyncTiming(
+          debounce: Duration(hours: 1),
+          eraseRemoteTimeout: Duration(milliseconds: 500),
+        ),
+      );
+      await fill(p);
+      await hostWithPerson(p);
+      await p.container
+          .read(pairingV2HostProvider.notifier)
+          .start(guestPerson: kGuestGiver);
+      expect(
+        p.container.read(pairingV2HostProvider).phase,
+        PairingV2HostPhase.waiting,
+      );
+      final sync = p.container.read(syncControllerProvider.notifier);
+      await sync.waitForCurrentSync();
+      final id =
+          (await p.container.read(familyStoreProvider).readSyncV2())!.syncId;
+      expect(worker.hasList(id), isTrue);
+      blockedPath = '/v2/lists/$id';
+
+      final puts = worker.calls['PUT list'];
+      final round = duringSync ? sync.syncNow() : null;
+      if (duringSync) {
+        await snapshotRequested.future.timeout(const Duration(seconds: 5));
+      }
+      final erasing = eraserOf(p).erase();
+      await snapshotRequested.future.timeout(const Duration(seconds: 5));
+      expect(
+        await erasing.timeout(const Duration(seconds: 5)),
+        EraseAllResult.serverUnconfirmed,
+      );
+      await round?.timeout(const Duration(seconds: 5));
+      await expectFirstUse(p);
+      expect(
+        p.container.read(pairingV2HostProvider).phase,
+        PairingV2HostPhase.idle,
+      );
+
+      releaseSnapshot.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(worker.calls['DELETE list'], isNull);
+      expect(worker.calls['PUT list'], puts);
+      expect(worker.hasList(id), isTrue);
+    });
+  }
 
   test('sin servidor de sincronización solo borra lo de este móvil', () async {
     final p = await newPhone();

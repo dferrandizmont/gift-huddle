@@ -266,7 +266,7 @@ class OccasionCountdownCard extends StatelessWidget {
     );
     final number = measure('$days', _numberStyle(t), inner, 1);
     final bottom =
-        measure(date, _dateStyle(t), inner, 1) +
+        measure(date, _dateStyle(t), inner, 2) +
         measure(meta, _metaStyle(t), inner, 2);
     return math.max(minHeight, top + number + bottom + 2 * _padV + 2 + 8);
   }
@@ -455,14 +455,16 @@ class OccasionCountdownCard extends StatelessWidget {
                     Text(
                       '$date · $meta',
                       style: _dateStyle(t),
-                      maxLines: 1,
+                      maxLines: isLargeText(context) ? 3 : 1,
                       overflow: TextOverflow.ellipsis,
                     )
                   else
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(date, style: _dateStyle(t), maxLines: 1),
+                        // Con letra grande «24 de desembre» no cabe en una
+                        // línea: baja a dos en vez de perder el mes.
+                        Text(date, style: _dateStyle(t), maxLines: 2),
                         Text(
                           meta,
                           style: _metaStyle(t),

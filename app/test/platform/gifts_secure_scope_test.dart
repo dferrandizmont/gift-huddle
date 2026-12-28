@@ -306,7 +306,7 @@ void main() {
         await tester.tap(find.text('Ocasiones').last);
         await settle(tester);
         expect(calls.where((c) => c == 'setSecure:true'), isEmpty);
-        await tapText(tester, 'Reyes');
+        await tapText(tester, 'Reyes 2027');
         expect(calls.last, 'setSecure:true');
         await end(tester);
       }),

@@ -3,6 +3,7 @@
     <!-- Sincronizacion cifrada (docs/adr/0002-sincronizacion.md). Solo se usa
          con un servidor configurado con la opcion dart-define SYNC_HOST. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <!-- Leer el QR de emparejar. El lector es ZXing dentro de la app
          (qr_code_scanner_plus): sin ML Kit ni servicios de Google. La camara
          no es obligatoria: tambien se entra con una invitacion. -->

@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import '../../../core/layout/pane_scope.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/regalos_switch.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/settings_row.dart';
@@ -65,7 +66,7 @@ class SecurityScreen extends ConsumerWidget {
         onPinChosen: (pin) async {
           await lock.setPin(pin);
           if (pinContext.mounted) {
-            Navigator.of(pinContext).pop(true);
+            closeRoute(ModalRoute.of(pinContext), true);
           }
         },
         onSkip: () => Navigator.of(pinContext).pop(false),

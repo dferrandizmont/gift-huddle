@@ -265,6 +265,25 @@ void main() {
       expect(find.text('Tus 24 palabras'), findsNothing);
     });
 
+    fileTest('si el cambio se canceló al guardar el fichero, vuelve y lo '
+        'dice', (tester, phone) async {
+      fake.confirmError = const RecoveryApplicationException(
+        'recovery_rotation_cancelled',
+      );
+      await openFileScreen(tester, phone);
+      await tester.tap(saveButton);
+      await settle(tester);
+      expect(exchange.saved, hasLength(1));
+      expect(find.text('No se ha cambiado el código'), findsOneWidget);
+      expect(
+        find.textContaining('ni el fichero que hayas guardado con ellas'),
+        findsOneWidget,
+      );
+      expect(find.text('Guardar en un fichero'), findsNothing);
+      expect(saveButton, findsNothing);
+      expect(find.widgetWithText(FilledButton, 'Entendido'), findsOneWidget);
+    });
+
     fileTest('cerrar el selector no guarda ni comprueba nada', (
       tester,
       phone,

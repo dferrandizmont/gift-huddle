@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -790,12 +791,24 @@ class _AnimatedRowState extends State<_AnimatedRow>
 
   void _onStatus(AnimationStatus status) {
     if (status == AnimationStatus.dismissed && _leaving) {
-      widget.onGone();
+      _tell(widget.onGone);
     } else if (status == AnimationStatus.completed &&
         (widget.mode == _Mode.entering || widget.mode == _Mode.enteringQuiet)) {
       // Entera: deja de ser una fila que entra (si no, su recorte seguiría
       // cortando lo que la mueva, como un reorden).
-      widget.onSettled();
+      _tell(widget.onSettled);
+    }
+  }
+
+  /// Avisa a la lista. Una fila que ya está donde iba (se iba y vuelve con la
+  /// pestaña oculta, sin haberse movido) termina en el acto, a mitad de
+  /// construirse: entonces el aviso espera a que acabe el fotograma.
+  void _tell(VoidCallback callback) {
+    final scheduler = SchedulerBinding.instance;
+    if (scheduler.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      scheduler.addPostFrameCallback((_) => callback());
+    } else {
+      callback();
     }
   }
 

@@ -296,6 +296,99 @@ void main() {
     }
   }
 
+  // F9 (1.0.18): con la hoja abierta en estrecho, Atrás del navegador movía la
+  // pantalla de debajo y la hoja se quedaba.
+  screenTest(
+    'Atrás del navegador con el editor en hoja: pregunta antes de descartar y '
+    'la pantalla de debajo no se mueve',
+    (tester, phone) async {
+      await _mount(tester, phone);
+      final router = phone.container.read(routerProvider);
+      router.go('/people');
+      await settle(tester);
+      final before = router.routeInformationProvider.value;
+      router.go('/settings');
+      await settle(tester);
+      final here = router.state.uri.path;
+      await settle(tester);
+      openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+      await settle(tester);
+      await tester.enterText(_fields.first, 'Cometa');
+
+      Future<void> back() async {
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          'flutter/navigation',
+          const JSONMethodCodec().encodeMethodCall(
+            MethodCall('pushRouteInformation', {
+              'location': before.uri.toString(),
+              'state': before.state,
+            }),
+          ),
+          (_) {},
+        );
+        await settle(tester);
+      }
+
+      await back();
+      expect(_discardAsked(), isTrue);
+      expect(router.state.uri.path, here);
+      expect(_editor, findsOneWidget);
+
+      // Otro Atrás cierra la pregunta, no la hoja.
+      await back();
+      expect(_discardAsked(), isFalse);
+      expect(router.state.uri.path, here);
+      expect(_texts(tester).first, 'Cometa');
+
+      // Descartado el cambio, Atrás vuelve a navegar como siempre.
+      await back();
+      await tester.tap(find.text('Descartar'));
+      await settle(tester);
+      expect(_editor, findsNothing);
+      await back();
+      expect(router.state.uri.path, before.uri.path);
+      expect(tester.takeException(), isNull);
+    },
+    size: _narrow,
+    overrides: _web(),
+  );
+
+  // F8 (1.0.18): con un selector abierto en la hoja, al ensanchar el editor se
+  // quedaba en la hoja aunque el selector se cerrara después.
+  for (final label in ['Para quién', 'Quién regala', 'Ocasión']) {
+    screenTest(
+      'ensanchar con el selector «$label» abierto en la hoja: al cerrarlo, el '
+      'editor vuelve al panel con lo escrito',
+      (tester, phone) async {
+        await _mount(tester, phone);
+        openGiftEditor(rootNavigatorKey.currentContext!, recipientId: 'aritz');
+        await settle(tester);
+        await tester.enterText(_fields.first, 'Cometa');
+        await _resize(tester, _narrow);
+        await _tap(
+          tester,
+          find.ancestor(
+            of: _inEditor(label),
+            matching: find.byType(PickerField<String>),
+          ),
+        );
+        expect(_picker, findsOneWidget);
+
+        await _resize(tester, _wide);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+
+        expect(_picker, findsNothing);
+        expect(_inPanel, findsOneWidget);
+        expect(_editor, findsOneWidget);
+        expect(_texts(tester).first, 'Cometa');
+        expect(tester.takeException(), isNull);
+      },
+      size: _wide,
+      overrides: _web(),
+    );
+  }
+
   screenTest(
     'sin cambios, al estrechar el panel se cierra como siempre',
     (tester, phone) async {

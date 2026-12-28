@@ -735,7 +735,7 @@ void main() {
         await tester.tap(
           find.descendant(
             of: find.byType(BoardOccasionStrip),
-            matching: find.text('Reyes'),
+            matching: find.text('Reyes 2027'),
           ),
         );
         await settle(tester);

@@ -16,11 +16,54 @@ library;
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
+import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/key_bundle.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
 import '../../sync/application/common_v2_cutover.dart' show activeCredential;
+import '../../sync/data/sync_transport.dart'
+    show SyncFailure, SyncTransportException;
 import '../../sync/data/sync_transport_v2.dart';
+
+/// Whether legacy protection hides public gifts for this person.
+bool hideLegacyPublicGift({
+  required String personId,
+  required FamilyDoc common,
+  required Set<String> screenHiddenPeople,
+  required RegistryView? view,
+  required bool hasKey,
+  required bool hasSnapshotSlot,
+  required bool hasUnverifiedSlot,
+  required SlotSet slots,
+  required OpenedScope? scope,
+}) {
+  if (screenHiddenPeople.contains(personId)) return true;
+  final published = publishedPolicy(common, personId);
+  final hasEvidence =
+      published != null ||
+      hasKey ||
+      hasSnapshotSlot ||
+      slots.slotsFor(personId).isNotEmpty ||
+      scope != null;
+  if (!hasEvidence) return false;
+  if (view == null ||
+      hasUnverifiedSlot ||
+      hasMalformedPublishedPolicy(common, personId)) {
+    return true;
+  }
+  if (scope == null) {
+    return lockedPolicy(
+      common: common,
+      slots: slots,
+      view: view,
+      personId: personId,
+      hasKey: hasKey,
+    ).hideOwnGifts;
+  }
+  return scope.authenticatedPolicy == null ||
+      scope.unreadableWriters.isNotEmpty ||
+      scope.effective(published).hideOwnGifts;
+}
 
 /// Qué puede hacer la web con los regalos en secreto ahora.
 enum WebSecretsState {
@@ -69,8 +112,21 @@ class WebSecrets {
 
   bool _commonV4 = false;
   Set<String> _commonV4People = const {};
+  Set<String> _snapshotSlotPeople = const {};
+  Set<String> _unverifiedSlotPeople = const {};
 
   final Map<String, (int, SealedSlot)> _cache = {};
+
+  /// Prepares the next snapshot with its own cache and permissions.
+  WebSecrets forSnapshot(V2Snapshot snap) => WebSecrets()
+    .._snapshotSlotPeople = Set.unmodifiable(snap.slots.map((r) => r.personId))
+    .._cache.addAll(_cache);
+
+  /// People named in the legacy manifest, including skipped references.
+  Set<String> get snapshotSlotPeople => _snapshotSlotPeople;
+
+  /// People with relevant legacy slots whose verification could not finish.
+  Set<String> get unverifiedSlotPeople => _unverifiedSlotPeople;
 
   /// Si la sesión ya opera en RG 4 (sin claves ni buzones heredados).
   bool get isCommonV4 => _commonV4;
@@ -86,6 +142,8 @@ class WebSecrets {
     state = WebSecretsState.off;
     _commonV4 = false;
     _commonV4People = const {};
+    _snapshotSlotPeople = const {};
+    _unverifiedSlotPeople = const {};
     _cache.clear();
   }
 
@@ -115,7 +173,8 @@ class WebSecrets {
   /// Si hay acceso abierto a sorpresas (bloqueo a los 5 minutos). En RG 4
   /// depende solo del estado avalado, nunca del contenido ni del número de
   /// sorpresas.
-  bool get isOpen => _commonV4 ? state == WebSecretsState.open : opened.isNotEmpty;
+  bool get isOpen =>
+      _commonV4 ? state == WebSecretsState.open : opened.isNotEmpty;
 
   /// Las personas cuyos regalos en secreto ve la web.
   Set<String> get openedPeople =>
@@ -189,6 +248,7 @@ class WebSecrets {
     required SyncV2Transport transport,
     required V2Auth auth,
     required void Function() check,
+    Set<String> hiddenPeople = const {},
   }) async {
     _commonV4 = false;
     _commonV4People = const {};
@@ -220,7 +280,8 @@ class WebSecrets {
       if (raw['v'] != 3 || raw['to'] != webDeviceId) continue;
       try {
         final bundle = KeyBundle.fromJson(raw);
-        if (KeyScope.personOf(bundle.scope) == null) continue;
+        final person = KeyScope.personOf(bundle.scope);
+        if (person == null || hiddenPeople.contains(person)) continue;
         final key = await bundle.openSurpriseKeyAsWeb(
           mine: keys,
           view: chosen,
@@ -238,14 +299,18 @@ class WebSecrets {
         continue;
       }
     }
+    final relevant = [
+      for (final ref in snap.slots)
+        if (ref.personId != mine &&
+            !hiddenPeople.contains(ref.personId) &&
+            chosen.entitled(ref.deviceId, ref.personId) != null)
+          ref,
+    ];
+    final keyedPeople = ring.people;
     final wanted = <SealedSlot>[];
     final live = <String>{};
-    for (final ref in snap.slots) {
-      if (ref.personId == mine ||
-          !ring.people.contains(ref.personId) ||
-          chosen.entitled(ref.deviceId, ref.personId) == null) {
-        continue;
-      }
+    for (final ref in relevant) {
+      if (!keyedPeople.contains(ref.personId)) continue;
       live.add(ref.key);
       final cached = _cache[ref.key];
       if (cached != null && cached.$1 == ref.version) {
@@ -259,10 +324,17 @@ class WebSecrets {
         deviceId: ref.deviceId,
       );
       check();
-      if (got is! V2SlotOk || got.slotVersion != ref.version) {
-        // La instantánea se ha movido: se queda lo de antes, si lo había.
-        if (cached != null) wanted.add(cached.$2);
+      if (got is V2SlotMissing) {
+        _cache.remove(ref.key);
         continue;
+      }
+      if (got is! V2SlotOk ||
+          got.version != snap.version ||
+          got.slotVersion != ref.version) {
+        throw const SyncTransportException(
+          SyncFailure.server,
+          'snapshot slot unavailable',
+        );
       }
       try {
         final slot = SealedSlot.parse(got.data);
@@ -277,11 +349,17 @@ class WebSecrets {
       }
     }
     _cache.removeWhere((key, _) => !live.contains(key));
-    final (verified, _) = await SlotSet.empty.merge(wanted, view: chosen);
+    final (verified, _) = await SlotSet.verified(wanted, view: chosen);
     check();
+    final unverified = <String>{};
+    for (final ref in relevant) {
+      if (verified.slotOf(ref.personId, ref.deviceId) != null) continue;
+      _cache.remove(ref.key);
+      unverified.add(ref.personId);
+    }
     final scopes = <String, OpenedScope>{};
-    for (final p in ring.people) {
-      if (p == mine) continue;
+    for (final p in keyedPeople) {
+      if (p == mine || hiddenPeople.contains(p)) continue;
       final scope = await openScope(
         personId: p,
         slots: verified,
@@ -292,13 +370,20 @@ class WebSecrets {
       // Sin ningún slot legible (falta la clave con que sellan todos) la
       // persona no está abierta: se ve su bloque, no una lista vacía que
       // invitaría a duplicar sus regalos (revisión de seguridad, M2).
-      if (scope != null && scope.parts.isNotEmpty) scopes[p] = scope;
+      if (scope == null) continue;
+      if (scope.parts.isNotEmpty) {
+        scopes[p] = scope;
+      } else if (scope.unreadableWriters.isNotEmpty) {
+        // Keep the failure when dropping the empty scope.
+        unverified.add(p);
+      }
     }
     view = chosen;
     person = mine;
     keyring = ring;
     slots = verified;
     opened = Map.unmodifiable(scopes);
+    _unverifiedSlotPeople = Set.unmodifiable(unverified);
     // Sin nada abierto: si hay sorpresas de alguien más, faltan sus claves.
     state =
         scopes.isEmpty &&
@@ -311,8 +396,10 @@ class WebSecrets {
 
   void _drop(WebSecretsState next) {
     final inbox = ownInbox;
+    final manifestPeople = _snapshotSlotPeople;
     clear();
     ownInbox = inbox;
+    _snapshotSlotPeople = manifestPeople;
     state = next;
   }
 }

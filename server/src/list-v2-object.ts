@@ -137,6 +137,8 @@ type Meta = {
   credentials: Credential[];
   /** Verifiers of revoked credentials: they can never register again in this list. */
   denied: string[];
+  /** Denied verifiers whose owners requested their own revocation. */
+  selfDepartures?: string[];
   /** SHA-256 of every device-record declaration this generation has accepted. */
   knownRecords: string[];
   /** When the list accepted its recent new record declarations, from any credential (at most 16). */
@@ -227,6 +229,7 @@ function isCurrentMeta(v: unknown): v is Meta {
     (m.renewalActivityUsed === undefined || (Array.isArray(m.renewalActivityUsed) && m.renewalActivityUsed.length <= V2_MAX_RENEWAL_PARTICIPANTS && m.renewalActivityUsed.every(identifier) && new Set(m.renewalActivityUsed).size === m.renewalActivityUsed.length)) &&
     (m.renewalStartedAt === undefined || (Number.isSafeInteger(m.renewalStartedAt) && (m.renewalStartedAt as number) >= 0)) &&
     strings(m.denied) &&
+    (m.selfDepartures === undefined || strings(m.selfDepartures)) &&
     strings(m.knownRecords) &&
     numbers(m.recordTimes) &&
     numbers(m.approvals)
@@ -1392,7 +1395,7 @@ export class ListV2Object extends DurableObject<Env> {
         await this.commit(() => { guarded = new PinGuard(this.sql).mutate(r.deviceId!, r.action, c.body); });
         return guarded;
       case "revoke":
-        return this.revoke(m, c);
+        return this.revoke(m, auth, c);
       default:
         return this.invitation(m, auth, c);
     }
@@ -1845,7 +1848,9 @@ export class ListV2Object extends DurableObject<Env> {
       await this.scheduleAlarm(this.nextAlarm(m));
       return response;
     }
-    if (store.rows().some((r) => r.parent && (r.state === "candidate" || r.state === "intention"))) return err(409, "recovery_exists");
+    // The owner already proved the current revision of this code, so a new
+    // attempt replaces the candidate it left behind when it was cancelled.
+    if (store.rows().some((r) => r.parent && r.parent !== old.rid && (r.state === "candidate" || r.state === "intention"))) return err(409, "recovery_exists");
     const rid = b.newRecoveryId as string;
     if (store.get(rid)) return err(409, "recovery_retired");
     const capsuleError = validateCapsule(b.capsule, rid, 1);
@@ -1856,6 +1861,7 @@ export class ListV2Object extends DurableObject<Env> {
     const error = store.history([...store.rows(), row]) ?? store.quotaError(true, auth.deviceId);
     if (error) return error;
     await this.commit(() => {
+      this.cancelRecoveryCandidate(m, old.rid);
       row.published = false;
       store.writeBlob(row.rid, b.capsule as string);
       store.save(row);
@@ -2029,9 +2035,12 @@ export class ListV2Object extends DurableObject<Env> {
   }
 
   private migrationAuthError(m: Meta, c: V2Call): ApiResult {
+    const verifier = c.verifier;
     if ((c.route.resource.startsWith("migration") ||
-        (c.route.resource === "capability" && c.body.commonFormat === COMMON_FORMAT_FULL)) && this.denied(m, c.verifier)) {
-      return err(403, "revoked");
+        (c.route.resource === "capability" && c.body.commonFormat === COMMON_FORMAT_FULL)) && this.denied(m, verifier)) {
+      // Always explicit: a phone reads a missing header as an older Worker.
+      const self = verifier !== null && m.selfDepartures?.some((v) => equal(v, verifier)) === true;
+      return err(403, "revoked", { "X-GH-Self-Departure": self ? "1" : "0" });
     }
     return UNAUTHORIZED;
   }
@@ -2744,7 +2753,7 @@ export class ListV2Object extends DurableObject<Env> {
    * with it, it must name the current version exactly or the answer is `412`,
    * so a phone that decided from a snapshot re-reads before cutting (B2).
    */
-  private async revoke(m: Meta, c: V2Call): Promise<ApiResult> {
+  private async revoke(m: Meta, auth: Credential, c: V2Call): Promise<ApiResult> {
     if (this.readRenewal()?.abortion === null) return err(409, "renewal_signed_revoke_required");
     const deviceId = c.body.deviceId;
     if (!identifier(deviceId)) return err(400, "bad_request");
@@ -2757,6 +2766,7 @@ export class ListV2Object extends DurableObject<Env> {
     if (!target.revoked) {
       const retirement = await this.describeMigrationRetirement(m, target);
       const remainingRecords = await this.recordsAfterRetirement(m, target);
+      if (target.deviceId === auth.deviceId) (m.selfDepartures ??= []).push(target.verifier!);
       this.retireCredential(m, target);
       m.version++;
       if (!m.credentials.some((credential) => !credential.revoked)) {
@@ -3144,20 +3154,29 @@ export class ListV2Object extends DurableObject<Env> {
       const common = this.readCheckpoint(i.id, "common");
       const registry = this.readCheckpoint(i.id, "registry");
       if (common === null || registry === null) return NOT_FOUND;
+      const [commonHash, registryHash] = await Promise.all([
+        checkpointHash("common", common), checkpointHash("registry", registry),
+      ]);
+      if (commonHash !== i.checkpoint.common || registryHash !== i.checkpoint.registry) return NOT_FOUND;
+      await this.markApprovalDelivered(m, i, c.verifier);
       return { status: 200, body: { common, registry } };
     }
     // Clients pace at 1-2 s with their invitation budget; a 4 s hint would
     // unnecessarily delay pairing. Only rate limits prescribe a retry delay.
     if (!i.package) return stale ? err(409, "common_format_too_old")
       : { status: 202, body: { status: "pending", reveal: i.reveal ?? null } };
-    const guest = this.active(m, c.verifier);
+    if (!i.checkpoint) await this.markApprovalDelivered(m, i, c.verifier);
+    // Repeatable until the invitation expires: a lost response must not strand a
+    // guest whose credential is already registered.
+    return { status: 200, body: { reveal: i.reveal, package: i.package, minVersion: i.minVersion, syncId: m.syncId } };
+  }
+
+  private async markApprovalDelivered(m: Meta, i: Invitation, verifier: string): Promise<void> {
+    const guest = this.active(m, verifier);
     if (guest && guest.deviceId === i.guest && guest.checkpointUndelivered) {
       delete guest.checkpointUndelivered;
       await this.commit(() => this.saveMeta(m));
     }
-    // Repeatable until the invitation expires: a lost response must not strand a
-    // guest whose credential is already registered.
-    return { status: 200, body: { reveal: i.reveal, package: i.package, minVersion: i.minVersion, syncId: m.syncId } };
   }
 
   // ---- WebSocket --------------------------------------------------------------
@@ -3183,6 +3202,7 @@ export class ListV2Object extends DurableObject<Env> {
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1]);
       pair[1].serializeAttachment({ deviceId: auth.deviceId, credentialVerifier: auth.verifier, t: Date.now() });
+      pair[1].send(JSON.stringify({ type: "hello", version: m.version }));
       const headers: Record<string, string> = request.headers.has("x-ws-protocol") ? { "Sec-WebSocket-Protocol": V2_WS_PROTOCOL } : {};
       return new Response(null, { status: 101, webSocket: pair[0], headers });
     })));

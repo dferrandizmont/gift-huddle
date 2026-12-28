@@ -39,6 +39,7 @@ import 'package:regalos/features/web_device/data/web_family_store.dart';
 import '../sync/fixtures/protected_envelope_v106.dart' as v106;
 import '../sync/v2_harness.dart';
 import 'web_engine_support.dart';
+import 'web_gift_move_support.dart';
 import 'web_secrets_review_test.dart' show aritzTablet;
 import 'web_secrets_test.dart' show protectNora;
 
@@ -82,6 +83,9 @@ Future<void> publishNoraWish(WebHarness h, String id) async {
 }
 
 void main() {
+  // MoveFamily builds real phone controllers, which need the binding.
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   ProviderContainer webContainer(WebHarness h) {
     final container = ProviderContainer(
       overrides: [
@@ -94,6 +98,69 @@ void main() {
     addTearDown(container.dispose);
     return container;
   }
+
+  test(
+    'the web keeps a withdrawn RG 4 reservation in its year and budget',
+    () async {
+      final f = MoveFamily();
+      await f.setUp(
+        seed: (doc, clock) => doc
+            .set(clock, Collections.occasions, 'reyes', {
+              'kind': 'custom',
+              'name': 'Reyes',
+              'month': 1,
+              'day': 6,
+              'recurring': true,
+              'archived': false,
+              'budgetCents': 10000,
+            })
+            .set(clock, Collections.wishes, 'w-reyes', {
+              'recipientId': 'nora',
+              'authorPersonId': 'nora',
+              'suggested': false,
+              'title': 'Patinete',
+              'occasionId': 'reyes',
+              'year': 2026,
+            }),
+      );
+      final claim = await f.engine.claimWish('w-reyes');
+      expect(claim.error, isNull);
+      final id = claim.planId!;
+      final bought = await f.engine.editPlan(
+        'nora',
+        id,
+        const PrivatePlanPatch(actualCents: 3200, status: GiftStatus.bought),
+      );
+      expect(bought.error, isNull);
+      await f.syncWeb();
+      final remote = await f.remote();
+      final c = HlcClock(node: 'nora-phone', last: remote.maxStamp);
+      await f.publish(remote.delete(c, Collections.wishes, 'w-reyes'));
+      await f.syncWeb();
+
+      final plan = f.container.read(webPlanGiftsProvider('nora')).single;
+      expect(plan.year, 2026);
+      expect(plan.occasionId, 'reyes');
+      f.container.read(yearFilterProvider.notifier).set(2026);
+      expect(
+        f.container.read(budgetProvider).ofOccasion('reyes').spentCents,
+        3200,
+      );
+      f.container.read(yearFilterProvider.notifier).set(2027);
+      expect(
+        f.container.read(budgetProvider).ofOccasion('reyes').spentCents,
+        3200,
+      );
+      expect((await f.remote()).record(Collections.gifts, id), isNull);
+      await f.pull(f.nora);
+      final noraView = await f.viewOf(f.nora);
+      expect(noraView.wishPlanRows('nora'), isEmpty);
+      expect(
+        noraView.toFamilyView().budget().ofOccasion('reyes').spentCents,
+        0,
+      );
+    },
+  );
 
   test(
     'la web protege a la persona del móvil raíz al confirmar y publicar',

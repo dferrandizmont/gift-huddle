@@ -23,7 +23,11 @@ import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_candidate.dart' show sha256Hex;
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/family_envelope.dart'
-    show EnvelopeMissingKeyException, isFamilyEnvelope, kFamilyEnvelopeVersion;
+    show
+        EnvelopeMissingKeyException,
+        isFamilyEnvelope,
+        kFamilyEnvelopeVersion,
+        openFamilyEnvelope;
 import '../../../core/sync/family_key_bundle.dart' show FamilyKeyBundle;
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/key_bundle.dart';
@@ -31,10 +35,12 @@ import '../../../core/sync/model.dart' show Collections;
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
+import '../../../core/sync/wish_boundary.dart' show FamilyDocPurpose;
 import '../../family/data/surprise_migration_journal.dart'
     show MigrationAttemptKind, MigrationAttemptResult;
 import '../data/sync_transport.dart';
 import '../data/sync_transport_v2.dart';
+import '../domain/sync_clock.dart';
 import 'common_v2.dart';
 import 'common_v2_cutover.dart';
 import 'surprise_migration.dart';
@@ -94,6 +100,7 @@ class V2SyncState {
     this.created = false,
     this.version,
     this.slotVersions = const <String, int>{},
+    this.slotSignatures = const <String, String>{},
     this.ignoredSlots = const <String, IgnoredSlot>{},
     this.minSlotRevisions = const <String, int>{},
     this.deferred = const <String>{},
@@ -186,6 +193,9 @@ class V2SyncState {
   /// cuando este móvil lo bajó: solo se vuelven a bajar los que cambian.
   final Map<String, int> slotVersions;
 
+  /// Signatures of the exact slot bytes fetched or acknowledged by the service.
+  final Map<String, String> slotSignatures;
+
   /// Slots que siguen en el servidor pero que este móvil ignora (B2: nadie
   /// borra los ajenos), con la versión que los escribió y el motivo: no se
   /// guardan en local ni se vuelven a bajar mientras esa versión no cambie.
@@ -265,6 +275,7 @@ class V2SyncState {
     bool? created,
     int? version,
     Map<String, int>? slotVersions,
+    Map<String, String>? slotSignatures,
     Map<String, IgnoredSlot>? ignoredSlots,
     Map<String, int>? minSlotRevisions,
     Set<String>? deferred,
@@ -296,6 +307,7 @@ class V2SyncState {
     created: created ?? this.created,
     version: version ?? this.version,
     slotVersions: slotVersions ?? this.slotVersions,
+    slotSignatures: slotSignatures ?? this.slotSignatures,
     ignoredSlots: ignoredSlots ?? this.ignoredSlots,
     minSlotRevisions: minSlotRevisions ?? this.minSlotRevisions,
     deferred: deferred ?? this.deferred,
@@ -336,6 +348,7 @@ class V2SyncState {
     'c': created,
     'v': ?version,
     's': slotVersions,
+    if (slotSignatures.isNotEmpty) 'ss': slotSignatures,
     if (ignoredSlots.isNotEmpty)
       'ig': {
         for (final e in ignoredSlots.entries)
@@ -479,6 +492,12 @@ class V2SyncState {
       },
       webRecoveriesAwaitingUpload: awaiting,
       slotVersions: ints(json['s']),
+      slotSignatures: {
+        if (json['ss'] case final Map signatures)
+          for (final entry in signatures.entries)
+            if (entry.key is String && entry.value is String)
+              entry.key as String: entry.value as String,
+      },
       ignoredSlots: {
         if (json['ig'] is Map)
           for (final e in (json['ig'] as Map).entries)
@@ -729,6 +748,13 @@ Future<void> retireDeviceNames(
   Iterable<String> deviceIds,
 ) async {
   final common = await local.common();
+  // A tombstone would be stamped past what this phone's clock admits, and
+  // handing it back would read as another phone running ahead. It waits.
+  final newest = common.maxStamp;
+  if (newest != null &&
+      clock.now().millisecondsSinceEpoch < newest.eligibleAtMillis) {
+    return;
+  }
   var next = common;
   final nameClock = HlcClock(node: local.node, last: common.maxStamp);
   for (final id in deviceIds) {
@@ -819,6 +845,7 @@ class V2SyncOutcome {
     this.renewSuggested = false,
     this.slotsFull = false,
     this.writerSlotsFull = false,
+    this.legacySlotFull = false,
     this.morePending = false,
     this.commonStatus,
     this.commonKid,
@@ -909,6 +936,9 @@ class V2SyncOutcome {
   /// [kV2MaxSlotsPerWriter]. Renovar no lo arregla, así que no enciende
   /// [renewSuggested]; la interfaz lo enseñará aparte (lote 6).
   final bool writerSlotsFull;
+
+  /// A protected legacy scope exceeded the size of its fixed-size slot.
+  final bool legacySlotFull;
 
   /// Quedan slots o paquetes por publicar que no cupieron en este `PUT`:
   /// hay que dar otra vuelta.
@@ -1105,8 +1135,7 @@ Future<void> _retryPendingRevocations({
     final localRemovals = state.pendingRevocations.intersection(
       state.revocationOperations.keys.toSet(),
     );
-    final admission =
-        before.explicitlyRevoked.any(localRemovals.contains)
+    final admission = before.explicitlyRevoked.any(localRemovals.contains)
         ? await viewOf(
             remote.withoutVouchesByDevices(
               before.explicitlyRevoked.difference(localRemovals),
@@ -1406,6 +1435,26 @@ class SyncV2Engine {
       state = state.copyWith(createSent: true);
       await local.saveState(state);
     }
+    final seen = SyncUploadClockException.seenStamp(
+      await local.common(),
+      local.node,
+    );
+    final stamp = await _creationStamp(bootstrap);
+    try {
+      SyncUploadClockException.check(stamp, seen: seen);
+    } on SyncUploadClockException {
+      final got = await transport.getList(_auth);
+      if (got is! V2GetOk) rethrow;
+      await local.saveState(
+        await _confirmExistingCreation(
+          state,
+          bootstrap,
+          snapshot: got.snapshot,
+        ),
+      );
+      await _clearCreationIntent(durable);
+      return;
+    }
     V2WriteResult result;
     try {
       result = await transport.createList(_auth, bootstrap);
@@ -1425,9 +1474,48 @@ class SyncV2Engine {
         empty: true,
       );
       await durable!.saveRecoveryBootstrap(bootstrap);
+      SyncUploadClockException.check(
+        await _creationStamp(bootstrap),
+        seen: seen,
+      );
       result = await transport.createList(_auth, bootstrap);
     }
     await _finishCreate(result, state, bootstrap, cycle, plan, durable);
+  }
+
+  Future<Hlc?> _creationStamp(V2SnapshotUpload body) async {
+    final bytes = body.common;
+    if (body.minCommonFormat == kCommonEnvelopeV4Version) {
+      final opened = await openCommonEnvelopeV4Simple(
+        bytes,
+        expectedListId: local.identity.listId,
+        expectedSyncId: local.identity.syncId,
+        familyKey: local.familyKey,
+        purpose: FamilyDocPurpose.sync,
+      );
+      return opened.doc.maxStamp;
+    }
+    if (isFamilyEnvelope(bytes)) {
+      final keys = await local.readCommonKeys();
+      if (keys == null) {
+        throw const EnvelopeMissingKeyException('Creation key unavailable');
+      }
+      final opened = await openFamilyEnvelope(
+        bytes,
+        expectedListId: local.identity.listId,
+        expectedSyncId: local.identity.syncId,
+        resolveWriter: (writer, _) =>
+            writer == local.identity.deviceId ? _anchor.signingKey : null,
+        keyring: keys.keyring,
+      );
+      return opened.doc.maxStamp;
+    }
+    final opened = await open(
+      bytes,
+      key: local.familyKey,
+      expectedListId: local.identity.listId,
+    );
+    return FamilyDoc.fromJson(opened.doc).maxStamp;
   }
 
   Future<(V2SnapshotUpload, CommonPlan?)> _prepareCreate(
@@ -1538,10 +1626,12 @@ class SyncV2Engine {
 
   Future<V2SyncState> _confirmExistingCreation(
     V2SyncState state,
-    V2SnapshotUpload bootstrap,
-  ) async {
-    final got = await transport.getList(_auth);
-    if (got is! V2GetOk) {
+    V2SnapshotUpload bootstrap, {
+    V2Snapshot? snapshot,
+  }) async {
+    final got = snapshot == null ? await transport.getList(_auth) : null;
+    final snap = snapshot ?? (got is V2GetOk ? got.snapshot : null);
+    if (snap == null) {
       // The 412 may have come from an intermediary. Keep retrying this
       // creation even if the subsequent authenticated GET finds no list.
       throw const SyncTransportException(
@@ -1549,7 +1639,6 @@ class SyncV2Engine {
         'creación sin confirmar',
       );
     }
-    final snap = got.snapshot;
     final known = state.version;
     if (known != null && snap.version < known) {
       throw V2RollbackException(known: known, served: snap.version);
@@ -1621,6 +1710,10 @@ class SyncV2Engine {
             ? CommonKeyMode.simple
             : null,
       );
+      HlcClock.checkDrift(
+        opened.doc.maxStamp,
+        nowMillis: clock.now().millisecondsSinceEpoch,
+      );
       final verifiedView = floor == kCommonEnvelopeV4Version
           ? view
           : await registry.viewFor(
@@ -1664,6 +1757,10 @@ class SyncV2Engine {
         );
         final doc = FamilyDoc.fromJson(opened.doc);
         if (syncProtocolOf(doc) == null) throw invalid;
+        HlcClock.checkDrift(
+          doc.maxStamp,
+          nowMillis: clock.now().millisecondsSinceEpoch,
+        );
         await local.mergeCommon(doc, fromNode: opened.header.fromNode);
       } on FormatException {
         throw invalid;
@@ -2052,13 +2149,13 @@ class SyncV2Engine {
   }
 
   /// Saves the slots of a round that stops while it prepares the RG 4 cut.
-  /// The state does not record them, so the next round still offers them to
-  /// the preparation and applies the usual steps.
   Future<void> _saveFetchedSlots(
     List<SealedSlot> fetched,
     SlotSet saved,
     RegistryView view,
     V2SyncState state,
+    Map<String, SealedSlot> confirmed,
+    Map<String, int> versions,
   ) async {
     final (merged, _) = await saved.merge([
       for (final slot in fetched)
@@ -2069,16 +2166,47 @@ class SyncV2Engine {
                     0))
           slot,
     ], view: view);
-    if (saved.sameAs(merged)) return;
-    // A displaced slot can hold the only copy of a gift.
-    await _preserveChangedSlots(
-      slots: saved,
-      view: view,
-      keyring: await local.readKeyring(),
-      previous: state.preservedDiskSlots ?? const {},
-      onlyDisplacedBy: merged,
-    );
-    await local.saveSlots(merged);
+    if (!saved.sameAs(merged)) {
+      // A displaced slot can hold the only copy of a gift.
+      await _preserveChangedSlots(
+        slots: saved,
+        view: view,
+        keyring: await local.readKeyring(),
+        previous: state.preservedDiskSlots ?? const {},
+        onlyDisplacedBy: merged,
+      );
+      await local.saveSlots(merged);
+    }
+    final savedVersions = {...state.slotVersions};
+    final savedSignatures = {...state.slotSignatures};
+    var changed = false;
+    for (final entry in confirmed.entries) {
+      final signature = base64Encode(entry.value.signature);
+      final version = versions[entry.key]!;
+      if (savedVersions[entry.key] == version &&
+          savedSignatures[entry.key] == signature) {
+        continue;
+      }
+      final h = entry.value.header;
+      final disk = merged.slotOf(h.personId, h.writer);
+      if (disk == null ||
+          view.relayable(h.writer, h.personId) == null ||
+          h.revision < (state.minSlotRevisions[entry.key] ?? 0) ||
+          !constantTimeEquals(disk.signature, entry.value.signature)) {
+        continue;
+      }
+      savedVersions[entry.key] = version;
+      savedSignatures[entry.key] = signature;
+      changed = true;
+    }
+    if (changed) {
+      await local.saveState(
+        state.copyWith(
+          slotVersions: savedVersions,
+          slotSignatures: savedSignatures,
+        ),
+      );
+    }
   }
 
   Future<void> _finishLocalRevocations() async {
@@ -2196,7 +2324,32 @@ class SyncV2Engine {
         (activeCredential(snap.devices, auth.deviceId)?.commonFormat ?? 1) >=
             kCommonEnvelopeV4Version;
 
-    final wanted = _selectSlots(snap, initial.$1, initial.$2, initial.$3);
+    final initialSelection = _selectSlots(
+      snap,
+      initial.$1,
+      initial.$2,
+      initial.$3,
+    );
+    // Only caches written before slot signatures need the manifest lookup.
+    final oldCache = {
+      for (final ref in initialSelection.missing)
+        if (initial.$1.slotVersions[ref.key] == ref.version &&
+            !initial.$1.slotSignatures.containsKey(ref.key))
+          if (initial.$3.slotOf(ref.personId, ref.deviceId) case final slot?)
+            ref.key: (ref.version, slot),
+    };
+    final backfilled = oldCache.isEmpty
+        ? const <String, String>{}
+        : await _verifyLegacySlotCache(snap, oldCache);
+    final wanted = backfilled.isEmpty
+        ? initialSelection
+        : _selectSlots(
+            snap,
+            initial.$1,
+            initial.$2,
+            initial.$3,
+            backfilled: backfilled,
+          );
     final downloads = <String, SealedSlot?>{};
     for (final ref in wanted.missing) {
       downloads[ref.key] = await _downloadSlot(snap, ref);
@@ -2240,7 +2393,7 @@ class SyncV2Engine {
       if (known != null && known > snap.version) throw const _Restart();
       final selection = withinLock == null
           ? wanted
-          : _selectSlots(snap, state, common, slots);
+          : _selectSlots(snap, state, common, slots, backfilled: backfilled);
       if (selection.missing.any((ref) => !downloads.containsKey(ref.key))) {
         throw const _Restart();
       }
@@ -2292,8 +2445,9 @@ class SyncV2Engine {
     V2Snapshot snap,
     V2SyncState state,
     FamilyDoc common,
-    SlotSet localSlots,
-  ) {
+    SlotSet localSlots, {
+    Map<String, String> backfilled = const {},
+  }) {
     final missing = <V2SlotRef>[];
     final versions = <String, int>{};
     final ignored = <String, IgnoredSlot>{};
@@ -2322,8 +2476,11 @@ class SyncV2Engine {
         webWait[ref.key] = waited;
         continue;
       }
-      if (localSlots.slotOf(ref.personId, ref.deviceId) != null &&
-          state.slotVersions[ref.key] == ref.version) {
+      final cached = localSlots.slotOf(ref.personId, ref.deviceId);
+      if (cached != null &&
+          state.slotVersions[ref.key] == ref.version &&
+          (state.slotSignatures[ref.key] ?? backfilled[ref.key]) ==
+              base64Encode(cached.signature)) {
         versions[ref.key] = ref.version;
         continue;
       }
@@ -2335,6 +2492,75 @@ class SyncV2Engine {
       ignored: ignored,
       webDone: webDone,
       webWait: webWait,
+    );
+  }
+
+  Future<Map<String, String>> _verifyLegacySlotCache(
+    V2Snapshot snap,
+    Map<String, (int, SealedSlot)> candidates,
+  ) async {
+    if (readOnly || local is! SurpriseMigrationLocal) return const {};
+    final credential = activeCredential(snap.devices, _auth.deviceId);
+    if ((credential?.commonFormat ?? 0) < kCommonEnvelopeV4Version) {
+      return const {};
+    }
+    final V2MigrationResult<V2MigrationManifest> manifest;
+    try {
+      manifest = await transport.getMigration(_auth, version: snap.version);
+    } on V2CommonFormatException {
+      return const {};
+    } on V2ForbiddenException catch (error) {
+      if (error.code == 'migration_not_authorized') return const {};
+      rethrow;
+    } on V2MigrationException {
+      return const {};
+    } on SyncTransportException catch (error) {
+      if (error.failure == SyncFailure.protocol ||
+          error.failure == SyncFailure.tooLarge) {
+        return const {};
+      }
+      rethrow;
+    }
+    if (manifest is V2MigrationStale) throw const _Restart();
+    if (manifest is! V2MigrationOk<V2MigrationManifest> ||
+        manifest.version != snap.version) {
+      return const {};
+    }
+    final registry = await local.registry();
+    return runTask(
+      taskWith((manifest.value.slots, candidates, registry, _auth.syncId), (
+        input,
+      ) async {
+        final verified = <String, String>{};
+        for (final row in input.$1) {
+          final d = row.source.descriptor;
+          final key = '${d['personId']}/${d['writer']}';
+          final candidate = input.$2[key];
+          if (candidate == null ||
+              !row.available ||
+              row.version != candidate.$1 ||
+              d['kind'] != 'slot' ||
+              d['syncId'] != input.$4 ||
+              d['writerRecord'] is! String) {
+            continue;
+          }
+          final slot = candidate.$2;
+          final h = slot.header;
+          final record = input.$3.recordByDigest(d['writerRecord'] as String);
+          // A local reseal can have the same saved service version.
+          if (record?.deviceId != h.writer ||
+              d['listId'] != h.listId ||
+              d['epoch'] != h.epoch ||
+              d['kid'] != h.kid ||
+              row.source.revision != h.revision ||
+              sha256Hex(slot.bytes) != row.source.sha256 ||
+              !await slot.verifySignature(record!.keys.signing)) {
+            continue;
+          }
+          verified[key] = base64Encode(slot.signature);
+        }
+        return verified;
+      }),
     );
   }
 
@@ -2468,6 +2694,11 @@ class SyncV2Engine {
     var localSlots = savedSlots;
     final fetched = <SealedSlot>[];
     final slotVersions = selection.versions;
+    final confirmedSlots = {
+      for (final ref in snap.slots)
+        if (slotVersions.containsKey(ref.key))
+          ref.key: localSlots.slotOf(ref.personId, ref.deviceId)!,
+    };
     final ignored = selection.ignored;
     final webDone = selection.webDone;
     final webWait = selection.webWait;
@@ -2483,6 +2714,7 @@ class SyncV2Engine {
       } else {
         fetched.add(slot);
         slotVersions[ref.key] = ref.version;
+        confirmedSlots[ref.key] = slot;
       }
     }
 
@@ -2562,6 +2794,10 @@ class SyncV2Engine {
         if (syncProtocolOf(remoteCommon) == null) {
           throw const EnvelopeFormatException('documento de otro protocolo');
         }
+        HlcClock.checkDrift(
+          remoteCommon.maxStamp,
+          nowMillis: clock.now().millisecondsSinceEpoch,
+        );
         await local.mergeCommon(remoteCommon, fromNode: fromNode);
         common = await local.common();
       } on FormatException {
@@ -2631,6 +2867,10 @@ class SyncV2Engine {
         // The usual retry/retention path still uses the local identity rules.
       }
       if (verifiedFull != null) {
+        HlcClock.checkDrift(
+          verifiedFull.doc.maxStamp,
+          nowMillis: clock.now().millisecondsSinceEpoch,
+        );
         rules = identityRulesForCommonFormat(
           max(floor, verifiedFull.header.version),
         );
@@ -2949,7 +3189,8 @@ class SyncV2Engine {
           missingPackage = true;
           continue;
         }
-        await local.saveScope(person, scope.doc);
+        final saved = await local.readScope(person);
+        await local.saveScope(person, saved?.merge(scope.doc) ?? scope.doc);
       }
       if (missingPackage) {
         throw const V2RecoveryIncompleteException('missing_scope_package');
@@ -2987,17 +3228,26 @@ class SyncV2Engine {
         try {
           migrationStatus = await migration.prepare(
             common,
-            legacySlots: (fetched, localSlots),
+            legacySlots: confirmedSlots.values,
             conservation: _migrationConservation,
             deferConservation: !conserveWhileWaiting,
           );
-        } on SurpriseMigrationRetry {
+        } on Exception catch (error) {
+          if (error is! SurpriseMigrationRetry &&
+              error is! SyncTransportException &&
+              error is! SyncUploadClockException) {
+            rethrow;
+          }
           // The common of this snapshot is already merged. Its slots stay
           // with it, instead of being downloaded again in every step.
-          await _saveFetchedSlots(fetched, localSlots, view, state);
-          rethrow;
-        } on SyncTransportException {
-          await _saveFetchedSlots(fetched, localSlots, view, state);
+          await _saveFetchedSlots(
+            fetched,
+            localSlots,
+            view,
+            state,
+            confirmedSlots,
+            slotVersions,
+          );
           rethrow;
         }
       }
@@ -3254,6 +3504,8 @@ class SyncV2Engine {
     // 7. Un solo punto decide qué slots se vuelven a sellar (pendiente 15).
     final currentKeyring = await local.readKeyring();
     final changes = <V2SlotChange>[];
+    Hlc? slotStamp;
+    final uploadSlotSignatures = <String, String>{};
     final published = <String>[];
     // Con el común bloqueado no cuenta como cambio: si no, los slots se
     // volverían a sellar en cada vuelta mientras dura la espera (B1 de la revisión de seguridad).
@@ -3310,6 +3562,7 @@ class SyncV2Engine {
         (snap.slots.where((r) => r.deviceId == me).length - retiring);
     var slotsFull = false;
     var writerSlotsFull = false;
+    var legacySlotFull = false;
     // Personas con algún buzón recogido en esta vuelta: siguen en `deferred`
     // hasta que su slot entre (B5), para declarar `s[web]` cuanto antes.
     final collectedPeople = <String>{};
@@ -3390,6 +3643,26 @@ class SyncV2Engine {
       }
       if (collected.collected) collectedPeople.add(person);
       if (!due && !collected.collected) continue;
+      final ownRef = '$person/$me';
+      final confirmedOwn = confirmedSlots[ownRef];
+      // Local slots can be newer than the confirmed snapshot after a reseal.
+      final canCompact =
+          confirmedOwn != null &&
+          confirmedOwn.header.revision >=
+              (state.minSlotRevisions[ownRef] ?? 0) &&
+          (migration == null || migration.observedLegacySlot(confirmedOwn)) &&
+          view.entitledDevices(person).where((writer) => writer != me).every((
+            writer,
+          ) {
+            final ref = '$person/$writer';
+            final confirmed = confirmedSlots[ref];
+            final cached = localSlots.slotOf(person, writer);
+            return confirmed != null &&
+                cached != null &&
+                confirmed.header.revision >=
+                    (state.minSlotRevisions[ref] ?? 0) &&
+                constantTimeEquals(confirmed.signature, cached.signature);
+          });
       try {
         final result = await publishScope(
           slots: localSlots,
@@ -3400,6 +3673,7 @@ class SyncV2Engine {
           policy: opened.effective(publishedPolicy(common, person)),
           doc: scope,
           nowMillis: nowMillis,
+          confirmedOwnSlot: canCompact ? confirmedOwn : null,
           revisionFloor: local is RecoverySyncLocal
               ? await (local as RecoverySyncLocal).slotRevisionFloor(person)
               : 0,
@@ -3425,6 +3699,28 @@ class SyncV2Engine {
                 e.key.substring(person.length + 1): e.value,
           },
         );
+        final fieldStamp = result.sealed.maxStamp;
+        try {
+          SyncUploadClockException.check(
+            fieldStamp,
+            seen: SyncUploadClockException.seenStamp(common, local.node),
+          );
+        } on SyncUploadClockException {
+          // Waiting for the clock must not download these slots again.
+          await _saveFetchedSlots(
+            fetched,
+            localSlots,
+            view,
+            state,
+            confirmedSlots,
+            slotVersions,
+          );
+          rethrow;
+        }
+        if (fieldStamp != null &&
+            (slotStamp == null || fieldStamp.compareTo(slotStamp) > 0)) {
+          slotStamp = fieldStamp;
+        }
         if (local case final RecoverySyncLocal recovery) {
           await recovery.rememberSlotRevision(
             person,
@@ -3451,6 +3747,7 @@ class SyncV2Engine {
         changes.add(
           V2SlotChange(personId: person, deviceId: me, data: result.slot.bytes),
         );
+        uploadSlotSignatures[ownRef] = base64Encode(result.slot.signature);
         published.add(person);
         if (adding) {
           room--;
@@ -3458,6 +3755,10 @@ class SyncV2Engine {
         }
       } on SlotPublishBlockedException {
         // No toca ahora (falta clave, slot propio ilegible...): no se publica.
+      } on SurpriseSlotFullException {
+        legacySlotFull = true;
+      } on EnvelopeTooLargeException {
+        legacySlotFull = true;
       }
     }
 
@@ -3596,10 +3897,14 @@ class SyncV2Engine {
         received != null &&
         commonWaits(received.status) &&
         !(plan?.replaced ?? false);
+    final slotSignatures = confirmedSlots.map(
+      (key, slot) => MapEntry(key, base64Encode(slot.signature)),
+    );
     state = state.copyWith(
       created: true,
       version: snap.version,
       slotVersions: slotVersions,
+      slotSignatures: slotSignatures,
       preservedDiskSlots: preserved,
       ignoredSlots: ignored,
       deferred: {...deferred, ...collectedPeople, ...published},
@@ -3690,6 +3995,7 @@ class SyncV2Engine {
         renewSuggested: renew,
         slotsFull: slotsFull,
         writerSlotsFull: writerSlotsFull,
+        legacySlotFull: legacySlotFull,
         morePending: deferred.isNotEmpty,
         commonStatus: received?.status,
         commonKid: received?.kid,
@@ -3727,6 +4033,10 @@ class SyncV2Engine {
       slots: changes,
       minCommonFormat: raise ? kCommonFormatLatest : null,
     );
+    final commonStamp = plan == null || plan.resealed
+        ? outgoing.maxStamp
+        : received?.doc?.maxStamp;
+    final seenStamp = SyncUploadClockException.seenStamp(outgoing, local.node);
     final registryStillCurrent = switch (local) {
       RegistryRevisionLocal revision =>
         await revision.captureRegistryRevision(),
@@ -3740,6 +4050,8 @@ class SyncV2Engine {
       final V2WriteResult put;
       try {
         onLegacyUpload?.call();
+        SyncUploadClockException.check(commonStamp, seen: seenStamp);
+        SyncUploadClockException.check(slotStamp, seen: seenStamp);
         put = await transport.putList(
           auth,
           version: snap.version,
@@ -3771,10 +4083,12 @@ class SyncV2Engine {
             }
             if (plan != null) await cycle!.accepted(plan, familyPackages);
             final versions = {...slotVersions};
+            final signatures = {...slotSignatures, ...uploadSlotSignatures};
             for (final c in changes) {
               final key = '${c.personId}/${c.deviceId}';
               if (c.data == null) {
                 versions.remove(key);
+                signatures.remove(key);
               } else {
                 versions[key] = version;
               }
@@ -3792,6 +4106,7 @@ class SyncV2Engine {
               state.copyWith(
                 version: version,
                 slotVersions: versions,
+                slotSignatures: signatures,
                 keyPackageOutbox: remainingPackages,
                 revocationOperations: const {},
                 // El slot con lo recogido ya entró (B5).
@@ -3827,6 +4142,7 @@ class SyncV2Engine {
               renewSuggested: renew,
               slotsFull: slotsFull,
               writerSlotsFull: writerSlotsFull,
+              legacySlotFull: legacySlotFull,
               morePending: morePending,
               commonStatus: received?.status,
               commonKid: plan == null

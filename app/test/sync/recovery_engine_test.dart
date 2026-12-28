@@ -63,6 +63,7 @@ class RecoveryWorker implements RecoveryTransport {
   final worker = FakeWorkerV2();
   final recoveries = MemoryRecoveryTransport();
   bool offline = false;
+  bool recoveryUnavailable = false;
   bool loseUpdate = false;
   bool loseCreation = false;
   bool rejectCreationWithStale = false;
@@ -110,6 +111,16 @@ class RecoveryWorker implements RecoveryTransport {
       }
     }
     final result = await worker.send(method, uri, body: body, headers: headers);
+    if (uri.pathSegments.last == 'revoke' && result.status == 200) {
+      final syncId = uri.pathSegments[2];
+      recoveries.revoke(syncId, (body as Map)['deviceId'] as String);
+      if (!worker.hasList(syncId)) recoveries.retireList(syncId);
+    } else if (method == 'DELETE' &&
+        result.status == 204 &&
+        uri.pathSegments.length == 3 &&
+        uri.pathSegments[1] == 'lists') {
+      recoveries.retireList(uri.pathSegments[2]);
+    }
     if (creating && result.status == 201) {
       final id = (body as Map)['deviceId'] as String;
       final syncId = uri.path.split('/')[3];
@@ -137,6 +148,9 @@ class RecoveryWorker implements RecoveryTransport {
     if (offline) {
       throw const SyncTransportException(SyncFailure.network, 'offline');
     }
+    if (recoveryUnavailable) {
+      return RecoveryResponse(503, body: {'error': 'unavailable'});
+    }
     final r = await recoveries.send(request);
     if (request.path.endsWith('/claim') && r.status == 200) {
       worker.replaceRecoveryCredential(
@@ -157,6 +171,8 @@ class _FullRecoveryWorker extends RecoveryWorker {
   final sentVersions = <String?>[];
   final capabilityCredentials = <String>[];
   int acceptedClaims = 0;
+  int blockedCopies = 0;
+  bool refuseCopyUpdates = false;
   void Function()? beforeClaim;
 
   void cut(String syncId, Uint8List bytes, CommonKeyMode mode) {
@@ -193,6 +209,14 @@ class _FullRecoveryWorker extends RecoveryWorker {
 
   @override
   Future<RecoveryResponse> send(RecoveryRequest request) async {
+    if (refuseCopyUpdates && request.method == 'PUT') {
+      blockedCopies++;
+      return RecoveryResponse(
+        429,
+        body: {'error': 'rate_limited'},
+        headers: {'retry-after': '36000'},
+      );
+    }
     if (!request.path.endsWith('/claim')) return super.send(request);
     final race = beforeClaim;
     beforeClaim = null;
@@ -1171,6 +1195,194 @@ void main() {
   );
 
   test(
+    'RG 4 recovery keeps an openable local slot of a departed writer',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final phones = await family(w, commonFormatV2: false);
+      final owner = phones[0], writer = phones[1];
+      final local = await owner.local();
+      await protect(owner, 'nora');
+      await owner.sync(w);
+      await writer.sync(w);
+      final code = RecoveryCode.generate();
+      await (await owner.maintenance(w)).create(code);
+
+      final writing = await writer.local();
+      final stamp = HlcClock(node: writing.node);
+      final scope = FamilyDoc.empty(list)
+          .set(stamp, Collections.gifts, 'departed-surprise', {
+            'recipientId': 'nora',
+            'title': 'Bufanda',
+            'status': 'idea',
+            'surprise': true,
+            'year': 2026,
+          })
+          .set(stamp, Collections.gifts, 'deleted-surprise', {
+            'recipientId': 'nora',
+            'title': 'Bicicleta',
+            'status': 'idea',
+            'surprise': true,
+            'year': 2026,
+          });
+      final ring = await owner.keys.readKeyring(list);
+      final slot = await SealedSlot.seal(
+        writerKeys: writing.keys,
+        writer: writing.node,
+        revision: DateTime.now().millisecondsSinceEpoch,
+        key: ring.latestFor('nora')!,
+        policy: const PolicyState(hideOwnGifts: true, rev: 1),
+        doc: scope,
+      );
+      final view = await (await local.registry()).viewFor(
+        me: local.node,
+        mySigningKey: local.keys.publicKeys.signing,
+        livePeople: livePeopleOf(await local.common()),
+      );
+      await owner.family.saveSlots(
+        (await (await local.slots()).merge([slot], view: view)).$1,
+      );
+      final openable = await openScope(
+        personId: 'nora',
+        slots: await local.slots(),
+        keyring: ring,
+        view: view,
+      );
+      w.worker.plantRawSlotForTesting(
+        sid,
+        'nora',
+        writing.node,
+        encodeBase64Url(slot.bytes),
+      );
+      expect(
+        Gift.fromRecord(
+          openable!.doc.record(Collections.gifts, 'departed-surprise')!,
+        )?.title,
+        'Bufanda',
+      );
+      expect(
+        (await owner.family.readScope('nora'))
+            ?.record(Collections.gifts, 'departed-surprise'),
+        isNull,
+      );
+      await w.client.revoke(await owner.auth(), slot.header.writer);
+      final full = _withFullRecoveryRecords(await local.common(), local.node);
+      fullWorker.cut(
+        sid,
+        await SurpriseMigration.sealSimple(
+          local,
+          full.delete(stamp, Collections.surprises, 'deleted-surprise'),
+          revision: 1,
+        ),
+        CommonKeyMode.simple,
+      );
+
+      expect((await owner.restorer(w).start(code)).phase, RecoveryPhase.active);
+      final recovered = await owner.generations.recoveryLocal(sid);
+      final common = (await recovered!.family.load())!.doc;
+      expect(
+        common.recordsIn(Collections.surprises).map((gift) => gift['title']),
+        contains('Bufanda'),
+      );
+      expect(
+        common.record(Collections.surprises, 'deleted-surprise')?.isDeleted,
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'the RG 4 cut can be restored while capsule updates are blocked',
+    () async {
+      final fullWorker = _FullRecoveryWorker();
+      w = fullWorker;
+      final owner = (await family(w, solo: true, commonFormatV2: false)).single;
+      final local = await owner.local();
+      final code = RecoveryCode.generate();
+      final upkeep = await owner.maintenance(w);
+      final before = await local.common();
+      await owner.family.saveDoc(
+        before.set(
+          HlcClock(node: local.node, last: before.maxStamp),
+          Collections.gifts,
+          'before-cut',
+          {
+            'recipientId': 'nora',
+            'title': 'Bufanda',
+            'status': 'idea',
+            'surprise': false,
+            'year': 2026,
+          },
+        ),
+      );
+      await owner.sync(w);
+      await upkeep.create(code);
+      await SurpriseMigration.accept(local);
+      fullWorker.refuseCopyUpdates = true;
+      fullWorker.cut(
+        sid,
+        await SurpriseMigration.sealSimple(
+          local,
+          _withFullRecoveryRecords(await local.common(), local.node),
+          revision: 1,
+        ),
+        CommonKeyMode.simple,
+      );
+      await owner.sync(w);
+      await upkeep.maintain();
+      expect(await owner.family.readCommonFormatFloor(), 4);
+      expect(w.worker.minCommonFormatOf(sid), 4);
+      expect(fullWorker.blockedCopies, 1);
+      expect((await owner.recovery.readMaterial(sid))!['revision'], 1);
+
+      final fresh = StoredPhone();
+      expect((await fresh.restorer(w).start(code)).phase, RecoveryPhase.active);
+      expect(fullWorker.acceptedClaims, 1);
+      final context = (await fresh.generations.recoveryLocal(sid))!;
+      expect(await context.family.readCommonFormatFloor(), 4);
+      final common = (await context.family.load())!.doc;
+      expect(
+        common.record(Collections.gifts, 'before-cut')?['title'],
+        'Bufanda',
+      );
+    },
+  );
+
+  test(
+    'merging before retirement keeps local surprise edits and deletions',
+    () async {
+      final owner = (await family(w, solo: true)).single;
+      await protect(owner, 'nora');
+      await owner.gift('nora', 'deleted-before-exit', 'Tren', secret: true);
+      await owner.sync(w);
+      final local = await owner.local();
+      final scope = (await owner.family.readScope('nora'))!;
+      final clock = HlcClock(node: local.node, last: scope.maxStamp);
+      await owner.family.saveScope(
+        'nora',
+        scope.delete(clock, Collections.gifts, 'deleted-before-exit'),
+      );
+      await owner.gift('nora', 'unsent-before-exit', 'Bufanda', secret: true);
+      final remote = await w.client.getList(await owner.auth()) as V2GetOk;
+      final engine = SyncV2Engine(
+        transport: w.client,
+        local: local,
+        readOnly: true,
+      );
+      expect(await engine.mergeSnapshotForRetirement(remote.snapshot), isTrue);
+      final saved = (await owner.family.readScope('nora'))!;
+      expect(
+        saved.record(Collections.gifts, 'deleted-before-exit')?.isDeleted,
+        isTrue,
+      );
+      expect(
+        saved.record(Collections.gifts, 'unsent-before-exit')?['title'],
+        'Bufanda',
+      );
+    },
+  );
+
+  test(
     'abandoning a rejected RG 4 claim keeps a matching copy writable',
     () async {
       final fullWorker = _FullRecoveryWorker();
@@ -1325,6 +1537,12 @@ void main() {
     final store = origin.read(familyStoreProvider);
     expect((await store.load())!.identity.selfRecipientId, 'leo');
     expect((await store.load())!.identity.formerSelf, {'nora'});
+    final inherited = (await controller.currentPersonView())!;
+    expect(inherited.giftRecord('undo-gift'), isNull); // Leo's own gift.
+    expect(inherited.canWrite, isTrue);
+    expect(inherited.hasApprovedIdentity, isFalse);
+    expect(inherited.doc.recordsIn(Collections.surprises), isEmpty);
+    expect(inherited.doc.recordsIn(Collections.wishPlans), isEmpty);
     final recovery = origin.read(recoveryApplicationProvider.notifier);
     await expectLater(
       recovery.createCode(),
@@ -2151,6 +2369,32 @@ void main() {
     },
   );
 
+  test('the first code retries while the same app stays open', () async {
+    final phone = await appPhone();
+    addTearDown(phone.dispose);
+    final c = phone.container;
+    await c.read(familyControllerProvider.future);
+    await c
+        .read(familyControllerProvider.notifier)
+        .createFamily(deviceName: 'Aritz');
+    await acceptRg4PrivacyNotice(phone);
+    await c.read(syncControllerProvider.notifier).waitForCurrentSync();
+    w.recoveryUnavailable = true;
+    await expectLater(
+      c.read(recoveryApplicationProvider.notifier).createCode(),
+      throwsA(isA<RecoveryApplicationException>()),
+    );
+    final identity = (await c.read(familyStoreProvider).readSyncV2())!;
+    await c.read(syncControllerProvider.notifier).waitForCurrentSync();
+    w.recoveryUnavailable = false;
+    await eventually(
+      () async =>
+          await c.read(recoveryStoreProvider).readMaterial(identity.syncId) !=
+          null,
+      reason: 'automatic solo activation without restarting',
+    );
+  });
+
   for (final throughApplication in [false, true]) {
     test(
       'words alone recover real common and all authorized scopes after offline epochs (${throughApplication ? 'application' : 'engine'})',
@@ -2706,11 +2950,17 @@ void main() {
       final owner = (await family(w, solo: true)).single;
       final old = RecoveryCode.generate(), next = RecoveryCode.generate();
       await (await owner.maintenance(w)).create(old);
-      await (await owner.maintenance(w)).rotate(next);
+      final upkeep = await owner.maintenance(w);
+      await upkeep.rotate(next);
       expect(
         (await (await owner.maintenance(w)).status()).readiness,
         RecoveryReadiness.confirmationPending,
       );
+      await owner.recovery.confirmCode(
+        sid,
+        (await owner.recovery.takeCodeDisplay(sid))!,
+      );
+      await upkeep.resume();
       final rejected = StoredPhone();
       expect(
         (await rejected.restorer(w).start(old)).phase,

@@ -1,4 +1,6 @@
-import 'package:flutter_test/flutter_test.dart';
+import 'package:clock/clock.dart';
+import 'package:flutter_test/flutter_test.dart' hide test;
+import 'package:flutter_test/flutter_test.dart' as t show test;
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
@@ -32,6 +34,9 @@ const _us = Giver(
   archived: false,
 );
 
+/// Christmas and Kings are both ahead, whatever the day the tests run.
+final _november = Clock.fixed(DateTime(2026, 11, 25));
+
 Gift _gift(
   String id, {
   String recipient = 'aritz',
@@ -52,27 +57,32 @@ Gift _gift(
   year: year,
 );
 
+void test(String name, dynamic Function() body) =>
+    t.test(name, () => withClock(_november, body));
+
 void main() {
   late FakePhone phone;
   late FamilyController controller;
   Future<FamilyState> state() =>
       phone.container.read(familyControllerProvider.future);
 
-  setUp(() async {
-    phone = FakePhone();
-    controller = phone.container.read(familyControllerProvider.notifier);
-    await controller.createFamily(deviceName: 'A');
-    await controller.upsertRecipient(_aritz);
-    await controller.upsertRecipient(_nora);
-    await controller.upsertGiver(_us);
-    await controller.seedDefaultOccasions('ES');
-    await controller.upsertGift(_gift('santa', occasion: 'seed-santa'));
-    await controller.upsertGift(_gift('kings', occasion: 'seed-kings'));
-    await controller.upsertGift(_gift('no-occasion', giver: null));
-    await controller.upsertGift(
-      _gift('nora', recipient: 'nora', occasion: 'seed-santa'),
-    );
-  });
+  setUp(
+    () => withClock(_november, () async {
+      phone = FakePhone();
+      controller = phone.container.read(familyControllerProvider.notifier);
+      await controller.createFamily(deviceName: 'A');
+      await controller.upsertRecipient(_aritz);
+      await controller.upsertRecipient(_nora);
+      await controller.upsertGiver(_us);
+      await controller.seedDefaultOccasions('ES');
+      await controller.upsertGift(_gift('santa', occasion: 'seed-santa'));
+      await controller.upsertGift(_gift('kings', occasion: 'seed-kings'));
+      await controller.upsertGift(_gift('no-occasion', giver: null));
+      await controller.upsertGift(
+        _gift('nora', recipient: 'nora', occasion: 'seed-santa'),
+      );
+    }),
+  );
   tearDown(() => phone.dispose());
 
   test('mobile projected wish plan appears only once in Reparto', () {
@@ -87,9 +97,9 @@ void main() {
     );
     final container = phone.container;
     expect(container.read(webPlanGiftsProvider('nora')), isEmpty);
-    // The mobile projection already contributes the plan to familyViewProvider.
+    // The mobile projection already contributes the plan to the source view.
     final mobile = FakePhone(
-      extraOverrides: [familyViewProvider.overrideWithValue(view)],
+      extraOverrides: [allYearsFamilyViewProvider.overrideWithValue(view)],
     );
     addTearDown(mobile.dispose);
     final reparto = mobile.container.read(
@@ -648,39 +658,45 @@ void main() {
     },
   );
 
-  test('year filter is respected by filtered Reparto providers', () async {
-    await controller.upsertGift(
-      _gift('old', occasion: 'seed-kings', year: 2025),
-    );
-    phone.container.read(yearFilterProvider.notifier).set(2025);
-    expect(
-      phone.container
-          .read(familyGridForOccasionProvider('seed-kings'))
-          .cell('aritz', 'us')
-          .giftCount,
-      1,
-    );
-    expect(
-      phone.container.read(repartoFamilyViewProvider(null)).gifts.single.id,
-      'old',
-    );
-    await controller.setRecipientSkipOccasion(
-      'aritz',
-      'seed-kings',
-      skip: true,
-    );
-    expect(
-      phone.container.read(repartoFamilyViewProvider(null)).gifts,
-      isEmpty,
-    );
-    expect(
-      phone.container
-          .read(familyGridForOccasionProvider('seed-kings'))
-          .cell('aritz', 'us')
-          .status,
-      GridStatus.excluded,
-    );
-  });
+  test(
+    'Reparto uses celebrations independently of the legacy year filter',
+    () async {
+      await controller.upsertGift(
+        _gift('old', occasion: 'seed-kings', year: 2025),
+      );
+      final before = phone.container
+          .read(repartoFamilyViewProvider(null))
+          .gifts;
+      phone.container.read(yearFilterProvider.notifier).set(2025);
+      expect(
+        phone.container
+            .read(familyGridForOccasionProvider('seed-kings'))
+            .cell('aritz', 'us')
+            .giftCount,
+        2,
+      );
+      expect(
+        phone.container.read(repartoFamilyViewProvider(null)).gifts,
+        before,
+      );
+      await controller.setRecipientSkipOccasion(
+        'aritz',
+        'seed-kings',
+        skip: true,
+      );
+      expect(
+        phone.container.read(repartoFamilyViewProvider(null)).gifts,
+        before.where((gift) => gift.occasionId != 'seed-kings'),
+      );
+      expect(
+        phone.container
+            .read(familyGridForOccasionProvider('seed-kings'))
+            .cell('aritz', 'us')
+            .status,
+        GridStatus.excluded,
+      );
+    },
+  );
 
   test('wishes add no packages, spend or assignment to Reparto; a plan adds '
       'exactly one gift with the usual filters', () async {

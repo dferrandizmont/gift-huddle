@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/l10n/app_localizations_delegate.dart';
 import '../core/layout/ui_scale.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/regalos_motion.dart';
@@ -50,7 +51,7 @@ class RegalosApp extends ConsumerWidget {
       debugShowCheckedModeBanner: false,
       onGenerateTitle: (context) => AppLocalizations.of(context).appTitle,
       localizationsDelegates: const [
-        AppLocalizations.delegate,
+        RegalosLocalizationsDelegate(),
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
@@ -69,7 +70,7 @@ class RegalosApp extends ConsumerWidget {
             )
           : AnimationStyle(
               duration: RegalosSprings.softDuration,
-              curve: RegalosCurves.soft,
+              curve: const _NoOvershoot(),
             ),
       routerConfig: ref.watch(routerProvider),
       // El filete del foco con teclado se pinta aquí, encima de todo (también
@@ -123,4 +124,14 @@ class RegalosApp extends ConsumerWidget {
       },
     );
   }
+}
+
+/// El muelle `soft` sin pasarse de largo: al fundir un tema con otro, el exceso
+/// dejaba en negativo la sombra del botón de añadir (aserción de Material).
+class _NoOvershoot extends Curve {
+  const _NoOvershoot();
+
+  @override
+  double transformInternal(double t) =>
+      RegalosCurves.soft.transform(t).clamp(0.0, 1.0);
 }

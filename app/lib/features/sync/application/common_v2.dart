@@ -18,6 +18,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+
 import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
@@ -1263,6 +1265,10 @@ class CommonV2Cycle {
       if (syncProtocolOf(doc) == null) {
         throw const EnvelopeFormatException('documento de otro protocolo');
       }
+      HlcClock.checkDrift(
+        doc.maxStamp,
+        nowMillis: clock.now().millisecondsSinceEpoch,
+      );
       await local.mergeCommon(doc, fromNode: fromNode!);
     }
 

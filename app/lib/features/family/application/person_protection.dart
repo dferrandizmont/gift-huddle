@@ -265,21 +265,11 @@ extension PersonProtectionActions on FamilyController {
       registry = common4
           ? (await _common4Registry(doc, read))?.view
           : read.snapshot?.view;
-      // Un reinicio con historial conocido puede mostrar los regalos
-      // ordinarios ajenos tras identificar el nuevo móvil local.
-      final knownLocalHistory =
-          common4 && identity.formerSelf.isNotEmpty && person != null;
-      if ((!identity.inheritedSharedList || knownLocalHistory) &&
-          (common4 || identity.formerSelf.isEmpty) &&
-          ((!read.hasV2Identity && syncProtocolOf(doc) != kSyncProtocolV2) ||
-              (registry != null &&
-                  registry.selfApproved &&
-                  !registry.revokedByOthers &&
-                  registry.myPerson == person &&
-                  await _ownRecordNeverLeft(registry, identity)))) {
-        status = PersonIdentityState.local;
-      }
-      if (read.hasV2Identity && await syncServiceRevoked(_protectionRef)) {
+      if (read.hasV2Identity &&
+          await syncServiceRevoked(
+            _protectionRef,
+            inheritedSharedList: identity.inheritedSharedList,
+          )) {
         if (identical(cache, _personViews)) _personViews = PersonViewCache();
         return PersonView.fromDoc(
           doc,
@@ -291,6 +281,30 @@ extension PersonProtectionActions on FamilyController {
             rules: rules,
           ),
         );
+      }
+      // An older reset can use ordinary gifts under a fresh local identity.
+      final knownLocalHistory =
+          common4 &&
+          identity.formerSelf.isNotEmpty &&
+          person != null &&
+          registry?.livePeople.contains(person) == true;
+      if ((common4 || identity.formerSelf.isEmpty) &&
+          ((!identity.inheritedSharedList &&
+                  !read.hasV2Identity &&
+                  syncProtocolOf(doc) != kSyncProtocolV2) ||
+              ((!identity.inheritedSharedList || knownLocalHistory) &&
+                  registry != null &&
+                  registry.self.kind == DeviceKind.mobile &&
+                  registry.selfApproved &&
+                  !registry.revokedByOthers &&
+                  registry.myPerson == person &&
+                  // With no other device ever, a recovery code of its own does
+                  // not close the only copy of an older reset.
+                  ((identity.inheritedSharedList &&
+                          knownLocalHistory &&
+                          registry.alone) ||
+                      await _ownRecordNeverLeft(registry, identity))))) {
+        status = PersonIdentityState.local;
       }
     } on RegistryIdentityAmbiguousException {
       status = PersonIdentityState.ambiguous;
@@ -307,11 +321,12 @@ extension PersonProtectionActions on FamilyController {
         person != null &&
         identity.formerSelf.contains(person) &&
         registry?.livePeople.contains(person) == true;
-    // Una ficha fundadora local no acredita quién mira un común heredado.
+    // An inherited list needs another mobile's admission to open surprises.
     final mobile =
         common4 &&
             (status != PersonIdentityState.local || continues) &&
-            !(identity.inheritedSharedList && registry?.alone == true)
+            (!identity.inheritedSharedList ||
+                registry?.admittedByActiveMobile == true)
         ? registry
         : null;
     final evidence =
@@ -601,6 +616,15 @@ extension PersonProtectionActions on FamilyController {
       };
     }
     if (scopes.isEmpty) return false;
+    await _commitProtectionScopes(after, slots, scopes);
+    return true;
+  }
+
+  Future<void> _commitProtectionScopes(
+    FamilyDoc after,
+    SlotSet slots,
+    Map<String, Map<String, Object?>> scopes,
+  ) async {
     final first = scopes.entries.first;
     scopes.remove(first.key);
     await _store.saveProtectionOperation({
@@ -612,7 +636,6 @@ extension PersonProtectionActions on FamilyController {
       if (scopes.isNotEmpty) 'additionalScopes': scopes,
     });
     await _store.recoverProtectionOperation();
-    return true;
   }
 
   /// Activa la protección de una persona desde un móvil RG 4 acreditado.
@@ -714,7 +737,9 @@ extension PersonProtectionActions on FamilyController {
       await _recoverProtection();
       final current = await _current();
       final identity = current.identity;
-      if (identity == null) return AloneRestorePlan.none;
+      if (identity == null || await syncServiceRevoked(_protectionRef)) {
+        return AloneRestorePlan.none;
+      }
       final ctx = await _protectionContext(current.doc);
       if (ctx == null) return AloneRestorePlan.none;
       // The new generation starts without the slots and the keys of this one.
@@ -2072,8 +2097,7 @@ extension PersonProtectionActions on FamilyController {
   }) async {
     final pending = _pending.entries.where(
       (entry) =>
-          entry.value.recipientId == person &&
-          entry.value.publishedId == null,
+          entry.value.recipientId == person && entry.value.publishedId == null,
     );
     if (pending.isEmpty) return {};
     final local = await _store.readScope(person);
@@ -2277,11 +2301,7 @@ extension PersonProtectionActions on FamilyController {
           );
           overflow.addAll(result.overflow);
         }
-        await _followGiftPublications(
-          current.identity!,
-          result.common,
-          opened,
-        );
+        await _followGiftPublications(current.identity!, result.common, opened);
         if (result.common.canonicalJson() != common.canonicalJson() ||
             result.scope.canonicalJson() != scope.canonicalJson() ||
             _recordsDoc(common.listId, pending).canonicalJson() !=

@@ -6,6 +6,7 @@ import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/platform/monotonic.dart';
 import '../../../core/platform/task_runner.dart';
 import '../../../core/prefs/shared_preferences_provider.dart';
 import '../../../core/sync/common_envelope_v4.dart' show CommonKeyMode;
@@ -13,6 +14,7 @@ import '../../../core/sync/device_keys.dart' show constantTimeEquals;
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/hlc.dart';
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/recovery.dart';
 import '../../family/application/family_controller.dart';
@@ -24,10 +26,13 @@ import '../../family/data/recovery_store.dart';
 import '../../family/data/storage_providers.dart';
 import '../../family/domain/family_errors.dart';
 import '../data/sync_config.dart';
+import '../data/sync_connectivity.dart';
 import '../data/recovery_transport.dart';
 import '../data/sync_transport.dart';
-import '../data/sync_transport_common.dart' show kMaxStoredRetryAfter;
+import '../data/sync_transport_common.dart'
+    show SyncResponse, kMaxStoredRetryAfter;
 import '../data/sync_transport_v2.dart';
+import '../domain/sync_clock.dart';
 import '../domain/sync_keys.dart';
 import '../domain/sync_status.dart';
 import 'app_sync_v2_local.dart';
@@ -38,7 +43,7 @@ import 'family_device_actions.dart' as device_actions;
 import 'family_devices.dart' show devicePersonIds;
 import 'family_devices.dart'
     as family_devices
-    show leaveFamily, localView, queueDeviceRemoval;
+    show leaveFamily, localView, queueDeviceRemoval, updatePendingEraseWebs;
 import 'family_snapshot.dart';
 import 'generation_v2.dart';
 import 'giving_way.dart';
@@ -114,6 +119,8 @@ class _ConflictLoop implements Exception {
 
 enum _SyncTrigger { requested, startup, automatic }
 
+enum EraseRemoteDeparture { complete, unconfirmed, webUnconfirmed }
+
 /// Sincroniza la familia de este móvil con el servidor (ADR 0002).
 ///
 /// Ciclo: `GET` → abrir, fusionar y `clock.receive` → `PUT` con `baseVersion`;
@@ -140,7 +147,7 @@ class SyncController extends Notifier<SyncStatus> {
   SyncTransport? _transport;
   Timer? _debounce;
   Timer? _retry;
-  ({String listId, String? syncId, DateTime until})? _retryAfter;
+  ({String listId, String? syncId, Duration until})? _retryAfter;
   Timer? _watchRetry;
   Timer? _peerPoll;
   Timer? _migrationPoll;
@@ -151,10 +158,14 @@ class SyncController extends Notifier<SyncStatus> {
   int _copyRetries = 0;
   static const _kCopyRetries = 8;
   StreamSubscription<SyncEvent>? _watch;
+  StreamSubscription<bool>? _connectivity;
+  bool? _networkAvailable;
+  bool _retryOnReconnect = false;
   _Lifecycle? _observer;
 
   bool _foreground = true;
   Future<void>? _running;
+  VoidCallback? _interruptRound;
   Future<void>? _stopping;
   bool _again = false;
   bool _requestedAgain = false;
@@ -162,6 +173,7 @@ class SyncController extends Notifier<SyncStatus> {
   /// Counts the document changes. A round compares it to know whether what it
   /// has just confirmed includes them all.
   int _documentChanges = 0;
+  Object _session = Object();
 
   /// The scheduled upload has a reason other than the document itself.
   bool _uploadBeyondDocument = false;
@@ -187,6 +199,9 @@ class SyncController extends Notifier<SyncStatus> {
   bool _wasPaired = false;
 
   Future<void> _rememberingLocalList = Future<void>.value();
+  Future<void> _deviceRemovalTail = Future<void>.value();
+  int _queuedDeviceRemovals = 0;
+  final _deviceRemovals = <String, Future<RegistryChange>>{};
   Future<void> _writingSharedQr = Future<void>.value();
 
   /// Si el ciclo en marcha puede subir aunque no haya segundo móvil: lo pide
@@ -256,6 +271,9 @@ class SyncController extends Notifier<SyncStatus> {
     ref.onDispose(_dispose);
     _observer = _Lifecycle(this);
     WidgetsBinding.instance.addObserver(_observer!);
+    _connectivity = ref
+        .read(syncConnectivityProvider)
+        .listen(_onConnectivity, onError: (Object _) {});
     ref.listen<AsyncValue<FamilyState>>(familyControllerProvider, _onFamily);
     scheduleMicrotask(() {
       if (ref.mounted) {
@@ -266,6 +284,9 @@ class SyncController extends Notifier<SyncStatus> {
   }
 
   void _dispose() {
+    unawaited(_connectivity?.cancel());
+    _connectivity = null;
+    _networkAvailable = null;
     _debounce?.cancel();
     _copyRetry?.cancel();
     _retry?.cancel();
@@ -318,12 +339,15 @@ class SyncController extends Notifier<SyncStatus> {
     await syncNow();
   }
 
-  /// Drain the old principal before an explicit claim. Its old WebSocket must
-  /// not interpret our own credential replacement as another phone's transfer.
-  Future<void> suspendForRecovery() async {
+  void _pauseSync() {
     _claimingRecovery = true;
     _again = false;
     _resetSession();
+  }
+
+  /// Drain the old principal before an explicit claim.
+  Future<void> suspendForRecovery() async {
+    _pauseSync();
     await _running;
     await _rememberingLocalList;
     if (ref.mounted) _resetSession();
@@ -389,7 +413,7 @@ class SyncController extends Notifier<SyncStatus> {
       _v2Auth = null;
       await startNewGenerationV2(
         ref,
-        continueFamily: true,
+        continueFamily: await _keepsPerson(),
         useSimpleCommonKey: wasEpoch,
       );
       if (ref.mounted) {
@@ -412,11 +436,14 @@ class SyncController extends Notifier<SyncStatus> {
   /// Any uncertain membership, recovery or revocation keeps the remote copy.
   Future<bool> _retireUnsharedListWithinLock(
     AppSyncV2Local local,
-    V2SyncOutcome outcome,
-  ) async {
+    V2SyncOutcome outcome, {
+    bool afterDeviceRemoval = false,
+  }) async {
     // A round can publish registry or slot changes while the common is blocked.
     final commonStatus = outcome.commonStatus;
-    if (outcome.published == null ||
+    final allowedRemovals = afterDeviceRemoval ? 1 : 0;
+    if (_queuedDeviceRemovals > allowedRemovals ||
+        outcome.published == null ||
         (commonStatus != null && !commonReadable(commonStatus)) ||
         outcome.hasOtherActiveCredential ||
         outcome.rejectedSlots > 0 ||
@@ -469,7 +496,8 @@ class SyncController extends Notifier<SyncStatus> {
         credential: local.keys.serviceCredential,
       );
       final got = await transport.getList(auth);
-      if (_v2Pairing ||
+      if (_queuedDeviceRemovals > allowedRemovals ||
+          _v2Pairing ||
           _stopping != null ||
           !_isEnabled(local.identity.listId)) {
         return false;
@@ -487,7 +515,8 @@ class SyncController extends Notifier<SyncStatus> {
         syncId: auth.syncId,
         version: outcome.version,
       );
-      if (_v2Pairing ||
+      if (_queuedDeviceRemovals > allowedRemovals ||
+          _v2Pairing ||
           _stopping != null ||
           !_isEnabled(local.identity.listId)) {
         await store.savePendingAutomaticRetirement(syncId: auth.syncId);
@@ -549,10 +578,8 @@ class SyncController extends Notifier<SyncStatus> {
   /// este móvil estrena una generación propia sin otros móviles
   /// ([startNewGenerationV2]): para volver hay que conectarlo otra vez.
   ///
-  /// The phone keeps its person and everything it could read. If the key store
-  /// does not answer, it throws before asking the server; if that happens
-  /// afterwards, [FamilyStore.departurePending] lets a retry, or the next
-  /// round, finish the same exit instead of taking it for a removal.
+  /// The phone keeps its verified person after departure. A retry can check
+  /// the service's receipt if the response was lost.
   Future<void> stopSyncing() => _stopping ??= _stopSyncing()
       .onError<FamilyStoreUnavailable>(
         (_, stack) => Error.throwWithStackTrace(
@@ -564,6 +591,142 @@ class SyncController extends Notifier<SyncStatus> {
         ),
       )
       .whenComplete(() => _stopping = null);
+
+  /// Attempt remote departure for a confirmed local erase.
+  /// Sync remains paused until the caller has erased local storage.
+  Future<EraseRemoteDeparture> stopSyncingForRemoval() async {
+    final transport = _transport;
+    _pauseSync();
+    if (transport == null) return EraseRemoteDeparture.complete;
+    final timeout = _timing.eraseRemoteTimeout;
+    const expired = SyncTransportException(
+      SyncFailure.network,
+      'remote departure timed out',
+    );
+    var timedOut = false;
+    void check() {
+      if (timedOut || !ref.mounted) throw expired;
+    }
+
+    final pendingWebs = <String>{};
+    var confirmed = false;
+    try {
+      await _leaveBeforeErase(transport, check, pendingWebs).timeout(
+        timeout,
+        onTimeout: () {
+          timedOut = true;
+          _interruptRound?.call();
+          throw expired;
+        },
+      );
+      confirmed = true;
+    } on Object {
+      // Local erase continues even when remote departure cannot be confirmed.
+    }
+    if (pendingWebs.isNotEmpty) return EraseRemoteDeparture.webUnconfirmed;
+    return confirmed
+        ? EraseRemoteDeparture.complete
+        : EraseRemoteDeparture.unconfirmed;
+  }
+
+  Future<Set<String>> _knownWebsBeforeErase(FamilyStore store) async {
+    final family = ref.read(familyControllerProvider).value;
+    if (family == null) return {};
+    try {
+      final view = (await store.readVerifiedRegistry(family.doc))?.view;
+      if (view == null) return {};
+      final registry = view.registry;
+      final revoked = V2SyncState.fromJson(
+        await store.readSyncV2State(),
+      ).revokedWebCredentials;
+      return {
+        for (final vouch in registry.vouches)
+          if (vouch.by == view.me &&
+              !revoked.contains(vouch.deviceId) &&
+              registry.recordByDigest(vouch.recordDigest)?.kind ==
+                  DeviceKind.web &&
+              constantTimeEquals(
+                view.self.signingKey,
+                registry.recordByDigest(vouch.byRecord)?.keys.signing ??
+                    const [],
+              ))
+            vouch.deviceId,
+      };
+    } on Object {
+      return {}; // The next snapshot can still confirm the web's access.
+    }
+  }
+
+  Future<void> _leaveBeforeErase(
+    SyncTransport transport,
+    void Function() check,
+    Set<String> pendingWebs,
+  ) async {
+    final store = ref.read(familyStoreProvider);
+    pendingWebs.addAll(await _knownWebsBeforeErase(store));
+    // A request already on the wire must settle before remote deletion.
+    await _running;
+    await _stopping;
+    check();
+    final fam = await familySnapshot(ref);
+    check();
+    final identity = fam.identity;
+    if (identity == null) return;
+    if (await store.isTransferred()) {
+      pendingWebs.clear();
+      return;
+    }
+    final local = await AppSyncV2Local.load(ref);
+    check();
+    final v2Transport = ref.read(syncV2TransportProvider);
+    if (local != null) {
+      if (v2Transport == null) throw SyncNotReadyException(state);
+      try {
+        if (!await _stopV2(
+          local,
+          v2Transport,
+          beforeEraseRequest: check,
+          pendingEraseWebs: pendingWebs,
+        )) {
+          return;
+        }
+      } on V2ForbiddenException catch (error) {
+        if (error.code == 'revoked' || error.code == 'credential_replaced') {
+          return;
+        }
+        rethrow;
+      }
+      check();
+      final raw = await store.readLegacyV1();
+      if (raw != null) {
+        final legacy = LegacyV1.fromJson(raw);
+        final auth = SyncCredentials(
+          listId: legacy.listId,
+          syncId: await SyncKeys.syncId(legacy.key),
+          authKey: await SyncKeys.authKey(legacy.key),
+        );
+        check();
+        await transport.deleteList(auth);
+      }
+      return;
+    }
+    await store.confirmMissingV2();
+    check();
+    final listId = identity.listId;
+    if (!identity.paired &&
+        !_inviting &&
+        !_hasInviteCopy(listId) &&
+        !_hasLiveInvite(listId) &&
+        !_hasSharedQr(listId) &&
+        _peerWaitSince(listId) == null &&
+        await _neverShared(listId)) {
+      return;
+    }
+    check();
+    final auth = await _credentials();
+    check();
+    if (auth?.listId == listId) await transport.deleteList(auth!);
+  }
 
   Future<void> _stopSyncing() async {
     final transport = _transport;
@@ -622,7 +785,8 @@ class SyncController extends Notifier<SyncStatus> {
       try {
         await _withLoadedFamilyLock(() async {
           await store.confirmGenerationReadable();
-          if (!await store.departurePending(v2.identity.syncId)) {
+          if (!await store.departurePending(v2.identity.syncId) &&
+              !await store.departureConfirmed(v2.identity.syncId)) {
             await store.savePendingAutomaticRetirement(
               syncId: v2.identity.syncId,
             );
@@ -688,8 +852,15 @@ class SyncController extends Notifier<SyncStatus> {
           await resume();
           Error.throwWithStackTrace(failure, stack);
         }
-        refused = true;
-        retireLegacy = true;
+        final revocation =
+            error is V2ForbiddenException && error.selfDeparture == true
+            ? error
+            : await _credentialRevocation(v2);
+        refused = !await _confirmOwnDeparture(v2, revocation);
+        if (refused && (revocation != null || error is V2ForbiddenException)) {
+          await _withLoadedFamilyLock(() => _markRemoved(v2));
+        }
+        retireLegacy = refused;
       }
       if (!ref.mounted) return;
       // Si falla la retirada v1, se conserva la generación con la
@@ -707,12 +878,11 @@ class SyncController extends Notifier<SyncStatus> {
           // Fuera de la familia ya no hay invitaciones que prueben la clave v1.
           await store.saveV1ProofKey(null);
           if (!ref.mounted) return;
+          final keepsPerson = await _keepsPerson(refused: refused);
           await startNewGenerationV2(
             ref,
-            continueFamily: await _keepsPerson(
-              v2.identity.syncId,
-              refused: refused,
-            ),
+            continueFamily: keepsPerson,
+            keepLegacySecrets: keepsPerson,
           );
         });
       } on Object {
@@ -721,7 +891,10 @@ class SyncController extends Notifier<SyncStatus> {
         await resume();
         rethrow;
       }
-      if (ref.mounted) ref.invalidate(localRegistryReadProvider);
+      if (ref.mounted) {
+        ref.invalidate(localRegistryReadProvider);
+        ref.invalidate(recoveryDepartureNoticeProvider);
+      }
       return;
     }
     // La ausencia de un sondeo no prueba que el QR nunca se enseñara:
@@ -987,6 +1160,7 @@ class SyncController extends Notifier<SyncStatus> {
   /// de una invitación que ya no vive (caducó con la app cerrada, no se pudo
   /// borrar en su momento o falló al crearla), se borra ahora.
   void _sweepInviteCopy() {
+    if (_claimingRecovery) return;
     final listId = _listId;
     if (listId != null &&
         !_v2Pairing &&
@@ -1031,8 +1205,9 @@ class SyncController extends Notifier<SyncStatus> {
     }
     try {
       await _running;
+      final session = _session;
       final identity = (await familySnapshot(ref)).identity;
-      if (identity == null || !ref.mounted) {
+      if (identity == null || !_sessionIsCurrent(session)) {
         return;
       }
       final listId = identity.listId;
@@ -1046,23 +1221,28 @@ class SyncController extends Notifier<SyncStatus> {
         return;
       }
       // Pendiente hasta que se confirme: si esto se corta, se reintenta.
+      _checkSession(session);
       await _writeInviteCopy(listId, true);
+      _checkSession(session);
       final got = await transport.getList(auth, ifNoneMatch: _version);
+      _checkSession(session);
       switch (got) {
         case SyncGetNotFound():
           break;
         case SyncGetNotModified():
           await transport.deleteList(auth);
         case SyncGetOk():
-          await _mergeEnvelope(got.envelope, key, listId);
+          await _mergeEnvelope(got.envelope, key, listId, session);
           _version = got.version;
           if ((await familySnapshot(ref)).identity?.paired ?? false) {
             // Otro móvil ya usa esta lista: se queda, y se sincroniza.
             await _writeInviteCopy(listId, false);
             return;
           }
+          _checkSession(session);
           await transport.deleteList(auth);
       }
+      _checkSession(session);
       await _writeInviteCopy(listId, false);
     } on Object {
       return;
@@ -1297,7 +1477,9 @@ class SyncController extends Notifier<SyncStatus> {
       _sweepInviteCopy();
       return;
     }
-    if (listId == null || state.phase == SyncPhase.disabled) {
+    if (listId == null ||
+        state.phase == SyncPhase.disabled ||
+        _claimingRecovery) {
       return;
     }
     if (becamePaired) {
@@ -1333,7 +1515,14 @@ class SyncController extends Notifier<SyncStatus> {
         ..start();
     }
     _debounce?.cancel();
-    _debounce = Timer(alone ? first : timing.debounce, () {
+    final evidenceChanged =
+        ref.read(surpriseMigrationStatusProvider) ==
+            SurpriseMigrationStatus.waitingForEvidence &&
+        (beyondDocument || _running == null);
+    final delay = evidenceChanged
+        ? Duration.zero
+        : (alone ? first : timing.debounce);
+    _debounce = Timer(delay, () {
       _debounce = null;
       if (_running != null && !_uploadBeyondDocument) {
         _uploadDue = true;
@@ -1353,6 +1542,8 @@ class SyncController extends Notifier<SyncStatus> {
   }
 
   void _resetSession() {
+    _session = Object();
+    _retryOnReconnect = false;
     _debounce?.cancel();
     _debounce = null;
     _uploadBeyondDocument = false;
@@ -1377,6 +1568,30 @@ class SyncController extends Notifier<SyncStatus> {
     _failures = 0;
   }
 
+  void _onConnectivity(bool available) {
+    final previous = _networkAvailable;
+    _networkAvailable = available;
+    if (previous == available || !state.active || _claimingRecovery) return;
+    if (!available) {
+      _retry?.cancel();
+      _retry = null;
+      _migrationPoll?.cancel();
+      _migrationPoll = null;
+      _closeWatch();
+      if (state.phase == SyncPhase.synced ||
+          (state.phase == SyncPhase.idle && state.lastSyncAt != null)) {
+        state = state.copyWith(phase: SyncPhase.offline);
+      }
+      return;
+    }
+    if (_foreground &&
+        (previous == false || state.phase == SyncPhase.offline)) {
+      _retryOnReconnect = _running != null;
+      _catchUp = false;
+      unawaited(syncNow());
+    }
+  }
+
   void _onForeground() {
     _foreground = true;
     // Somebody is looking: do not make them wait for the longest backoff.
@@ -1385,6 +1600,8 @@ class SyncController extends Notifier<SyncStatus> {
     _legacyChecked = false;
     _copyRetries = 0;
     if (state.active) {
+      _retryOnReconnect = _running != null;
+      _catchUp = false;
       unawaited(syncNow());
     }
     _sweepInviteCopy();
@@ -1397,11 +1614,14 @@ class SyncController extends Notifier<SyncStatus> {
     _migrationPoll?.cancel();
     _migrationPoll = null;
     _closeWatch();
+    _retry?.cancel();
+    _retry = null;
+    if (state.phase == SyncPhase.synced) {
+      state = state.copyWith(phase: SyncPhase.idle);
+    }
     if (!_wasPaired) {
       // Sin segundo móvil no hay nada que enviar: en segundo plano no queda
       // ni un reintento ni una consulta pendiente.
-      _retry?.cancel();
-      _retry = null;
       _debounce?.cancel();
       _debounce = null;
       return;
@@ -1484,6 +1704,18 @@ class SyncController extends Notifier<SyncStatus> {
         _requestedAgain = false;
         _versionDuringSync = null;
         ok = await _once(migrationVersion: migrationVersion, trigger: trigger);
+        if (_retryOnReconnect) {
+          _retryOnReconnect = false;
+          final retryAt = _sessionRetryAt(_listId, _v2Auth?.syncId);
+          if (!ok &&
+              _foreground &&
+              (state.phase == SyncPhase.offline ||
+                  state.issue == SyncIssue.server) &&
+              (retryAt == null || !clock.now().isBefore(retryAt))) {
+            _again = true;
+            ok = true;
+          }
+        }
         migrationVersion = null;
         trigger = _requestedAgain || _uploadDue
             ? _SyncTrigger.requested
@@ -1505,7 +1737,7 @@ class SyncController extends Notifier<SyncStatus> {
     int? migrationVersion,
     required _SyncTrigger trigger,
   }) async {
-    if (_transport == null || !ref.mounted) {
+    if (_transport == null || !ref.mounted || _claimingRecovery) {
       return true;
     }
     _migrationPoll?.cancel();
@@ -1559,6 +1791,7 @@ class SyncController extends Notifier<SyncStatus> {
       _fail(SyncIssue.unknown);
       return false;
     }
+    if (_claimingRecovery || !ref.mounted) return true;
     final identity = fam.identity;
     if (identity == null || auth == null || key == null) {
       state = const SyncStatus(SyncPhase.noFamily);
@@ -1644,13 +1877,16 @@ class SyncController extends Notifier<SyncStatus> {
     if (upload && state.phase != SyncPhase.syncing) {
       state = state.copyWith(phase: SyncPhase.syncing);
     }
+    final session = _session;
+    bool current() => _sessionIsCurrent(session);
     try {
-      await _exchange(auth, key, identity, upload: upload);
-      if (!ref.mounted) {
+      await _exchange(auth, key, identity, upload: upload, session: session);
+      if (!current()) {
         return true;
       }
       _failures = 0;
       final paired = (await familySnapshot(ref)).identity?.paired ?? false;
+      if (!current()) return true;
       if (paired) {
         // Con un segundo móvil, la copia del servidor ya no sobra.
         await _writeInviteCopy(listId, false);
@@ -1665,8 +1901,12 @@ class SyncController extends Notifier<SyncStatus> {
               .announce((await familySnapshot(ref)).identity?.peerName);
         }
       }
+      if (!current()) return true;
       if (paired || upload) {
-        state = SyncStatus(SyncPhase.synced, lastSyncAt: clock.now());
+        if (state.uploadEligibleAt != null) {
+          ref.read(changesUnconfirmedProvider.notifier).set(false);
+        }
+        _recordSynced(clock.now());
       } else {
         state = SyncStatus(
           SyncPhase.waitingForPeer,
@@ -1682,9 +1922,21 @@ class SyncController extends Notifier<SyncStatus> {
     } on _Stale {
       return true;
     } on SyncTransportException catch (e) {
+      if (!current()) return true;
       await _onTransportFailure(e, listId: listId);
-    } on ImportClockDriftException {
+    } on SyncUploadClockException catch (error) {
+      if (!current()) return true;
+      _waitForUploadClock(error);
+      if (_wasPaired) _ensureWatch();
+      return true;
+    } on HlcDriftException catch (error) {
+      if (!current()) return true;
+      _waitForRemoteClock(error.remote);
+      if (_wasPaired) _ensureWatch();
+      return true;
+    } on ImportClockDriftException catch (error) {
       _fail(SyncIssue.clockDrift);
+      _scheduleClockRetry(clock.now().add(error.ahead - kMaxHlcDrift));
     } on EnvelopeTooLargeException {
       _fail(SyncIssue.tooLarge);
     } on EnvelopeException {
@@ -1714,11 +1966,18 @@ class SyncController extends Notifier<SyncStatus> {
     required _SyncTrigger trigger,
     required bool uploadPending,
   }) async {
-    final transport = ref.read(syncV2TransportProvider);
-    if (transport == null) {
+    final wire = ref.read(syncV2TransportProvider);
+    if (wire == null) {
       state = const SyncStatus(SyncPhase.notConfigured);
       return true;
     }
+    final interrupted = Completer<void>();
+    void interrupt() {
+      if (!interrupted.isCompleted) interrupted.complete();
+    }
+
+    _interruptRound = interrupt;
+    final transport = _roundTransport(wire, interrupted.future);
     // For what is asked with the family lock taken.
     final briefly = givingWay(transport, ref.read(v2FamilyLockProvider));
     final auth = V2Auth(
@@ -1948,19 +2207,27 @@ class SyncController extends Notifier<SyncStatus> {
         // nothing: with phones that open one after the other the cut takes
         // days, and the card would show «syncing» at every step.
         final migrationStatus = ref.read(surpriseMigrationStatusProvider);
+        // A dropped socket takes «synced» away until a round checks again, and
+        // that round says no more than it would have before the drop.
+        final settled =
+            state.phase == SyncPhase.synced ||
+            (state.phase == SyncPhase.idle && state.lastSyncAt != null);
         final quietWhileWaiting =
             trigger == _SyncTrigger.automatic &&
             (migrationStatus ==
                     SurpriseMigrationStatus.waitingForCapabilities ||
+                migrationStatus == SurpriseMigrationStatus.waitingForEvidence ||
                 (migrationStatus == SurpriseMigrationStatus.waiting &&
-                    state.phase == SyncPhase.synced));
+                    settled));
         if (quietAtStartup ||
             quietWhileWaiting ||
-            (state.phase == SyncPhase.synced &&
+            (settled &&
                 await local.commonFormatFloor() == kCommonEnvelopeV4Version)) {
           quietSince = ref.read(remoteChangeProvider);
         }
-        if (quietSince == null && state.phase != SyncPhase.syncing) {
+        if (quietSince == null &&
+            state.phase != SyncPhase.syncing &&
+            state.uploadEligibleAt == null) {
           state = state.copyWith(phase: SyncPhase.syncing);
         }
         final setup = await ref.read(familyStoreProvider).readRecoverySetup();
@@ -1998,7 +2265,7 @@ class SyncController extends Notifier<SyncStatus> {
           onConservationAfterUpload: () {
             if (ref.mounted && state.phase == SyncPhase.syncing) {
               quietSince = ref.read(remoteChangeProvider);
-              state = SyncStatus(SyncPhase.synced, lastSyncAt: clock.now());
+              _recordSynced(clock.now());
             }
           },
           slotBatchLimit: _slotBatch?.syncId == auth.syncId
@@ -2083,16 +2350,14 @@ class SyncController extends Notifier<SyncStatus> {
               quietSince != ref.read(remoteChangeProvider) ||
               last == null ||
               now.difference(last) >= const Duration(seconds: 30)) {
-            state = SyncStatus(SyncPhase.synced, lastSyncAt: now);
+            _recordSynced(now);
           }
         } else {
           state = SyncStatus(SyncPhase.idle, lastSyncAt: state.lastSyncAt);
         }
         if (watch) {
           _ensureWatch();
-          if (out.migrationStatus == SurpriseMigrationStatus.waiting ||
-              out.migrationStatus ==
-                  SurpriseMigrationStatus.waitingForCapabilities) {
+          if (out.migrationStatus.isWaiting) {
             // Follow the cut even if its version event is lost.
             _scheduleMigrationPoll(out.version, await local.readState());
           }
@@ -2118,22 +2383,54 @@ class SyncController extends Notifier<SyncStatus> {
         return true;
       }
     } finally {
+      _interruptRound = null;
+      interrupt();
       if (engineStarted && ref.mounted) ref.invalidate(v2HealthProvider);
     }
   }
 
+  SyncV2Transport _roundTransport(
+    SyncV2Transport wire,
+    Future<void> interrupted,
+  ) {
+    // Only the plain client can be rebuilt. Another transport would lose what
+    // it does of its own, and a route it serves would answer as a gone list.
+    if (wire is! SyncV2Client || wire.runtimeType != SyncV2Client) return wire;
+    return SyncV2Client(
+      base: wire.base,
+      openSocket: wire.openSocket,
+      sendRequest: (method, uri, {body, headers = const {}}) async {
+        if (!ref.mounted || _claimingRecovery) throw const _Stale();
+        // A request already on the wire can finish after local erasure.
+        return Future.any<SyncResponse>([
+          wire.sendRequest(method, uri, body: body, headers: headers),
+          interrupted.then<SyncResponse>((_) => throw const _Stale()),
+        ]);
+      },
+    );
+  }
+
   void _scheduleMigrationPoll(int version, V2SyncState saved) {
-    if (!ref.mounted || !_foreground) return;
-    final waitingForCapabilities =
-        ref.read(surpriseMigrationStatusProvider) ==
-        SurpriseMigrationStatus.waitingForCapabilities;
-    var interval = waitingForCapabilities
+    if (!ref.mounted || !_foreground || _networkAvailable == false) return;
+    final now = clock.now();
+    final migration = ref.read(surpriseMigrationStatusProvider);
+    final stableWait =
+        (migration == SurpriseMigrationStatus.waitingForCapabilities ||
+            migration == SurpriseMigrationStatus.waitingForEvidence) &&
+        saved.deferred.isEmpty &&
+        saved.pendingRevocations.isEmpty &&
+        saved.pendingUnbackedRevocations.isEmpty &&
+        saved.revocationOperations.isEmpty &&
+        !saved.hasDueWebInboxRetry(now);
+    var interval = stableWait
         ? _timing.capabilityWaitPoll
         : _timing.migrationPoll;
-    final now = clock.now().millisecondsSinceEpoch;
     for (final waited in saved.webInboxWait.values) {
       final remaining = Duration(
-        milliseconds: waited[1] + kWebInboxRetry.inMilliseconds - now,
+        milliseconds:
+            waited[1] +
+            kWebInboxRetry.inMilliseconds -
+            now.millisecondsSinceEpoch,
       );
       if (remaining > Duration.zero && remaining < interval) {
         interval = remaining;
@@ -2186,9 +2483,12 @@ class SyncController extends Notifier<SyncStatus> {
       _fail(SyncIssue.server);
     } on SyncTransportException catch (e) {
       if (e.failure == SyncFailure.unauthorized) {
-        // Alone it does not say why; after asking to leave, it does.
-        if (await _finishOwnDeparture(local)) return true;
-        if (await _credentialRevoked(local)) {
+        final revocation = await _credentialRevocation(local);
+        if (await _confirmOwnDeparture(local, revocation) &&
+            await _finishOwnDeparture(local)) {
+          return true;
+        }
+        if (revocation != null) {
           await _markRemoved(local);
           return true;
         }
@@ -2202,6 +2502,10 @@ class SyncController extends Notifier<SyncStatus> {
       );
     } on V2ForbiddenException catch (e) {
       if (e.code == 'revoked') {
+        if (await _confirmOwnDeparture(local, e) &&
+            await _finishOwnDeparture(local)) {
+          return true;
+        }
         await _markRemoved(local);
         return true;
       }
@@ -2225,8 +2529,25 @@ class SyncController extends Notifier<SyncStatus> {
             ? SyncIssue.updateRequired
             : SyncIssue.protocol,
       );
-    } on ImportClockDriftException {
+    } on SyncUploadClockException catch (error) {
+      _version = (await local.readState()).version ?? _version;
+      _waitForUploadClock(error);
+      if (_wasPaired ||
+          await ref.read(familyStoreProvider).remoteSyncEnabled()) {
+        _ensureWatch();
+      }
+      return true;
+    } on HlcDriftException catch (error) {
+      _version = (await local.readState()).version ?? _version;
+      _waitForRemoteClock(error.remote);
+      if (_wasPaired ||
+          await ref.read(familyStoreProvider).remoteSyncEnabled()) {
+        _ensureWatch();
+      }
+      return true;
+    } on ImportClockDriftException catch (error) {
       _fail(SyncIssue.clockDrift);
+      _scheduleClockRetry(clock.now().add(error.ahead - kMaxHlcDrift));
     } on EnvelopeTooLargeException {
       _fail(SyncIssue.tooLarge);
     } on EnvelopeException {
@@ -2237,29 +2558,43 @@ class SyncController extends Notifier<SyncStatus> {
     return false;
   }
 
-  /// Whether this phone goes on being of its approved person now that it no
-  /// longer has the list [syncId] on the server: when it was this phone that
-  /// left or withdrew it, and when the list is simply gone (it expired or was
-  /// deleted), unless it is recorded here that others removed the phone. A
-  /// credential just [refused] closes what was inherited (ADR 0011).
-  ///
-  /// Who that person is, and that the signed register approved them and holds
-  /// no revocation, is checked by [GenerationStore.startLocalGeneration].
-  Future<bool> _keepsPerson(String syncId, {bool refused = false}) async {
+  // The generation store still requires an approved person in the registry.
+  Future<bool> _keepsPerson({bool refused = false}) async {
     final store = ref.read(familyStoreProvider);
     await store.confirmGenerationReadable();
-    if (await store.departurePending(syncId) ||
-        await store.pendingAutomaticRetirementVersion(syncId) != null) {
-      return true;
-    }
     return !refused && !await syncServiceRevoked(ref);
   }
 
-  /// Finishes an exit of this phone that the server had already accepted.
-  /// Returns false if there was none. Runs under the family lock.
-  Future<bool> _finishOwnDeparture(AppSyncV2Local local) async {
+  Future<bool> _confirmOwnDeparture(
+    AppSyncV2Local local,
+    V2ForbiddenException? revocation,
+  ) async {
     final store = ref.read(familyStoreProvider);
-    if (!await store.departurePending(local.identity.syncId)) return false;
+    final sid = local.identity.syncId;
+    if (await store.departureConfirmed(sid)) return true;
+    // An older Worker does not say who asked: the pending departure decides.
+    if (revocation == null ||
+        revocation.selfDeparture == false ||
+        !await store.departurePending(sid)) {
+      return false;
+    }
+    await store.confirmDeparture(sid);
+    return true;
+  }
+
+  // Finish a requested exit once the service confirms it or the copy is gone.
+  Future<bool> _finishOwnDeparture(
+    AppSyncV2Local local, {
+    bool listGone = false,
+  }) async {
+    final store = ref.read(familyStoreProvider);
+    final syncId = local.identity.syncId;
+    if (!await store.departureConfirmed(syncId) &&
+        !(listGone && await store.departurePending(syncId))) {
+      return false;
+    }
+    final keepsPerson = await _keepsPerson();
+    if (!keepsPerson && !listGone) return false;
     // An exit in progress finishes by itself.
     if (_stopping != null || !ref.mounted) return true;
     _again = false;
@@ -2270,7 +2605,11 @@ class SyncController extends Notifier<SyncStatus> {
     // synchronization to go on with.
     await _writeEnabled(local.identity.listId, false);
     try {
-      await startNewGenerationV2(ref, continueFamily: true);
+      await startNewGenerationV2(
+        ref,
+        continueFamily: keepsPerson,
+        keepLegacySecrets: keepsPerson,
+      );
     } on Object {
       // Still the old generation, and still marked: try again.
       if (!ref.mounted) return true;
@@ -2280,17 +2619,17 @@ class SyncController extends Notifier<SyncStatus> {
     }
     if (!ref.mounted) return true;
     ref.invalidate(localRegistryReadProvider);
+    ref.invalidate(recoveryDepartureNoticeProvider);
     state = SyncStatus(SyncPhase.disabled, lastSyncAt: state.lastSyncAt);
     return true;
   }
 
-  /// Whether the server says that somebody revoked this credential. Reading
-  /// the list only answers 401, the same as for a credential that it does not
-  /// know; the migration route, which reads nothing here, tells them apart.
-  /// Without that exact answer nobody has removed this phone.
-  Future<bool> _credentialRevoked(AppSyncV2Local local) async {
+  // The migration route distinguishes revocation from an unknown credential.
+  Future<V2ForbiddenException?> _credentialRevocation(
+    AppSyncV2Local local,
+  ) async {
     final transport = ref.read(syncV2TransportProvider);
-    if (transport == null) return false;
+    if (transport == null) return null;
     try {
       await transport
           .getMigration(
@@ -2302,12 +2641,12 @@ class SyncController extends Notifier<SyncStatus> {
             version: 1,
           )
           .timeout(const Duration(seconds: 10));
-      return false;
     } on V2ForbiddenException catch (error) {
-      return error.code == 'revoked';
+      if (error.code == 'revoked') return error;
     } on Object {
-      return false;
+      // An unavailable check proves nothing about the previous departure.
     }
+    return null;
   }
 
   /// La lista ya no existe. Este móvil estrena la suya y conserva la
@@ -2316,13 +2655,10 @@ class SyncController extends Notifier<SyncStatus> {
   Future<bool> _finishGoneV2WithinLock(AppSyncV2Local local) async {
     // Explicit departure waits for this round and handles the missing list.
     if (_stopping != null) return true;
-    if (await _finishOwnDeparture(local)) return true;
+    if (await _finishOwnDeparture(local, listGone: true)) return true;
     _resetSession();
     _v2Auth = null;
-    await startNewGenerationV2(
-      ref,
-      continueFamily: await _keepsPerson(local.identity.syncId),
-    );
+    await startNewGenerationV2(ref, continueFamily: await _keepsPerson());
     if (ref.mounted) {
       ref.invalidate(localRegistryReadProvider);
       state = SyncStatus(
@@ -2352,15 +2688,16 @@ class SyncController extends Notifier<SyncStatus> {
     if (ref.mounted) await _retryMissingCopyWithinLock();
   }
 
-  /// Another round soon while the code lacks keys of the family: nothing else
-  /// would start one if the copy could not be saved. Returns whether it does.
+  /// Retry a requested publication, or upkeep when the copy lacks keys.
   Future<bool> _retryMissingCopyWithinLock({bool now = false}) async {
     _copyRetry?.cancel();
     _copyRetry = null;
     Duration? wait;
+    Duration? publication;
     try {
-      wait = await (await recoveryMaintenanceWithinLock(ref))
-          ?.missingKeysRetry();
+      final maintenance = await recoveryMaintenanceWithinLock(ref);
+      publication = await maintenance?.publicationRetry();
+      wait = publication ?? await maintenance?.missingKeysRetry();
     } on Object {
       return false; // The upkeep reports it.
     }
@@ -2370,13 +2707,14 @@ class SyncController extends Notifier<SyncStatus> {
       return false;
     }
     if (now) return true;
-    if (_copyRetries >= _kCopyRetries || wait > const Duration(minutes: 15)) {
+    if (publication == null &&
+        (_copyRetries >= _kCopyRetries || wait > const Duration(minutes: 15))) {
       return true; // The next round, or the next time the app opens.
     }
     final backoff = _timing.backoffFor(++_copyRetries);
     _copyRetry = Timer(wait > backoff ? wait : backoff, () {
       _copyRetry = null;
-      if (state.active) {
+      if (state.active && _foreground) {
         unawaited(_startSync(trigger: _SyncTrigger.automatic));
       }
     });
@@ -2429,6 +2767,16 @@ class SyncController extends Notifier<SyncStatus> {
   /// operación remota por confirmar.
   Future<void> leaveFamily() => stopSyncing();
 
+  /// Runs one explicit device removal at a time, including relay publication.
+  Future<T> serializeDeviceRemoval<T>(Future<T> Function() action) {
+    _queuedDeviceRemovals++;
+    final result = _deviceRemovalTail.then((_) => action()).whenComplete(() {
+      _queuedDeviceRemovals--;
+    });
+    _deviceRemovalTail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   /// v2: quita el móvil [deviceId] de la familia (registro firmado y
   /// servidor) y devuelve los huérfanos que hay que confirmar (fase 3).
   /// Lanza [SyncNotReadyException] si la familia no está en v2. Va dentro del
@@ -2443,6 +2791,24 @@ class SyncController extends Notifier<SyncStatus> {
     String deviceId, {
     Future<void> Function(List<KnownDevice> orphans)? rememberOrphans,
     bool selfWaitAccepted = true,
+  }) => _deviceRemovals.putIfAbsent(
+    deviceId,
+    () =>
+        serializeDeviceRemoval(
+          () => _removeDevice(
+            deviceId,
+            rememberOrphans: rememberOrphans,
+            selfWaitAccepted: selfWaitAccepted,
+          ),
+        ).whenComplete(() {
+          _deviceRemovals.remove(deviceId);
+        }),
+  );
+
+  Future<RegistryChange> _removeDevice(
+    String deviceId, {
+    required Future<void> Function(List<KnownDevice> orphans)? rememberOrphans,
+    required bool selfWaitAccepted,
   }) async {
     await _running;
     try {
@@ -2473,7 +2839,14 @@ class SyncController extends Notifier<SyncStatus> {
       ).sync();
       await _withLoadedFamilyLock(() async {
         await v2.assertSyncWritable();
-        if (await _retireUnsharedListWithinLock(v2, outcome)) return;
+        if (_queuedDeviceRemovals == 1 &&
+            await _retireUnsharedListWithinLock(
+              v2,
+              outcome,
+              afterDeviceRemoval: true,
+            )) {
+          return;
+        }
         // The removal may have changed the keys: the copy of the code follows
         // at once, without the person waiting for it.
         if (await _retryMissingCopyWithinLock(now: true)) {
@@ -2496,6 +2869,12 @@ class SyncController extends Notifier<SyncStatus> {
   Future<device_actions.RemovalPreview> previewRemoveDevice(
     String deviceId,
   ) async {
+    if (_deviceRemovals.containsKey(deviceId)) {
+      return const device_actions.RemovalPreview(
+        selfWouldWait: false,
+        orphans: [],
+      );
+    }
     await _running;
     return _withLoadedFamilyLock(() async {
       final v2 = await AppSyncV2Local.load(ref);
@@ -2537,16 +2916,11 @@ class SyncController extends Notifier<SyncStatus> {
     return change;
   }
 
-  /// Devuelve si la lista v2 ya no existe y se puede retirar su copia v1.
-  /// Si quedan otros móviles, solo revoca la credencial de este móvil.
   /// Whether another phone of the signed register may still use the copy.
   /// [snapshot] has no other active credential. A phone the relay does not
-  /// name may be there all the same; one it names as revoked can no longer
-  /// read or write. With every one of them out, the last changes are kept here
-  /// before the copy is deleted. Any doubt, or a recovery code, leaves it.
+  /// name may be there all the same.
   Future<bool> _othersMayRemain(
     AppSyncV2Local local,
-    SyncV2Transport transport,
     V2Snapshot snapshot,
   ) async {
     final view = await family_devices.localView(local);
@@ -2555,70 +2929,95 @@ class SyncController extends Notifier<SyncStatus> {
       for (final device in snapshot.devices)
         if (device.revoked) device.deviceId,
     };
-    final store = ref.read(familyStoreProvider);
-    if (!view.registry.records.every(
-          (record) =>
-              record.kind != DeviceKind.mobile ||
-              record.deviceId == view.me ||
-              !view.everMembers.contains(record.deviceId) ||
-              view.explicitlyRevoked.contains(record.deviceId) ||
-              refused.contains(record.deviceId),
-        ) ||
-        await store.recoveryConfigured() ||
-        await store.recoveryActivationPending() ||
-        await store.readRecoverySetup() != null) {
-      return true;
-    }
-    try {
-      return !await _withLoadedFamilyLock(
-        () => SyncV2Engine(
-          transport: transport,
-          local: local,
-          readOnly: true,
-        ).mergeSnapshotForRetirement(snapshot),
-      );
-    } on FamilyStoreUnavailable {
-      rethrow;
-    } on Object {
-      return true;
-    }
+    return view.registry.records.any(
+      (record) =>
+          record.kind == DeviceKind.mobile &&
+          record.deviceId != view.me &&
+          view.everMembers.contains(record.deviceId) &&
+          !view.explicitlyRevoked.contains(record.deviceId) &&
+          !refused.contains(record.deviceId),
+    );
   }
 
-  Future<bool> _stopV2(AppSyncV2Local local, SyncV2Transport transport) async {
+  /// Returns whether the remote list is gone and the v1 copy can be retired.
+  Future<bool> _stopV2(
+    AppSyncV2Local local,
+    SyncV2Transport transport, {
+    void Function()? beforeEraseRequest,
+    Set<String>? pendingEraseWebs,
+  }) async {
     final auth = V2Auth(
       syncId: local.identity.syncId,
       deviceId: local.identity.deviceId,
       credential: local.keys.serviceCredential,
     );
     for (var attempt = 0; attempt < 3; attempt++) {
+      beforeEraseRequest?.call();
       final got = await transport.getList(auth, requireWorkerError: true);
+      beforeEraseRequest?.call();
       if (got is V2GetOk) {
-        var hasOthers = got.snapshot.devices.any(
+        if (pendingEraseWebs != null) {
+          family_devices.updatePendingEraseWebs(
+            pendingEraseWebs,
+            got.snapshot,
+            auth.deviceId,
+          );
+        }
+        final hasOthers = got.snapshot.devices.any(
           (d) => !d.revoked && d.deviceId != auth.deviceId,
         );
-        if (!hasOthers &&
-            (got.snapshot.minCommonFormat == kCommonEnvelopeV4Version ||
-                await local.commonFormatFloor() == kCommonEnvelopeV4Version)) {
-          hasOthers = await _othersMayRemain(local, transport, got.snapshot);
+        final recovery = ref.read(recoveryStoreProvider);
+        var warnRecovery = false;
+        if (!hasOthers && beforeEraseRequest == null) {
+          final merged = await _withLoadedFamilyLock(
+            () => SyncV2Engine(
+              transport: transport,
+              local: local,
+              readOnly: true,
+            ).mergeSnapshotForRetirement(got.snapshot),
+          );
+          if (!merged) continue;
+          final material = await recovery.readMaterial(auth.syncId);
+          warnRecovery = material != null && material['retired'] != true;
         }
-        // The credential has just worked, so nobody has removed this phone.
-        await ref.read(familyStoreProvider).markDeparturePending(auth.syncId);
-        if (hasOthers) {
+        final full =
+            got.snapshot.minCommonFormat == kCommonEnvelopeV4Version ||
+            await local.commonFormatFloor() == kCommonEnvelopeV4Version;
+        final leave =
+            hasOthers || (full && await _othersMayRemain(local, got.snapshot));
+        final store = ref.read(familyStoreProvider);
+        if (beforeEraseRequest == null) {
+          await store.markDeparturePending(auth.syncId);
+        }
+        if (warnRecovery) {
+          await recovery.recordDepartureWithRecovery(auth.syncId);
+        }
+        if (leave) {
           await family_devices.leaveFamily(
             transport: transport,
             local: local,
             snapshot: got.snapshot,
             withinRoundLock: _withLoadedFamilyLock,
+            beforeEraseRequest: beforeEraseRequest,
+            pendingEraseWebs: pendingEraseWebs,
           );
+          if (beforeEraseRequest == null) {
+            await store.confirmDeparture(auth.syncId);
+          }
           return false;
         }
+        beforeEraseRequest?.call();
         final deleted = await transport.deleteList(
           auth,
           version: got.snapshot.version,
           requireWorkerError: true,
         );
         if (deleted is V2WriteStale) continue;
+        if (deleted is V2WriteOk && beforeEraseRequest == null) {
+          await store.confirmDeparture(auth.syncId);
+        }
       }
+      if (got is V2GetNotFound) pendingEraseWebs?.clear();
       return true;
     }
     throw const SyncTransportException(
@@ -2627,10 +3026,12 @@ class SyncController extends Notifier<SyncStatus> {
     );
   }
 
-  DateTime? _sessionRetryAt(String? listId, String? syncId) {
+  Duration get _elapsed => ref.read(monotonicNowProvider)();
+
+  DateTime? _sessionRetryAt(String? listId, String? syncId, {DateTime? now}) {
     final retry = _retryAfter;
-    return retry?.listId == listId && retry?.syncId == syncId
-        ? retry?.until
+    return retry != null && retry.listId == listId && retry.syncId == syncId
+        ? (now ?? clock.now()).add(retry.until - _elapsed)
         : null;
   }
 
@@ -2647,35 +3048,54 @@ class SyncController extends Notifier<SyncStatus> {
     final retryAt = millis != null && millis > now.millisecondsSinceEpoch
         ? DateTime.fromMillisecondsSinceEpoch(millis > cap ? cap : millis)
         : null;
-    if (millis != null && millis > cap) {
+    final memory = _sessionRetryAt(listId, syncId, now: now);
+    if (memory == null && millis != null && millis > cap) {
       await prefs.setString(key, '$prefix$cap');
       if (!ref.mounted) return true;
     }
-    final memory = _sessionRetryAt(listId, syncId);
-    var until = memory != null && (retryAt == null || memory.isAfter(retryAt))
-        ? memory
-        : retryAt;
+    final until = memory ?? retryAt;
     if (until == null || !until.isAfter(now)) {
       _retryAfter = null;
+      if (millis != null) {
+        await prefs.remove(key);
+        if (!ref.mounted) return true;
+      }
       return false;
     }
-    if (until.millisecondsSinceEpoch > cap) {
-      until = DateTime.fromMillisecondsSinceEpoch(cap);
-    }
-    _retryAfter = (listId: listId, syncId: syncId, until: until);
     final remaining = until.difference(now);
+    if (memory == null) {
+      _retryAfter = (
+        listId: listId,
+        syncId: syncId,
+        until: _elapsed + remaining,
+      );
+    }
     if (!_backToWaiting(wait: remaining)) {
-      if (retryAt != null) {
+      if (millis != null) {
         state = SyncStatus(
           SyncPhase.error,
           lastSyncAt: state.lastSyncAt,
           issue: SyncIssue.rateLimited,
           retryAt: until,
+          uploadEligibleAt: state.uploadEligibleAt,
         );
       }
       _scheduleRetry(remaining);
     }
     return true;
+  }
+
+  /// Share the initial recovery bootstrap's Retry-After with later rounds.
+  Future<void> recordCreationRateLimit(
+    SyncIdentityV2 identity,
+    SyncTransportException error,
+  ) async {
+    _pollOnly = false;
+    await _onTransportFailure(
+      error,
+      listId: identity.listId,
+      syncId: identity.syncId,
+    );
   }
 
   Future<void> _onTransportFailure(
@@ -2689,10 +3109,11 @@ class SyncController extends Notifier<SyncStatus> {
         ? kMaxStoredRetryAfter
         : received;
     if (wait != null) {
-      final until = clock.now().add(wait);
-      final previous = _sessionRetryAt(listId, syncId);
+      final now = clock.now();
+      final until = now.add(wait);
+      final previous = _sessionRetryAt(listId, syncId, now: now);
       if (previous == null || previous.isBefore(until)) {
-        _retryAfter = (listId: listId, syncId: syncId, until: until);
+        _retryAfter = (listId: listId, syncId: syncId, until: _elapsed + wait);
       }
     }
     switch (e.failure) {
@@ -2701,7 +3122,7 @@ class SyncController extends Notifier<SyncStatus> {
           return;
         }
         _failures++;
-        state = SyncStatus(SyncPhase.offline, lastSyncAt: state.lastSyncAt);
+        state = state.copyWith(phase: SyncPhase.offline);
         _scheduleRetry(_timing.backoffFor(_failures));
       case SyncFailure.unauthorized:
         _fail(SyncIssue.auth);
@@ -2709,7 +3130,7 @@ class SyncController extends Notifier<SyncStatus> {
         _fail(SyncIssue.tooLarge);
       case SyncFailure.rateLimited:
         final retryAt = wait != null && wait > Duration.zero
-            ? _retryAfter!.until
+            ? _sessionRetryAt(listId, syncId)
             : null;
         _fail(SyncIssue.rateLimited, retry: true, wait: wait, retryAt: retryAt);
         if (retryAt != null) {
@@ -2733,7 +3154,9 @@ class SyncController extends Notifier<SyncStatus> {
     Duration? wait,
     DateTime? retryAt,
   }) {
-    if (!ref.mounted || (retry && _backToWaiting(wait: wait))) {
+    if (!ref.mounted ||
+        _claimingRecovery ||
+        (retry && _backToWaiting(wait: wait))) {
       return;
     }
     state = SyncStatus(
@@ -2741,6 +3164,7 @@ class SyncController extends Notifier<SyncStatus> {
       lastSyncAt: state.lastSyncAt,
       issue: issue,
       retryAt: retryAt,
+      uploadEligibleAt: state.uploadEligibleAt,
     );
     if (retry) {
       _failures++;
@@ -2772,12 +3196,66 @@ class SyncController extends Notifier<SyncStatus> {
     return true;
   }
 
+  void _recordSynced(DateTime at) {
+    if (_claimingRecovery) return;
+    state = _networkAvailable == false
+        ? state.copyWith(phase: SyncPhase.offline)
+        : SyncStatus(SyncPhase.synced, lastSyncAt: at);
+  }
+
   void _scheduleRetry(Duration delay) {
+    if (!_foreground || _claimingRecovery || _networkAvailable == false) return;
     _retry?.cancel();
     _retry = Timer(delay, () {
       _retry = null;
       unawaited(syncNow());
     });
+  }
+
+  void _waitForUploadClock(SyncUploadClockException error) {
+    state = SyncStatus(
+      SyncPhase.idle,
+      lastSyncAt: state.lastSyncAt,
+      uploadEligibleAt: error.eligibleAt,
+    );
+    ref.read(changesUnconfirmedProvider.notifier).set(true);
+    _scheduleClockRetry(error.eligibleAt);
+  }
+
+  void _waitForRemoteClock(Hlc stamp) {
+    final eligibleAt = DateTime.fromMillisecondsSinceEpoch(
+      stamp.eligibleAtMillis,
+    );
+    _fail(SyncIssue.clockDrift, retryAt: eligibleAt);
+    _scheduleClockRetry(eligibleAt);
+  }
+
+  void _scheduleClockRetry(DateTime eligibleAt) {
+    if (!_foreground || _claimingRecovery || _networkAvailable == false) return;
+    final now = clock.now();
+    final retryAfter = _sessionRetryAt(_listId, _v2Auth?.syncId);
+    final due = retryAfter != null && retryAfter.isAfter(eligibleAt)
+        ? retryAfter
+        : eligibleAt;
+    final remaining = due.difference(now);
+    // Sample the wall clock while waiting, without polling the service.
+    const sample = Duration(minutes: 1);
+    _retry?.cancel();
+    _retry = Timer(remaining > sample ? sample : remaining, () {
+      _retry = null;
+      if (clock.now().isBefore(due)) {
+        _scheduleClockRetry(eligibleAt);
+      } else {
+        unawaited(_startSync(trigger: _SyncTrigger.automatic));
+      }
+    });
+  }
+
+  bool _sessionIsCurrent(Object session) =>
+      ref.mounted && !_claimingRecovery && session == _session;
+
+  void _checkSession(Object session) {
+    if (!_sessionIsCurrent(session)) throw const _Stale();
   }
 
   /// Baja, fusiona y sube. Con [upload] a `false` (un móvil que enseñó su QR
@@ -2788,6 +3266,7 @@ class SyncController extends Notifier<SyncStatus> {
     FamilyKey key,
     FamilyIdentity identity, {
     required bool upload,
+    required Object session,
   }) async {
     final transport = _transport!;
     final listId = identity.listId;
@@ -2797,9 +3276,10 @@ class SyncController extends Notifier<SyncStatus> {
     while (true) {
       if (needGet) {
         final got = await transport.getList(auth, ifNoneMatch: _version);
+        _checkSession(session);
         switch (got) {
           case SyncGetOk():
-            await _mergeEnvelope(got.envelope, key, listId);
+            await _mergeEnvelope(got.envelope, key, listId, session);
             _version = got.version;
           case SyncGetNotModified():
             break;
@@ -2824,8 +3304,11 @@ class SyncController extends Notifier<SyncStatus> {
       if (_synced == canonical) {
         return;
       }
+      SyncUploadClockException.checkDoc(doc, identity.node);
       final envelope = await _sealOffThread(doc, identity, key);
+      _checkSession(session);
       await _forgetLocalList(listId);
+      _checkSession(session);
       // Si la sincronización se apagó a mitad de ciclo («Dejar de
       // sincronizar», «Borrar todo»), este ciclo ya no sube: su `PUT` podría
       // llegar después del `DELETE` y dejar otra vez la lista en el servidor.
@@ -2834,6 +3317,7 @@ class SyncController extends Notifier<SyncStatus> {
       }
       final SyncPutResult put;
       try {
+        SyncUploadClockException.checkDoc(doc, identity.node);
         put = await transport.putList(
           auth,
           baseVersion: _version,
@@ -2846,6 +3330,7 @@ class SyncController extends Notifier<SyncStatus> {
         }
         rethrow;
       }
+      _checkSession(session);
       switch (put) {
         case SyncPutOk():
           _version = put.version;
@@ -2856,7 +3341,12 @@ class SyncController extends Notifier<SyncStatus> {
           if (++conflicts > _timing.maxConflicts) {
             throw const _ConflictLoop();
           }
-          final merge = await _mergeEnvelope(put.envelope, key, listId);
+          final merge = await _mergeEnvelope(
+            put.envelope,
+            key,
+            listId,
+            session,
+          );
           _version = put.version;
           // No sobrescribir el `_synced = null` que marca la subida forzada
           // (cuando el sobre viene de otro móvil y aún no hemos subido).
@@ -2889,6 +3379,7 @@ class SyncController extends Notifier<SyncStatus> {
     Uint8List envelope,
     FamilyKey key,
     String listId,
+    Object session,
   ) async {
     final fam = await familySnapshot(ref);
     final identity = fam.identity;
@@ -2902,7 +3393,13 @@ class SyncController extends Notifier<SyncStatus> {
     }
     final wasPaired = identity?.paired ?? false;
     final fromOther = identity != null && opened.fromNode != identity.node;
+    _checkSession(session);
+    HlcClock.checkDrift(
+      remote.maxStamp,
+      nowMillis: clock.now().millisecondsSinceEpoch,
+    );
     await _family.mergeCommon(remote, fromNode: opened.fromNode);
+    _checkSession(session);
     final merged = await _doc(listId);
     final same = merged.canonicalJson() == remote.canonicalJson();
     // El primer sobre de otro móvil marca el emparejado en este móvil; para
@@ -2925,7 +3422,10 @@ class SyncController extends Notifier<SyncStatus> {
     final v2Auth = _v2Auth;
     final listId = _listId;
     final v2 = ref.read(syncV2TransportProvider);
-    if (!_foreground || _watch != null || _claimingRecovery) {
+    if (!_foreground ||
+        _watch != null ||
+        _claimingRecovery ||
+        _networkAvailable == false) {
       return;
     }
     if (_watchDropped && _watchRetry != null) return;
@@ -2956,14 +3456,17 @@ class SyncController extends Notifier<SyncStatus> {
           }
           return;
         }
-        _watchFailures = 0;
-        if (event is SyncVersionEvent &&
-            (_version == null || event.version > _version!)) {
-          if (_running == null) {
-            unawaited(_startSync(trigger: _SyncTrigger.automatic));
-          } else if (_versionDuringSync == null ||
-              event.version > _versionDuringSync!) {
-            _versionDuringSync = event.version;
+        if (event is! SyncHelloEvent) _watchFailures = 0;
+        if (event
+            case SyncVersionEvent(:final version) ||
+                SyncHelloEvent(:final version)) {
+          if (_version == null || version > _version!) {
+            if (_running == null) {
+              unawaited(_startSync(trigger: _SyncTrigger.automatic));
+            } else if (_versionDuringSync == null ||
+                version > _versionDuringSync!) {
+              _versionDuringSync = version;
+            }
           }
         } else if (event is SyncTransferredEvent) {
           await ref.read(familyStoreProvider).markTransferred();
@@ -3015,6 +3518,11 @@ class SyncController extends Notifier<SyncStatus> {
     if (!ref.mounted || !_foreground || !state.active) {
       return;
     }
+    // A socket that was listening may have missed a change while dropping. One
+    // that never opened takes nothing from the check just made.
+    if (open != null && state.phase == SyncPhase.synced) {
+      state = state.copyWith(phase: SyncPhase.idle);
+    }
     final stable = open != null && open >= _timing.watchStableAfter;
     _watchDropped = open != null && !stable;
     if (stable) _watchFailures = 0;
@@ -3040,7 +3548,6 @@ class SyncController extends Notifier<SyncStatus> {
   /// Conserva el motivo también si el servicio cortó antes de bajar la firma.
   /// No renueva la generación: el aviso y la copia local sobreviven al cierre.
   Future<void> _markRemoved(AppSyncV2Local local) async {
-    if (await _finishOwnDeparture(local)) return;
     noteSyncProjectionRevoked(ref, local.identity);
     _again = false;
     _resetSession();
@@ -3227,15 +3734,21 @@ final syncProjectionRevokedViewerProvider = Provider<(String, String)?>((ref) {
 });
 
 /// A fresh read for commands already inside the family lock.
-Future<bool> syncServiceRevoked(Ref ref) async {
+Future<bool> syncServiceRevoked(
+  Ref ref, {
+  bool inheritedSharedList = false,
+}) async {
   final store = ref.read(familyStoreProvider);
   if (!store.supportsSecretScopes) return false;
   final identity = await store.readSyncV2();
   if (identity == null) return false;
-  final saved = V2SyncState.fromJson(await store.readSyncV2State());
-  return saved.health?.revokedByOthers == true ||
+  return await store.syncRevocationConfirmed() ||
       ref.read(_syncProjectionStateProvider).revokedDevice ==
-          _projectionDevice(identity);
+          _projectionDevice(identity) ||
+      (inheritedSharedList &&
+          await ref
+              .read(generationStoreProvider)
+              .wasRevokedBeforeLocalReset(identity.syncId));
 }
 
 /// The service can confirm removal before this phone sees the signed record.
@@ -3244,9 +3757,15 @@ final syncProjectionRevokedProvider = FutureProvider<bool>((ref) async {
     _syncProjectionStateProvider.select((value) => value.revokedDevice),
   );
   final store = ref.read(familyStoreProvider);
+  final inherited = ref.watch(
+    familyControllerProvider.select(
+      (state) => state.value?.identity?.inheritedSharedList == true,
+    ),
+  );
+  final generations = ref.read(generationStoreProvider);
   final registry = await ref.watch(localRegistryReadProvider.future);
   final view = registry.snapshot?.view;
-  if (view == null && revokedDevice == null) return false;
+  if (!registry.hasV2Identity && revokedDevice == null) return false;
   if (view?.revokedByOthers == true) return true;
   final identity = await store.readSyncV2();
   if (identity == null) return view != null;
@@ -3254,8 +3773,9 @@ final syncProjectionRevokedProvider = FutureProvider<bool>((ref) async {
   if (_projectionDevice(identity) == revokedDevice) {
     return true;
   }
-  final saved = V2SyncState.fromJson(await store.readSyncV2State());
-  return saved.health?.revokedByOthers ?? false;
+  return await store.syncRevocationConfirmed() ||
+      (inherited &&
+          await generations.wasRevokedBeforeLocalReset(identity.syncId));
 });
 
 /// Lectura compartida del registro local tras recuperar la operación pendiente.

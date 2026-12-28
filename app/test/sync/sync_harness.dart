@@ -7,6 +7,7 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/sharing/application/pairing_service.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
+import 'package:regalos/features/sync/data/sync_connectivity.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
 import '../helpers/fake_sync_server.dart';
@@ -53,12 +54,15 @@ class SyncPhone {
     FakeSyncServer server, {
     SyncTiming timing = kFastTiming,
     FakeSyncTransport? transport,
+    Stream<bool>? connectivity,
+    Duration Function()? monotonic,
   }) async {
     useLegacyFamilyFormat();
     final prefs = await mockPrefs();
     final t = transport ?? server.connect();
     final phone = FakePhone(
       prefs: prefs,
+      monotonic: monotonic,
       syncHost: null,
       extraOverrides: [
         syncHostProvider.overrideWithValue(kTestHost),
@@ -66,6 +70,8 @@ class SyncPhone {
         invitationOriginProvider.overrideWithValue(''),
         syncTransportProvider.overrideWithValue(t),
         syncTimingProvider.overrideWithValue(timing),
+        if (connectivity != null)
+          syncConnectivityProvider.overrideWithValue(connectivity),
       ],
     );
     final p = SyncPhone._(phone, t);

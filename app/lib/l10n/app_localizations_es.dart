@@ -857,7 +857,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get giftSurpriseHint =>
-      'Se marca para que nadie lo cuente delante de quien lo recibe.';
+      'Añade una etiqueta para recordar que nadie debe comentarlo delante de quien lo recibe. No cambia quién puede verlo en la app.';
 
   @override
   String get giftDelete => 'Eliminar regalo';
@@ -1404,6 +1404,9 @@ class AppLocalizationsEs extends AppLocalizations {
   String get syncStatusSyncing => 'Sincronizando…';
 
   @override
+  String get syncStatusSyncedRecently => 'Sincronizado hace menos de 1 min';
+
+  @override
   String get syncStatusSyncedNow => 'Sincronizado ahora';
 
   @override
@@ -1795,7 +1798,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get occasionsGroupBirthdays => 'Cumpleaños';
 
   @override
-  String get familyTotalRow => 'Total';
+  String get familyTotalRow => 'Total estimado';
 
   @override
   String get familyRecipientHeader => 'Recibe';
@@ -2044,6 +2047,9 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
+  String get deleteCannotUndo => 'No se puede deshacer.';
+
+  @override
   String get deleteIrreversible =>
       'No se puede deshacer. Se elimina también en los móviles de tu familia.';
 
@@ -2131,6 +2137,10 @@ class AppLocalizationsEs extends AppLocalizations {
       'Se borran de este móvil la lista entera, el PIN y los ajustes, y la app vuelve a empezar de cero. No se puede deshacer. Los demás móviles de tu familia conservan su copia.';
 
   @override
+  String get eraseAllConfirmRecovery =>
+      'El código de recuperación creado en este móvil dejará de valer y ya no servirá para recuperar la lista.';
+
+  @override
   String get eraseAllConfirmServer =>
       'Antes, este móvil sale de la sincronización de la familia. Si no queda otro móvil ni la web conectados, también se borra la copia cifrada para sincronizar.';
 
@@ -2153,20 +2163,6 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get eraseAllWorking => 'Borrando…';
-
-  @override
-  String get eraseAllServerFailedTitle =>
-      'No se ha podido contactar con el servidor';
-
-  @override
-  String get eraseAllServerFailedBody =>
-      'Comprueba la conexión e inténtalo de nuevo. Si borras los datos solo aquí, este móvil seguirá en «Móviles de la familia» hasta que alguien lo quite desde otro móvil. Los demás móviles y la web que tengan acceso podrán seguir usando la copia cifrada para sincronizar. Si nadie vuelve a acceder a ella, caducará.';
-
-  @override
-  String get eraseAllRetry => 'Reintentar';
-
-  @override
-  String get eraseAllLocalOnly => 'Borrar solo en este móvil';
 
   @override
   String get eraseAllFailed =>
@@ -2534,6 +2530,9 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get pairingV2HostFailed =>
       'No se ha podido conectar el otro móvil. Inténtalo de nuevo.';
+
+  @override
+  String get pairingRateLimitOver => 'Ya puedes volver a intentarlo.';
 
   @override
   String get pairingRateLimitWait => 'Demasiados intentos. Espera un poco.';
@@ -3023,7 +3022,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get webGateOtherTabTimedOut =>
-      'La otra pestaña no se ha cerrado y puede haberse colgado. Ciérrala o recárgala e inténtalo de nuevo.';
+      'La otra pestaña sigue abierta. Si tienes cambios pendientes, guárdalos antes de cerrarla.';
 
   @override
   String get webGateUnlockTakeoverNote =>
@@ -5189,6 +5188,9 @@ class AppLocalizationsEs extends AppLocalizations {
       'Este regalo ya no se puede ver en este ordenador.';
 
   @override
+  String get giftUnsavedLost => 'Lo que habías cambiado no se ha guardado.';
+
+  @override
   String get giftOwnRequestRestrictedWeb =>
       'Con la protección activa, no puedes añadir ni ver regalos para ti en este ordenador. Pide a otra persona de la familia que apunte el regalo.';
 
@@ -5372,7 +5374,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String giftVisibleHint(String name) {
-    return '$name lo verá como un deseo más. Solo $name podrá cambiarlo.';
+    return 'Al activarlo, $name lo verá como un deseo de su lista y podrá editarlo o quitarlo.';
   }
 
   @override
@@ -5644,4 +5646,356 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get webFormatPendingPhone =>
       'Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.';
+
+  @override
+  String occasionBuyer(String name) {
+    return 'Quién regala: $name';
+  }
+
+  @override
+  String recordGoneTitle(String name) {
+    return '«$name» ya no está en la lista';
+  }
+
+  @override
+  String get recoveryRotationTitle => 'Falta confirmar las palabras nuevas';
+
+  @override
+  String get recoveryRotationBody =>
+      'Las palabras anteriores siguen valiendo hasta que confirmes las nuevas. Continúa para verlas y comprobarlas.';
+
+  @override
+  String get recoveryValueRotation => 'Cambio sin confirmar';
+
+  @override
+  String get recoveryCancellingTitle => 'Cancelando la preparación…';
+
+  @override
+  String get recoveryCancellingBody =>
+      'Si ya tenías un código, sigue valiendo. La cancelación terminará cuando haya conexión.';
+
+  @override
+  String get recoveryTooManyKept =>
+      'El servidor ha puesto un límite para proteger tu lista. Se conserva lo que has hecho.';
+
+  @override
+  String recoveryRetryAt(int hour, String time) {
+    String _temp0 = intl.Intl.pluralLogic(
+      hour,
+      locale: localeName,
+      other: 'Se podrá volver a intentar a las $time.',
+      one: 'Se podrá volver a intentar a la $time.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String recoveryRetryAtDay(int hour, String day, String time) {
+    String _temp0 = intl.Intl.pluralLogic(
+      hour,
+      locale: localeName,
+      other: 'Se podrá volver a intentar el $day a las $time.',
+      one: 'Se podrá volver a intentar el $day a la $time.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get recoveryDepartureNotice =>
+      'Tu código de recuperación anterior dejó de valer cuando salió de la familia el último móvil. Esas 24 palabras ya no recuperan la lista.';
+
+  @override
+  String get recoveryValueDeparted => 'Ya no vale';
+
+  @override
+  String get recoverBackToStart => 'Volver al inicio';
+
+  @override
+  String get eraseAllLeaving =>
+      'Saliendo de la familia antes de borrar. Puede tardar unos segundos.';
+
+  @override
+  String get eraseAllStillListedTitle =>
+      'Se han borrado los datos de Gift Huddle de este móvil';
+
+  @override
+  String get eraseAllStillListedBody =>
+      'Este móvil podría seguir apareciendo en «Móviles de la familia». Puedes quitarlo desde otro móvil de la familia.';
+
+  @override
+  String get giftsReconnectTitle => 'Vuelve a conectar este móvil';
+
+  @override
+  String get giftsReconnectBody =>
+      'La lista sigue guardada. Para verla, conéctalo en persona con otro móvil de la familia.';
+
+  @override
+  String get giftsReconnectAction => 'Conectar este móvil';
+
+  @override
+  String get giftsReconnectShort => 'Falta reconectar';
+
+  @override
+  String get connectWebReconnectFirst =>
+      'Antes de conectar la web, vuelve a conectar este móvil con otro de la familia.';
+
+  @override
+  String pairingV2GuestPaused(String time) {
+    return 'Volveremos a intentarlo en $time.';
+  }
+
+  @override
+  String get pairingV2GuestPausedSemantics =>
+      'Volveremos a intentarlo automáticamente.';
+
+  @override
+  String get webLocalSaveFailed =>
+      'No se ha guardado en este ordenador. Inténtalo de nuevo antes de cerrar la pestaña.';
+
+  @override
+  String webGiftMoveWaiting(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Hay $count cambios pendientes en «Para quién». Abre Gift Huddle en tu móvil para sincronizarlos.',
+      one: 'Hay un cambio pendiente en «Para quién». Abre Gift Huddle en tu móvil para sincronizarlo.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String webGiftMoveConflict(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Hay $count cambios pendientes en «Para quién» porque para un mismo regalo se han elegido personas distintas.',
+      one: 'Hay un cambio pendiente en «Para quién» porque se han elegido personas distintas para el mismo regalo.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String pairingV2FormerSelf(String name) {
+    return 'Este móvil ya se usó como $name. Para invitar a $name, usa otro móvil de la familia.';
+  }
+
+  @override
+  String get eraseAllWebStillOpenBody =>
+      'La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil de la familia, quita este móvil en «Móviles de la familia». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».';
+
+  @override
+  String get recoveryProblemRotationCancelledTitle =>
+      'No se ha cambiado el código';
+
+  @override
+  String get recoveryProblemRotationCancelledBody =>
+      'Las palabras nuevas que viste ya no valen, ni el fichero que hayas guardado con ellas. Las anteriores siguen abriendo la lista. Puedes repetir el cambio cuando quieras.';
+
+  @override
+  String deliveryCardMore(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'y $count más',
+      one: 'y 1 más',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get deliveryCardTitle => 'Entregas pendientes';
+
+  @override
+  String get deliveryReviewAction => 'Revisar entregas';
+
+  @override
+  String deliveryBoughtNote(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count regalos figuran como comprados. Desmarca los que todavía estén en camino.',
+      one:
+          '$count regalo figura como comprado. Desmárcalo si todavía está en camino.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get deliverySelectAll => 'Seleccionar todos';
+
+  @override
+  String deliveryCountOf(int selected, int total) {
+    return '$selected de $total';
+  }
+
+  @override
+  String deliveryTickedOf(int selected, int total) {
+    String _temp0 = intl.Intl.pluralLogic(
+      total,
+      locale: localeName,
+      other: '$selected de $total marcados',
+      one: '$selected de $total marcado',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get deliveryNotBought => 'Sin comprar e ideas';
+
+  @override
+  String get deliveryNotBoughtHint => 'aparte, sin marcar';
+
+  @override
+  String get deliveryStaysPending => 'Se queda pendiente';
+
+  @override
+  String get deliveryClaimed => 'Lo ha reservado otra persona';
+
+  @override
+  String deliveryMarkAction(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Marcar $count como entregados',
+      one: 'Marcar $count como entregado',
+      zero: 'Marcar como entregados',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String deliveryDone(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count regalos entregados',
+      one: '$count regalo entregado',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String deliveryUndonePartly(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Se han deshecho $count.',
+      one: 'Se ha deshecho $count.',
+    );
+    return '$_temp0 Los demás tienen cambios más recientes.';
+  }
+
+  @override
+  String get deliveryUndoneNone =>
+      'No se ha deshecho nada: hay cambios más recientes.';
+
+  @override
+  String get deliveryNothingLeft => 'No queda nada por entregar';
+
+  @override
+  String get deliveryFailed => 'No se ha podido guardar. Inténtalo de nuevo.';
+
+  @override
+  String deliveredFold(int count) {
+    return 'Entregados ($count)';
+  }
+
+  @override
+  String get sectionToArrive => 'Por llegar';
+
+  @override
+  String get sectionToGive => 'Por entregar';
+
+  @override
+  String sectionNotBought(int count) {
+    return 'Sin comprar e ideas ($count)';
+  }
+
+  @override
+  String get sectionReceived => 'Han recibido';
+
+  @override
+  String pendingBeforeYear(int year) {
+    return 'Pendientes de $year';
+  }
+
+  @override
+  String get pendingBefore => 'Pendientes de antes';
+
+  @override
+  String get oldIdeasTitle => 'Ideas del año pasado';
+
+  @override
+  String oldIdeasMoveAll(int year) {
+    return 'Pasar todas a $year';
+  }
+
+  @override
+  String get oldIdeasMoveAllNext => 'Pasar todas';
+
+  @override
+  String oldIdeaMove(String occasion) {
+    return 'Pasar a $occasion';
+  }
+
+  @override
+  String get oldIdeaMoveNext => 'Pasar';
+
+  @override
+  String oldIdeaMoveLabel(String title) {
+    return 'Pasar «$title» a la próxima celebración';
+  }
+
+  @override
+  String ideasMoved(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count ideas movidas',
+      one: '$count idea movida',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get personTabGifts => 'Regalos';
+
+  @override
+  String get personTabHistory => 'Historial';
+
+  @override
+  String historyReceived(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Recibió $count regalos',
+      one: 'Recibió $count regalo',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String occasionOfYear(String name, int year) {
+    return '$name $year';
+  }
+
+  @override
+  String get occasionYearLabel => 'Año';
+
+  @override
+  String get occasionMore => 'Más opciones';
+
+  @override
+  String historyStillPending(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count regalos siguen pendientes',
+      one: '$count regalo sigue pendiente',
+    );
+    return '$_temp0';
+  }
 }

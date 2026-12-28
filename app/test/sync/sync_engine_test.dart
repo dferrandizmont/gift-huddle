@@ -1,19 +1,78 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/http_sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/sync/domain/sync_keys.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
 import '../helpers/fake_sync_server.dart';
+import '../helpers/fake_worker_v2.dart';
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
+import '../helpers/pump_app.dart' show mockPrefs;
 import 'sync_harness.dart';
+import 'v2_harness.dart';
+
+class _ControlledSyncTransport extends FakeSyncTransport {
+  _ControlledSyncTransport(super.server);
+
+  final sockets = <StreamController<SyncEvent>>[];
+  Future<void> Function()? beforeNextGet;
+
+  @override
+  Stream<SyncEvent> watch(SyncCredentials auth) {
+    final socket = StreamController<SyncEvent>();
+    sockets.add(socket);
+    return socket.stream;
+  }
+
+  @override
+  Future<SyncGetResult> getList(
+    SyncCredentials auth, {
+    int? ifNoneMatch,
+  }) async {
+    final before = beforeNextGet;
+    beforeNextGet = null;
+    await before?.call();
+    return super.getList(auth, ifNoneMatch: ifNoneMatch);
+  }
+}
+
+// Keep I/O completions and the harness's short polling waits in the real zone.
+Future<void> _withSyncTimers(Future<void> Function(FakeAsync) body) {
+  final outer = Zone.current;
+  return fakeAsync(
+    (time) => runZoned(
+      () => withClock(time.getClock(DateTime.now()), () => body(time)),
+      zoneSpecification: ZoneSpecification(
+        scheduleMicrotask: (self, parent, zone, callback) {
+          outer.scheduleMicrotask(zone.bindCallback(callback));
+        },
+        createTimer: (self, parent, zone, duration, callback) =>
+            duration < const Duration(milliseconds: 500)
+            ? outer.createTimer(duration, zone.bindCallback(callback))
+            : parent.createTimer(zone, duration, callback),
+      ),
+    ),
+  );
+}
+
+void _lifecycle(AppLifecycleState state) =>
+    WidgetsBinding.instance.handleAppLifecycleStateChanged(state);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -416,6 +475,181 @@ void main() {
       expect(a.status.phase, SyncPhase.synced);
     });
 
+    test(
+      'hello catches a write between the initial round and socket open',
+      () async {
+        useLegacyFamilyFormat();
+        final worker = FakeWorkerV2();
+        final upstream = worker.client();
+        final key = await FamilyKey.generate();
+        final a = await MemoryV2Phone.create(
+          'aritz-phone',
+          'aritz',
+          1,
+          familyKey: key,
+          migrated: true,
+        );
+        final b = await MemoryV2Phone.create(
+          'nora-phone',
+          'nora',
+          2,
+          familyKey: key,
+        );
+        a
+          ..addPerson('aritz', 'Aritz')
+          ..addPerson('nora', 'Nora');
+        await vouchAll([a, b]);
+        await a.engine(upstream).ensureCreated();
+        worker.addCredentialForTesting(
+          kV2Sync,
+          b.identity.deviceId,
+          b.keys.serviceCredential,
+        );
+
+        final events = StreamController<SyncEvent>();
+        var reads = 0;
+        final phone = FakePhone(
+          prefs: await mockPrefs(),
+          extraOverrides: [
+            syncTransportProvider.overrideWithValue(server.connect()),
+            syncV2TransportProvider.overrideWithValue(
+              SyncV2Client(
+                base: upstream.base,
+                sendRequest: (method, uri, {body, headers = const {}}) {
+                  if (method == 'GET' && uri.path == '/v2/lists/$kV2Sync') {
+                    reads++;
+                  }
+                  return worker.send(method, uri, body: body, headers: headers);
+                },
+                openSocket: (_, _) => events.stream,
+              ),
+            ),
+            syncTimingProvider.overrideWithValue(
+              const SyncTiming(
+                debounce: Duration(hours: 1),
+                migrationPoll: Duration(hours: 1),
+                capabilityWaitPoll: Duration(hours: 1),
+              ),
+            ),
+          ],
+        );
+        addTearDown(phone.dispose);
+        final container = phone.container;
+        await container.read(familyControllerProvider.future);
+        final family = container.read(familyControllerProvider.notifier);
+        await family.installV2(
+          listId: kV2List,
+          node: a.node,
+          key: key,
+          doc: a.doc,
+          paired: true,
+        );
+        await container.read(deviceKeysStoreProvider).restore(a.keys);
+        await family.setSelfRecipient('aritz');
+        final store = container.read(familyStoreProvider);
+        await store.saveRegistry(a.reg);
+        await store.saveSyncV2(a.identity);
+
+        final sync = container.read(syncControllerProvider.notifier);
+        await eventually(() => events.hasListener);
+        await sync.waitForCurrentSync();
+        final initial = worker.versionOf(kV2Sync)!;
+        FamilyDoc doc() => container.read(familyControllerProvider).value!.doc;
+        final remote = doc().set(
+          HlcClock(node: b.node, last: doc().maxStamp),
+          Collections.gifts,
+          'missed',
+          {
+            'recipientId': 'nora',
+            'title': 'Libro',
+            'status': 'idea',
+            'surprise': false,
+            'year': 2026,
+          },
+        );
+        final write = await upstream.putList(
+          b.auth,
+          version: initial,
+          body: V2SnapshotUpload(
+            common: await seal(
+              doc: remote.toJson(),
+              listId: kV2List,
+              fromNode: b.node,
+              at: clock.now().toIso8601String(),
+              key: key,
+            ),
+            registry: b.reg.toJson(),
+            keyPackages: const [],
+            slots: const [],
+          ),
+        );
+        expect(write, isA<V2WriteOk>());
+        expect(doc().record(Collections.gifts, 'missed'), isNull);
+
+        events
+          ..add(const SyncOpenEvent())
+          ..add(SyncHelloEvent(initial + 1));
+        await eventually(
+          () => doc().record(Collections.gifts, 'missed')?['title'] == 'Libro',
+        );
+        await sync.waitForCurrentSync();
+        final afterCatchUp = reads;
+        events
+          ..add(SyncHelloEvent(initial + 1))
+          ..add(SyncHelloEvent(initial));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await sync.waitForCurrentSync();
+        expect(reads, afterCatchUp);
+        await events.close();
+      },
+    );
+
+    test(
+      '500 ms sockets with hello keep the mobile reconnection backoff',
+      () async {
+        await _withSyncTimers((time) async {
+          final transport = _ControlledSyncTransport(server);
+          final a = await SyncPhone.create(
+            server,
+            transport: transport,
+            timing: const SyncTiming(),
+          );
+          phones.add(a);
+          await a.createPairedFamily();
+          await a.sync.waitForCurrentSync();
+          final syncId = await SyncKeys.syncId(a.family.familyKey!);
+          final version = server.versionOf(syncId)!;
+
+          for (final seconds in [1, 2, 5, 15, 30]) {
+            final opened = transport.sockets.length;
+            transport.sockets.last
+              ..add(const SyncOpenEvent())
+              ..add(SyncHelloEvent(version));
+            await Future<void>.delayed(Duration.zero);
+            await a.sync.waitForCurrentSync();
+            time.elapse(const Duration(milliseconds: 500));
+            await transport.sockets.last.close();
+
+            time.elapse(Duration(seconds: seconds, milliseconds: -1));
+            expect(transport.sockets, hasLength(opened));
+            time.elapse(const Duration(milliseconds: 1));
+            expect(transport.sockets, hasLength(opened + 1));
+          }
+
+          transport.sockets.last
+            ..add(const SyncOpenEvent())
+            ..add(SyncHelloEvent(version));
+          await Future<void>.delayed(Duration.zero);
+          await a.sync.waitForCurrentSync();
+          time.elapse(const Duration(seconds: 30));
+          await transport.sockets.last.close();
+          time.elapse(const Duration(seconds: 1));
+          expect(transport.sockets, hasLength(7));
+          await transport.sockets.last.close();
+        });
+      },
+    );
+
     test('si el WebSocket se corta, vuelve a conectar', () async {
       final a = await newPhone();
       await a.createPairedFamily();
@@ -544,6 +778,83 @@ void main() {
       }
     });
 
+    test('a pending gift is sent as soon as the network comes back', () async {
+      final network = StreamController<bool>.broadcast();
+      addTearDown(network.close);
+      final a = await SyncPhone.create(
+        server,
+        timing: const SyncTiming(
+          debounce: Duration(milliseconds: 20),
+          backoff: [Duration(hours: 1)],
+          watchBackoff: [Duration(hours: 1)],
+        ),
+        connectivity: network.stream,
+      );
+      phones.add(a);
+      network.add(true);
+      await a.createPairedFamily();
+      await a.sync.waitForCurrentSync();
+      final syncId = await SyncKeys.syncId(a.family.familyKey!);
+      final version = server.versionOf(syncId)!;
+
+      a.transport.offline = true;
+      a.transport.dropSockets(syncId);
+      await a.putGift('g1', 'Libro');
+      await eventually(() => a.status.phase == SyncPhase.offline);
+      await a.sync.waitForCurrentSync();
+      expect(server.versionOf(syncId), version);
+      network.add(false);
+      await Future<void>.delayed(Duration.zero);
+
+      a.transport.offline = false;
+      network.add(true);
+      await eventually(
+        () =>
+            server.versionOf(syncId)! > version &&
+            a.status.phase == SyncPhase.synced,
+        timeout: const Duration(seconds: 3),
+      );
+      await a.sync.waitForCurrentSync();
+      final reads = server.calls['get'];
+      network.add(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(server.calls['get'], reads);
+    });
+
+    test(
+      'a dropped socket invalidates the last check until HTTP succeeds',
+      () async {
+        final a = await newPhone(
+          timing: const SyncTiming(
+            watchBackoff: [Duration(hours: 1)],
+            backoff: [Duration(hours: 1)],
+          ),
+        );
+        await a.createPairedFamily();
+        await a.sync.waitForCurrentSync();
+        final syncId = await SyncKeys.syncId(a.family.familyKey!);
+        await eventually(() => server.watchers(syncId) == 1);
+        final last = a.status.lastSyncAt;
+        a.transport.getError = const SyncTransportException(
+          SyncFailure.server,
+          'HTTP 503',
+        );
+        a.transport.dropSockets(syncId);
+        await Future<void>.delayed(Duration.zero);
+        expect(a.status.phase, SyncPhase.idle);
+        expect(a.status.lastSyncAt, last);
+
+        await a.sync.syncNow();
+        expect(a.status.phase, SyncPhase.error);
+        expect(a.status.issue, SyncIssue.server);
+        expect(a.status.lastSyncAt, last);
+
+        a.transport.getError = null;
+        await a.sync.syncNow();
+        expect(a.status.phase, SyncPhase.synced);
+      },
+    );
+
     test('a network that comes back does not wait for the backoff', () async {
       final a = await newPhone(
         timing: const SyncTiming(
@@ -565,6 +876,132 @@ void main() {
   });
 
   group('sin red', () {
+    test(
+      'a scheduled retry waits until the phone returns to the foreground',
+      () async {
+        await _withSyncTimers((time) async {
+          final a = await newPhone(timing: const SyncTiming());
+          await a.createPairedFamily();
+          await a.sync.waitForCurrentSync();
+          addTearDown(() => _lifecycle(AppLifecycleState.resumed));
+
+          a.transport.getError = const SyncTransportException(
+            SyncFailure.server,
+            '503',
+          );
+          await a.sync.syncNow();
+          expect(a.status.issue, SyncIssue.server);
+          final reads = server.calls['get'];
+          _lifecycle(AppLifecycleState.hidden);
+          _lifecycle(AppLifecycleState.paused);
+          time.elapse(const Duration(minutes: 15));
+          await Future<void>.delayed(Duration.zero);
+          expect(server.calls['get'], reads);
+
+          a.transport.getError = null;
+          _lifecycle(AppLifecycleState.resumed);
+          await a.sync.waitForCurrentSync();
+          expect(server.calls['get'], reads! + 1);
+          expect(a.status.phase, SyncPhase.synced);
+        });
+      },
+    );
+
+    test('hiding the app flushes the grouped changes once', () async {
+      await _withSyncTimers((time) async {
+        final a = await newPhone(timing: const SyncTiming());
+        await a.createPairedFamily();
+        await a.sync.waitForCurrentSync();
+        addTearDown(() => _lifecycle(AppLifecycleState.resumed));
+        final writes = server.calls['put']!;
+        await a.putGift('one', 'Libro');
+        await a.putGift('two', 'Bufanda');
+        expect(server.calls['put'], writes);
+
+        _lifecycle(AppLifecycleState.hidden);
+        _lifecycle(AppLifecycleState.paused);
+        await a.sync.waitForCurrentSync();
+        expect(server.calls['put'], writes + 1);
+        final reads = server.calls['get'];
+        time.elapse(const Duration(minutes: 15));
+        await Future<void>.delayed(Duration.zero);
+        expect(server.calls['get'], reads);
+      });
+    });
+
+    for (final rateLimited in [false, true]) {
+      test(
+        'a last send can fail while paused (Retry-After: $rateLimited)',
+        () async {
+          await _withSyncTimers((time) async {
+            final transport = _ControlledSyncTransport(server);
+            final a = await SyncPhone.create(
+              server,
+              transport: transport,
+              timing: const SyncTiming(),
+            );
+            phones.add(a);
+            await a.createPairedFamily();
+            await a.sync.waitForCurrentSync();
+            addTearDown(() => _lifecycle(AppLifecycleState.resumed));
+
+            final entered = Completer<void>();
+            final release = Completer<void>();
+            transport.beforeNextGet = () async {
+              entered.complete();
+              await release.future;
+            };
+            transport.getError = rateLimited
+                ? const SyncTransportException(
+                    SyncFailure.rateLimited,
+                    '429',
+                    retryAfter: Duration(minutes: 20),
+                  )
+                : const SyncTransportException(SyncFailure.server, '503');
+            final reads = server.calls['get']!;
+            final writes = server.calls['put']!;
+            await a.putGift('pending', 'Libro');
+
+            _lifecycle(AppLifecycleState.hidden);
+            await entered.future;
+            _lifecycle(AppLifecycleState.paused);
+            release.complete();
+            await a.sync.waitForCurrentSync();
+            expect(server.calls['get'], reads + 1);
+            expect(server.calls['put'], writes);
+            expect(
+              a.status.issue,
+              rateLimited ? SyncIssue.rateLimited : SyncIssue.server,
+            );
+
+            final retryAt = a.status.retryAt;
+            if (rateLimited) {
+              expect(retryAt, clock.now().add(const Duration(minutes: 20)));
+            }
+            time.elapse(const Duration(minutes: 15));
+            await Future<void>.delayed(Duration.zero);
+            expect(server.calls['get'], reads + 1);
+            expect((await a.gift('pending'))?.title, 'Libro');
+
+            transport.getError = null;
+            _lifecycle(AppLifecycleState.resumed);
+            await a.sync.waitForCurrentSync();
+            if (rateLimited) {
+              expect(server.calls['get'], reads + 1);
+              expect(a.status.retryAt, retryAt);
+              time.elapse(const Duration(minutes: 5, milliseconds: -1));
+              expect(server.calls['get'], reads + 1);
+              time.elapse(const Duration(milliseconds: 1));
+              await a.sync.waitForCurrentSync();
+            }
+            expect(server.calls['get'], reads + 2);
+            expect(server.calls['put'], writes + 1);
+            expect(a.status.phase, SyncPhase.synced);
+          });
+        },
+      );
+    }
+
     test(
       'guarda en local, avisa, reintenta con espera creciente y se recupera',
       () async {
@@ -672,6 +1109,67 @@ void main() {
       // Y A puede seguir trabajando en local.
       await a.putGift('ga', 'Sigue funcionando');
       expect((await a.gift('ga'))!.title, 'Sigue funcionando');
+    });
+
+    test('saved edits wait for the clock and a later Retry-After', () async {
+      await _withSyncTimers((time) async {
+        final simulated = clock;
+        var correction = Duration.zero;
+        await withClock(Clock(() => simulated.now().add(correction)), () async {
+          final a = await SyncPhone.create(
+            server,
+            timing: const SyncTiming(),
+            monotonic: () => time.elapsed,
+          );
+          phones.add(a);
+          await a.createPairedFamily();
+          await a.sync.waitForCurrentSync();
+          final writes = server.calls['put'];
+          final eligibleAt = DateTime.fromMillisecondsSinceEpoch(
+            clock.now().millisecondsSinceEpoch + 10000,
+          );
+          final future = eligibleAt.add(kMaxHlcDrift);
+          await withClock(
+            Clock.fixed(future),
+            () => a.putGift('saved', 'Libro'),
+          );
+          final saved = (await a.doc()).record(Collections.gifts, 'saved')!;
+
+          await a.sync.syncNow();
+          expect(server.calls['put'], writes);
+          expect(a.status.uploadEligibleAt, eligibleAt);
+          expect(a.c.read(changesUnconfirmedProvider), isTrue);
+          expect(
+            (await a.doc()).record(Collections.gifts, 'saved')!.fields,
+            saved.fields,
+          );
+
+          a.transport.getError = const SyncTransportException(
+            SyncFailure.rateLimited,
+            '429',
+            retryAfter: Duration(seconds: 15),
+          );
+          await a.sync.syncNow();
+          a.transport.getError = null;
+          expect(a.status.issue, SyncIssue.rateLimited);
+          time.elapse(const Duration(seconds: 10));
+          correction = const Duration(hours: 2);
+          await a.sync.syncNow();
+          expect(server.calls['put'], writes);
+          expect(a.status.uploadEligibleAt, eligibleAt);
+
+          time.elapse(const Duration(seconds: 5));
+          await a.sync.waitForCurrentSync();
+          expect(a.status.phase, SyncPhase.synced);
+          expect(a.status.uploadEligibleAt, isNull);
+          expect(a.c.read(changesUnconfirmedProvider), isFalse);
+          expect(server.calls['put'], writes! + 1);
+          expect(
+            (await a.doc()).record(Collections.gifts, 'saved')!.fields,
+            saved.fields,
+          );
+        });
+      });
     });
 
     test('un móvil con el reloj atrasado no pierde sus cambios: el reloj lógico lo corrige', () async {

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:regalos/core/format/money.dart';
+import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/filter_pill.dart';
 import 'package:regalos/features/family/application/reparto_view_provider.dart';
 import 'package:regalos/features/family/presentation/family_screen.dart';
@@ -36,6 +38,67 @@ void main() {
         ),
       )
       .selected;
+
+  for (final (actual, estimate) in [(null, 6000), (3800, 5800)]) {
+    screenTest(
+      'rejilla y vista por ocasión suman ${estimate ~/ 100} euros estimados',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await tester.runAsync(() async {
+          final c = familyOf(phone);
+          await c.upsertGift(
+            Gift(
+              id: 'book',
+              title: 'Libro',
+              recipientId: 'nora',
+              giverId: 'us',
+              occasionId: 'seed-tio',
+              status: GiftStatus.bought,
+              rawStatus: 'bought',
+              plannedCents: 4000,
+              actualCents: actual,
+              surprise: false,
+              year: 2026,
+            ),
+          );
+          await c.upsertGift(
+            const Gift(
+              id: 'kite',
+              title: 'Cometa',
+              recipientId: 'nora',
+              giverId: 'us',
+              occasionId: 'seed-tio',
+              status: GiftStatus.decided,
+              rawStatus: 'decided',
+              plannedCents: 2000,
+              surprise: false,
+              year: 2026,
+            ),
+          );
+        });
+        await pumpRegalos(tester, phone);
+        await openFamily(tester, all: false);
+        // Se entra en «Todas»: la cuenta que se mira es la del Tió.
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(kOccasionChipsKey),
+            matching: find.text('Tió'),
+          ),
+        );
+        await settle(tester);
+        final price = formatCents(estimate, 'es');
+        expect(
+          find.bySemanticsLabel(
+            RegExp('Nosotros para Nora: 2 regalos, ${RegExp.escape(price)}'),
+          ),
+          findsOneWidget,
+        );
+        await toOccasion(tester);
+        expect(find.text('2 · $price'), findsOneWidget);
+      },
+      size: tall,
+    );
+  }
 
   screenTest(
     'el conmutador alterna la rejilla y la lista por ocasión y recuerda la '

@@ -226,7 +226,7 @@ void main() {
       await tester.tap(find.text('Ocasiones').last);
       await settle(tester);
 
-      final kings = find.text('Reyes');
+      final kings = find.text('Reyes 2027');
       expect(kings, findsOneWidget);
       final before = tester.getTopLeft(kings).dy;
       final full = (await familyState(tester, phone)).view.occasions;
@@ -255,10 +255,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       await tester.pump(const Duration(milliseconds: 40));
       // Pasa a ser la primera: a mitad de camino no está ni donde estaba ni
-      // donde acabará.
-      final moving = tester.getTopLeft(kings).dy;
+      // donde acabará. Con la fecha en este año, ya no lleva el año.
+      final renamed = find.text('Reyes');
+      final moving = tester.getTopLeft(renamed).dy;
       await settle(tester);
-      final after = tester.getTopLeft(kings).dy;
+      final after = tester.getTopLeft(renamed).dy;
       expect(after, lessThan(before));
       expect(moving, isNot(closeTo(after, 0.5)));
       expect(find.text('12 de noviembre'), findsOneWidget);
@@ -362,7 +363,7 @@ void main() {
         expect(scope().border, dark ? tio.tintaD : tio.tinta);
 
         // Otra ocasión: cambia a la suya.
-        await tester.tap(find.text('Reyes').first);
+        await tester.tap(find.text('Reyes 2027').first);
         await settle(tester);
         expect(
           scope().fill,

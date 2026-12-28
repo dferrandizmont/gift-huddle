@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/layout/large_text.dart';
 import '../../../core/layout/content_gutter.dart';
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/pane_selection.dart';
@@ -375,6 +376,8 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
     final now = _today();
     final panes = widget.panes;
 
+    // Quitado este móvil de la familia, no se añaden personas.
+    final removed = ref.watch(giftsHiddenByRemovalProvider);
     final addButton = HeaderIconButton(
       icon: AppIcons.plus,
       label: l10n.obPeopleAdd,
@@ -439,7 +442,10 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                     maxWidth: RegalosLayout.listColumn,
                     child: ScreenHeader(
                       title: l10n.navPeople,
-                      actions: [if (hasGifts) searchButton, addButton],
+                      actions: [
+                        if (hasGifts) searchButton,
+                        if (!removed) addButton,
+                      ],
                     ),
                   ),
                   Expanded(
@@ -456,27 +462,28 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                     color: t.bg,
                                   ),
                                 ),
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 24),
-                                  // Entra tras el título y la frase, a 40 ms de
-                                  // distancia, como el resto del estado vacío.
-                                  child: StaggerScope(
-                                    step: const Duration(milliseconds: 40),
-                                    delay: const Duration(milliseconds: 120),
-                                    maxItems: 1,
-                                    color: t.bg,
-                                    child: StaggerItem(
-                                      index: 0,
-                                      dy: 8,
-                                      // Centrado: sus bordes caen a medio píxel.
-                                      margin: const EdgeInsets.all(1),
-                                      child: FilledButton(
-                                        onPressed: _add,
-                                        child: Text(l10n.obPeopleAdd),
+                                if (!removed)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 24),
+                                    // Entra tras el título y la frase, a 40 ms de
+                                    // distancia, como el resto del estado vacío.
+                                    child: StaggerScope(
+                                      step: const Duration(milliseconds: 40),
+                                      delay: const Duration(milliseconds: 120),
+                                      maxItems: 1,
+                                      color: t.bg,
+                                      child: StaggerItem(
+                                        index: 0,
+                                        dy: 8,
+                                        // Centrado: sus bordes caen a medio píxel.
+                                        margin: const EdgeInsets.all(1),
+                                        child: FilledButton(
+                                          onPressed: _add,
+                                          child: Text(l10n.obPeopleAdd),
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
                               ],
                             )
                           : _withSearch(
@@ -498,8 +505,13 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                   // hacer.
                                   if (!panes)
                                     const GiftsUnavailableNote(
-                                    padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
-                                  ),
+                                      padding: EdgeInsets.fromLTRB(
+                                        16,
+                                        4,
+                                        16,
+                                        8,
+                                      ),
+                                    ),
                                   // En un móvil quitado de la familia, por qué
                                   // las filas no llevan regalos.
                                   if (ref.watch(giftsHiddenByRemovalProvider))
@@ -668,23 +680,41 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
             maxWidth: RegalosLayout.listColumn,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: GiftSearchField(
-                      key: const ValueKey<String>('people-gift-search'),
-                      controller: _query,
-                      focusNode: _searchFocus,
-                      onChanged: (_) => setState(() {}),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  TextButton(
+              child: Builder(
+                builder: (context) {
+                  final field = GiftSearchField(
+                    key: const ValueKey<String>('people-gift-search'),
+                    controller: _query,
+                    focusNode: _searchFocus,
+                    onChanged: (_) => setState(() {}),
+                  );
+                  final cancel = TextButton(
                     key: const ValueKey<String>('people-gift-search-cancel'),
                     onPressed: _closeSearch,
                     child: Text(AppLocalizations.of(context).actionCancel),
-                  ),
-                ],
+                  );
+                  // Con letra grande «Cancelar» va debajo: al lado, al campo no
+                  // le quedaba sitio ni para dos letras.
+                  if (isLargeText(context)) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: field,
+                        ),
+                        cancel,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: field),
+                      const SizedBox(width: 4),
+                      cancel,
+                    ],
+                  );
+                },
               ),
             ),
           ),
@@ -777,7 +807,11 @@ class _PersonRow extends ConsumerWidget {
       else if (unknown) ...[
         // La cifra no se sabe: en su sitio, qué pasa (tras la espera).
         if (freeWishes > 0) l10n.wishCount(freeWishes),
-        giftsSlotText(l10n, reading),
+        giftsSlotText(
+          l10n,
+          reading,
+          reconnect: ref.watch(giftsReconnectProvider),
+        ),
       ] else if (!locked) ...[
         // Sin regalos pero con deseos: solo «4 deseos» (QA 1.0.7, m11).
         hidden && freeWishes == 0

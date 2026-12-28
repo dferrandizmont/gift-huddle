@@ -12,6 +12,7 @@ import 'package:regalos/features/sync/application/invite_poll_pacer.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/data/sync_routes.dart';
+import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/web_device/application/vault_service.dart';
@@ -37,6 +38,7 @@ void main() {
   Future<WebGateController> start({
     Duration watchdog = const Duration(seconds: 30),
     InvitePollPacer Function()? pacer,
+    V2Socket? openSocket,
     Future<SyncResponse> Function(
       String method,
       Uri uri,
@@ -47,6 +49,7 @@ void main() {
   }) async {
     final client = SyncV2Client(
       base: Uri.parse('https://sync.test'),
+      openSocket: openSocket,
       sendRequest: (method, uri, {body, headers = const {}}) async {
         requests.add('$method ${uri.path.split('/').last}');
         for (final entry in hang.entries.toList()) {
@@ -115,6 +118,51 @@ void main() {
     expect(gate.view, isA<WebGateComparing>());
     return host;
   }
+
+  test('each PIN unlock uses its own single confirmed list read', () async {
+    final sockets = <StreamController<SyncEvent>>[];
+    gate = await start(
+      openSocket: (_, _) {
+        final socket = StreamController<SyncEvent>.broadcast();
+        sockets.add(socket);
+        return socket.stream;
+      },
+    );
+    addTearDown(() async {
+      for (final socket in sockets) {
+        unawaited(socket.close());
+      }
+    });
+    final host = await reachComparison();
+    await gate.confirmCode();
+    await host.confirm(confirmedPersonId: 'nora');
+    await gate.checkPairing();
+    expect(gate.view, isA<WebGateChoosePin>());
+    await gate.choosePin('123456');
+    expect(gate.view, isA<WebGateOpen>());
+
+    for (var i = 0; i < 2; i++) {
+      final previous = gate.engine!;
+      final listRead = 'GET ${previous.auth.syncId}';
+      final formerSocket = sockets.last;
+      await gate.lock();
+      requests.clear();
+      // The server leaves two seconds between PIN attempts, right ones too.
+      h.worker.guard.guards.values.single.nextAttemptAt = null;
+      await gate.submitPin('123456');
+      expect(gate.view, isA<WebGateOpen>());
+      expect(gate.engine, isNot(same(previous)));
+      // The cancelled connection cannot trigger a read in the new session.
+      formerSocket.add(SyncHelloEvent(gate.engine!.version + 1));
+      await Future<void>.delayed(Duration.zero);
+      expect(sockets, hasLength(i + 2));
+      sockets.last
+        ..add(const SyncOpenEvent())
+        ..add(SyncHelloEvent(gate.engine!.version));
+      await Future<void>.delayed(Duration.zero);
+      expect(requests.where((request) => request == listRead), hasLength(1));
+    }
+  });
 
   test(
     '«Coinciden» returns at once with the confirmed state, even if the '

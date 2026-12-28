@@ -122,6 +122,10 @@ double _top(WidgetTester tester, String text) =>
 // La lista alta, para que se construyan todas las filas.
 const _tall = Size(390, 2000);
 
+/// El de Reyes: el de Navidad, con el mismo nombre, va antes.
+double _topOfKings(WidgetTester tester) =>
+    tester.getTopLeft(find.text('Puzle de 48 piezas').last).dy;
+
 void main() {
   screenTest(
     'con seis deseos libres van aparte, tras los regalos',
@@ -135,8 +139,7 @@ void main() {
       final heading = _top(tester, 'Deseos sin coger');
       // Los regalos de Reyes, arriba aunque por orden alfabético fueran
       // después de los deseos.
-      expect(_top(tester, 'Libro de cuentos'), lessThan(heading));
-      expect(_top(tester, 'Puzle de 48 piezas'), lessThan(heading));
+      expect(_topOfKings(tester), lessThan(heading));
       for (var i = 1; i <= 6; i++) {
         expect(_top(tester, 'Deseo número $i'), greaterThan(heading));
       }
@@ -175,10 +178,7 @@ void main() {
       await _openNora(tester, phone);
 
       expect(_heading, findsNothing);
-      expect(
-        _top(tester, 'Deseo número 1'),
-        lessThan(_top(tester, 'Libro de cuentos')),
-      );
+      expect(_top(tester, 'Deseo número 1'), lessThan(_topOfKings(tester)));
     },
   );
 

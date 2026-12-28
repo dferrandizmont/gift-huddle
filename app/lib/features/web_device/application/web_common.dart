@@ -52,6 +52,7 @@ Future<void> acknowledgeWebCheckpoint(
   VaultService vault,
   SyncV2Transport transport, {
   void Function()? onRequest,
+  void Function()? check,
 }) async {
   final data = vault.opened.data;
   final inviteId = data[webPendingCheckpointField];
@@ -61,6 +62,7 @@ Future<void> acknowledgeWebCheckpoint(
     inviteId,
     credential: decodeBase64Url(data['credential'] as String),
   );
+  check?.call();
   await vault.atomicUpdate((current, open) async {
     if (open.data[webPendingCheckpointField] != inviteId) {
       return (next: current, data: null);
@@ -69,7 +71,7 @@ Future<void> acknowledgeWebCheckpoint(
       next: current,
       data: {...open.data}..remove(webPendingCheckpointField),
     );
-  });
+  }, check: check);
 }
 
 /// El estado de la clave común en la caja.

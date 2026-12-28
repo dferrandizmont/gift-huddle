@@ -778,6 +778,9 @@ class _UnlockPaneState extends State<_UnlockPane> {
   int _remaining = 0;
   bool _busy = false;
 
+  /// Se envió algo que no puede ser un PIN ni una frase: se dice y no se borra.
+  bool _tooShort = false;
+
   @override
   void initState() {
     super.initState();
@@ -836,7 +839,13 @@ class _UnlockPaneState extends State<_UnlockPane> {
     if (_busy || _remaining > 0 || pin.isEmpty) {
       return;
     }
+    if (!VaultCrypto.validPin(pin)) {
+      setState(() => _tooShort = true);
+      _focus.requestFocus();
+      return;
+    }
     setState(() {
+      _tooShort = false;
       // Send the empty value before disconnecting and replacing the editable.
       _pin.clear();
       _focus.unfocus();
@@ -889,13 +898,16 @@ class _UnlockPaneState extends State<_UnlockPane> {
             label: l10n.webGatePinLabel,
             autofocus: _fieldEpoch == 0,
             enabled: !_busy,
-            error: view.wrongPin,
+            error: view.wrongPin || _tooShort,
+            onChanged: () {
+              if (_tooShort) setState(() => _tooShort = false);
+            },
             onSubmitted: _submit,
           ),
         ),
         WebGateMessage(
-          text: status,
-          danger: view.wrongPin || view.connectionError,
+          text: _tooShort ? l10n.webGatePinRule : status,
+          danger: _tooShort || view.wrongPin || view.connectionError,
           topGap: 8,
         ),
         WebGateMessage(

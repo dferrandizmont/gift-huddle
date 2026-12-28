@@ -49,6 +49,8 @@ class _PersonSheetState extends State<_PersonSheet> {
   late final TextEditingController _name;
   late final TextEditingController _relation;
 
+  final FocusNode _nameFocus = FocusNode(debugLabel: 'PersonName');
+
   /// El botón de la fecha: al cerrar el calendario el foco vuelve aquí.
   final FocusNode _dateFocus = FocusNode(debugLabel: 'PersonBirthday');
   late int _color;
@@ -75,6 +77,7 @@ class _PersonSheetState extends State<_PersonSheet> {
   void dispose() {
     _name.dispose();
     _relation.dispose();
+    _nameFocus.dispose();
     _dateFocus.dispose();
     super.dispose();
   }
@@ -109,7 +112,7 @@ class _PersonSheetState extends State<_PersonSheet> {
     final name = _name.text.trim();
     if (name.isEmpty) {
       setState(() => _showNameError = true);
-      unawaited(_errorReveal.show(_nameKey));
+      unawaited(_errorReveal.show(_nameKey, focus: _nameFocus));
       return;
     }
     final relation = _relation.text.trim();
@@ -148,6 +151,7 @@ class _PersonSheetState extends State<_PersonSheet> {
         TextField(
           key: _nameKey,
           controller: _name,
+          focusNode: _nameFocus,
           autofocus: widget.initial == null,
           textCapitalization: TextCapitalization.words,
           textInputAction: TextInputAction.next,

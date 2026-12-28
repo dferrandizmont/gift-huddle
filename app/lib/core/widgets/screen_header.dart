@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../layout/large_text.dart';
 import '../layout/pane_scope.dart';
 import '../theme/regalos_tokens.dart';
 import 'fit_text.dart';
@@ -224,7 +225,18 @@ class ScreenHeader extends StatelessWidget {
             ),
             for (final action in actions)
               topAligned
-                  ? SizedBox(height: 44, child: Center(child: action))
+                  // Con letra grande el botón crece: a 44 justos se le
+                  // cortaban las letras por abajo.
+                  ? isLargeText(context)
+                        ? ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            child: Center(
+                              widthFactor: 1,
+                              heightFactor: 1,
+                              child: action,
+                            ),
+                          )
+                        : SizedBox(height: 44, child: Center(child: action))
                   : alignBackToTitle
                   ? Padding(
                       padding: EdgeInsets.only(top: backTop),

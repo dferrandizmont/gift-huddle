@@ -1513,7 +1513,7 @@ abstract class AppLocalizations {
   /// Explicación del interruptor de sorpresa.
   ///
   /// In es, this message translates to:
-  /// **'Se marca para que nadie lo cuente delante de quien lo recibe.'**
+  /// **'Añade una etiqueta para recordar que nadie debe comentarlo delante de quien lo recibe. No cambia quién puede verlo en la app.'**
   String get giftSurpriseHint;
 
   /// Botón que elimina el regalo.
@@ -2386,6 +2386,12 @@ abstract class AppLocalizations {
   /// **'Sincronizando…'**
   String get syncStatusSyncing;
 
+  /// Última sincronización cuando ahora no hay conexión y fue hace menos de un minuto: nunca se dice «ahora».
+  ///
+  /// In es, this message translates to:
+  /// **'Sincronizado hace menos de 1 min'**
+  String get syncStatusSyncedRecently;
+
   /// Estado: sincronizado hace menos de un minuto.
   ///
   /// In es, this message translates to:
@@ -3013,7 +3019,7 @@ abstract class AppLocalizations {
   /// Fila de totales al pie de la rejilla de Reparto: importe y regalos de cada persona.
   ///
   /// In es, this message translates to:
-  /// **'Total'**
+  /// **'Total estimado'**
   String get familyTotalRow;
 
   /// Cabecera de la primera columna de la rejilla de Reparto: las personas que reciben.
@@ -3334,6 +3340,12 @@ abstract class AppLocalizations {
   /// **'{count, plural, =0{} one{Su regalo se quedará sin ocasión.} other{Sus {count} regalos se quedarán sin ocasión.}}'**
   String deleteOccasionGifts(int count);
 
+  /// Final de los avisos de borrado cuando el cambio no llega a otros móviles.
+  ///
+  /// In es, this message translates to:
+  /// **'No se puede deshacer.'**
+  String get deleteCannotUndo;
+
   /// Aviso final de todo diálogo de eliminar.
   ///
   /// In es, this message translates to:
@@ -3484,6 +3496,12 @@ abstract class AppLocalizations {
   /// **'Se borran de este móvil la lista entera, el PIN y los ajustes, y la app vuelve a empezar de cero. No se puede deshacer. Los demás móviles de tu familia conservan su copia.'**
   String get eraseAllConfirmBody;
 
+  /// Frase del primer diálogo de «Borrar todo», solo si este móvil tiene un código de recuperación activo.
+  ///
+  /// In es, this message translates to:
+  /// **'El código de recuperación creado en este móvil dejará de valer y ya no servirá para recuperar la lista.'**
+  String get eraseAllConfirmRecovery;
+
   /// Frase que se añade al primer diálogo de Borrar todo cuando la app puede sincronizar: este móvil sale antes de la familia y solo el último borra la copia cifrada para sincronizar.
   ///
   /// In es, this message translates to:
@@ -3525,30 +3543,6 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Borrando…'**
   String get eraseAllWorking;
-
-  /// Título del diálogo de Borrar todo cuando el servidor no responde.
-  ///
-  /// In es, this message translates to:
-  /// **'No se ha podido contactar con el servidor'**
-  String get eraseAllServerFailedTitle;
-
-  /// Texto del diálogo de Borrar todo cuando el servidor no responde: qué pasa si se borra solo lo local.
-  ///
-  /// In es, this message translates to:
-  /// **'Comprueba la conexión e inténtalo de nuevo. Si borras los datos solo aquí, este móvil seguirá en «Móviles de la familia» hasta que alguien lo quite desde otro móvil. Los demás móviles y la web que tengan acceso podrán seguir usando la copia cifrada para sincronizar. Si nadie vuelve a acceder a ella, caducará.'**
-  String get eraseAllServerFailedBody;
-
-  /// Botón del diálogo de Borrar todo cuando el servidor no responde: lo intenta otra vez.
-  ///
-  /// In es, this message translates to:
-  /// **'Reintentar'**
-  String get eraseAllRetry;
-
-  /// Botón del diálogo de Borrar todo cuando el servidor no responde: borra lo local y deja la copia cifrada para sincronizar.
-  ///
-  /// In es, this message translates to:
-  /// **'Borrar solo en este móvil'**
-  String get eraseAllLocalOnly;
 
   /// Aviso cuando falla el borrado de los datos de este móvil.
   ///
@@ -4190,6 +4184,12 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'No se ha podido conectar el otro móvil. Inténtalo de nuevo.'**
   String get pairingV2HostFailed;
+
+  /// Quien invita, cuando acaba la espera que pidió el servidor.
+  ///
+  /// In es, this message translates to:
+  /// **'Ya puedes volver a intentarlo.'**
+  String get pairingRateLimitOver;
 
   /// No description provided for @pairingRateLimitWait.
   ///
@@ -4956,7 +4956,7 @@ abstract class AppLocalizations {
   /// Explicación cuando la otra pestaña no soltó la web a tiempo (puede estar bloqueada); sustituye al texto normal.
   ///
   /// In es, this message translates to:
-  /// **'La otra pestaña no se ha cerrado y puede haberse colgado. Ciérrala o recárgala e inténtalo de nuevo.'**
+  /// **'La otra pestaña sigue abierta. Si tienes cambios pendientes, guárdalos antes de cerrarla.'**
   String get webGateOtherTabTimedOut;
 
   /// Aviso bajo el título de desbloquear cuando se viene de «Usar aquí»: al desbloquear se cierra la otra pestaña.
@@ -8373,6 +8373,12 @@ abstract class AppLocalizations {
   /// **'Este regalo ya no se puede ver en este ordenador.'**
   String get giftNoLongerVisibleWeb;
 
+  /// Segunda línea del diálogo cuando un editor con cambios sin guardar se cierra solo porque el regalo ya no se puede ver. No dice por qué ni para quién es.
+  ///
+  /// In es, this message translates to:
+  /// **'Lo que habías cambiado no se ha guardado.'**
+  String get giftUnsavedLost;
+
   /// Aviso del editor en la web cuando la persona elegida es la de este ordenador y está protegida.
   ///
   /// In es, this message translates to:
@@ -8658,7 +8664,7 @@ abstract class AppLocalizations {
   /// Pista del interruptor «Visible para».
   ///
   /// In es, this message translates to:
-  /// **'{name} lo verá como un deseo más. Solo {name} podrá cambiarlo.'**
+  /// **'Al activarlo, {name} lo verá como un deseo de su lista y podrá editarlo o quitarlo.'**
   String giftVisibleHint(String name);
 
   /// Motivo bajo la opción «Es una sorpresa» apagada del editor cuando el bloque de la persona está cerrado y solo cabe un deseo visible.
@@ -9068,6 +9074,414 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.'**
   String get webFormatPendingPhone;
+
+  /// Ocasión, «Pendiente de comprar»: quién compra el regalo, cuando no es la propia casa.
+  ///
+  /// In es, this message translates to:
+  /// **'Quién regala: {name}'**
+  String occasionBuyer(String name);
+
+  /// Título del diálogo cuando, al guardar la ficha de una persona o de quien regala, ya se había eliminado desde otro sitio.
+  ///
+  /// In es, this message translates to:
+  /// **'«{name}» ya no está en la lista'**
+  String recordGoneTitle(String name);
+
+  /// A code change waiting for the new words to be confirmed.
+  ///
+  /// In es, this message translates to:
+  /// **'Falta confirmar las palabras nuevas'**
+  String get recoveryRotationTitle;
+
+  /// Explains a code change awaiting confirmation.
+  ///
+  /// In es, this message translates to:
+  /// **'Las palabras anteriores siguen valiendo hasta que confirmes las nuevas. Continúa para verlas y comprobarlas.'**
+  String get recoveryRotationBody;
+
+  /// Settings row value for a code change awaiting confirmation.
+  ///
+  /// In es, this message translates to:
+  /// **'Cambio sin confirmar'**
+  String get recoveryValueRotation;
+
+  /// A cancellation of the recovery code work is in progress.
+  ///
+  /// In es, this message translates to:
+  /// **'Cancelando la preparación…'**
+  String get recoveryCancellingTitle;
+
+  /// Body of the cancellation card.
+  ///
+  /// In es, this message translates to:
+  /// **'Si ya tenías un código, sigue valiendo. La cancelación terminará cuando haya conexión.'**
+  String get recoveryCancellingBody;
+
+  /// Rate limit explanation, followed by the time to try again.
+  ///
+  /// In es, this message translates to:
+  /// **'El servidor ha puesto un límite para proteger tu lista. Se conserva lo que has hecho.'**
+  String get recoveryTooManyKept;
+
+  /// When the server limit lifts, today. hour is the hour of the time, for the article.
+  ///
+  /// In es, this message translates to:
+  /// **'{hour, plural, =1{Se podrá volver a intentar a la {time}.} other{Se podrá volver a intentar a las {time}.}}'**
+  String recoveryRetryAt(int hour, String time);
+
+  /// When the server limit lifts, on another day.
+  ///
+  /// In es, this message translates to:
+  /// **'{hour, plural, =1{Se podrá volver a intentar el {day} a la {time}.} other{Se podrá volver a intentar el {day} a las {time}.}}'**
+  String recoveryRetryAtDay(int hour, String day, String time);
+
+  /// The old code died with the departure of the last phone.
+  ///
+  /// In es, this message translates to:
+  /// **'Tu código de recuperación anterior dejó de valer cuando salió de la familia el último móvil. Esas 24 palabras ya no recuperan la lista.'**
+  String get recoveryDepartureNotice;
+
+  /// Settings row value when the old code stopped working.
+  ///
+  /// In es, this message translates to:
+  /// **'Ya no vale'**
+  String get recoveryValueDeparted;
+
+  /// On an empty phone whose code no longer exists: leaves recovery.
+  ///
+  /// In es, this message translates to:
+  /// **'Volver al inicio'**
+  String get recoverBackToStart;
+
+  /// Progress while the phone leaves the family before erasing everything.
+  ///
+  /// In es, this message translates to:
+  /// **'Saliendo de la familia antes de borrar. Puede tardar unos segundos.'**
+  String get eraseAllLeaving;
+
+  /// Title after erasing when the server did not confirm the departure.
+  ///
+  /// In es, this message translates to:
+  /// **'Se han borrado los datos de Gift Huddle de este móvil'**
+  String get eraseAllStillListedTitle;
+
+  /// Body after erasing when the server did not confirm the departure.
+  ///
+  /// In es, this message translates to:
+  /// **'Este móvil podría seguir apareciendo en «Móviles de la familia». Puedes quitarlo desde otro móvil de la familia.'**
+  String get eraseAllStillListedBody;
+
+  /// Where the gifts would be, when the inherited list needs this phone to reconnect.
+  ///
+  /// In es, this message translates to:
+  /// **'Vuelve a conectar este móvil'**
+  String get giftsReconnectTitle;
+
+  /// Body under giftsReconnectTitle.
+  ///
+  /// In es, this message translates to:
+  /// **'La lista sigue guardada. Para verla, conéctalo en persona con otro móvil de la familia.'**
+  String get giftsReconnectBody;
+
+  /// Button that leads to reconnecting.
+  ///
+  /// In es, this message translates to:
+  /// **'Conectar este móvil'**
+  String get giftsReconnectAction;
+
+  /// In place of a gift count in a row.
+  ///
+  /// In es, this message translates to:
+  /// **'Falta reconectar'**
+  String get giftsReconnectShort;
+
+  /// Connecting the web refused until this phone reconnects.
+  ///
+  /// In es, this message translates to:
+  /// **'Antes de conectar la web, vuelve a conectar este móvil con otro de la familia.'**
+  String get connectWebReconnectFirst;
+
+  /// The invitation is held back by the server; time is a countdown like 0:45.
+  ///
+  /// In es, this message translates to:
+  /// **'Volveremos a intentarlo en {time}.'**
+  String pairingV2GuestPaused(String time);
+
+  /// Screen reader text for the pause, without the ticking countdown.
+  ///
+  /// In es, this message translates to:
+  /// **'Volveremos a intentarlo automáticamente.'**
+  String get pairingV2GuestPausedSemantics;
+
+  /// Web: the encrypted local write failed; the form stays open.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha guardado en este ordenador. Inténtalo de nuevo antes de cerrar la pestaña.'**
+  String get webLocalSaveFailed;
+
+  /// Web status: gift moves waiting for a phone.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Hay un cambio pendiente en «Para quién». Abre Gift Huddle en tu móvil para sincronizarlo.} other{Hay {count} cambios pendientes en «Para quién». Abre Gift Huddle en tu móvil para sincronizarlos.}}'**
+  String webGiftMoveWaiting(int count);
+
+  /// Web status: gift moves held by a conflict.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Hay un cambio pendiente en «Para quién» porque se han elegido personas distintas para el mismo regalo.} other{Hay {count} cambios pendientes en «Para quién» porque para un mismo regalo se han elegido personas distintas.}}'**
+  String webGiftMoveConflict(int count);
+
+  /// A phone that was this person's before cannot invite a new phone for them.
+  ///
+  /// In es, this message translates to:
+  /// **'Este móvil ya se usó como {name}. Para invitar a {name}, usa otro móvil de la familia.'**
+  String pairingV2FormerSelf(String name);
+
+  /// Aviso tras «Borrar todo»: el navegador conectado desde este móvil quizá conserve el acceso. Nombra la pantalla Móviles de la familia y la fila Olvidar este ordenador de la web.
+  ///
+  /// In es, this message translates to:
+  /// **'La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil de la familia, quita este móvil en «Móviles de la familia». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».'**
+  String get eraseAllWebStillOpenBody;
+
+  /// Título: el cambio de código se canceló antes de confirmar las palabras nuevas.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha cambiado el código'**
+  String get recoveryProblemRotationCancelledTitle;
+
+  /// Explicación del cambio de código cancelado.
+  ///
+  /// In es, this message translates to:
+  /// **'Las palabras nuevas que viste ya no valen, ni el fichero que hayas guardado con ellas. Las anteriores siguen abriendo la lista. Puedes repetir el cambio cuando quieras.'**
+  String get recoveryProblemRotationCancelledBody;
+
+  /// Card of pending deliveries: how many older celebrations are not listed.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, =1{y 1 más} other{y {count} más}}'**
+  String deliveryCardMore(int count);
+
+  /// Título de la tarjeta de Ocasiones con las celebraciones pasadas que aún tienen regalos sin entregar.
+  ///
+  /// In es, this message translates to:
+  /// **'Entregas pendientes'**
+  String get deliveryCardTitle;
+
+  /// Botón y título de la hoja para marcar como entregados.
+  ///
+  /// In es, this message translates to:
+  /// **'Revisar entregas'**
+  String get deliveryReviewAction;
+
+  /// Aviso de la hoja de entregas: regalos comprados que van marcados.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{{count} regalo figura como comprado. Desmárcalo si todavía está en camino.} other{{count} regalos figuran como comprados. Desmarca los que todavía estén en camino.}}'**
+  String deliveryBoughtNote(int count);
+
+  /// Casilla que marca todo lo comprado, llegado y envuelto.
+  ///
+  /// In es, this message translates to:
+  /// **'Seleccionar todos'**
+  String get deliverySelectAll;
+
+  /// Marcados de cuántos.
+  ///
+  /// In es, this message translates to:
+  /// **'{selected} de {total}'**
+  String deliveryCountOf(int selected, int total);
+
+  /// Marcados de una celebración.
+  ///
+  /// In es, this message translates to:
+  /// **'{total, plural, one{{selected} de {total} marcado} other{{selected} de {total} marcados}}'**
+  String deliveryTickedOf(int selected, int total);
+
+  /// Grupo aparte de la hoja de entregas.
+  ///
+  /// In es, this message translates to:
+  /// **'Sin comprar e ideas'**
+  String get deliveryNotBought;
+
+  /// Junto al grupo de sin comprar e ideas.
+  ///
+  /// In es, this message translates to:
+  /// **'aparte, sin marcar'**
+  String get deliveryNotBoughtHint;
+
+  /// Regalo comprado que se ha desmarcado.
+  ///
+  /// In es, this message translates to:
+  /// **'Se queda pendiente'**
+  String get deliveryStaysPending;
+
+  /// Regalo que otra persona reservó: se ve sin casilla.
+  ///
+  /// In es, this message translates to:
+  /// **'Lo ha reservado otra persona'**
+  String get deliveryClaimed;
+
+  /// Botón de abajo de la hoja de entregas.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, =0{Marcar como entregados} one{Marcar {count} como entregado} other{Marcar {count} como entregados}}'**
+  String deliveryMarkAction(int count);
+
+  /// Aviso tras marcar, con «Deshacer».
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{{count} regalo entregado} other{{count} regalos entregados}}'**
+  String deliveryDone(int count);
+
+  /// Aviso cuando al deshacer algunos ya habían cambiado.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Se ha deshecho {count}.} other{Se han deshecho {count}.}} Los demás tienen cambios más recientes.'**
+  String deliveryUndonePartly(int count);
+
+  /// Aviso cuando al deshacer todos habían cambiado.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha deshecho nada: hay cambios más recientes.'**
+  String get deliveryUndoneNone;
+
+  /// La hoja de entregas cuando ya no hay nada.
+  ///
+  /// In es, this message translates to:
+  /// **'No queda nada por entregar'**
+  String get deliveryNothingLeft;
+
+  /// Fallo al marcar entregas, mover ideas o poner un presupuesto.
+  ///
+  /// In es, this message translates to:
+  /// **'No se ha podido guardar. Inténtalo de nuevo.'**
+  String get deliveryFailed;
+
+  /// Fila plegada con lo ya entregado.
+  ///
+  /// In es, this message translates to:
+  /// **'Entregados ({count})'**
+  String deliveredFold(int count);
+
+  /// Sección de una celebración pasada: lo comprado que no ha llegado.
+  ///
+  /// In es, this message translates to:
+  /// **'Por llegar'**
+  String get sectionToArrive;
+
+  /// Sección de una celebración pasada: lo llegado o envuelto sin entregar.
+  ///
+  /// In es, this message translates to:
+  /// **'Por entregar'**
+  String get sectionToGive;
+
+  /// Fila plegada de una celebración pasada.
+  ///
+  /// In es, this message translates to:
+  /// **'Sin comprar e ideas ({count})'**
+  String sectionNotBought(int count);
+
+  /// Resumen por persona de una celebración pasada.
+  ///
+  /// In es, this message translates to:
+  /// **'Han recibido'**
+  String get sectionReceived;
+
+  /// Regalos de una celebración anterior sin entregar.
+  ///
+  /// In es, this message translates to:
+  /// **'Pendientes de {year}'**
+  String pendingBeforeYear(int year);
+
+  /// Regalos de varias celebraciones anteriores sin entregar.
+  ///
+  /// In es, this message translates to:
+  /// **'Pendientes de antes'**
+  String get pendingBefore;
+
+  /// Ideas de una celebración anterior.
+  ///
+  /// In es, this message translates to:
+  /// **'Ideas del año pasado'**
+  String get oldIdeasTitle;
+
+  /// Lleva todas las ideas a la siguiente celebración.
+  ///
+  /// In es, this message translates to:
+  /// **'Pasar todas a {year}'**
+  String oldIdeasMoveAll(int year);
+
+  /// Lleva todas las ideas a la siguiente celebración (varios años).
+  ///
+  /// In es, this message translates to:
+  /// **'Pasar todas'**
+  String get oldIdeasMoveAllNext;
+
+  /// Lleva una idea a la siguiente celebración.
+  ///
+  /// In es, this message translates to:
+  /// **'Pasar a {occasion}'**
+  String oldIdeaMove(String occasion);
+
+  /// Lleva una idea a la siguiente celebración.
+  ///
+  /// In es, this message translates to:
+  /// **'Pasar'**
+  String get oldIdeaMoveNext;
+
+  /// Lector de pantalla: botón de una idea antigua.
+  ///
+  /// In es, this message translates to:
+  /// **'Pasar «{title}» a la próxima celebración'**
+  String oldIdeaMoveLabel(String title);
+
+  /// Aviso tras pasar ideas.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{{count} idea movida} other{{count} ideas movidas}}'**
+  String ideasMoved(int count);
+
+  /// Selector de la ficha: la lista de ahora.
+  ///
+  /// In es, this message translates to:
+  /// **'Regalos'**
+  String get personTabGifts;
+
+  /// Selector de la ficha: lo recibido por año.
+  ///
+  /// In es, this message translates to:
+  /// **'Historial'**
+  String get personTabHistory;
+
+  /// Cuántos regalos recibió ese año.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Recibió {count} regalo} other{Recibió {count} regalos}}'**
+  String historyReceived(int count);
+
+  /// Una ocasión con el año de la celebración: «Navidad 2027».
+  ///
+  /// In es, this message translates to:
+  /// **'{name} {year}'**
+  String occasionOfYear(String name, int year);
+
+  /// Selector de año de una ocasión (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Año'**
+  String get occasionYearLabel;
+
+  /// Botón de menú de la cabecera de una ocasión.
+  ///
+  /// In es, this message translates to:
+  /// **'Más opciones'**
+  String get occasionMore;
+
+  /// En el historial, lo que queda sin entregar de antes.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{{count} regalo sigue pendiente} other{{count} regalos siguen pendientes}}'**
+  String historyStillPending(int count);
 }
 
 class _AppLocalizationsDelegate

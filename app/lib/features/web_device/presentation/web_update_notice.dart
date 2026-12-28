@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../app/root_navigator.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -96,12 +97,39 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
   );
   bool _mounted = false;
 
+  /// Hay una hoja o un diálogo abiertos: abajo taparía sus botones, así que
+  /// el aviso espera a que se cierren. Arriba (pantalla de bloqueo) no tapa.
+  bool _covered = false;
+
+  bool get _visible => widget.check.visible && !_covered;
+
   @override
   void initState() {
     super.initState();
     widget.check.addListener(_sync);
-    _mounted = widget.check.visible;
+    rootNavigatorObserver.addListener(_onRoutes);
+    _covered = _popupOnTop();
+    _mounted = _visible;
     if (_mounted) _enter.value = 1;
+  }
+
+  bool _popupOnTop() {
+    final route = rootNavigatorObserver.topRoute;
+    return widget.placement == WebUpdatePlacement.bottom &&
+        route is PopupRoute &&
+        route.isActive;
+  }
+
+  // El navegador puede avisar a mitad de un build: se mira al acabar.
+  void _onRoutes() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final covered = _popupOnTop();
+      if (covered == _covered) return;
+      _covered = covered;
+      _sync();
+      setState(() {});
+    });
   }
 
   @override
@@ -117,6 +145,7 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
   @override
   void dispose() {
     widget.check.removeListener(_sync);
+    rootNavigatorObserver.removeListener(_onRoutes);
     _enter.dispose();
     super.dispose();
   }
@@ -124,7 +153,7 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
   void _sync() {
     if (!mounted) return;
     final motion = RegalosMotion.of(context);
-    if (widget.check.visible) {
+    if (_visible) {
       if (!_mounted) setState(() => _mounted = true);
       _enter.animateTo(
         1,
@@ -139,7 +168,7 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
             curve: motion.curve(RegalosCurves.sheetExit),
           )
           .whenComplete(() {
-            if (mounted && !widget.check.visible) {
+            if (mounted && !_visible) {
               setState(() => _mounted = false);
             }
           });
@@ -183,7 +212,7 @@ class _UpdateNoticeHostState extends State<_UpdateNoticeHost>
               final v = _enter.value;
               final rise = motion.reduce ? 0.0 : (1 - v) * 16;
               return IgnorePointer(
-                ignoring: !widget.check.visible,
+                ignoring: !_visible,
                 child: Opacity(
                   key: webUpdateNoticeFadeKey,
                   opacity: v.clamp(0.0, 1.0),

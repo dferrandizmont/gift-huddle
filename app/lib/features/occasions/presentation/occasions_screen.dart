@@ -31,10 +31,13 @@ import '../../../core/widgets/header_button.dart';
 import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/pane_list_row.dart';
 import '../../../core/widgets/pointer_surface.dart';
+import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../deliveries/presentation/pending_deliveries_card.dart';
+import '../../family/application/deliveries.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
@@ -52,6 +55,7 @@ import '../../gifts/presentation/add_gift_button.dart';
 import '../../gifts/presentation/gift_editor_screen.dart';
 import '../../web_board/presentation/web_budget_card.dart';
 import '../../web_device/application/web_app_provider.dart';
+import '../application/occasion_add_action.dart';
 import '../application/occasion_rows.dart';
 import 'budget_screen.dart';
 import 'occasion_detail_screen.dart';
@@ -137,6 +141,7 @@ class OccasionsWorkspace extends ConsumerWidget {
           if (id == null) {
             return;
           }
+          if (ref.read(occasionAddActionProvider).run(id)) return;
           unawaited(
             id == kBudgetRowId
                 ? openGiftEditor(sheetContext, chooseRecipient: true)
@@ -245,6 +250,21 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
     // se desliza hasta su nuevo puesto (`MoveSlide`).
     var order = 1;
     var slot = 0;
+    // Cada tarjeta habla de la próxima celebración: sus regalos y, si no es de
+    // este año, su año en el nombre.
+    final titles = <String, String>{};
+    final giftCounts = <String, int>{};
+    for (final o in ordered) {
+      final year = nextDateOf(o, now)?.year ?? o.year;
+      titles[o.id] = year == null || year == now.year
+          ? labels.of(o)
+          : l10n.occasionOfYear(labels.of(o), year);
+      giftCounts[o.id] = year == null
+          ? view.gifts.where((g) => g.occasionId == o.id).length
+          : ref
+                .watch(editionGiftsProvider((occasionId: o.id, year: year)))
+                .length;
+    }
     final rows = <AnimatedRowItem>[
       for (final o in ordered)
         AnimatedRowItem(
@@ -271,10 +291,8 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                   index: order++,
                   child: _OccasionRow(
                     occasion: o,
-                    title: labels.of(o),
-                    giftCountValue: view.gifts
-                        .where((g) => g.occasionId == o.id)
-                        .length,
+                    title: titles[o.id]!,
+                    giftCountValue: giftCounts[o.id]!,
                     wishCountValue: wishCounts.ofOccasion(o.id),
                     now: now,
                     panes: panes,
@@ -345,13 +363,12 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
     // En tablet, una columna de 640 centrada en el panel: la lista lleva el
     // margen como relleno (se sigue desplazando al arrastrar por los lados).
     // En el móvil el margen es cero.
-    return AddGiftFabScope(
+    // Apuntar un regalo sin ir antes a la persona. Con dos paneles, el botón
+    // es el del detalle (para esa ocasión).
+    final hasFab = occasions.isNotEmpty && !panes;
+    final page = AddGiftFabScope(
       child: Scaffold(
-        // Apuntar un regalo sin ir antes a la persona. Con dos paneles, el botón
-        // es el del detalle (para esa ocasión).
-        floatingActionButton: occasions.isEmpty || panes
-            ? null
-            : const AddGiftButton(),
+        floatingActionButton: hasFab ? const AddGiftButton() : null,
         // Los bloques están sobre el fondo de pantalla: entran sin capas
         // fuera de pantalla.
         body: StaggerScope(
@@ -435,6 +452,10 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.stretch,
                                     children: [
+                                      const StaggerItem(
+                                        index: 0,
+                                        child: PendingDeliveriesCard(),
+                                      ),
                                       if (budgetCard != null)
                                         StaggerItem(
                                           index: 0,
@@ -457,13 +478,13 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
                                       // y qué hacer.
                                       if (!panes)
                                         const GiftsUnavailableNote(
-                                        padding: EdgeInsets.fromLTRB(
-                                          16,
-                                          0,
-                                          16,
-                                          12,
+                                          padding: EdgeInsets.fromLTRB(
+                                            16,
+                                            0,
+                                            16,
+                                            12,
+                                          ),
                                         ),
-                                      ),
                                       if (ref.watch(
                                         giftsHiddenByRemovalProvider,
                                       ))
@@ -503,6 +524,11 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
           ),
         ),
       ),
+    );
+    // Los avisos (el «Deshacer» de las entregas) suben sobre el «+».
+    return SnackBarClearance(
+      bottom: hasFab ? SnackBarClearance.overFab : 0,
+      child: page,
     );
   }
 }
@@ -559,7 +585,11 @@ class _OccasionRow extends ConsumerWidget {
     final giftsText = reading.pending && giftCountValue == 0
         ? [
             if (wishCountValue > 0) l10n.wishCount(wishCountValue),
-            giftsSlotText(l10n, reading),
+            giftsSlotText(
+              l10n,
+              reading,
+              reconnect: ref.watch(giftsReconnectProvider),
+            ),
           ].where((part) => part.isNotEmpty).join(' · ')
         : wishCountValue == 0 && ref.watch(giftsHiddenByRemovalProvider)
         ? l10n.giftsHiddenTitle

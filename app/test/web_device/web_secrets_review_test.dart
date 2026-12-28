@@ -3,17 +3,23 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
+import 'package:regalos/core/sync/envelope.dart' show seal;
+import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
+import 'package:regalos/core/sync/key_bundle.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/wish.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/core/sync/protected_doc.dart' show openScope;
+import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import 'package:regalos/features/web_device/application/pending_queue.dart';
+import 'package:regalos/features/web_device/application/web_sync_engine.dart';
 
 import '../sync/v2_harness.dart';
 import 'web_engine_support.dart';
-import 'web_secrets_test.dart' show protectNora;
+import 'web_secrets_test.dart' show noraKey, protectNora;
 
 /// Un segundo móvil de Aritz (la tableta), en la familia y avalando también
 /// la web.
@@ -69,7 +75,317 @@ Future<WebHarness> ready() async {
   return h;
 }
 
+Future<void> publishLegacySlot(
+  WebHarness h,
+  SealedSlot slot, {
+  MemoryV2Phone? writer,
+  List<KeyBundle> packages = const [],
+}) async {
+  final phone = writer ?? h.phone;
+  final result = await h.client.putList(
+    phone.auth,
+    version: h.worker.versionOf(kV2Sync)!,
+    body: V2SnapshotUpload(
+      common: await seal(
+        doc: h.phone.doc.toJson(),
+        listId: kV2List,
+        fromNode: phone.identity.deviceId,
+        at: '2026-11-13T12:00:00Z',
+        key: h.phone.familyKey,
+      ),
+      registry: h.phone.reg.toJson(),
+      keyPackages: packages.map((p) => p.toJson()).toList(),
+      slots: [
+        V2SlotChange(
+          personId: slot.header.personId,
+          deviceId: slot.header.writer,
+          data: slot.bytes,
+        ),
+      ],
+    ),
+  );
+  expect(result, isA<V2WriteOk>());
+}
+
 void main() {
+  const off = PolicyState(hideOwnGifts: false, rev: 2);
+
+  for (final (webPerson, otherPerson, hasWrongKey) in [
+    ('aritz', 'leo', false),
+    ('leo', 'aritz', false),
+    ('aritz', 'leo', true),
+  ]) {
+    test(
+      'C1: manifest protects late gifts with no opened scope ($webPerson, wrong key: $hasWrongKey)',
+      () async {
+        final h = WebHarness(webPerson: webPerson);
+        addTearDown(h.close);
+        await h.setup();
+        expect(
+          h.engine.candidate!.record(Collections.gifts, 'gift'),
+          isNotNull,
+        );
+        h.phone
+          ..addGift('late', 'nora', 'Libro')
+          ..addGift('own', webPerson, 'Cometa')
+          ..addGift('other', otherPerson, 'Puzle');
+        final writer = h.phone.identity.deviceId;
+        final slot = await SealedSlot.seal(
+          writerKeys: h.phone.keys,
+          writer: writer,
+          revision: 1,
+          key: noraKey([writer]),
+          policy: off,
+          doc: FamilyDoc.empty(kV2List),
+        );
+        await publishLegacySlot(
+          h,
+          slot,
+          packages: [
+            if (hasWrongKey)
+              await KeyBundle.sealSurpriseKeyForOwnWeb(
+                sender: h.phone.keys,
+                view: await h.phone.view(),
+                toDevice: h.engine.auth.deviceId,
+                key: SurpriseKey(
+                  personId: 'nora',
+                  epoch: 1,
+                  bytes: List.filled(32, 43),
+                  audience: [writer],
+                ),
+              ),
+          ],
+        );
+        await h.engine.sync();
+
+        expect(h.engine.secrets.view != null, webPerson == 'aritz');
+        expect(h.engine.secretsOpen, isFalse);
+        expect(
+          h.engine.secrets.keyring.people,
+          hasWrongKey ? {'nora'} : isEmpty,
+        );
+        expect(h.engine.secrets.slots.people, hasWrongKey ? {'nora'} : isEmpty);
+        final visible = h.engine.candidate!;
+        expect(visible.record(Collections.gifts, 'gift'), isNull);
+        expect(visible.record(Collections.gifts, 'late'), isNull);
+        expect(visible.record(Collections.gifts, 'own'), isNull);
+        expect(visible.record(Collections.gifts, 'other')?['title'], 'Puzle');
+        expect(
+          (await h.remote()).record(Collections.gifts, 'late')?['title'],
+          'Libro',
+        );
+      },
+    );
+  }
+
+  test(
+    'C1: readable deactivation restores public gifts and keeps tombstones',
+    () async {
+      final h = WebHarness(webPerson: 'aritz');
+      addTearDown(h.close);
+      await h.setup();
+      final phone = h.phone;
+      final writer = phone.identity.deviceId;
+      final key = noraKey([writer]);
+      final package = await KeyBundle.sealSurpriseKeyForOwnWeb(
+        sender: phone.keys,
+        view: await phone.view(),
+        toDevice: h.engine.auth.deviceId,
+        key: key,
+      );
+      const on = PolicyState(hideOwnGifts: true, rev: 1);
+      phone
+        ..addGift('late', 'nora', 'Libro')
+        ..addGift('deleted', 'nora', 'Cometa');
+      phone.doc = writePublishedPolicy(phone.doc, phone.clock, 'nora', on);
+      final scope = FamilyDoc.empty(kV2List)
+          .set(phone.clock, Collections.gifts, 'secret', {
+            'recipientId': 'nora',
+            'title': 'Patinete',
+            'status': 'idea',
+            'year': 2026,
+          });
+      await publishLegacySlot(
+        h,
+        await SealedSlot.seal(
+          writerKeys: phone.keys,
+          writer: writer,
+          revision: 1,
+          key: key,
+          policy: on,
+          doc: scope,
+        ),
+        packages: [package],
+      );
+      await h.engine.sync();
+      expect(h.engine.candidate!.record(Collections.gifts, 'late'), isNull);
+      expect(
+        h.engine.candidate!.record(Collections.gifts, 'secret')?['title'],
+        'Patinete',
+      );
+
+      phone.doc = writePublishedPolicy(
+        phone.doc,
+        phone.clock,
+        'nora',
+        off,
+      ).delete(phone.clock, Collections.gifts, 'deleted');
+      final disabled = await SealedSlot.seal(
+        writerKeys: phone.keys,
+        writer: writer,
+        revision: 2,
+        key: key,
+        policy: off,
+        doc: scope.delete(phone.clock, Collections.gifts, 'secret'),
+      );
+      await publishLegacySlot(h, disabled, packages: [package]);
+      await h.engine.sync();
+      expect(h.engine.secrets.openedPeople, {'nora'});
+      expect(
+        h.engine.candidate!.record(Collections.gifts, 'late')?['title'],
+        'Libro',
+      );
+      expect(
+        h.engine.candidate!.record(Collections.gifts, 'deleted')?.isDeleted,
+        isTrue,
+      );
+      expect(
+        h.engine.candidate!.record(Collections.gifts, 'secret')?.isDeleted,
+        isTrue,
+      );
+
+      phone.doc = phone.doc.set(phone.clock, Collections.policies, 'nora', {
+        kPolicyRevField: 'invalid',
+      });
+      await publishLegacySlot(h, disabled, packages: [package]);
+      await h.engine.sync();
+      expect(h.engine.secrets.opened['nora']?.authenticatedPolicy, off);
+      expect(h.engine.candidate!.record(Collections.gifts, 'late'), isNull);
+      expect(
+        h.engine.candidate!.record(Collections.gifts, 'deleted')?.isDeleted,
+        isTrue,
+      );
+      expect(
+        (await h.remote()).record(Collections.gifts, 'late')?['title'],
+        'Libro',
+      );
+    },
+  );
+
+  test('C1: a partial reader requires verified coverage before showing public gifts', () async {
+    final h = WebHarness(webPerson: 'aritz');
+    addTearDown(h.close);
+    await h.setup();
+    final phone = h.phone;
+    final tablet = await aritzTablet(h);
+    final writer = phone.identity.deviceId;
+    final otherWriter = tablet.identity.deviceId;
+    final key = noraKey([writer]);
+    final otherKey = SurpriseKey(
+      personId: 'nora',
+      epoch: 1,
+      bytes: List.filled(32, 43),
+      audience: [otherWriter],
+    );
+    final package = await KeyBundle.sealSurpriseKeyForOwnWeb(
+      sender: phone.keys,
+      view: await phone.view(),
+      toDevice: h.engine.auth.deviceId,
+      key: key,
+    );
+    final privateGift = FamilyDoc.empty(kV2List)
+        .set(phone.clock, Collections.gifts, 'secret', {
+          'recipientId': 'nora',
+          'title': 'Patinete',
+          'status': 'idea',
+          'year': 2026,
+        });
+    final old = await SealedSlot.seal(
+      writerKeys: tablet.keys,
+      writer: otherWriter,
+      revision: 1,
+      key: otherKey,
+      policy: off,
+      doc: FamilyDoc.empty(kV2List),
+    );
+    Future<SealedSlot> sealReadable(
+      int revision, {
+      Map<String, SlotVersion> seen = const {},
+    }) => SealedSlot.seal(
+      writerKeys: phone.keys,
+      writer: writer,
+      revision: revision,
+      key: key,
+      policy: off,
+      doc: privateGift,
+      seen: seen,
+    );
+    final readable = await sealReadable(1);
+    await publishLegacySlot(h, readable, packages: [package]);
+    await publishLegacySlot(h, old, writer: tablet, packages: [package]);
+    await h.engine.sync();
+    expect(h.engine.secrets.opened['nora']?.unreadableWriters, [otherWriter]);
+    expect(h.engine.candidate!.record(Collections.gifts, 'gift'), isNull);
+    expect(
+      h.engine.candidate!.record(Collections.gifts, 'secret')?['title'],
+      'Patinete',
+    );
+
+    await publishLegacySlot(
+      h,
+      await sealReadable(2, seen: {otherWriter: old.header.version}),
+      packages: [package],
+    );
+    await h.engine.sync();
+    expect(h.engine.secrets.opened['nora']?.coveredWriters, [otherWriter]);
+    expect(h.engine.secrets.opened['nora']?.unreadableWriters, isEmpty);
+    expect(
+      h.engine.candidate!.record(Collections.gifts, 'gift')?['title'],
+      'Bufanda',
+    );
+
+    final invalid = await SealedSlot.seal(
+      writerKeys: phone.keys,
+      writer: otherWriter,
+      revision: 2,
+      key: otherKey,
+      policy: off,
+      doc: FamilyDoc.empty(kV2List),
+    );
+    await publishLegacySlot(h, invalid, writer: tablet, packages: [package]);
+    await h.engine.sync();
+    expect(h.engine.secrets.opened['nora']?.unreadableWriters, isEmpty);
+    expect(h.engine.secrets.unverifiedSlotPeople, {'nora'});
+    expect(h.engine.candidate!.record(Collections.gifts, 'gift'), isNull);
+    expect(
+      h.engine.candidate!.record(Collections.gifts, 'secret')?['title'],
+      'Patinete',
+    );
+  });
+
+  test('a failed slot download leaves the previous snapshot intact', () async {
+    final h = await ready();
+    final engine = WebSyncEngine(
+      transport: SyncV2Client(
+        base: h.client.base,
+        sendRequest: (method, uri, {body, headers = const {}}) {
+          if (method == 'GET' && uri.path.contains('/slots/')) {
+            throw const SyncTransportException(SyncFailure.network, 'cut');
+          }
+          return h.worker.send(method, uri, body: body, headers: headers);
+        },
+      ),
+      vault: h.vault,
+      queue: h.queue,
+      commonV2Ready: false,
+    );
+    addTearDown(engine.stop);
+    final previous = (h.vault.opened.data['snapshot'] as Map)['version'];
+    await expectLater(engine.sync(), throwsA(isA<SyncTransportException>()));
+    expect(engine.version, 0);
+    expect((h.vault.opened.data['snapshot'] as Map)['version'], previous);
+  });
+
   test('recogida transitiva: la tableta de Aritz no vuelve a recoger lo que '
       'ya recogió el móvil', () async {
     final h = await ready();

@@ -428,6 +428,13 @@ void main() {
           'message',
           web.MessageEvent(
             'message',
+            web.MessageEventInit(data: '{"type":"hello","version":6}'.toJS),
+          ),
+        );
+        socket.emit(
+          'message',
+          web.MessageEvent(
+            'message',
             web.MessageEventInit(data: '{"type":"version","version":7}'.toJS),
           ),
         );
@@ -440,6 +447,10 @@ void main() {
         );
         await done.future;
         expect(events.first, isA<SyncOpenEvent>());
+        expect(
+          events[1],
+          isA<SyncHelloEvent>().having((event) => event.version, 'version', 6),
+        );
         expect(events.whereType<SyncVersionEvent>().single.version, 7);
         expect(events.last, last);
         expect(socket.listeners, isEmpty);

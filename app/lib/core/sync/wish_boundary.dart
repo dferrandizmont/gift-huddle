@@ -17,6 +17,8 @@ const Set<String> kWishPlanOnlyFields = {
   'claimantPersonId',
   'purchaseUrl',
   'giverNote',
+  'reservedYear',
+  'reservedOccasionId',
 };
 
 /// Finalidad de los datos al cruzar la frontera de un documento.

@@ -66,6 +66,7 @@ class PendingEntry {
     this.setAside = false,
     this.blockingDevicePersonNames,
     this.giftPeople = const {},
+    this.giftSourceSalts = const {},
     this.undoGiftId,
     this.publishAfter,
     this.newGifts = const {},
@@ -122,6 +123,9 @@ class PendingEntry {
   /// Original and proposed recipients, including deletions and moves. These
   /// survive remote changes which can otherwise erase the original recipient.
   final Map<String, List<String>> giftPeople;
+
+  /// Salts of visible gifts at edit time, kept inside the encrypted entry.
+  final Map<String, String> giftSourceSalts;
   final String? undoGiftId;
   final DateTime? publishAfter;
 
@@ -135,6 +139,7 @@ class PendingEntry {
     bool? setAside,
     List<String>? blockingDevicePersonNames,
     Map<String, List<String>>? giftPeople,
+    Map<String, String>? giftSourceSalts,
     String? undoGiftId,
     bool clearUndo = false,
     DateTime? publishAfter,
@@ -155,6 +160,7 @@ class PendingEntry {
     blockingDevicePersonNames:
         blockingDevicePersonNames ?? this.blockingDevicePersonNames,
     giftPeople: giftPeople ?? this.giftPeople,
+    giftSourceSalts: giftSourceSalts ?? this.giftSourceSalts,
     undoGiftId: clearUndo ? null : (undoGiftId ?? this.undoGiftId),
     publishAfter: clearUndo ? null : (publishAfter ?? this.publishAfter),
     newGifts: newGifts ?? this.newGifts,
@@ -181,6 +187,7 @@ class PendingQueue {
   Future<String> add(
     FamilyDoc delta, {
     Map<String, List<String>> giftPeople = const {},
+    Map<String, String> giftSourceSalts = const {},
     String? undoGiftId,
     DateTime? publishAfter,
     Set<String> newGifts = const {},
@@ -191,18 +198,13 @@ class PendingQueue {
     bool setAside = false,
     String? legacyInboxPerson,
     Map<String, GiftMove> moves = const {},
-  }) => vault.serial(() async {
-    final current = await _current();
-    final open = vault.opened;
-    final marks = await _marks(current);
-    final nextRevision = ((marks['queueRevision'] as int?) ?? 0) + 1;
-    marks['queueRevision'] = nextRevision;
-    final id = encodeBase64Url(vault.crypto.randomBytes(16));
-    final entry = PendingEntry(
-      id,
+  }) async => (await addBatch([
+    PendingEntry(
+      '',
       delta,
       setAside: setAside,
       giftPeople: giftPeople,
+      giftSourceSalts: giftSourceSalts,
       undoGiftId: undoGiftId,
       publishAfter: publishAfter,
       newGifts: newGifts,
@@ -210,29 +212,42 @@ class PendingQueue {
       newPlans: newPlans,
       kind: kind,
       commonV4: commonV4,
-      queueRevision: nextRevision,
       legacyInboxPerson: legacyInboxPerson,
       moves: moves,
-    );
-    final sealed = await vault.crypto.seal(
-      _encodeEntry(entry),
-      open.key,
-      open.header,
-      'queue',
-      id,
-    );
-    final sealedMarks = await vault.crypto.seal(
-      marks,
-      open.key,
-      open.header,
-      'blocked',
-    );
-    await _write(
-      current,
-      current.copy(entries: {...current.entries, id: sealed}, marks: sealedMarks),
-    );
-    return id;
-  });
+    ),
+  ])).single;
+
+  /// Stores all parts of one local action in a single vault replacement.
+  Future<List<String>> addBatch(List<PendingEntry> entries) => vault.serial(
+    () async {
+      final current = await _current();
+      final open = vault.opened;
+      final marks = await _marks(current);
+      var revision = (marks['queueRevision'] as int?) ?? 0;
+      final stored = {...current.entries};
+      final ids = <String>[];
+      for (final entry in entries) {
+        final id = encodeBase64Url(vault.crypto.randomBytes(16));
+        ids.add(id);
+        stored[id] = await vault.crypto.seal(
+          _encodeEntry(entry.copyWith(queueRevision: ++revision)),
+          open.key,
+          open.header,
+          'queue',
+          id,
+        );
+      }
+      marks['queueRevision'] = revision;
+      final sealedMarks = await vault.crypto.seal(
+        marks,
+        open.key,
+        open.header,
+        'blocked',
+      );
+      await _write(current, current.copy(entries: stored, marks: sealedMarks));
+      return ids;
+    },
+  );
 
   static VaultJson _encodeEntry(PendingEntry entry) {
     final hasRg4Private =
@@ -254,6 +269,8 @@ class PendingQueue {
       if (entry.blockingDevicePersonNames != null)
         'blockingDevicePersonNames': entry.blockingDevicePersonNames,
       'giftPeople': entry.giftPeople,
+      if (entry.giftSourceSalts.isNotEmpty)
+        'giftSourceSalts': entry.giftSourceSalts,
       'undoGiftId': ?entry.undoGiftId,
       if (entry.newGifts.isNotEmpty)
         'newGifts': (entry.newGifts.toList()..sort()),
@@ -301,6 +318,9 @@ class PendingQueue {
         for (final e in ((value['giftPeople'] as Map?) ?? {}).entries)
           e.key as String: (e.value as List).cast<String>(),
       },
+      giftSourceSalts:
+          (value['giftSourceSalts'] as Map?)?.cast<String, String>() ??
+          const {},
       newGifts: {
         for (final id in (value['newGifts'] as List?) ?? const [])
           if (id is String) id,
@@ -374,6 +394,8 @@ class PendingQueue {
   /// optionally updates encrypted vault [OpenVault.data] in a single IndexedDB
   /// transaction.
   Future<void> rewriteAtomic({
+    Set<String> rememberBlockedPeople = const {},
+    void Function()? check,
     required ({
       Map<String, PendingEntry?> entries,
       Map<String, Object> acknowledgements,
@@ -412,16 +434,25 @@ class PendingQueue {
       }
     }
     VaultJson? nextMarks = current.marks;
-    if (rewrite.acknowledgements.isNotEmpty) {
+    if (rewrite.acknowledgements.isNotEmpty ||
+        rememberBlockedPeople.isNotEmpty) {
       final marks = await _marks(current);
+      final blocked = (marks['blocked'] as List).cast<String>().toSet();
+      final before = blocked.length;
+      blocked.addAll(rememberBlockedPeople);
+      marks['blocked'] = blocked.toList()..sort();
       (marks['acks'] as Map).addAll(rewrite.acknowledgements);
-      _compactAcks(marks);
-      nextMarks = await vault.crypto.seal(
-        marks,
-        open.key,
-        open.header,
-        'blocked',
-      );
+      final compacted = _compactAcks(marks);
+      if (blocked.length != before ||
+          compacted ||
+          rewrite.acknowledgements.isNotEmpty) {
+        nextMarks = await vault.crypto.seal(
+          marks,
+          open.key,
+          open.header,
+          'blocked',
+        );
+      }
     }
     return (
       next: rewrite.entries.isEmpty && identical(nextMarks, current.marks)
@@ -429,7 +460,7 @@ class PendingQueue {
           : current.copy(entries: nextEntries, marks: nextMarks),
       data: rewrite.data,
     );
-  });
+  }, check: check);
 
   /// Durable cancellation of an undoable action; no server receipt is created.
   Future<bool> undoGiftDelete(String giftId, DateTime at) =>

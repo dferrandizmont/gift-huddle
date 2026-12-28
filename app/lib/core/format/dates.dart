@@ -10,6 +10,10 @@ String shortDayMonth(int month, int day, String locale) =>
 String longDayMonth(int month, int day, String locale) =>
     DateFormat.MMMMd(locale).format(DateTime(2028, month, day));
 
+/// Fecha de un día concreto con su año: «25 de diciembre de 2026».
+String fullDate(DateTime date, String locale) =>
+    DateFormat.yMMMMd(locale).format(date);
+
 /// Fecha corta de un día concreto: «24 dic».
 String shortDate(DateTime date, String locale) =>
     DateFormat.MMMd(locale).format(date);

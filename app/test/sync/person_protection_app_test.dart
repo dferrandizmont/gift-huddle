@@ -2303,6 +2303,60 @@ void main() {
       await exchange(a, b);
       await a.controller.retryPendingProtectedGifts('nora');
       expect(
+        (await a.store.readScope('nora'))!
+            .record(Collections.gifts, 'g')?.isDeleted,
+        isTrue,
+        reason: 'exchanging local seals does not confirm an upload',
+      );
+
+      final local = await localFor(a);
+      final worker = FakeWorkerV2();
+      final client = worker.client();
+      final engine = SyncV2Engine(
+        transport: client,
+        local: local,
+        withinLock: a.phone.container.read(v2FamilyLockProvider).run,
+        delayMigration: (_) async {},
+      );
+      await engine.ensureCreated();
+      worker.addCredentialForTesting(
+        local.identity.syncId,
+        family.leo.id,
+        family.leo.keys.serviceCredential,
+      );
+      final slots = await a.store.readSlots();
+      for (final phone in [family.aritz, family.leo]) {
+        final auth = V2Auth(
+          syncId: local.identity.syncId,
+          deviceId: phone.id,
+          credential: phone.keys.serviceCredential,
+        );
+        final snapshot = (await client.getList(auth) as V2GetOk).snapshot;
+        expect(
+          await client.putList(
+            auth,
+            version: snapshot.version,
+            body: V2SnapshotUpload(
+              common: snapshot.common,
+              registry: snapshot.registry as Map<String, Object?>,
+              keyPackages: snapshot.keyPackages,
+              slots: [
+                V2SlotChange(
+                  personId: 'nora',
+                  deviceId: phone.id,
+                  data: slots.slotOf('nora', phone.id)!.bytes,
+                ),
+              ],
+            ),
+          ),
+          isA<V2WriteOk>(),
+        );
+      }
+      await a.controller.upsertRecipient(
+        Recipient(id: 'leo', name: 'Leo 2', colorIndex: 2, archived: false),
+      );
+      expect((await engine.sync()).publishedPeople, contains('nora'));
+      expect(
         (await a.store.readScope('nora'))!.record(Collections.gifts, 'g'),
         isNull,
         reason: 'tombstone compacted',

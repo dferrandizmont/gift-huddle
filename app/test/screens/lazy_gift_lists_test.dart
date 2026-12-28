@@ -112,7 +112,7 @@ void main() {
     await _seed(tester, phone);
     await tapLabel(tester, 'Ocasiones');
     final paints = await _paintsDuring(() async {
-      await tester.tap(find.text('Reyes').first);
+      await tester.tap(find.text('Reyes 2027').first);
       await _entrance(tester);
     });
     expect(paints['Por persona'], 1);

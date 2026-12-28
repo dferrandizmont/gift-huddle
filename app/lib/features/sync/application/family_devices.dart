@@ -85,12 +85,14 @@ Future<List<FamilyDeviceRow>> familyDeviceRows(
   String? selfName,
   FamilyDoc? common,
   Set<String> activePhones = const {},
+  Set<String> departedPhones = const {},
 }) async {
   final name = selfName?.trim();
   final inactiveWebs = {for (final web in view.inactiveWebs) web.deviceId};
   final rows = [
     for (final device in [
-      for (final id in view.members) view.member(id)!,
+      for (final id in view.members)
+        if (!departedPhones.contains(id)) view.member(id)!,
       ...view.inactiveWebs,
     ])
       FamilyDeviceRow(
@@ -145,6 +147,35 @@ Future<RegistryView> localView(SyncV2Local local) async =>
       mySigningKey: local.keys.publicKeys.signing,
       livePeople: livePeopleOf(await local.common()),
     );
+
+Iterable<String> _activeWebCredentials(V2Snapshot snapshot, String mobileId) =>
+    snapshot.devices
+        .where(
+          (device) =>
+              device.role == 'web' &&
+              !device.revoked &&
+              device.approvedBy == mobileId,
+        )
+        .map((device) => device.deviceId);
+
+void updatePendingEraseWebs(
+  Set<String> pending,
+  V2Snapshot snapshot,
+  String mobileId,
+) {
+  final active = {
+    ..._activeWebCredentials(snapshot, mobileId),
+    for (final device in snapshot.devices)
+      if (device.role == 'web' &&
+          !device.revoked &&
+          device.approvedBy == null &&
+          pending.contains(device.deviceId))
+        device.deviceId,
+  };
+  pending
+    ..clear()
+    ..addAll(active);
+}
 
 /// Si en el servidor queda algún otro móvil con acceso a la lista (una
 /// credencial sin revocar que no es la de este). Sin ninguno, este es el
@@ -230,17 +261,21 @@ Future<RegistryChange> queueDeviceRemoval({
 /// revocación.
 /// Con [handoffWebCommon] desactivado solo se hacen las revocaciones remotas,
 /// para que una salida con timeout pueda acabar tras sustituir la familia.
+/// [beforeEraseRequest] guards each request against the erase deadline.
 Future<void> leaveFamily({
   required SyncV2Transport transport,
   required SyncV2Local local,
   V2Snapshot? snapshot,
   Future<T> Function<T>(Future<T> Function())? withinRoundLock,
   bool handoffWebCommon = true,
+  void Function()? beforeEraseRequest,
+  Set<String>? pendingEraseWebs,
 }) async {
   final auth = _auth(local);
   final floor = await local.commonFormatFloor();
   if (floor < kCommonEnvelopeV4Version &&
       (snapshot?.minCommonFormat ?? floor) < kCommonEnvelopeV4Version) {
+    beforeEraseRequest?.call();
     await transport.revoke(auth, auth.deviceId);
   } else {
     const handoffIncomplete = SyncTransportException(
@@ -249,12 +284,19 @@ Future<void> leaveFamily({
     );
     for (var attempt = 0; ; attempt++) {
       if (snapshot == null) {
+        beforeEraseRequest?.call();
         final got = await transport.getList(auth);
-        if (got is V2GetNotFound) throw const V2ListGoneException();
+        if (got is V2GetNotFound) {
+          pendingEraseWebs?.clear();
+          throw const V2ListGoneException();
+        }
         if (got is! V2GetOk) {
           throw const SyncTransportException(SyncFailure.protocol, '304');
         }
         snapshot = got.snapshot;
+      }
+      if (pendingEraseWebs != null) {
+        updatePendingEraseWebs(pendingEraseWebs, snapshot, auth.deviceId);
       }
       if (handoffWebCommon) {
         try {
@@ -312,6 +354,7 @@ Future<void> leaveFamily({
               )) {
             // A phone that has never seen the web's admission won't be able to
             // recover its common after this phone's credential is cut.
+            if (beforeEraseRequest != null) throw handoffIncomplete;
             final outcome = await SyncV2Engine(
               transport: transport,
               local: local,
@@ -347,17 +390,12 @@ Future<void> leaveFamily({
       }
       var version = snapshot.version;
       try {
-        for (final web in snapshot.devices) {
-          if (web.role == 'web' &&
-              !web.revoked &&
-              web.approvedBy == auth.deviceId) {
-            version = await transport.revoke(
-              auth,
-              web.deviceId,
-              ifVersion: version,
-            );
-          }
+        for (final web in _activeWebCredentials(snapshot, auth.deviceId)) {
+          beforeEraseRequest?.call();
+          version = await transport.revoke(auth, web, ifVersion: version);
+          pendingEraseWebs?.remove(web);
         }
+        beforeEraseRequest?.call();
         await transport.revoke(auth, auth.deviceId, ifVersion: version);
         break;
       } on V2RevokeStaleException {
@@ -366,5 +404,7 @@ Future<void> leaveFamily({
       }
     }
   }
-  if (handoffWebCommon) await retireDeviceNames(local, [auth.deviceId]);
+  if (handoffWebCommon && beforeEraseRequest == null) {
+    await retireDeviceNames(local, [auth.deviceId]);
+  }
 }

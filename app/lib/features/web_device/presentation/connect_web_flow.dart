@@ -3,12 +3,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/layout/content_width.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/motion/haptics.dart';
 import '../../../core/motion/success_mark.dart';
 import '../../../core/platform/secure_screen.dart' show kStoreBuild;
+import '../../../core/sync/pairing_v2.dart' show PairingException;
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
@@ -87,6 +89,9 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
 
   // Falló antes de que el anfitrión llegara a empezar (persona o QR).
   bool _startFailed = false;
+
+  /// El fallo es que este móvil aún no se ha vuelto a conectar con los demás.
+  bool _needsReconnect = false;
   bool _asking = false;
   bool _noticing = false;
 
@@ -165,13 +170,21 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
     if (!mounted) return;
     _person = self;
     _startFailed = false;
+    _needsReconnect = false;
     // Reposo antes de empezar: el estado puede ser el de un intento anterior.
     _controller.dismiss();
     _go(_Step.pairing);
     try {
       await _controller.startWeb(qr, guestPerson: _person);
-    } on Object {
-      if (mounted) setState(() => _startFailed = true);
+    } on Object catch (error) {
+      if (mounted) {
+        setState(() {
+          _startFailed = true;
+          _needsReconnect =
+              error is PairingException &&
+              error.message == 'reconnect_mobile_first';
+        });
+      }
     }
   }
 
@@ -254,6 +267,7 @@ class _ConnectWebScreenState extends ConsumerState<ConnectWebScreen> {
       ),
       _Step.pairing => _PairingStep(
         startFailed: _startFailed,
+        needsReconnect: _needsReconnect,
         onScanAgain: _scanAgain,
         onReadNotice: _askNotice,
         onClose: () => Navigator.of(context).maybePop(),
@@ -425,12 +439,14 @@ class _Message extends StatelessWidget {
 class _PairingStep extends ConsumerWidget {
   const _PairingStep({
     required this.startFailed,
+    required this.needsReconnect,
     required this.onScanAgain,
     required this.onReadNotice,
     required this.onClose,
   });
 
   final bool startFailed;
+  final bool needsReconnect;
   final VoidCallback onScanAgain;
   final VoidCallback onReadNotice;
   final VoidCallback onClose;
@@ -442,7 +458,14 @@ class _PairingStep extends ConsumerWidget {
     final controller = ref.read(pairingV2HostProvider.notifier);
     final Widget body;
     final Object step;
-    if (startFailed) {
+    if (startFailed && needsReconnect) {
+      step = 'failed';
+      body = _Failure(
+        text: l10n.connectWebReconnectFirst,
+        actionLabel: l10n.giftsReconnectAction,
+        onScanAgain: () => unawaited(context.push('/join')),
+      );
+    } else if (startFailed) {
       step = 'failed';
       body = _Failure(text: l10n.connectWebFailed, onScanAgain: onScanAgain);
     } else {

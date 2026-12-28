@@ -50,6 +50,7 @@ class RepartoCellStats {
     this.count = 0,
     this.bought = 0,
     this.cents = 0,
+    this.hasPrice = false,
     this.ids = const <String>[],
     this.settled = true,
   });
@@ -60,8 +61,11 @@ class RepartoCellStats {
   /// Los que ya están comprados (o más allá).
   final int bought;
 
-  /// Importe: lo gastado o, si aún no se ha gastado, lo previsto.
+  /// Total estimado: el precio real de cada regalo o, si falta, el previsto.
   final int cents;
+
+  /// Si algún regalo tiene precio, también de cero.
+  final bool hasPrice;
 
   /// Los ids de los regalos, por título.
   final List<String> ids;
@@ -82,10 +86,11 @@ class RepartoCellStats {
       other.count == count &&
       other.bought == bought &&
       other.cents == cents &&
+      other.hasPrice == hasPrice &&
       other.settled == settled;
 
   @override
-  int get hashCode => Object.hash(count, bought, cents, settled);
+  int get hashCode => Object.hash(count, bought, cents, hasPrice, settled);
 }
 
 /// Los tres estados de una celda, que se distinguen por la forma.
@@ -771,6 +776,7 @@ class _RepartoGridState extends State<RepartoGrid> {
         scaler: scaler,
         direction: Directionality.of(context),
         locale: Localizations.maybeLocaleOf(context),
+        verticalCap: _verticalCap(context),
       );
       final entries = _rows.entries;
       // En una tablet en vertical sobra alto: las filas crecen hasta llenarlo.
@@ -962,6 +968,19 @@ const double _verticalDotSpace = 15;
 /// Alto máximo de la cabecera con los nombres en vertical.
 const double _verticalHeaderMax = 220;
 
+/// Con la letra al doble o más y una ventana alta (una tablet en vertical),
+/// la cabecera puede crecer hasta un 30 % de ella, sin pasar de 360: con 220
+/// los nombres se quedaban en «Avis de …».
+double _verticalCap(BuildContext context) {
+  final window = MediaQuery.sizeOf(context);
+  // Solo en tablet: en el móvil la cabecera se comería las filas.
+  if (MediaQuery.textScalerOf(context).scale(12) <= 24 ||
+      window.shortestSide < 600) {
+    return _verticalHeaderMax;
+  }
+  return math.max(_verticalHeaderMax, math.min(360.0, window.height * 0.3));
+}
+
 /// Lo que sale de medir los nombres en vertical.
 class _VerticalFit {
   const _VerticalFit(this.height, this.lines);
@@ -1011,6 +1030,7 @@ RepartoLayout fitGiverNames({
   required TextScaler scaler,
   required TextDirection direction,
   Locale? locale,
+  double verticalCap = _verticalHeaderMax,
 }) {
   if (names.isEmpty || scaler.scale(12) / 12 <= 1.05) {
     return layout;
@@ -1023,6 +1043,7 @@ RepartoLayout fitGiverNames({
     scaler,
     locale,
     direction,
+    verticalCap,
   );
   var result = _fitCache[key];
   if (result == null) {
@@ -1033,6 +1054,7 @@ RepartoLayout fitGiverNames({
       scaler: scaler,
       direction: direction,
       locale: locale,
+      headerMax: verticalCap,
     );
     result = _FitResult(
       vertical,
@@ -1116,6 +1138,7 @@ _VerticalFit? _measureVertical({
   required TextScaler scaler,
   required TextDirection direction,
   Locale? locale,
+  double headerMax = _verticalHeaderMax,
 }) {
   fitGiverNamesMeasurements++;
   TextPainter paint(String text, {int? maxLines, double? maxWidth}) =>
@@ -1161,7 +1184,7 @@ _VerticalFit? _measureVertical({
     return null;
   }
   final twoLines = room >= 2 * lineHeight;
-  final cap = _verticalHeaderMax - _verticalDotSpace - 10;
+  final cap = headerMax - _verticalDotSpace - 10;
   var longest = 0.0;
   final lines = <int>[];
   for (final raw in names) {
@@ -2229,7 +2252,7 @@ class _RepartoCellState extends State<_RepartoCell> {
     if (s.count == 0) {
       return l10n.familyCellEmptyLabel(giverName, personName);
     }
-    final price = s.cents > 0
+    final price = s.hasPrice
         ? formatCents(s.cents, l10n.localeName)
         : l10n.familyNoPrice;
     final state = s.kind == RepartoCellKind.allBought
@@ -2669,6 +2692,7 @@ class _Footer extends StatelessWidget {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     var cents = 0;
+    var hasPrice = false;
     final perGiver = <String, int>{for (final g in givers) g.id: 0};
     for (final r in recipients) {
       for (final g in [...givers.map((g) => g.id), '']) {
@@ -2677,6 +2701,7 @@ class _Footer extends StatelessWidget {
           continue;
         }
         cents += s.cents;
+        hasPrice = hasPrice || s.hasPrice;
         if (perGiver.containsKey(g)) {
           perGiver[g] = perGiver[g]! + s.count;
         }
@@ -2699,37 +2724,43 @@ class _Footer extends StatelessWidget {
                     width: layout.leftWidth,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            l10n.familyTotalRow,
-                            style: _scaled(
-                              t.styles.metaStrong.copyWith(
-                                fontWeight: FontWeight.w700,
+                      // La etiqueta y su cifra se leen juntas: se oye que el
+                      // total es estimado.
+                      child: MergeSemantics(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            FitText(
+                              l10n.familyTotalRow,
+                              maxLines: 2,
+                              normalFloor: 0.8,
+                              style: _scaled(
+                                t.styles.metaStrong.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                                layout.textScale,
                               ),
-                              layout.textScale,
                             ),
-                          ),
-                          // Un importe no se corta con «…»: con letra grande
-                          // se encoge hasta caber.
-                          GiftFigure(
-                            hidden: unread,
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Text(
-                                cents > 0
-                                    ? formatCents(cents, l10n.localeName)
-                                    : l10n.familyNoPrice,
-                                maxLines: 1,
-                                style: t.styles.caption.copyWith(
-                                  fontSize: 11 * layout.textScale,
+                            // Un importe no se corta con «…»: con letra grande
+                            // se encoge hasta caber.
+                            GiftFigure(
+                              hidden: unread,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Text(
+                                  hasPrice
+                                      ? formatCents(cents, l10n.localeName)
+                                      : l10n.familyNoPrice,
+                                  maxLines: 1,
+                                  style: t.styles.caption.copyWith(
+                                    fontSize: 11 * layout.textScale,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -2804,7 +2835,12 @@ class _Legend extends StatelessWidget {
       children: [
         mark,
         SizedBox(width: 6 * scale),
-        Text(text, style: t.styles.caption.copyWith(fontSize: 12 * scale)),
+        Flexible(
+          child: Text(
+            text,
+            style: t.styles.caption.copyWith(fontSize: 12 * scale),
+          ),
+        ),
       ],
     );
     final markWidth = 16 * scale;

@@ -171,6 +171,10 @@ function openSocket(id: Setup, key: string) {
   return exports.default.fetch(new Request(`https://sync.test${id.path}/ws`, { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `gift-huddle.v2, bearer.${key}` } }));
 }
 
+function nextSocketMessage(ws: WebSocket): Promise<string> {
+  return new Promise((resolve) => ws.addEventListener("message", (event) => resolve(String(event.data)), { once: true }));
+}
+
 async function webPair(id: Setup, deviceId = "nora", version = 1) {
   const i = await invite(id, deviceId);
   const answer = { ...i.answer, guest: { ...i.answer.guest, d: deviceId, k: "web", p: "nora" } };
@@ -363,6 +367,9 @@ describe("web credentials and common-only writes", () => {
   it("notifies an open browser and a phone after either role writes", async () => {
     const id = await setup();
     const web = await webPair(id);
+    const before = await json<{ version: number }>(await call("GET", id.path, { key: web.guestKey }));
+    expect(before.version).toBe(2);
+    expect((await put(id, snapshot(), 2)).status).toBe(200);
     const browserResponse = await exports.default.fetch(new Request(`https://sync.test${id.path}/ws`, {
       headers: { Upgrade: "websocket", Origin: "https://web.gifthuddle.app", "Sec-WebSocket-Protocol": `gift-huddle.v2, bearer.${web.guestKey}` },
     }));
@@ -370,16 +377,17 @@ describe("web credentials and common-only writes", () => {
     expect(browserResponse.headers.get("Sec-WebSocket-Protocol")).toBe("gift-huddle.v2");
     const browser = browserResponse.webSocket!;
     const phone = (await openSocket(id, id.key)).webSocket!;
+    const greetings = Promise.all([nextSocketMessage(browser), nextSocketMessage(phone)]);
     browser.accept();
     phone.accept();
-    const next = (ws: WebSocket) => new Promise<string>((resolve) => ws.addEventListener("message", (event) => resolve(String(event.data)), { once: true }));
     try {
-      let received = Promise.all([next(browser), next(phone)]);
-      expect((await put(id, snapshot(), 2)).status).toBe(200);
-      expect(await received).toEqual(Array(2).fill(JSON.stringify({ type: "version", version: 3 })));
-      received = Promise.all([next(browser), next(phone)]);
-      expect((await call("PUT", `${id.path}/common`, { key: web.guestKey, headers: { "If-Match": '"3"' }, body: { common: "BBBB" } })).status).toBe(200);
+      expect((await greetings).map((text) => JSON.parse(text))).toEqual(Array(2).fill({ type: "hello", version: 3 }));
+      let received = Promise.all([nextSocketMessage(browser), nextSocketMessage(phone)]);
+      expect((await put(id, snapshot(), 3)).status).toBe(200);
       expect(await received).toEqual(Array(2).fill(JSON.stringify({ type: "version", version: 4 })));
+      received = Promise.all([nextSocketMessage(browser), nextSocketMessage(phone)]);
+      expect((await call("PUT", `${id.path}/common`, { key: web.guestKey, headers: { "If-Match": '"4"' }, body: { common: "BBBB" } })).status).toBe(200);
+      expect(await received).toEqual(Array(2).fill(JSON.stringify({ type: "version", version: 5 })));
     } finally {
       browser.close();
       phone.close();
@@ -486,8 +494,10 @@ describe("web credentials and common-only writes", () => {
       expect((await call("PUT", path, { key: web.guestKey, headers: { "If-Match": '"3"' }, body: { common: "BBBB", [extra]: [] } })).status).toBe(400);
     }
     const socket = (await openSocket(id, web.guestKey)).webSocket!;
+    const greeting = nextSocketMessage(socket);
     socket.accept();
-    const message = new Promise<string>((resolve) => socket.addEventListener("message", (event) => resolve(event.data as string), { once: true }));
+    expect(JSON.parse(await greeting)).toEqual({ type: "hello", version: 3 });
+    const message = nextSocketMessage(socket);
     const write = await call("PUT", path, { key: web.guestKey, headers: { "If-Match": '"3"' }, body: { common: "BBBB" } });
     expect(write.status).toBe(200); expect(write.headers.get("ETag")).toBe('"4"'); expect(await json(write)).toEqual({ version: 4 });
     expect(JSON.parse(await message)).toEqual({ type: "version", version: 4 }); socket.close();
@@ -1654,8 +1664,10 @@ describe("v2 pairing and revoke wins", () => {
     const closed = new Promise<CloseEvent>((resolve) => ws.addEventListener("close", resolve));
     ws.addEventListener("close", () => ws.close());
     const hostSocket = (await openSocket(id, id.key)).webSocket!;
+    const greeting = nextSocketMessage(hostSocket);
     hostSocket.accept();
-    const announced = new Promise<string>((resolve) => hostSocket.addEventListener("message", (e) => resolve(e.data as string)));
+    expect(JSON.parse(await greeting)).toEqual({ type: "hello", version: 2 });
+    const announced = nextSocketMessage(hostSocket);
 
     const owned = await invite(id, "leo", undefined, i.guestKey, "nora");
     const hosted = await invite(id, "leo");
@@ -3496,8 +3508,26 @@ describe("B7: pairing checkpoint", () => {
   it("an approval without a claim (older host) has no checkpoint", async () => {
     const id = await setup();
     const i = await pair(id);
+    expect((await readState(id)).credentials[1]).toMatchObject({ checkpointPending: true, checkpointUndelivered: true });
     expect((await call("GET", `${i.publicPath}/result`, { key: i.guestKey })).status).toBe(200);
+    expect((await readState(id)).credentials[1]).not.toHaveProperty("checkpointUndelivered");
     expect((await checkpoint(i)).status).toBe(404);
+  });
+
+  it("keeps delivery pending when checkpoint rows are missing or invalid", async () => {
+    const id = await setup();
+    const i = await answered(id);
+    const s = await current(id);
+    expect((await approveWith(id, i, s.version, s.claim)).status).toBe(200);
+    await runInDurableObject(listStub(id.syncId), (_o, st) => {
+      st.storage.sql.exec("UPDATE checkpoint SET data = 'BBBB' WHERE part = 'common'");
+    });
+    expect((await checkpoint(i)).status).toBe(404);
+    await runInDurableObject(listStub(id.syncId), (_o, st) => {
+      st.storage.sql.exec("DELETE FROM checkpoint WHERE part = 'registry'");
+    });
+    expect((await checkpoint(i)).status).toBe(404);
+    expect((await readState(id)).credentials[1]).toMatchObject({ checkpointPending: true, checkpointUndelivered: true });
   });
 
   it("keeps a committed checkpoint on host cancellation and removes it on expiry or host revocation", async () => {
@@ -3512,14 +3542,21 @@ describe("B7: pairing checkpoint", () => {
     const refused = await call("DELETE", a.privatePath, { key: id.key });
     expect(refused.status).toBe(409);
     expect(await json(refused)).toEqual({ error: "already_approved" });
-    expect((await checkpoint(a)).status).toBe(200);
-    expect((await readState(id)).credentials[1]).toMatchObject({ checkpointPending: true, revoked: false });
-    expect((await checkpoint(b)).status).toBe(200);
-    expect(await rows(id)).toBe(4);
-    // Expiry: the alarm drops the rows of an invitation that is gone.
+    // Collecting the result keeps both checkpoints pending.
     for (const guest of [a, b]) {
       expect((await call("GET", `${guest.publicPath}/result`, { key: guest.guestKey })).status).toBe(200);
     }
+    const resultOnly = (await readState(id)).credentials[2];
+    expect(resultOnly).toMatchObject({ checkpointPending: true, checkpointUndelivered: true, revoked: false });
+    expect((await checkpoint(a)).status).toBe(200);
+    const retry = await checkpoint(a);
+    expect(retry.status).toBe(200);
+    expect(await json(retry)).toEqual({ common: s.common, registry: s.registry });
+    const served = (await readState(id)).credentials[1];
+    expect(served).toMatchObject({ checkpointPending: true, revoked: false });
+    expect(served).not.toHaveProperty("checkpointUndelivered");
+    expect((await checkpoint(b)).status).toBe(200);
+    expect(await rows(id)).toBe(4);
     await runInDurableObject(listStub(id.syncId), (_o, st) => {
       st.storage.sql.exec("UPDATE invite SET expires_at = ?", Date.now() - 1);
     });
@@ -3527,6 +3564,9 @@ describe("B7: pairing checkpoint", () => {
     expect((await checkpoint(a)).status).toBe(404);
     expect((await checkpoint(b)).status).toBe(404);
     expect(await rows(id)).toBe(0);
+    const credentials = (await readState(id)).credentials;
+    expect(credentials[1]).toMatchObject({ checkpointPending: true, revoked: false });
+    expect(credentials[2]).toMatchObject({ checkpointPending: true, revoked: false });
     // Revoking the owner drops its invitations and their checkpoints.
     const nora = (await json<{ devices: unknown[] }>(await call("GET", id.path, { key: id.key }))).devices.length;
     expect(nora).toBe(3);
@@ -3565,7 +3605,10 @@ describe("B7: pairing checkpoint", () => {
     expect(await rows(id)).toBe(2);
     const first = await json(await call("GET", `${i.publicPath}/result`, { key: i.guestKey }));
     expect(await json(await call("GET", `${i.publicPath}/result`, { key: i.guestKey }))).toEqual(first);
+    expect((await checkpoint(i)).status).toBe(200);
+    expect((await readState(id)).credentials[1]!.checkpointPending).toBe(true);
     expect((await call("DELETE", `${i.publicPath}/checkpoint`, { key: i.guestKey })).status).toBe(204);
+    expect((await readState(id)).credentials[1]!.checkpointPending).toBe(false);
     expect(await rows(id)).toBe(0);
     expect((await checkpoint(i)).status).toBe(404);
     expect((await call("DELETE", `${i.publicPath}/checkpoint`, { key: i.guestKey })).status).toBe(404);

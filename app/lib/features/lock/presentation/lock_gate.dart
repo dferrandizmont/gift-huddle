@@ -43,6 +43,8 @@ class _LockGateState extends ConsumerState<LockGate>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   bool _covered = false;
   ReviewVisibility? _reviewVisibility;
+  final _appFocus = FocusNode();
+  FocusNode? _coveredFocus;
 
   /// El fundido de salida del overlay (0 a 1). En reposo vale 1.
   late final AnimationController _reveal = AnimationController(
@@ -107,6 +109,7 @@ class _LockGateState extends ConsumerState<LockGate>
     WidgetsBinding.instance.removeObserver(this);
     _revealTimer?.cancel();
     _safetyTimer?.cancel();
+    _appFocus.dispose();
     _reveal.dispose();
     super.dispose();
   }
@@ -211,6 +214,12 @@ class _LockGateState extends ConsumerState<LockGate>
       _Cover() || _RetryCover() => _OverlayKind.cover,
       _ => _OverlayKind.lock,
     };
+    if (hideApp && _lastKind == _OverlayKind.none) {
+      final focused = FocusManager.instance.primaryFocus;
+      if (focused?.ancestors.contains(_appFocus) ?? false) {
+        _coveredFocus = focused;
+      }
+    }
     if (kind == _OverlayKind.none) {
       if (_lastKind != _OverlayKind.none && _leaving == null) {
         // Acaba de irse un overlay: lo seguimos pintando mientras se va.
@@ -238,6 +247,22 @@ class _LockGateState extends ConsumerState<LockGate>
     _lastOverlay = overlay ?? _lastOverlay;
 
     final shown = overlay ?? _leaving;
+    if (_coveredFocus case final focused? when shown == null) {
+      _coveredFocus = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _lastKind != _OverlayKind.none) return;
+        final manager = FocusManager.instance..applyFocusChangesIfNeeded();
+        final current = manager.primaryFocus;
+        if (focused.context?.mounted == true &&
+            focused.canRequestFocus &&
+            focused.ancestors.contains(_appFocus) &&
+            (current == null ||
+                (current is FocusScopeNode &&
+                    focused.ancestors.contains(current)))) {
+          focused.requestFocus();
+        }
+      });
+    }
     final reviewVisibility = _reviewVisibility;
     if (reviewVisibility != null) {
       // The overlay can still be on screen after the PIN state is unlocked.
@@ -256,7 +281,20 @@ class _LockGateState extends ConsumerState<LockGate>
               reduce: _revealReduce,
               pending: _pending,
               role: _RevealRole.app,
-              child: widget.child,
+              child: Focus(
+                focusNode: _appFocus,
+                canRequestFocus: false,
+                skipTraversal: true,
+                includeSemantics: false,
+                descendantsAreFocusable: !hideApp,
+                onFocusChange: (hasFocus) {
+                  if (hasFocus &&
+                      FocusManager.instance.primaryFocus is! FocusScopeNode) {
+                    _coveredFocus = null;
+                  }
+                },
+                child: widget.child,
+              ),
             ),
           ),
         ),

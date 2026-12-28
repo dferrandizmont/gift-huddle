@@ -2,6 +2,38 @@
 
 All notable changes to Gift Huddle are listed here. Store versions may skip numbers.
 
+## 1.0.20 · 2026-12-28
+
+- **Deliveries.** Once a celebration has passed, "Review deliveries" marks everything that was given in two taps, and one "Undo" takes it back.
+- Each celebration now keeps its own gifts and budget: look back at earlier years, see what each person received, and move last year's ideas to the next one.
+- On a birthday's page, the age shown is the one reached on that birthday.
+- **Recovery code.** Your old words and files keep working until you confirm the new ones, even if you close the app halfway. If a change is cancelled, the app says that the new words no longer work and that you can repeat it. It also says when the service limits you and when you can try again, and a code that no longer exists lets you go back to the start, instead of saying that the list was recovered.
+- The last phone to stop syncing saves everybody's latest changes first.
+- **Delete everything.** The phone first tries, for up to ten seconds, to send what was pending and leave the family, and then always erases. If the family's server could not confirm it, or a browser you connected may still see the list, you are told what to do.
+- **Family phones.** A phone that left appears in one place only, two removals in a row no longer show a false error, and a removed phone says so, with a button to connect it again, instead of looking like an empty list.
+- Somebody who stopped syncing with an older version gets their person and their gifts back. A phone that uses the list on its own keeps seeing them after updating.
+- Families that had deleted or moved several surprises between syncs no longer get stuck changing to the new way of keeping surprises.
+- **Connection.** Pending changes are sent as soon as the phone is back online or you return to the app, and the app no longer says that everything is up to date while there is no connection. A phone whose clock was ahead no longer stops the others from receiving changes.
+- **Invitations.** Opening a new link after one that expired uses the new one. When the service asks to wait, there is a countdown and a "Cancel" button. A phone that used to be someone's says why it cannot invite another phone for them.
+- **Budget and "Who gives what".** Totals use what each gift cost, or its planned price until it is bought, and never count it twice. The total is labelled as estimated, and a price of 0 € no longer counts as "no price".
+- "Still to buy" says who is buying each gift, and a wish that somebody else has claimed can only be marked by them. The filters for status, buying and wrapping no longer mix.
+- Duplicate warnings also count the wishes somebody has already claimed. A claimed wish keeps its occasion and year if it is removed from the list.
+- Two people editing the same person, giver or date at once no longer overwrite each other. If what you were editing was deleted, you are told that your changes were not saved.
+- "It's a surprise" and "Visible to" now say what they really do, and a switch that could not be turned on is gone.
+- When "Save" fails, the cursor goes to the field that has to be corrected.
+- With the app locked, a keyboard no longer reaches the screen behind the PIN. An invitation opened while the PIN is checked no longer leaves it stuck.
+- Very large text, landscape and tablets: gifts, names, dates, counters and buttons are no longer cut or split.
+- "Family phones" and other lists no longer show a half-empty screen after changing in another tab, and deleting a person no longer leaves an empty page.
+- Days left are counted correctly when the clocks change.
+- **Web.** Gifts are saved on the computer before being sent, closing the tab with something unsaved asks first, and a change that could not be saved keeps the form open with what you typed.
+- Web: a gift you move to somebody else is no longer dropped when the connection fails, and you can see that it is waiting.
+- Web: it opens and unlocks with fewer downloads, and opens without connection once everything it needs has been saved.
+- Web: surprises are hidden as soon as your access changes, and gifts appear again when their person stops being protected.
+- Web: the browser's Back button closes the open editor, asking first, and a PIN that is too short says what is needed. The "new version" notice no longer covers "Save".
+- **Small fixes.** "Delete everything" says that the recovery code made on the phone stops working. Choosing an option and tapping outside no longer leaves a black screen. Someone inviting a phone sees the countdown when the service asks to wait, and can try again afterwards.
+- A phone removed from the family no longer shows spending at 0 € or offers to add people, and without a connection the last sync is never shown as "just now".
+- With the largest text size, long words are no longer split in Settings and on the welcome screen. In Catalan, names that start with a vowel get the apostrophe ("Mòbil d'Aritz").
+
 ## 1.0.19 · 2026-12-27
 
 - While the phone checks a change in the family's devices, the screens no longer say that there are no gifts, or show zeros or "everything bought": they keep the place, say that the list is updating if it takes more than a moment, and if it cannot be read they say that the gifts have not been deleted and offer to try again.

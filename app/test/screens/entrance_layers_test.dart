@@ -107,7 +107,8 @@ void main() {
     await seedSample(tester, phone);
     await pumpRegalos(tester, phone);
     var fading = 0;
-    final paints = await _paintsDuring({'Reyes', 'Navidad', 'Tió'}, () async {
+    const titles = {'Reyes 2027', 'Navidad', 'Tió'};
+    final paints = await _paintsDuring(titles, () async {
       phone.container.read(routerProvider).go('/occasions');
       await tester.pump();
       fading = await _watchEntrance(tester);

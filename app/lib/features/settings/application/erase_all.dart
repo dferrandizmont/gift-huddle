@@ -13,6 +13,7 @@ import '../../family/data/recovery_store.dart';
 import '../../family/data/device_keys_store.dart';
 import '../../family/data/family_store.dart';
 import '../../sync/application/recovery_providers.dart';
+import '../../sync/application/pairing_v2_controller.dart';
 import '../../sync/application/app_sync_v2_local.dart'
     show v2FamilyLockProvider;
 import '../../family/data/storage_providers.dart';
@@ -24,6 +25,15 @@ import '../../sync/invites/invite_guest.dart';
 import '../../sync/invites/invite_host.dart';
 import 'appearance_provider.dart';
 import 'locale_provider.dart';
+
+/// Outcome of a confirmed erase after local storage has been cleared.
+enum EraseAllResult {
+  complete,
+  serverUnconfirmed,
+
+  /// A web paired by this phone may still have access to the list.
+  webUnconfirmed,
+}
 
 /// «Borrar todo» de Ajustes: deja este móvil como recién instalado.
 ///
@@ -44,6 +54,32 @@ class EraseAll {
   EraseAll(this._ref);
 
   final Ref _ref;
+  Future<EraseAllResult>? _erasing;
+
+  /// Attempt to leave remotely, then erase this phone even if it cannot leave.
+  Future<EraseAllResult> erase() =>
+      _erasing ??= _erase().whenComplete(() => _erasing = null);
+
+  Future<EraseAllResult> _erase() async {
+    var result = EraseAllResult.complete;
+    final attemptRemote = hasServerCopy;
+    if (attemptRemote) {
+      try {
+        final departure = await _ref
+            .read(syncControllerProvider.notifier)
+            .stopSyncingForRemoval();
+        result = switch (departure) {
+          EraseRemoteDeparture.complete => EraseAllResult.complete,
+          EraseRemoteDeparture.unconfirmed => EraseAllResult.serverUnconfirmed,
+          EraseRemoteDeparture.webUnconfirmed => EraseAllResult.webUnconfirmed,
+        };
+      } on Object {
+        result = EraseAllResult.serverUnconfirmed;
+      }
+    }
+    await _eraseLocal(syncAlreadyPaused: attemptRemote);
+    return result;
+  }
 
   /// Si puede haber una copia de la lista en el servidor: la app tiene
   /// servidor de sincronización y hay una familia en este móvil.
@@ -78,7 +114,9 @@ class EraseAll {
   /// entero aunque un paso falle (el almacén seguro o el disco pueden
   /// fallar), y al final se lanza el primer error, si lo hubo. Pase lo que
   /// pase, el almacén seguro se barre entero y el documento cifrado se borra.
-  Future<void> eraseLocal() async {
+  Future<void> eraseLocal() => _eraseLocal();
+
+  Future<void> _eraseLocal({bool syncAlreadyPaused = false}) async {
     Object? failure;
     StackTrace? failureStack;
     Future<bool> step(Future<void> Function() action) async {
@@ -93,9 +131,9 @@ class EraseAll {
     }
 
     final sync = _ref.read(syncControllerProvider.notifier);
-    await step(sync.suspendForRecovery);
+    if (!syncAlreadyPaused) await step(sync.suspendForRecovery);
     final familyReset = await step(() async {
-      await _ref.read(v2FamilyLockProvider).run(() async {
+      await _ref.read(v2FamilyLockProvider).runSoon(() async {
         final secrets = _ref.read(secretStoreProvider);
         final files = _ref.read(fileStoreProvider);
         final isolatedFiles =
@@ -120,7 +158,6 @@ class EraseAll {
         }
       });
     });
-    sync.finishRecoveryClaim();
     final lockReset = await step(
       () => _ref.read(lockControllerProvider.notifier).reset(),
     );
@@ -137,6 +174,8 @@ class EraseAll {
     _ref
       ..invalidate(inviteHostProvider)
       ..invalidate(inviteGuestProvider)
+      ..invalidate(pairingV2HostProvider)
+      ..invalidate(pairingV2GuestProvider)
       ..invalidate(appearanceProvider)
       ..invalidate(localeProvider)
       ..invalidate(repartoViewProvider)
@@ -155,6 +194,8 @@ class EraseAll {
       _ref.invalidate(lockControllerProvider);
     }
 
+    sync.setV2Pairing(false);
+    sync.finishRecoveryClaim();
     final error = failure;
     if (error != null) {
       Error.throwWithStackTrace(error, failureStack ?? StackTrace.current);

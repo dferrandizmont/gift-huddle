@@ -6,6 +6,7 @@ import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/person_view.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart';
 import 'package:regalos/core/sync/wish.dart';
@@ -26,6 +27,86 @@ void main() {
   const bike = 'wbike';
   const book = 'wbook';
   const game = 'wgame';
+
+  test(
+    'RG 4 uses the live schedule and keeps the original only after withdrawal',
+    () {
+      final c = clockOf('nora-phone', 100);
+      final scheduled = common.set(c, Collections.wishes, bike, {
+        'occasionId': 'reyes',
+      });
+      final aritz = family.viewOf(family.aritz);
+      final nora = family.viewOf(family.nora);
+      final planClock = clockOf('aritz-phone', 200);
+      final claim = scheduled.claimWish(
+        planClock,
+        aritz,
+        scheduled,
+        bike,
+        planId: 'p-bike',
+        commonFormat: true,
+      );
+      expect(claim.error, isNull);
+      final claimed = claim.scope
+          .set(c, Collections.occasions, 'reyes', {
+            'kind': 'custom',
+            'name': 'Reyes',
+            'month': 1,
+            'day': 6,
+            'recurring': true,
+            'archived': false,
+            'budgetCents': 10000,
+          })
+          .set(planClock, Collections.wishPlans, 'p-bike', {
+            'actualCents': 2500,
+            'status': 'bought',
+          });
+      PersonView paint(FamilyDoc doc, RegistryView viewer, String person) =>
+          PersonView.mobile(doc, registry: viewer, localPersonId: person);
+
+      final updated = claimed.set(c, Collections.wishes, bike, {
+        'occasionId': null,
+        'year': 2027,
+      });
+      final liveView = paint(updated, aritz, 'aritz');
+      final live = liveView.toFamilyView(currentYear: 2028).allGifts.single;
+      expect(live.year, 2027);
+      expect(live.occasionId, isNull);
+      final changedCopy = updated.set(
+        planClock,
+        Collections.wishPlans,
+        'p-bike',
+        {'reservedYear': 2025},
+      );
+      expect(
+        liveView.sameVisibleContents(paint(changedCopy, aritz, 'aritz')),
+        isFalse,
+      );
+      expect(
+        paint(
+          updated,
+          nora,
+          'nora',
+        ).sameVisibleContents(paint(changedCopy, nora, 'nora')),
+        isTrue,
+      );
+
+      final removed = updated.delete(c, Collections.wishes, bike);
+      final visible = paint(
+        removed,
+        aritz,
+        'aritz',
+      ).toFamilyView(currentYear: 2028);
+      final gift = visible.allGifts.single;
+      expect(gift.year, 2026);
+      expect(gift.occasionId, 'reyes');
+      expect(visible.budget().ofOccasion('reyes').spentCents, 2500);
+      final own = paint(removed, nora, 'nora').toFamilyView(currentYear: 2028);
+      expect(own.allGifts, isEmpty);
+      expect(own.plansByWish, isEmpty);
+      expect(own.budget().ofOccasion('reyes').spentCents, 0);
+    },
+  );
 
   setUp(() async {
     family = await Family.create();

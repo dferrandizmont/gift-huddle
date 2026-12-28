@@ -419,6 +419,14 @@ describe("public authorization precedence and rotation", () => {
     expect((await get(r)).status).toBe(kind === "delete" ? 404 : 200);
     if (kind === "delete") expect((await remove(id, r)).status).toBe(204);
   });
+  it("a new rotation of the same code replaces the candidate left by a cancelled one", async () => {
+    const id = await setup(), r = await recovery(id), left = await prepare(id, r), next = await prepare(id, r);
+    await error(await get(left), 404, "not_found");
+    await error(await left.commit(), 409, "recovery_rotation_cancelled");
+    expect((await get(r)).status).toBe(200);
+    expect((await next.commit()).status).toBe(200);
+    expect((await get(next)).status).toBe(200);
+  });
   it("allows only one temporary candidate across the list and closes both resources on revocation", async () => {
     const id = await setup(), r = await recovery(id), candidate = await prepare(id, r), nora = await pair(id), second = await recovery(id, "nora", nora.guestKey);
     const fresh = key();
@@ -719,8 +727,11 @@ describe("recovery WebSocket credential epochs", () => {
   async function open(id: Setup, credential = id.key) {
     const response = await exports.default.fetch(new Request(`https://sync.test${id.path}/ws`, { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `gift-huddle.v2, bearer.${credential}` } }));
     expect(response.status).toBe(101);
-    const ws = response.webSocket!; ws.accept();
+    const ws = response.webSocket!;
+    const greeting = new Promise<string>((resolve) => ws.addEventListener("message", (e) => resolve(String(e.data)), { once: true }));
     const closed = new Promise<CloseEvent>((resolve) => ws.addEventListener("close", (e) => { resolve(e); ws.close(); }));
+    ws.accept();
+    expect(JSON.parse(await greeting)).toMatchObject({ type: "hello", version: expect.any(Number) });
     const messages: unknown[] = []; ws.addEventListener("message", (e) => messages.push(e.data));
     return { ws, closed, messages };
   }

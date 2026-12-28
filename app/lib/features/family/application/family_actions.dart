@@ -5,14 +5,20 @@ import '../../../l10n/app_localizations.dart';
 import 'family_controller.dart';
 
 /// Guarda una persona y, si tiene cumpleaños, crea su ocasión.
-Future<void> saveRecipient(
+Future<bool> saveRecipient(
   WidgetRef ref,
   AppLocalizations l10n,
-  Recipient recipient,
-) async {
-  final controller = ref.read(familyControllerProvider.notifier);
-  await controller.upsertRecipient(recipient);
-  if (recipient.birthMonth != null && recipient.birthDay != null) {
-    await controller.ensureBirthdayOccasions();
-  }
-}
+  Recipient recipient, {
+  Recipient? original,
+}) => ref
+    .read(familyControllerProvider.notifier)
+    .upsertRecipient(
+      recipient,
+      original: original,
+      createBirthdayOccasion: true,
+    );
+
+/// Saves an edited giver using the form's initial snapshot.
+Future<bool> saveGiver(WidgetRef ref, Giver giver, {Giver? original}) => ref
+    .read(familyControllerProvider.notifier)
+    .upsertGiver(giver, original: original);

@@ -777,10 +777,14 @@ class V2InviteConflictException implements Exception {
 /// invitación de otro dueño).
 class V2ForbiddenException implements Exception {
   /// Crea el error.
-  const V2ForbiddenException(this.code);
+  const V2ForbiddenException(this.code, {this.selfDeparture});
 
   /// Código del servidor.
   final String code;
+
+  /// Whether this same credential asked to leave. Null when the service does
+  /// not say, as in Workers older than the header.
+  final bool? selfDeparture;
 
   @override
   String toString() => 'V2ForbiddenException($code)';
@@ -1129,7 +1133,16 @@ class SyncV2Client implements SyncV2Transport {
         if (code == 'revoked' || code == 'credential_replaced') {
           r.requireWorkerError(code);
         }
-        throw V2ForbiddenException(code);
+        throw V2ForbiddenException(
+          code,
+          selfDeparture: code != 'revoked'
+              ? null
+              : switch (r.headers['x-gh-self-departure']) {
+                  '1' => true,
+                  '0' => false,
+                  _ => null,
+                },
+        );
       case 410:
         throw SyncTransportException(SyncFailure.unauthorized, code);
       case 413:
@@ -2568,17 +2581,19 @@ class SyncV2Client implements SyncV2Transport {
   }
 }
 
-/// Interpreta un mensaje del WebSocket v2 (solo `version`). Devuelve null si
-/// no se entiende.
+/// Parses v2 socket messages, ignoring unknown types and malformed payloads.
 SyncEvent? parseSyncEventV2(String message) {
   try {
     final json = jsonDecode(message);
-    if (json is Map && json['type'] == 'version') {
-      final v = json['version'];
-      return v is int && v >= 0 ? SyncVersionEvent(v) : null;
-    }
+    if (json is! Map) return null;
+    final v = json['version'];
+    if (v is! int || v < 0) return null;
+    return switch (json['type']) {
+      'hello' => SyncHelloEvent(v),
+      'version' => SyncVersionEvent(v),
+      _ => null,
+    };
   } on FormatException {
     return null;
   }
-  return null;
 }

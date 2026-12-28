@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../core/widgets/browser_back_guard.dart';
 import '../core/layout/pane_page.dart';
 import '../core/layout/pane_scope.dart';
 import '../core/layout/pane_selection.dart';
@@ -20,6 +21,7 @@ import '../features/family/application/gift_logic.dart';
 import '../features/family/presentation/family_screen.dart';
 import '../features/gifts/presentation/gift_editor_screen.dart';
 import '../features/gifts/presentation/person_list_screen.dart';
+import '../features/occasions/application/occasion_add_action.dart';
 import '../features/occasions/application/occasion_rows.dart';
 import '../features/occasions/presentation/occasions_screen.dart';
 import '../features/onboarding/presentation/onboarding_screen.dart';
@@ -408,6 +410,9 @@ final routerProvider = Provider<GoRouter>((ref) {
   // este móvil e instalar la nueva: eso no es un primer uso (M1).
   final replacing = ref.read(replaceJoinHoldProvider);
   replacing.addListener(onHold);
+  // Antes de crear el router: tiene que oír el historial primero.
+  final backGuard = ref.read(browserBackGuardProvider);
+  WidgetsBinding.instance.addObserver(backGuard);
   final router = buildRouter(
     refreshListenable: refresh,
     redirect: (context, state) {
@@ -465,7 +470,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           );
     },
   );
+  backGuard.router = router;
   ref.onDispose(() {
+    WidgetsBinding.instance.removeObserver(backGuard);
     panes.twoPanes.removeListener(onPanes);
     hold.removeListener(onHold);
     replacing.removeListener(onHold);
@@ -754,17 +761,19 @@ class _BoardFrame extends ConsumerWidget {
         segments[1] != kBudgetRowId;
   }
 
-  /// El regalo marcado con el teclado, si está en un carril del tablero.
+  /// El regalo marcado con el teclado, si está en un carril del tablero a la
+  /// vista (no en otro año ni en otra pantalla).
   Gift? _markedGift(WidgetRef ref) {
-    final id = ref.read(boardGiftCursorProvider).current;
-    if (id == null) {
+    final cursor = ref.read(boardGiftCursorProvider);
+    final id = cursor.current;
+    if (id == null || !cursor.shows(id)) {
       return null;
     }
     return ref.read(boardGiftsProvider).where((g) => g.id == id).firstOrNull;
   }
 
   /// N: un regalo nuevo para la persona o la ocasión de la pantalla.
-  void _newGift(BuildContext context) {
+  void _newGift(BuildContext context, WidgetRef ref) {
     final segments = _location(context).pathSegments;
     final id = segments.length >= 2 ? segments[1] : null;
     if (segments.isNotEmpty && segments.first == 'people' && id != null) {
@@ -773,6 +782,7 @@ class _BoardFrame extends ConsumerWidget {
         segments.first == 'occasions' &&
         id != null &&
         id != kBudgetRowId) {
+      if (ref.read(occasionAddActionProvider).run(id)) return;
       openGiftEditor(context, occasionId: id, chooseRecipient: true);
     } else {
       openGiftEditor(context, chooseRecipient: true);
@@ -801,13 +811,16 @@ class _BoardFrame extends ConsumerWidget {
             _onLanes(context);
       },
       onOpen: () => _openGift(context, ref, cursor.current),
-      onNew: () => _newGift(context),
+      onNew: () => _newGift(context, ref),
       // Esc cierra el editor aunque el foco no esté dentro de él; sin editor,
       // quita la marca del teclado.
       escapeEnabled: () => panel.isOpen || cursor.current != null,
       onEscape: () =>
           panel.isOpen ? unawaited(panel.requestClose()) : cursor.clear(),
-      openEnabled: () => cursor.current != null,
+      openEnabled: () {
+        final id = cursor.current;
+        return id != null && cursor.shows(id);
+      },
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

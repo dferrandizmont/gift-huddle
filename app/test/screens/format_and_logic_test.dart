@@ -208,6 +208,76 @@ void main() {
       expect(f.occasionId, isNull);
       expect(f.count, 1);
     });
+
+    const unassigned = GiftFilter(
+      occasionId: GiftFilter.kNoOccasion,
+      giverId: kUnassignedGiver,
+    );
+    final filters = <GiftFilter Function(GiftFilter)>[
+      (f) => f.copyWith(needsBuy: true),
+      (f) => f.copyWith(needsWrap: true),
+      (f) => f.copyWith(status: GiftStatus.bought),
+    ];
+    final clear = <GiftFilter Function(GiftFilter)>[
+      (f) => f.copyWith(needsBuy: false),
+      (f) => f.copyWith(needsWrap: false),
+      (f) => f.copyWith(clearStatus: true),
+    ];
+
+    for (var from = 0; from < filters.length; from++) {
+      for (var to = 0; to < filters.length; to++) {
+        if (from == to) continue;
+        test('copyWith sustituye el filtro $from por $to', () {
+          final f = filters[to](filters[from](unassigned));
+          expect(
+            (f.needsBuy, f.needsWrap, f.status),
+            (to == 0, to == 1, to == 2 ? GiftStatus.bought : null),
+          );
+          expect(f.count, 3);
+          expect(f.occasionId, GiftFilter.kNoOccasion);
+          expect(f.giverId, kUnassignedGiver);
+          expect(clear[from](f).count, 3);
+          expect(clear[to](f).count, 2);
+        });
+      }
+    }
+  });
+
+  test('el total de un grupo cuenta cada regalo una sola vez', () {
+    Gift gift(
+      String id, {
+      int? planned,
+      int? actual,
+      required GiftStatus status,
+    }) => Gift(
+      id: id,
+      recipientId: 'nora',
+      title: 'Libro',
+      status: status,
+      rawStatus: status.name,
+      plannedCents: planned,
+      actualCents: actual,
+      surprise: false,
+      year: 2026,
+    );
+    final totals = totalsOf([
+      gift('1', planned: 4000, actual: 3500, status: GiftStatus.decided),
+      gift('2', planned: 3000, status: GiftStatus.bought),
+      gift('3', planned: 2500, status: GiftStatus.idea),
+      gift('4', planned: 500, actual: 0, status: GiftStatus.idea),
+      gift('5', actual: 2000, status: GiftStatus.idea),
+      gift('6', status: GiftStatus.idea),
+    ]);
+    expect(
+      totals,
+      const BudgetTotals(
+        plannedCents: 12000,
+        spentCents: 8500,
+        pendingCents: 2500,
+        expectedCents: 11000,
+        boughtCents: 3000,
+      ),
+    );
   });
 
   group('duplicados al guardar', () {

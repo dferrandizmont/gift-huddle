@@ -104,11 +104,21 @@ class PolicyState implements Comparable<PolicyState> {
 PolicyState? publishedPolicy(FamilyDoc common, String personId) {
   final record = common.record(Collections.policies, personId);
   if (record == null) return null;
-  if (record.isDeleted) return _brokenPolicy;
+  return _readPublishedPolicy(record) ?? _brokenPolicy;
+}
+
+/// Whether a stored policy exists but cannot be read.
+bool hasMalformedPublishedPolicy(FamilyDoc common, String personId) {
+  final record = common.record(Collections.policies, personId);
+  return record != null && _readPublishedPolicy(record) == null;
+}
+
+PolicyState? _readPublishedPolicy(SyncRecord record) {
+  if (record.isDeleted) return null;
   final hide = record[kHideOwnGiftsField];
   final rev = record[kPolicyRevField];
   if (hide is! bool || rev is! int || rev < 0 || rev > kMaxPolicyRev) {
-    return _brokenPolicy;
+    return null;
   }
   return PolicyState(hideOwnGifts: hide, rev: rev);
 }

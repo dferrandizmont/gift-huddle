@@ -190,6 +190,33 @@ void main() {
     );
   }
 
+  // I7: ni cifras a cero junto a «regalos ocultos» ni «Añadir persona».
+  for (final (name, size) in [
+    ('móvil', const Size(400, 900)),
+    ('tablet de dos paneles', const Size(1280, 800)),
+  ]) {
+    screenTest(
+      'quitado el móvil, en $name no hay cifras de gasto ni se añaden personas',
+      (tester, phone) async {
+        await _seedPeople(tester, phone);
+        await pumpRegalos(tester, phone);
+        expect(find.bySemanticsLabel('Añadir persona'), findsNothing);
+        expect(find.textContaining('Gasto de casa'), findsNothing);
+        await _go(tester, phone, '/people/aritz');
+        expect(find.textContaining('Gasto de casa'), findsNothing);
+        expect(find.textContaining('Comprado'), findsNothing);
+        expect(find.textContaining('0\u00a0€'), findsNothing);
+        await _go(tester, phone, '/settings/people');
+        expect(find.text('Añadir persona'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+      size: size,
+      overrides: [
+        syncProjectionRevokedProvider.overrideWith((ref) async => true),
+      ],
+    );
+  }
+
   screenTest('con el móvil en la familia, las listas dicen lo de siempre', (
     tester,
     phone,

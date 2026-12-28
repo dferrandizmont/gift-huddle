@@ -531,6 +531,10 @@ class Occasion {
   /// The stable wire field for [budgetCents].
   static const String budgetField = 'budgetCents';
 
+  static String budgetFieldFor(int year) => '${budgetField}_$year';
+
+  final Map<String, FieldValue> _budgetFields;
+
   /// Creates an occasion.
   const Occasion({
     required this.id,
@@ -546,7 +550,20 @@ class Occasion {
     this.color,
     this.icon,
     this.budgetCents,
+    this._budgetFields = const {},
   });
+
+  /// An explicit null for an edition clears its budget. An absent field
+  /// inherits the base, which older versions can still change.
+  int? budgetCentsFor(int year, {required bool current}) {
+    final edition = _budgetFields[budgetFieldFor(year)];
+    final base = _budgetFields[budgetField];
+    if (edition == null ||
+        (current && base != null && base.stamp > edition.stamp)) {
+      return budgetCents;
+    }
+    return _cents(edition.value);
+  }
 
   /// Copies the occasion with a new budget. Pass null to clear it.
   Occasion copyWith({required int? budgetCents}) => Occasion(
@@ -563,6 +580,7 @@ class Occasion {
     color: color,
     icon: icon,
     budgetCents: budgetCents,
+    budgetFields: _budgetFields,
   );
 
   /// Reads an occasion from a record, or null when the record is deleted or
@@ -596,6 +614,14 @@ class Occasion {
         (recipientId == null || recipientId.isEmpty)) {
       return null;
     }
+    final budgetFields = {
+      for (final field in record.fields.entries)
+        if (field.key.startsWith('${budgetField}_')) field.key: field.value,
+    };
+    final base = record.field(budgetField);
+    if (budgetFields.isNotEmpty && base != null) {
+      budgetFields[budgetField] = base;
+    }
     return Occasion(
       id: record.id,
       kind: OccasionKind.fromName(rawKind),
@@ -610,6 +636,7 @@ class Occasion {
       color: _string(record['color']),
       icon: _string(record['icon']),
       budgetCents: _cents(record[budgetField]),
+      budgetFields: Map.unmodifiable(budgetFields),
     );
   }
 
@@ -652,7 +679,11 @@ class Occasion {
           other.archived == archived &&
           other.color == color &&
           other.icon == icon &&
-          other.budgetCents == budgetCents;
+          other.budgetCents == budgetCents &&
+          other._budgetFields.length == _budgetFields.length &&
+          _budgetFields.entries.every(
+            (field) => other._budgetFields[field.key] == field.value,
+          );
 
   @override
   int get hashCode => Object.hash(
@@ -669,6 +700,9 @@ class Occasion {
     color,
     icon,
     budgetCents,
+    Object.hashAllUnordered(
+      _budgetFields.entries.map((field) => Object.hash(field.key, field.value)),
+    ),
   );
 
   @override
@@ -757,6 +791,9 @@ final class RequestedByName extends RequestedBy {
   String toString() => 'RequestedByName($name)';
 }
 
+/// When the values that place a gift in time were written.
+typedef GiftTimes = ({DateTime? occasionSince, DateTime? statusSince});
+
 /// A gift for a recipient.
 class Gift {
   static final _parsedRecords = Expando<Gift>();
@@ -815,6 +852,10 @@ class Gift {
   /// The year the gift belongs to.
   final int year;
 
+  /// When its occasion and its status were written, in local time. It is read
+  /// from the record and never saved, so it does not count for equality.
+  final GiftTimes? times;
+
   /// Creates a gift.
   const Gift({
     required this.id,
@@ -834,7 +875,20 @@ class Gift {
     this.requestNote,
     required this.surprise,
     required this.year,
+    this.times,
   });
+
+  /// Reads [times] from the [stamps] of the fields of a record.
+  static GiftTimes timesOf(Map<String, Hlc> stamps) {
+    DateTime? at(String name) => switch (stamps[name]?.millis) {
+      final int millis => DateTime.fromMillisecondsSinceEpoch(millis),
+      null => null,
+    };
+    return (
+      occasionSince: at('occasionId') ?? at('recipientId'),
+      statusSince: at('status'),
+    );
+  }
 
   /// Reads a gift from a record, or null when the record is deleted or is
   /// missing something mandatory.
@@ -894,6 +948,10 @@ class Gift {
       requestNote: _string(record['requestNote']),
       surprise: surprise,
       year: year,
+      times: timesOf({
+        for (final name in const ['occasionId', 'recipientId', 'status'])
+          name: ?record.field(name)?.stamp,
+      }),
     );
   }
 
@@ -927,6 +985,30 @@ class Gift {
   /// the gift is bought.
   int get spentCents =>
       actualCents ?? (status.isBoughtOrLater ? (plannedCents ?? 0) : 0);
+
+  /// Whether a price was entered, including an explicit zero.
+  bool get hasPrice => actualCents != null || plannedCents != null;
+
+  /// The original estimate, falling back to the actual price.
+  int get initialPlannedCents => plannedCents ?? actualCents ?? 0;
+
+  /// The current estimate, including any actual price already entered.
+  int get expectedCents => actualCents ?? plannedCents ?? 0;
+
+  /// The part of the estimate that remains to be paid.
+  int get pendingCents => expectedCents - spentCents;
+
+  /// The estimate counted toward purchase progress.
+  int get boughtCents => status.isBoughtOrLater ? expectedCents : 0;
+
+  /// The contribution to a set of totals before any scope filters.
+  BudgetTotals get costTotals => BudgetTotals(
+    plannedCents: initialPlannedCents,
+    spentCents: spentCents,
+    pendingCents: pendingCents,
+    expectedCents: expectedCents,
+    boughtCents: boughtCents,
+  );
 
   @override
   bool operator ==(Object other) =>
@@ -1091,6 +1173,12 @@ class Budget {
   /// Ids of archived occasions, whose figures are kept in [byOccasion].
   final Set<String> archivedOccasionIds;
 
+  /// Household spending on another celebration of an occasion with a budget:
+  /// noted for the next one, or bought for an earlier one and not given yet.
+  /// It is in [total] and [byRecipient], never in its row in [byOccasion]:
+  /// the budget is the one of the current celebration.
+  final int spentOnOtherYearsCents;
+
   /// Key used for the gifts that do not belong to any occasion.
   static const String noOccasion = '';
 
@@ -1101,6 +1189,7 @@ class Budget {
     required this.total,
     this.allGiftsByRecipient = const <String, BudgetTotals>{},
     this.archivedOccasionIds = const <String>{},
+    this.spentOnOtherYearsCents = 0,
   });
 
   /// The household gift totals of one recipient, or empty totals.
@@ -1143,10 +1232,10 @@ class Budget {
   bool get hasBudgeted => budgeted.budgetCents != null;
 
   /// What the household spent on gifts outside [budgeted]: active occasions
-  /// without a budget and gifts without an occasion. Archived occasions are
+  /// without a budget, gifts without an occasion and [spentOnOtherYearsCents]. Archived occasions are
   /// not counted at all.
   int get spentOutsideBudgetCents {
-    var spent = 0;
+    var spent = spentOnOtherYearsCents;
     for (final entry in byOccasion.entries) {
       if (isArchivedOccasion(entry.key)) {
         continue;
@@ -1179,11 +1268,17 @@ class GridCell {
   /// Number of gifts.
   final int giftCount;
 
-  /// What the gifts are expected to cost, in cents.
+  /// The original estimate of the gifts, in cents.
   final int plannedCents;
 
   /// What the gifts have cost, in cents.
   final int spentCents;
+
+  /// The current estimate across all gifts, in cents.
+  final int expectedCents;
+
+  /// Whether any gift has a price, including an explicit zero.
+  final bool hasPrice;
 
   /// How the cell looks.
   final GridStatus status;
@@ -1193,12 +1288,13 @@ class GridCell {
     this.giftCount = 0,
     this.plannedCents = 0,
     this.spentCents = 0,
+    this.expectedCents = 0,
+    this.hasPrice = false,
     this.status = GridStatus.none,
   });
 
-  /// The amount to show in the cell: what is really spent, or what is planned
-  /// when the gift is not bought yet.
-  int get cents => spentCents > 0 ? spentCents : plannedCents;
+  /// The estimate shown in the cell.
+  int get cents => expectedCents;
 
   @override
   bool operator ==(Object other) =>
@@ -1207,15 +1303,24 @@ class GridCell {
           other.giftCount == giftCount &&
           other.plannedCents == plannedCents &&
           other.spentCents == spentCents &&
+          other.expectedCents == expectedCents &&
+          other.hasPrice == hasPrice &&
           other.status == status;
 
   @override
-  int get hashCode => Object.hash(giftCount, plannedCents, spentCents, status);
+  int get hashCode => Object.hash(
+    giftCount,
+    plannedCents,
+    spentCents,
+    expectedCents,
+    hasPrice,
+    status,
+  );
 
   @override
   String toString() =>
       'GridCell($giftCount gifts, $plannedCents planned, $spentCents spent, '
-      '$status)';
+      '$expectedCents estimated, $status)';
 }
 
 /// The grid of the family: rows are recipients, columns are givers.
@@ -1727,7 +1832,13 @@ class FamilyView {
   ///
   /// [wishPlanGifts] adds authorized plans in the same recipient and year
   /// scope. A visible gift takes precedence even when it is from another year.
-  Budget budget({Iterable<Gift> wishPlanGifts = const []}) {
+  ///
+  /// The gifts in [otherYearGiftIds] are not for the celebration the budgets
+  /// of the occasions belong to.
+  Budget budget({
+    Iterable<Gift> wishPlanGifts = const [],
+    Set<String> otherYearGiftIds = const {},
+  }) {
     final occasionIds = {for (final occasion in occasions) occasion.id};
     final archivedIds = {
       for (final occasion in occasions)
@@ -1737,6 +1848,7 @@ class FamilyView {
     final allGiftsByRecipient = <String, BudgetTotals>{};
     final byOccasion = <String, BudgetTotals>{};
     var total = const BudgetTotals();
+    var spentOnOtherYears = 0;
     for (final occasion in occasions) {
       final budgetCents = occasion.budgetCents;
       if (budgetCents == null || occasion.id == Budget.noOccasion) {
@@ -1760,37 +1872,23 @@ class FamilyView {
       final householdPays =
           (giver != null && !giver.archived && giver.householdPays) ||
           (isWishPlan && isUnassigned);
-      final plannedPrice = gift.plannedCents ?? gift.actualCents;
-      final planned = plannedPrice ?? 0;
-      final spent = gift.spentCents;
-      final isBought = gift.status.isBoughtOrLater;
-      final expected = gift.actualCents ?? planned;
-      final bought = isBought ? expected : 0;
-      final countsInBudget =
-          householdPays && (!isWishPlan || plannedPrice != null);
+      final totals = gift.costTotals;
+      final countsInBudget = householdPays && (!isWishPlan || gift.hasPrice);
       if (!isArchived) {
-        final recipientTotals = BudgetTotals(
-          plannedCents: planned,
-          spentCents: spent,
-          expectedCents: expected,
-          boughtCents: bought,
-        );
-        _addTotals(allGiftsByRecipient, gift.recipientId, recipientTotals);
+        _addTotals(allGiftsByRecipient, gift.recipientId, totals);
         if (countsInBudget) {
-          _addTotals(byRecipient, gift.recipientId, recipientTotals);
+          _addTotals(byRecipient, gift.recipientId, totals);
         }
       }
       if (!countsInBudget) {
         return;
       }
-      final totals = BudgetTotals(
-        plannedCents: planned,
-        spentCents: spent,
-        pendingCents: isBought ? 0 : (gift.plannedCents ?? 0),
-        expectedCents: expected,
-        boughtCents: bought,
-      );
-      _addTotals(byOccasion, occasionId, totals);
+      final limited = byOccasion[occasionId]?.budgetCents != null;
+      if (!limited || !otherYearGiftIds.contains(gift.id)) {
+        _addTotals(byOccasion, occasionId, totals);
+      } else if (!isArchived) {
+        spentOnOtherYears += totals.spentCents;
+      }
       if (!isArchived) {
         total += totals;
       }
@@ -1815,6 +1913,7 @@ class FamilyView {
       byOccasion: byOccasion,
       total: total,
       archivedOccasionIds: archivedIds,
+      spentOnOtherYearsCents: spentOnOtherYears,
     );
   }
 
@@ -1944,10 +2043,14 @@ GridCell _cellOf(List<Gift> gifts) {
   }
   var planned = 0;
   var spent = 0;
+  var expected = 0;
+  var hasPrice = false;
   var allBought = true;
   for (final gift in gifts) {
-    planned += gift.plannedCents ?? 0;
+    planned += gift.initialPlannedCents;
     spent += gift.spentCents;
+    expected += gift.expectedCents;
+    hasPrice = hasPrice || gift.hasPrice;
     if (!gift.status.isBoughtOrLater) {
       allBought = false;
     }
@@ -1956,6 +2059,8 @@ GridCell _cellOf(List<Gift> gifts) {
     giftCount: gifts.length,
     plannedCents: planned,
     spentCents: spent,
+    expectedCents: expected,
+    hasPrice: hasPrice,
     status: allBought ? GridStatus.allBought : GridStatus.pending,
   );
 }

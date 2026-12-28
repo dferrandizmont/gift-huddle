@@ -2,6 +2,7 @@ import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
+import '../../family/application/edition_providers.dart';
 import '../../family/application/family_providers.dart';
 
 /// Cuánto lleva comprado una persona de su próxima ocasión.
@@ -25,16 +26,13 @@ typedef PersonCompletion = ({
 /// - La próxima ocasión es la más cercana, de las que no han pasado, que tiene
 ///   algún regalo de esta persona que no sea una idea.
 /// - Las **ideas no cuentan**: todavía no son regalos.
-/// - Decidido cuenta como pendiente.
+/// - Decidido cuenta como pendiente dentro de la celebración actual.
 /// - Está completa si hay al menos un regalo y todos están comprados.
 final personCompletionProvider = Provider.family<PersonCompletion, String>((
   ref,
   personId,
 ) {
-  final gifts = [
-    for (final g in ref.watch(familyViewProvider).giftsFor(personId))
-      if (g.status != GiftStatus.idea && g.occasionId != null) g,
-  ];
+  final gifts = ref.watch(editionCompletionGiftsProvider(personId));
   for (final next in ref.watch(upcomingOccasionsProvider)) {
     final mine = [
       for (final g in gifts)

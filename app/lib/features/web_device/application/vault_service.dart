@@ -66,6 +66,19 @@ class VaultService {
   int lastUnlockFailedAttempts = 0;
   int _generation = 0;
   Future<void> _tail = Future.value();
+  Future<void>? _pendingStoreWrite;
+  Future<void>? get pendingStoreWrite => _pendingStoreWrite;
+
+  Future<void> _writeStore(Future<void> Function() write) async {
+    final work = write();
+    final pending = work.then<void>((_) {}, onError: (Object _) {});
+    _pendingStoreWrite = pending;
+    try {
+      await work;
+    } finally {
+      if (identical(_pendingStoreWrite, pending)) _pendingStoreWrite = null;
+    }
+  }
 
   /// Shares ordering with queue writes, PIN changes and confirmations.
   Future<T> serial<T>(Future<T> Function() action) {
@@ -173,12 +186,12 @@ class VaultService {
         fresh.header,
       );
       _check(generation);
-      await store.writePending(set);
+      await _writeStore(() => store.writePending(set));
       persistenceGranted = await persist();
       _check(generation);
       await guard.commit(fresh.header, credential);
       _check(generation);
-      await store.promotePending();
+      await _writeStore(store.promotePending);
       _check(generation);
       _opened = OpenVault(fresh.header, cloneVaultJson(data), fresh.key, 0);
       status = VaultStatus.open;
@@ -282,7 +295,7 @@ class VaultService {
         if (identical(sets[index], state.pending)) {
           await guard.commit(h, opened.credential);
           _check(generation);
-          await store.promotePending();
+          await _writeStore(store.promotePending);
         } else {
           final currentVersion = await guard.cancel(
             headers.last,
@@ -294,7 +307,7 @@ class VaultService {
           if (currentVersion != h.guardVersion) {
             throw const GuardException(GuardFailure.conflict);
           }
-          await store.deletePending();
+          await _writeStore(store.deletePending);
         }
       }
       _check(generation);
@@ -371,14 +384,14 @@ class VaultService {
       fresh.header,
     );
     _check(generation);
-    await store.writePending(pending);
+    await _writeStore(() => store.writePending(pending));
     try {
       _check(generation);
       await _prepare(fresh.header, fresh.derivation, fresh.b, old.credential);
       _check(generation);
       await guard.commit(fresh.header, old.credential);
       _check(generation);
-      await store.promotePending();
+      await _writeStore(store.promotePending);
       _check(generation);
       return OpenVault(fresh.header, old.data, fresh.key, old.counter + 1);
     } catch (e) {
@@ -395,16 +408,18 @@ class VaultService {
             throw StateError('Guard changed');
           }
           _check(generation);
-          await store.transaction((state) {
-            _check(generation);
-            if (state.current?.header['guardVersion'] !=
-                    old.header.guardVersion ||
-                state.pending?.header['guardVersion'] !=
-                    fresh.header.guardVersion) {
-              throw StateError('Vault changed during PIN cleanup');
-            }
-            return VaultState(current: state.current);
-          });
+          await _writeStore(
+            () => store.transaction((state) {
+              _check(generation);
+              if (state.current?.header['guardVersion'] !=
+                      old.header.guardVersion ||
+                  state.pending?.header['guardVersion'] !=
+                      fresh.header.guardVersion) {
+                throw StateError('Vault changed during PIN cleanup');
+              }
+              return VaultState(current: state.current);
+            }),
+          );
           _check(generation);
         } catch (_) {
           if (generation == _generation) lock();
@@ -439,6 +454,7 @@ class VaultService {
     VaultSet previous,
     VaultSet next, {
     VaultJson? data,
+    void Function()? check,
   }) async {
     final generation = _generation;
     final open = opened;
@@ -452,15 +468,18 @@ class VaultService {
       open.header,
     );
     _check(generation);
-    await store.transaction((state) {
-      _check(generation);
-      if (state.pending != null ||
-          jsonEncode(state.current?.toJson()) !=
-              jsonEncode(previous.toJson())) {
-        throw StateError('Vault changed during transaction');
-      }
-      return VaultState(current: sealed);
-    });
+    await _writeStore(
+      () => store.transaction((state) {
+        _check(generation);
+        check?.call();
+        if (state.pending != null ||
+            jsonEncode(state.current?.toJson()) !=
+                jsonEncode(previous.toJson())) {
+          throw StateError('Vault changed during transaction');
+        }
+        return VaultState(current: sealed);
+      }),
+    );
     _check(generation);
     _opened = OpenVault(open.header, contents, open.key, open.counter + 1);
   }
@@ -479,12 +498,20 @@ class VaultService {
       VaultSet current,
       OpenVault open,
     )
-    update,
-  ) => serial(() async {
+    update, {
+    void Function()? check,
+  }) => serial(() async {
     final current = await readCurrent();
+    check?.call();
     final result = await update(current, opened);
+    check?.call();
     if (!identical(current, result.next) || result.data != null) {
-      await replaceCurrent(current, result.next, data: result.data);
+      await replaceCurrent(
+        current,
+        result.next,
+        data: result.data,
+        check: check,
+      );
     }
   });
 
@@ -519,13 +546,15 @@ class VaultService {
       await hook(opened);
     }
     _check(generation);
-    await store.transaction((state) {
-      _check(generation);
-      if (jsonEncode(state.toJson()) != original) {
-        throw StateError('Vault changed during self-revocation');
-      }
-      return VaultState();
-    });
+    await _writeStore(
+      () => store.transaction((state) {
+        _check(generation);
+        if (jsonEncode(state.toJson()) != original) {
+          throw StateError('Vault changed during self-revocation');
+        }
+        return VaultState();
+      }),
+    );
     _check(generation);
     lock();
     status = VaultStatus.locked;

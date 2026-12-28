@@ -1592,6 +1592,79 @@ void main() {
       expect(nora.scopes, isEmpty);
     });
 
+    test(
+      'a stale upload keeps the deletion when another writer edits the gift',
+      () async {
+        clearPendingSlotDownloadsForTesting();
+        const id = 'gift-to-delete';
+        final initial = FamilyDoc.empty(kV2List)
+            .set(aritz.clock, Collections.gifts, id, {
+              'recipientId': 'nora',
+              'title': 'Cometa',
+              'status': 'idea',
+              'year': 2026,
+            });
+        aritz.scopes['nora'] = initial;
+        await aritz.engine(client).sync();
+        await leo.engine(client).sync();
+
+        Future<SyncRecord?> publishedBy(MemoryV2Phone phone) async {
+          final snapshot =
+              (await client.getList(phone.auth) as V2GetOk).snapshot;
+          final slot = await client.getSlot(
+            phone.auth,
+            version: snapshot.version,
+            personId: 'nora',
+            deviceId: phone.identity.deviceId,
+          ) as V2SlotOk;
+          final opened = await SealedSlot.parse(slot.data).open(
+            expectedListId: kV2List,
+            key: noraKey(),
+            signingKey: phone.keys.publicKeys.signing,
+          );
+          return opened.doc.record(Collections.gifts, id);
+        }
+
+        final key = 'nora/${aritz.identity.deviceId}';
+        final firstVersion = worker.slotVersions(kV2Sync)[key];
+        aritz.scopes['nora'] = initial.delete(
+          aritz.clock,
+          Collections.gifts,
+          id,
+        );
+        aritz.addGift('a-change', 'leo', 'Libro');
+        worker.beforePut = (_) async {
+          expect(worker.slotVersions(kV2Sync)[key], firstVersion);
+          leo.clock.receive(initial.maxStamp!);
+          leo.scopes['nora'] = leo.scopes['nora']!.set(
+            leo.clock,
+            Collections.gifts,
+            id,
+            {'title': 'Puzle'},
+          );
+          leo.addGift('l-change', 'aritz', 'Peonza');
+          expect((await leo.engine(client).sync()).uploaded, isTrue);
+          expect((await publishedBy(leo))?['title'], 'Puzle');
+        };
+        expect((await aritz.engine(client).sync()).uploaded, isTrue);
+        expect(worker.beforePut, isNull);
+        expect((await publishedBy(aritz))?.isDeleted, isTrue);
+        expect(aritz.giftTitles, containsAll(['Libro', 'Peonza']));
+
+        leo.addGift('l-ack', 'aritz', 'Cometa');
+        await leo.engine(client).sync();
+        expect((await publishedBy(leo))?.isDeleted, isTrue);
+        aritz.addGift('a-compact', 'leo', 'Puzle');
+        await aritz.engine(client).sync();
+        expect(await publishedBy(aritz), isNull);
+        leo.addGift('l-compact', 'aritz', 'Libro');
+        await leo.engine(client).sync();
+        expect(await publishedBy(leo), isNull);
+        expect(aritz.scopes['nora']!.record(Collections.gifts, id), isNull);
+        expect(leo.scopes['nora']!.record(Collections.gifts, id), isNull);
+      },
+    );
+
     test('pendiente 15: sin cambios del común y dentro de la cadencia no se '
         'vuelve a sellar; con un cambio del común, sí', () async {
       await aritz.engine(client).sync();

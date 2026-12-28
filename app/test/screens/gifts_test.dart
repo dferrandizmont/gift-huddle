@@ -192,6 +192,22 @@ void main() {
     await settle(tester);
     gift = await giftByTitle(tester, phone, 'Linterna frontal');
     expect(gift!.status, GiftStatus.delivered);
+    // Lo entregado se recoge en «Entregados»: se despliega para verlo.
+    final fold = find.byKey(const ValueKey<String>('fold-delivered'));
+    await tester.scrollUntilVisible(
+      fold,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await settle(tester);
+    await tester.tap(fold);
+    await settle(tester);
+    await tester.scrollUntilVisible(
+      find.text('Linterna frontal'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await settle(tester);
     await tester.tap(
       find.bySemanticsLabel(
         'Cambiar estado de Linterna frontal. Estado actual: Entregado',
@@ -536,6 +552,38 @@ void main() {
     await tester.tap(find.bySemanticsLabel('Quitar filtro Reyes'));
     await settle(tester);
     expect(find.text('Pijama de astronautas, talla 8'), findsOneWidget);
+  }, size: tall);
+
+  screenTest('los filtros de compra, envoltorio y estado se sustituyen', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    await openAritz(tester);
+
+    await tapText(tester, 'Falta comprar');
+    await tapText(tester, 'Falta envolver');
+    expect(find.text('Pijama de astronautas, talla 8'), findsOneWidget);
+    expect(find.text('Patinete'), findsNothing);
+
+    await tapText(tester, 'Filtros');
+    final sheet = find.byType(BottomSheet);
+    await tester.tap(find.descendant(of: sheet, matching: find.text('Reyes')));
+    await settle(tester);
+    await tester.tap(
+      find.descendant(of: sheet, matching: find.text('Nosotros')),
+    );
+    await settle(tester);
+    await tester.tap(
+      find.descendant(of: sheet, matching: find.text('Comprado')),
+    );
+    await settle(tester);
+    await tapText(tester, 'Hecho');
+    expect(find.bySemanticsLabel('Quitar filtro Reyes'), findsOneWidget);
+    expect(find.bySemanticsLabel('Quitar filtro Nosotros'), findsOneWidget);
+    expect(find.text('Estación de bomberos de bloques'), findsOneWidget);
+    expect(find.text('Patinete'), findsNothing);
   }, size: tall);
 
   screenTest('la casilla de Leo pasa de comprado a llegó', (

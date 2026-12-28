@@ -92,8 +92,11 @@ final searchResultsProvider = Provider.autoDispose
       final wishOfPlan = <String, Wish>{
         for (final e in plansByWish.entries)
           for (final plan in e.value)
-            if (wishById[e.key] case final Wish wish) plan.planId: wish,
+            if (wishById[e.key] case final Wish wish
+                when view.planGiftIds.contains(plan.planId))
+              plan.planId: wish,
       };
+      final claimed = {for (final wish in wishOfPlan.values) wish.id};
       // Una vez por búsqueda, no por regalo.
       final terms = _termsOf(query);
       bool giftFound(Gift gift) {
@@ -105,17 +108,13 @@ final searchResultsProvider = Provider.autoDispose
 
       return SearchResults(
         gifts: [
-          for (final gift in [
-            ...view.gifts,
-            for (final person in names.keys)
-              ...ref.watch(webPlanGiftsProvider(person)),
-          ])
+          for (final gift in view.allGifts)
             if (names.containsKey(gift.recipientId) && giftFound(gift)) gift,
         ],
         wishes: [
           for (final wish in view.visibleWishes)
             if (names.containsKey(wish.recipientId) &&
-                (plansByWish[wish.id]?.isEmpty ?? true) &&
+                !claimed.contains(wish.id) &&
                 _wishMatches(wish, names[wish.recipientId], terms))
               wish,
         ],

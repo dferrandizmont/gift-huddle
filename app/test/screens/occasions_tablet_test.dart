@@ -70,7 +70,7 @@ void main() {
       expect(budget.left, column.left);
       expect(budget.right, column.right);
 
-      for (final title in ['Tió', 'Navidad', 'Reyes']) {
+      for (final title in ['Tió', 'Navidad', 'Reyes 2027']) {
         final row = tester.getRect(_row(title));
         expect(row.left, column.left + 16, reason: title);
         expect(row.right, column.right - 16, reason: title);
@@ -88,7 +88,7 @@ void main() {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       await _openOccasions(tester);
-      await tester.tap(_row('Reyes'));
+      await tester.tap(_row('Reyes 2027'));
       await settle(tester);
       expect(find.byType(OccasionDetailScreen), findsOneWidget);
       final column = _column(tester);
@@ -162,7 +162,7 @@ void main() {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       await _openOccasions(tester);
-      await tester.tap(_row('Reyes'));
+      await tester.tap(_row('Reyes 2027'));
       await settle(tester);
       final detail = find.byType(OccasionDetailScreen);
       final element = tester.element(detail);
@@ -215,7 +215,7 @@ void main() {
         await tester.binding.handlePopRoute();
         await settle(tester);
 
-        await tester.tap(_row('Reyes'));
+        await tester.tap(_row('Reyes 2027'));
         await settle(tester);
         expect(find.byType(OccasionDetailScreen), findsOneWidget);
         final column = _column(tester);

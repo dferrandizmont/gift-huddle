@@ -8,6 +8,7 @@ import '../../../core/motion/success_mark.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/settings_row.dart';
@@ -656,7 +657,8 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
       _busy = true;
       _failed = _Fail.none;
     });
-    final navigator = Navigator.of(context);
+    // La hoja puede estar ya bajando (tocada fuera): solo se cierra la suya.
+    final route = ModalRoute.of(context);
     Future<(_Outcome, List<DeviceReviewItem>)>? flow;
     // Los diálogos y los reintentos usan el contexto de la pantalla de debajo
     // y los proveedores del contenedor: nada de esto depende de la hoja.
@@ -671,7 +673,7 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
       onConfirmed: () {
         if (_closing || !mounted) return;
         _closing = true;
-        navigator.pop(_RemovalStarted(flow!.then(_removalResult)));
+        closeRoute(route, _RemovalStarted(flow!.then(_removalResult)));
       },
     );
     final (outcome, orphans) = await flow;
@@ -680,7 +682,7 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
     switch (outcome) {
       case _Outcome.done:
       case _Outcome.cutPending:
-        navigator.pop(_removalResult((outcome, orphans)));
+        closeRoute(route, _removalResult((outcome, orphans)));
       case _Outcome.cancelled:
         setState(() => _busy = false);
       case _Outcome.changed:
@@ -734,7 +736,7 @@ class _DeviceSheetState extends ConsumerState<_DeviceSheet> {
     final outcome = await _approveFlow(ref, item);
     if (!mounted) return;
     if (outcome == _Outcome.done) {
-      Navigator.of(context).pop(DeviceSheetResult.approved);
+      closeRoute(ModalRoute.of(context), DeviceSheetResult.approved);
     } else if (outcome == _Outcome.changed) {
       await _reread();
     } else {

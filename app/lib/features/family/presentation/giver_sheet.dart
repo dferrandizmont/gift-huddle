@@ -86,8 +86,11 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     }
   }
 
+  final FocusNode _nameFocus = FocusNode(debugLabel: 'GiverName');
+
   @override
   void dispose() {
+    _nameFocus.dispose();
     _name.dispose();
     super.dispose();
   }
@@ -126,7 +129,7 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     var name = _name.text.trim();
     if (name.isEmpty) {
       setState(() => _showError = true);
-      unawaited(_errorReveal.show(_nameKey));
+      unawaited(_errorReveal.show(_nameKey, focus: _nameFocus));
       return;
     }
     // Si el texto sigue como se cargó o se actualizó desde el documento (la
@@ -313,6 +316,7 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
         TextField(
           key: _nameKey,
           controller: _name,
+          focusNode: _nameFocus,
           autofocus: initial == null,
           enabled: !linked,
           textCapitalization: TextCapitalization.words,

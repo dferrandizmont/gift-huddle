@@ -6,6 +6,7 @@ import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/recovery.dart';
 import 'package:regalos/core/sync/recovery_locator.dart';
 import 'package:regalos/features/family/data/recovery_store.dart';
+import 'package:regalos/features/sync/application/family_devices.dart';
 import 'package:regalos/features/sync/application/recovery_engine.dart';
 import 'package:regalos/features/sync/application/recovery_maintenance.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
@@ -43,6 +44,274 @@ void main() {
     );
   }
 
+  Future<RecoveryResponse> readCode(RecoveryCode code) async {
+    final locator = await deriveRecoveryLocator(code);
+    return w.send(
+      RecoveryRequest(
+        'GET',
+        '/v2/recoveries/${locator.recoveryId}',
+        headers: {'X-Recovery-Cap': locator.readCap},
+      ),
+    );
+  }
+
+  test(
+    'a change of common key refreshes the old code during confirmation',
+    () async {
+      final phones = await family(w);
+      final owner = phones.first;
+      final current = RecoveryCode.generate();
+      final candidate = RecoveryCode.generate();
+      final m = await maintenance(owner);
+      final exporter = RecoveryExporter(owner.generations, owner.reader(w));
+      await m.create(current);
+      await owner.recovery.confirmCode(
+        sid,
+        (await owner.recovery.takeCodeDisplay(sid))!,
+      );
+      await m.rotate(candidate);
+      final displayed = (await owner.recovery.takeCodeDisplay(sid))!;
+      expect((await readCode(candidate)).status, 200);
+      expect(
+        (await m.status()).readiness,
+        RecoveryReadiness.confirmationPending,
+      );
+      expect(await m.missingKeysRetry(), isNull);
+
+      await removeDevice(
+        transport: w.client,
+        local: await owner.local(),
+        deviceId: (await phones[1].auth()).deviceId,
+      );
+      final old = (await owner.recovery.readMaterial(sid))!;
+      expect(await exporter.coversKeys(sid, old['keys']), isFalse);
+      expect(await m.missingKeysRetry(), Duration.zero);
+      await m.maintain();
+
+      expect(await owner.recovery.readMaintenance(sid), isNull);
+      expect(await owner.recovery.hasCodeDisplay(sid), isFalse);
+      expect((await readCode(candidate)).status, 404);
+      await expectLater(
+        owner.recovery.confirmCode(sid, displayed),
+        throwsStateError,
+      );
+      final active = await readCode(current);
+      expect(active.status, 200);
+      final refreshed = await openRecoveryCapsule(
+        RecoveryCapsule.fromJson(active.body).bytes,
+        current,
+        expectedRevision: 2,
+      );
+      expect(await exporter.coversKeys(sid, recoveryKeyIds(refreshed)), isTrue);
+      final download = await StoredPhone().reader(w).download(
+        refreshed,
+        const {},
+        null,
+      );
+      expect(download.incompleteReason, isNull);
+      expect(download.installation, isNotNull);
+      final restarted = StoredPhone(secrets: owner.secrets, files: owner.files);
+      final after = await maintenance(restarted);
+      expect((await after.status()).cause, 'recovery_rotation_cancelled');
+      expect((await after.status()).canDismissFailure, isTrue);
+      await after.rotate(RecoveryCode.generate());
+      expect(
+        (await after.status()).readiness,
+        RecoveryReadiness.confirmationPending,
+      );
+    },
+  );
+
+  test('new words survive when the old copy does not say its keys', () async {
+    final owner = (await family(w, solo: true)).single;
+    final m = await maintenance(owner);
+    final candidate = RecoveryCode.generate();
+    await m.create(RecoveryCode.generate());
+    // A copy from an earlier version, or of a phone restored with the code.
+    final old = (await owner.recovery.readMaterial(sid))!..remove('keys');
+    await owner.recovery.finishMaintenance(sid, old);
+    expect(
+      (await owner.recovery.readMaterial(sid))!.containsKey('keys'),
+      isFalse,
+    );
+    await m.rotate(candidate);
+    expect(await m.missingKeysRetry(), isNull);
+    await m.maintain();
+    expect((await m.status()).readiness, RecoveryReadiness.confirmationPending);
+    expect((await readCode(candidate)).status, 200);
+  });
+
+  test('maintenance closes a candidate that expired on the service', () async {
+    final owner = (await family(w, solo: true)).single;
+    final m = await maintenance(owner);
+    final old = RecoveryCode.generate();
+    final candidate = RecoveryCode.generate();
+    await m.create(old);
+    await m.rotate(candidate);
+    final displayed = (await owner.recovery.takeCodeDisplay(sid))!;
+    expect((await readCode(candidate)).status, 200);
+    await m.maintain();
+    expect((await m.status()).readiness, RecoveryReadiness.confirmationPending);
+
+    w.recoveries.expireRotation((await deriveRecoveryLocator(old)).recoveryId);
+    expect((await readCode(candidate)).status, 404);
+    await m.maintain();
+    expect((await m.status()).cause, 'recovery_rotation_cancelled');
+    expect(await owner.recovery.readMaintenance(sid), isNull);
+    expect(
+      await owner.recovery.takeCodeDisplay(sid, reopenRotation: true),
+      isNull,
+    );
+    await expectLater(
+      owner.recovery.confirmCode(sid, displayed),
+      throwsStateError,
+    );
+    expect((await readCode(old)).status, 200);
+    expect(w.puts, 1);
+  });
+
+  test(
+    'an interrupted rotation preserves the old code until confirmation',
+    () async {
+      final phone = (await family(w, solo: true)).single;
+      final old = RecoveryCode.generate();
+      final candidate = RecoveryCode.generate();
+      final oldLocator = await deriveRecoveryLocator(old);
+      final nextLocator = await deriveRecoveryLocator(candidate);
+      Future<int> read(RecoveryLocator locator) async => (await w.send(
+        RecoveryRequest(
+          'GET',
+          '/v2/recoveries/${locator.recoveryId}',
+          headers: {'X-Recovery-Cap': locator.readCap},
+        ),
+      )).status;
+      StoredPhone restart() =>
+          StoredPhone(secrets: phone.secrets, files: phone.files);
+
+      await (await phone.maintenance(w)).create(old);
+      await phone.recovery.takeCodeDisplay(sid);
+      final m = await phone.maintenance(w);
+      await m.queueNewCode(candidate, rotate: true);
+      w.offline = true;
+      await expectLater(m.resume(), throwsA(isA<SyncTransportException>()));
+      w.offline = false;
+      w.intercept = (request) async {
+        if (!request.path.endsWith('/rotation')) return null;
+        expect((await w.recoveries.send(request)).status, 201);
+        throw const SyncTransportException(SyncFailure.network, 'lost prepare');
+      };
+      await expectLater(m.resume(), throwsA(isA<SyncTransportException>()));
+      w.intercept = null;
+      final beforeDisplay = restart();
+      await (await beforeDisplay.maintenance(w)).resume();
+      expect(await read(oldLocator), 200);
+      await expectLater(
+        beforeDisplay.recovery.confirmCode(
+          sid,
+          encodeBase64Url(candidate.entropy),
+        ),
+        throwsStateError,
+      );
+      final shown = await beforeDisplay.recovery.takeCodeDisplay(sid);
+      expect(shown == encodeBase64Url(candidate.entropy), isTrue);
+      final afterDisplay = restart();
+      await (await afterDisplay.maintenance(w)).resume();
+      expect(await read(oldLocator), 200);
+      expect(await afterDisplay.recovery.takeCodeDisplay(sid), isNull);
+      expect(
+        await afterDisplay.recovery.takeCodeDisplay(
+              sid,
+              reopenRotation: true,
+            ) ==
+            shown,
+        isTrue,
+      );
+      await afterDisplay.recovery.confirmCode(sid, shown!);
+
+      final afterConfirmation = restart();
+      w.intercept = (request) async {
+        if (!request.path.endsWith('/commit')) return null;
+        expect((await w.recoveries.send(request)).status, 200);
+        throw const SyncTransportException(SyncFailure.network, 'lost commit');
+      };
+      await expectLater(
+        (await afterConfirmation.maintenance(w)).resume(),
+        throwsA(isA<SyncTransportException>()),
+      );
+      w.intercept = null;
+      final afterCommit = restart();
+      await (await afterCommit.maintenance(w)).resume();
+      expect(await read(oldLocator), 404);
+      expect(await read(nextLocator), 200);
+      expect(
+        (await afterCommit.recovery.readMaterial(sid))!['wordsConfirmed'],
+        isTrue,
+      );
+    },
+  );
+
+  test('cancelling an ambiguous first upload works offline', () async {
+    final p = (await family(w, solo: true)).single;
+    final m = await p.maintenance(w);
+    final code = RecoveryCode.generate();
+    w.intercept = (request) async {
+      if (request.method != 'PUT') return null;
+      expect((await w.recoveries.send(request)).status, 201);
+      throw const SyncTransportException(SyncFailure.network, 'lost response');
+    };
+    await expectLater(m.create(code), throwsA(isA<SyncTransportException>()));
+    w.offline = true;
+    await m.cancel();
+    expect(await p.recovery.hasCodeDisplay(sid), isFalse);
+    expect((await m.status()).cause, 'cancellation_pending');
+    w.intercept = null;
+    w.offline = false;
+    final restarted = StoredPhone(secrets: p.secrets, files: p.files);
+    await (await restarted.maintenance(w)).resume();
+    expect(await p.recovery.readMaintenance(sid), isNull);
+    expect((await m.status()).readiness, RecoveryReadiness.absent);
+  });
+
+  test(
+    'a person change withdraws a rotation whose commit response was lost',
+    () async {
+      final p = (await family(w, solo: true)).single;
+      final m = await p.maintenance(w);
+      final newCode = RecoveryCode.generate();
+      await m.create(RecoveryCode.generate());
+      await m.rotate(newCode);
+      await p.recovery.confirmCode(
+        sid,
+        (await p.recovery.takeCodeDisplay(sid))!,
+      );
+      w.intercept = (request) async {
+        if (!request.path.endsWith('/commit')) return null;
+        expect((await w.recoveries.send(request)).status, 200);
+        throw const SyncTransportException(SyncFailure.network, 'lost commit');
+      };
+      await expectLater(m.resume(), throwsA(isA<SyncTransportException>()));
+      w.intercept = null;
+      await p.family.prepareSelfPersonChange(
+        personId: 'leo',
+        registry: (await p.family.readRegistry())!,
+        orphans: [],
+      );
+      await p.family.finishSelfPersonChange();
+      await (await p.maintenance(w)).maintain();
+      final locator = await deriveRecoveryLocator(newCode);
+      expect(
+        (await w.send(
+          RecoveryRequest(
+            'GET',
+            '/v2/recoveries/${locator.recoveryId}',
+            headers: {'X-Recovery-Cap': locator.readCap},
+          ),
+        )).status,
+        404,
+      );
+    },
+  );
+
   test('unconfirmed words survive restart without becoming ready or being shown twice', () async {
     final p = (await family(w, solo: true)).single;
     final code = RecoveryCode.generate();
@@ -60,6 +329,9 @@ void main() {
     );
     final replacement = RecoveryCode.generate();
     await (await restarted.maintenance(w)).rotate(replacement);
+    final replacementEntropy = (await restarted.recovery.takeCodeDisplay(sid))!;
+    await restarted.recovery.confirmCode(sid, replacementEntropy);
+    await (await restarted.maintenance(w)).resume();
     final oldLocator = await deriveRecoveryLocator(code);
     expect(
       (await w.send(
@@ -75,8 +347,6 @@ void main() {
       restarted.recovery.confirmCode(sid, entropy),
       throwsStateError,
     );
-    final replacementEntropy = (await restarted.recovery.takeCodeDisplay(sid))!;
-    await restarted.recovery.confirmCode(sid, replacementEntropy);
     expect(
       (await (await restarted.maintenance(w)).status()).readiness,
       RecoveryReadiness.prepared,
@@ -195,24 +465,23 @@ void main() {
             candidate = RecoveryCode.generate();
         await m.create(old);
         await p.recovery.takeCodeDisplay(sid);
-        w.intercept = (r) async {
-          if (!r.path.endsWith('/commit')) return null;
-          expect((await w.recoveries.send(r)).status, 200);
-          throw const SyncTransportException(
-            SyncFailure.network,
-            'lost commit response',
-          );
-        };
-        await expectLater(
-          m.rotate(candidate),
-          throwsA(isA<SyncTransportException>()),
-        );
+        await m.rotate(candidate);
         final record = (await p.recovery.readMaintenance(sid))!;
-        expect((record['intent'] as Map)['phase'], 'commit');
-        await p.recovery.advanceMaintenance(sid, record, {
-          ...Map<String, Object?>.from(record['intent'] as Map),
-          'phase': savedPhase,
-        });
+        final legacy = Map<String, Object?>.from(record['intent'] as Map)
+          ..remove('requiresConfirmation')
+          ..['phase'] = savedPhase;
+        // A previous app could commit before delivering the words.
+        final oldLocator = await deriveRecoveryLocator(old);
+        final committed = await w.recoveries.send(
+          RecoveryRequest(
+            'POST',
+            '/v2/lists/$sid/recoveries/${oldLocator.recoveryId}/rotation/${legacy['operationId']}/commit',
+            headers: recoveryAuthHeaders(await p.auth(), 1),
+            body: const {'v': 2},
+          ),
+        );
+        expect(committed.status, 200);
+        await p.recovery.advanceMaintenance(sid, record, legacy);
         var listed = false;
         w.intercept = (r) async {
           if (r.path == '/v2/lists/$sid/recoveries' && r.method == 'GET') {
@@ -246,10 +515,9 @@ void main() {
     await m.create(old);
     w.intercept = (r) async =>
         r.path.endsWith('/commit') ? RecoveryResponse(503) : null;
-    await expectLater(
-      m.rotate(RecoveryCode.generate()),
-      throwsA(isA<RecoveryTransportException>()),
-    );
+    await m.rotate(RecoveryCode.generate());
+    await p.recovery.confirmCode(sid, (await p.recovery.takeCodeDisplay(sid))!);
+    await expectLater(m.resume(), throwsA(isA<RecoveryTransportException>()));
     final pending = await p.recovery.readMaintenance(sid);
     w.intercept = (r) async =>
         r.path == '/v2/lists/$sid/recoveries' ? RecoveryResponse(503) : null;
@@ -420,7 +688,7 @@ void main() {
   });
 
   test(
-    'A3 rotation keeps old entropy until commit and withholds candidate words',
+    'A3 rotation keeps old entropy while a confirmed commit is unavailable',
     () async {
       final p = (await family(w, solo: true)).single;
       final old = RecoveryCode.generate(), next = RecoveryCode.generate();
@@ -429,19 +697,21 @@ void main() {
       w.intercept = (r) async => r.path.endsWith('/commit')
           ? RecoveryResponse(503, body: {'error': 'unavailable'})
           : null;
-      await expectLater(
-        (await p.maintenance(w)).rotate(next),
-        throwsA(isA<RecoveryTransportException>()),
-      );
+      final m = await p.maintenance(w);
+      await m.rotate(next);
+      final entropy = (await p.recovery.takeCodeDisplay(sid))!;
+      expect(entropy == encodeBase64Url(next.entropy), isTrue);
+      await p.recovery.confirmCode(sid, entropy);
+      await expectLater(m.resume(), throwsA(isA<RecoveryTransportException>()));
       expect(
         (await p.recovery.readMaterial(sid))!['entropy'],
         encodeBase64Url(old.entropy),
       );
       expect(await p.recovery.takeCodeDisplay(sid), isNull);
       w.intercept = null;
-      await (await p.maintenance(w)).resume();
+      await m.resume();
       expect(
-        await p.recovery.takeCodeDisplay(sid),
+        (await p.recovery.readMaterial(sid))!['entropy'],
         encodeBase64Url(next.entropy),
       );
       expect(await p.recovery.takeCodeDisplay(sid), isNull);

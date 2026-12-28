@@ -67,6 +67,8 @@ class _OccasionSheetState extends State<_OccasionSheet> {
   final TextEditingController _budget = TextEditingController();
   final FocusNode _budgetFocus = FocusNode();
 
+  final FocusNode _nameFocus = FocusNode(debugLabel: 'OccasionName');
+
   /// El botón de la fecha: al cerrar el calendario el foco vuelve aquí.
   final FocusNode _dateFocus = FocusNode(debugLabel: 'OccasionDate');
   late int? _month;
@@ -162,6 +164,7 @@ class _OccasionSheetState extends State<_OccasionSheet> {
     _name.dispose();
     _budget.dispose();
     _budgetFocus.dispose();
+    _nameFocus.dispose();
     _dateFocus.dispose();
     super.dispose();
   }
@@ -230,13 +233,12 @@ class _OccasionSheetState extends State<_OccasionSheet> {
     if (name.isEmpty || _month == null || _day == null || !_budgetValue.valid) {
       setState(() => _showError = true);
       // El primero que falla, de arriba abajo.
-      unawaited(
-        _errorReveal.show(
-          name.isEmpty
-              ? _nameKey
-              : (_month == null || _day == null ? _dateKey : _budgetKey),
-        ),
-      );
+      final (key, focus) = name.isEmpty
+          ? (_nameKey, _nameFocus)
+          : (_month == null || _day == null
+                ? (_dateKey, _dateFocus)
+                : (_budgetKey, _budgetFocus));
+      unawaited(_errorReveal.show(key, focus: focus));
       return;
     }
     final base = widget.initial;
@@ -313,6 +315,7 @@ class _OccasionSheetState extends State<_OccasionSheet> {
         TextField(
           key: _nameKey,
           controller: _name,
+          focusNode: _nameFocus,
           autofocus: widget.initial == null && _kind == null,
           textCapitalization: TextCapitalization.sentences,
           decoration: InputDecoration(
@@ -383,7 +386,11 @@ class _OccasionSheetState extends State<_OccasionSheet> {
               style: OutlinedButton.styleFrom(
                 minimumSize: const Size(44, 48),
                 foregroundColor: t.text,
-                side: BorderSide(color: t.controlBorder),
+                // Sin fecha al guardar, el borde y el aviso van en el color
+                // de error, como los demás campos.
+                side: BorderSide(
+                  color: _showError && !hasDate ? t.danger : t.controlBorder,
+                ),
                 alignment: Alignment.centerLeft,
                 shape: const RoundedRectangleBorder(
                   borderRadius: RegalosShape.field,
@@ -398,9 +405,19 @@ class _OccasionSheetState extends State<_OccasionSheet> {
             ),
             UnfoldSection(
               show: _showError && !hasDate,
-              child: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(l10n.occasionDateRequired, style: t.styles.meta),
+              // A la izquierda y sangrado como el aviso de un campo.
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(top: 4, start: 16),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      l10n.occasionDateRequired,
+                      style: t.styles.meta.copyWith(color: t.danger),
+                    ),
+                  ),
+                ),
               ),
             ),
           ],

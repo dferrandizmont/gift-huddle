@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/device/device_name.dart';
+import '../../../core/prefs/shared_preferences_provider.dart';
 import '../../../core/sync/access_policy.dart' show livePeopleOf;
 import '../../../core/sync/device_keys.dart';
 import '../../../core/sync/device_registry.dart';
@@ -263,6 +264,7 @@ class PairingV2HostState {
     this.failureCode,
     this.rateLimited = false,
     this.retryAfter,
+    this.retryAt,
     this.needsNewWebQr = false,
     this.people = const [],
     this.selfPersonId,
@@ -348,6 +350,9 @@ class PairingV2HostState {
   /// La creación de la lista o invitación ha agotado su cupo.
   final bool rateLimited;
   final Duration? retryAfter;
+
+  /// Desde cuándo se puede volver a intentar, si el servidor dio un plazo.
+  final DateTime? retryAt;
 
   /// invite_exists: ask the browser for a fresh QR, never retry this id.
   final bool needsNewWebQr;
@@ -483,6 +488,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
   }) async {
     final parsed = WebPairingQr.parse(qr, origin: origin);
     final family = await familySnapshot(ref);
+    await _requireWebSponsor(family);
     final person = guestPerson ?? family.identity?.selfRecipientId;
     if (person != null &&
         !family.fullView.recipients.any((p) => p.id == person)) {
@@ -492,6 +498,15 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
     _webPerson = person;
     _guestPerson = null;
     await _start(migrationConfirmed: false);
+  }
+
+  Future<void> _requireWebSponsor(FamilyState family) async {
+    if (family.identity?.inheritedSharedList == true &&
+        (await ref.read(familyControllerProvider.notifier).currentPersonView())
+                ?.hasApprovedIdentity !=
+            true) {
+      throw const PairingException('reconnect_mobile_first');
+    }
   }
 
   /// Mobile credential only. The header is just a route identifier here;
@@ -621,6 +636,10 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       phase = 'person';
       final fam = await familySnapshot(ref);
       if (run != _run || !ref.mounted) return;
+      if (fam.identity?.inheritedSharedList == true &&
+          await syncServiceRevoked(ref, inheritedSharedList: true)) {
+        throw const PairingException('reconnect_mobile_first');
+      }
       final live = livePeopleOf(fam.doc);
       final self = fam.identity?.selfRecipientId;
       final hasSelf = self != null && live.contains(self);
@@ -691,6 +710,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
         lock: ref.read(v2FamilyLockProvider),
         onPhase: (next) => phase = next,
         beforeCreate: () async {
+          if (!picked) await _requireWebSponsor(await familySnapshot(ref));
           // A person change can finish while an ordinary sync PUT is still
           // in flight. Finish its recovery invalidation before inviting.
           if (await store.recoveryPersonInvalidationPending()) {
@@ -742,6 +762,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
         notReady: e.failure == SyncFailure.network,
         rateLimited: e.failure == SyncFailure.rateLimited,
         retryAfter: e.retryAfter,
+        retryAt: _retryAt(e.failure == SyncFailure.rateLimited, e.retryAfter),
         failureCode: _failureCode(phase, e),
       );
     } on Object catch (e) {
@@ -757,6 +778,11 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       if (ref.mounted) ref.invalidate(identityRulesProvider);
     }
   }
+
+  static DateTime? _retryAt(bool limited, Duration? retryAfter) =>
+      limited && retryAfter != null && retryAfter > Duration.zero
+      ? clock.now().add(retryAfter)
+      : null;
 
   void _schedule(int run, {bool limited = false, Duration? retryAfter}) {
     // Un sondeo viejo no toca el temporizador ni la cadencia del nuevo.
@@ -1083,6 +1109,7 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       needsPrivacyNotice: needsPrivacyNotice,
       rateLimited: rateLimited,
       retryAfter: retryAfter,
+      retryAt: _retryAt(rateLimited, retryAfter),
       guestPersonName: protectFailed ? personName : null,
     );
     if (dropCopy && phase != PairingV2HostPhase.done) {
@@ -1164,10 +1191,14 @@ class PairingV2GuestState {
     this.leftoverDevice = false,
     this.hostAssigned = false,
     this.assignedPersonId,
+    this.retryAt,
   });
 
   /// Fase.
   final PairingV2GuestPhase phase;
+
+  /// The retry deadline while opening, waiting for code or approval.
+  final DateTime? retryAt;
 
   /// Quien invita ha elegido de quién es este móvil (1.0.6): no hay que
   /// elegir nada. El nombre solo se conoce al llegar la lista.
@@ -1202,6 +1233,22 @@ class PairingV2GuestState {
   /// La aprobación registró un dispositivo que aún no se ha instalado.
   final bool leftoverDevice;
 }
+
+const _inviteRetryUntilKey = 'mobileInviteRetryUntilMillis';
+
+final _mobileInviteRetryPauseProvider = Provider<InviteRetryPause>((ref) {
+  final prefs = ref.watch(sharedPreferencesProvider);
+  return InviteRetryPause(
+    savedUntilMillis: prefs.getInt(_inviteRetryUntilKey),
+    save: (millis) async {
+      try {
+        await prefs.setInt(_inviteRetryUntilKey, millis);
+      } on Exception {
+        debugPrint('pairingV2 could not persist the invitation pause');
+      }
+    },
+  );
+});
 
 /// El emparejamiento v2 de este móvil como invitado.
 class PairingV2GuestController extends Notifier<PairingV2GuestState> {
@@ -1252,9 +1299,11 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   PairingV2GuestState _assignedState(
     PairingV2GuestPhase phase, {
     String? code,
+    DateTime? retryAt,
   }) => PairingV2GuestState(
     phase,
     code: code,
+    retryAt: retryAt,
     hostAssigned: true,
     assignedPersonId: _assigned,
   );
@@ -1280,7 +1329,11 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     return _open(inviteId, replacing: false);
   }
 
-  Future<void> _open(String inviteId, {required bool replacing}) async {
+  Future<void> _open(
+    String inviteId, {
+    required bool replacing,
+    InvitePollPacer? retryPacer,
+  }) async {
     if (_installing) return;
     final run = ++_run;
     _timer?.cancel();
@@ -1312,15 +1365,37 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       // credencial de servicio).
       // 1-2 s, con el presupuesto de la invitación: la oferta, la respuesta
       // y cada sondeo cuentan en el límite público del Worker.
-      final pacer = InvitePollPacer(
-        base: ref.read(syncTimingProvider).invitePoll,
-        window: ref.read(syncTimingProvider).invitePoll * 60,
-      );
-      final offered = await PairingV2Guest.fetchOffer(
-        transport: transport,
-        inviteId: inviteId,
-        onRequest: pacer.sent,
-      );
+      final pacer =
+          retryPacer ??
+          InvitePollPacer(
+            base: ref.read(syncTimingProvider).invitePoll,
+            window: ref.read(syncTimingProvider).invitePoll * 60,
+          );
+      final pause = ref.read(_mobileInviteRetryPauseProvider);
+      final sharedWait = pause.remaining;
+      final inviteWait = pacer.soon();
+      final wait = sharedWait > inviteWait ? sharedWait : inviteWait;
+      if (wait > Duration.zero) {
+        _waitForOffer(run, inviteId, replacing, pacer, wait);
+        return;
+      }
+      final PairingV2Offered offered;
+      try {
+        offered = await PairingV2Guest.fetchOffer(
+          transport: transport,
+          inviteId: inviteId,
+          onRequest: pacer.sent,
+        );
+        pacer.succeeded();
+      } on SyncTransportException catch (e) {
+        if (e.failure != SyncFailure.rateLimited) rethrow;
+        pacer.limited(e.retryAfter);
+        await pause.extend(pacer.retryRemaining);
+        if (run == _run && ref.mounted) {
+          _waitForOffer(run, inviteId, replacing, pacer, pause.remaining);
+        }
+        return;
+      }
       if (run != _run || !ref.mounted) return;
       // 1.0.6: quien invita elige la persona. Un anfitrión sin la marca es
       // de una versión que deja entrar sin persona: no se entra («actualiza»).
@@ -1437,6 +1512,23 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     }
   }
 
+  void _waitForOffer(
+    int run,
+    String inviteId,
+    bool replacing,
+    InvitePollPacer pacer,
+    Duration wait,
+  ) {
+    _timer = Timer(wait, () {
+      if (run != _run || !ref.mounted) return;
+      unawaited(_open(inviteId, replacing: replacing, retryPacer: pacer));
+    });
+    state = PairingV2GuestState(
+      PairingV2GuestPhase.opening,
+      retryAt: clock.now().add(wait),
+    );
+  }
+
   void _guestFailure(
     int run,
     String phase,
@@ -1518,17 +1610,14 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     }
   }
 
-  void _schedule(int run, {bool limited = false, Duration? retryAfter}) {
+  void _schedule(int run, {Duration? pollWait}) {
     // Un sondeo viejo no toca el temporizador ni la cadencia del nuevo.
     if (run != _run || !ref.mounted) return;
+    final next =
+        pollWait ?? _pacer?.steady() ?? ref.read(syncTimingProvider).invitePoll;
+    final pause = ref.read(_mobileInviteRetryPauseProvider).remaining;
     _timer?.cancel();
-    final pacer = _pacer;
-    final wait = pacer == null
-        ? ref.read(syncTimingProvider).invitePoll
-        : limited
-        ? pacer.limited(retryAfter)
-        : pacer.steady();
-    _timer = Timer(wait, () {
+    _timer = Timer(pause > next ? pause : next, () {
       if (run != _run || !ref.mounted) return;
       unawaited(_tick(run).catchError((Object _) {}));
     });
@@ -1545,11 +1634,34 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   Future<void> _tick(int run) async {
     final guest = _guest;
     if (guest == null || run != _run || !ref.mounted) return;
-    var phase = state.phase == PairingV2GuestPhase.waitingCode
+    final guestPhase = state.phase;
+    if (guestPhase != PairingV2GuestPhase.waitingCode &&
+        guestPhase != PairingV2GuestPhase.waitingApproval) {
+      return;
+    }
+    final pacer = _pacer;
+    final pause = ref.read(_mobileInviteRetryPauseProvider);
+    final wait = pause.remaining;
+    if (wait > Duration.zero) {
+      _schedule(run, pollWait: wait);
+      _set(
+        run,
+        _assignedState(
+          state.phase,
+          code: state.code,
+          retryAt: clock.now().add(wait),
+        ),
+      );
+      return;
+    }
+    if (state.retryAt != null) {
+      _set(run, _assignedState(state.phase, code: state.code));
+    }
+    var phase = guestPhase == PairingV2GuestPhase.waitingCode
         ? 'reveal'
         : 'approval';
     try {
-      switch (state.phase) {
+      switch (guestPhase) {
         case PairingV2GuestPhase.waitingCode:
           final code = await guest.code();
           if (run != _run || !ref.mounted) return;
@@ -1601,6 +1713,12 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       if (run != _run || !ref.mounted) return;
       _guestFailure(run, phase, e, leftover: guest.approved);
     } on SyncTransportException catch (e) {
+      final limited =
+          phase != 'install' && e.failure == SyncFailure.rateLimited;
+      if (limited && pacer != null) {
+        pacer.limited(e.retryAfter);
+        await pause.extend(pacer.retryRemaining);
+      }
       if (run != _run || !ref.mounted) return;
       _set(
         run,
@@ -1610,15 +1728,14 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
           failureCode: _failureCode(phase, e),
           hostAssigned: state.hostAssigned,
           assignedPersonId: state.assignedPersonId,
+          retryAt: limited ? clock.now().add(pause.remaining) : null,
         ),
       );
-      final limited = e.failure == SyncFailure.rateLimited;
-      if (run == _run && ref.mounted) {
-        _schedule(run, limited: limited, retryAfter: e.retryAfter);
-      }
+      _schedule(run);
     } on Object catch (e) {
       if (run != _run || !ref.mounted) return;
-      if (phase == 'install' && _joinOperationId != null &&
+      if (phase == 'install' &&
+          _joinOperationId != null &&
           !_retriedGenerationSwitch) {
         _retriedGenerationSwitch = true;
         _retryApprovedCheckpoint(run, e);

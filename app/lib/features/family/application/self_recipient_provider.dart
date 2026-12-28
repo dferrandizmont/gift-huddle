@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
 import '../../sync/application/sync_controller.dart'
-    show localRegistryReadProvider;
+    show localRegistryReadProvider, syncProjectionRevokedProvider;
 import 'family_controller.dart';
 import 'family_providers.dart';
 import 'person_view_provider.dart';
@@ -48,7 +48,18 @@ class SelfRecipient extends Notifier<String?> {
     if (common4) {
       final snapshot = ref.watch(personViewProvider).value?.snapshot;
       if (snapshot != null && snapshot.viewer == viewerKeyOf(identity)) {
-        stored = snapshot.view.personId;
+        // Keep the label after revocation while the projected view stays closed.
+        final revoked = ref.watch(syncProjectionRevokedProvider).value == true;
+        if (revoked) {
+          final view = ref
+              .watch(localRegistryReadProvider)
+              .value
+              ?.snapshot
+              ?.view;
+          stored = view == null ? identity.selfRecipientId : view.self.personId;
+        } else {
+          stored = snapshot.view.personId;
+        }
         if (snapshot.view.hasApprovedIdentity &&
             stored != identity.selfRecipientId) {
           reconcile(stored);

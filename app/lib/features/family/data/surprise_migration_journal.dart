@@ -8,6 +8,7 @@ import '../../../core/sync/family_candidate.dart'
     show decodeCanonicalBase64Url, isFamilyHash, isJsonInt, sha256Hex;
 import '../../../core/sync/legacy_contribution.dart';
 import '../../../core/sync/pairing_v2.dart' show SyncIdentityV2;
+import '../../../core/sync/protected_envelope.dart';
 
 enum MigrationCoverage { included, dominated, rejectedInbox }
 
@@ -245,6 +246,91 @@ final class SurpriseMigrationJournal {
 
   int get remainingPendingBytes => _maxPendingBytes - _pendingBytes;
 
+  Set<MigrationSourceKey> get pinnedSources => {
+    ..._lateSources.keys,
+    for (final attempt in _attempts.values) ...attempt.sources.keys,
+  };
+
+  /// The caller proved these observations are covered by a confirmed slot.
+  void discardSupersededObservations(Set<MigrationSourceKey> keys) {
+    final pinned = pinnedSources;
+    for (final key in keys.difference(pinned)) {
+      _forgetSource(key);
+    }
+  }
+
+  void _forgetSource(MigrationSourceKey key) {
+    _pendingBytes -=
+        (_originals.remove(key)?.length ?? 0) +
+        (_sealedSources.remove(key)?.length ?? 0);
+    _lateSources.remove(key);
+  }
+
+  /// Drop legacy contents that the new self must no longer hold.
+  void purgePerson(String person) {
+    final inventory = _inventory?.inventory;
+    final removed = <MigrationSourceKey>{
+      for (final entry in inventory?.entries ?? const <LegacyInventoryEntry>[])
+        if (entry.personId == person)
+          (
+            sourceId: legacyMigrationDigest(inventory!.descriptor(entry)),
+            revision: entry.revision,
+            sha256: entry.sha256,
+          ),
+      for (final entry in _lateSources.entries)
+        if (entry.value['personId'] == person) entry.key,
+      for (final entry in _originals.entries)
+        if (_isPersonOriginal(entry.value, person)) entry.key,
+      for (final entry in _sealedSources.entries)
+        if (_isPersonSlot(entry.value, person)) entry.key,
+    };
+    _attempts.removeWhere((_, attempt) {
+      if (attempt.kind == MigrationAttemptKind.contribution &&
+          !attempt.sources.keys.any(removed.contains)) {
+        return false;
+      }
+      _pendingBytes -= attempt.bytes.length;
+      return true;
+    });
+    for (final key in removed) {
+      _forgetSource(key);
+    }
+    _plannedMetadata = null;
+  }
+
+  static bool _isPersonOriginal(Uint8List bytes, String person) {
+    final Object? json;
+    try {
+      json = jsonDecode(utf8.decode(bytes));
+    } on FormatException {
+      return false;
+    }
+    if (json is! Map) return false;
+    if (json['descriptor'] case final Map descriptor) {
+      return descriptor['personId'] == person;
+    }
+    // Older staged copies may outlive their inventory entry.
+    if (json['c'] case final Map collections) {
+      return collections.values.whereType<Map>().any(
+        (rows) => rows.values.whereType<Map>().any((fields) {
+          final recipient = fields['recipientId'];
+          return recipient is List &&
+              recipient.isNotEmpty &&
+              recipient.first == person;
+        }),
+      );
+    }
+    return false;
+  }
+
+  static bool _isPersonSlot(Uint8List bytes, String person) {
+    try {
+      return SealedSlot.parse(bytes).header.personId == person;
+    } on ProtectedEnvelopeException {
+      return true;
+    }
+  }
+
   /// Accepts the same owned buffer that was verified against [key] in the
   /// observation task. File decoding verifies the hash again.
   void retainVerifiedSealedSource(MigrationSourceKey key, Uint8List bytes) {
@@ -342,6 +428,29 @@ final class SurpriseMigrationJournal {
       throw StateError('Migration inventory revision must increase');
     }
     _inventory = signed;
+    if (previous != null) {
+      final retained = {
+        for (final entry in next.entries)
+          legacyMigrationDigest(next.descriptor(entry)),
+      };
+      final originals = _originals.keys.map((key) => key.sourceId).toSet();
+      final pinned = pinnedSources;
+      for (final entry in previous.inventory.entries) {
+        if (entry.kind != 'scopeCopy' ||
+            !originals.contains(entry.originSourceId)) {
+          continue;
+        }
+        final sourceId = legacyMigrationDigest(previous.inventory.descriptor(entry));
+        final key = (
+          sourceId: sourceId,
+          revision: entry.revision,
+          sha256: entry.sha256,
+        );
+        if (!retained.contains(sourceId) && !pinned.contains(key)) {
+          _forgetSource(key);
+        }
+      }
+    }
   }
 
   void retainOriginal(MigrationSourceKey key, List<int> bytes) =>
@@ -408,6 +517,18 @@ final class SurpriseMigrationJournal {
     _attempts.removeWhere((_, attempt) {
       if (attempt.kind != MigrationAttemptKind.cutover ||
           attempt.version >= legacyVersion) {
+        return false;
+      }
+      _pendingBytes -= attempt.bytes.length;
+      return true;
+    });
+  }
+
+  /// Obsolete request buffers can no longer be sent under a fresh manifest.
+  void discardObsoleteContributions(Set<String> attempts) {
+    _attempts.removeWhere((id, attempt) {
+      if (attempt.kind != MigrationAttemptKind.contribution ||
+          !attempts.contains(id)) {
         return false;
       }
       _pendingBytes -= attempt.bytes.length;

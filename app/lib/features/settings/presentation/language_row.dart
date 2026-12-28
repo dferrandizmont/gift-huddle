@@ -7,6 +7,7 @@ import '../../../core/motion/sheet_motion.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/anchored_picker.dart';
+import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/picker_option.dart';
 import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/settings_row.dart';
@@ -153,8 +154,10 @@ class _LanguageSheetState extends State<_LanguageSheet> {
     setState(() => _picked = code);
     final reduce = RegalosMotion.of(context).reduce;
     _close = Timer(reduce ? RegalosMotion.fade : _closeDelay, () {
+      // Si mientras tanto se cerró tocando fuera, no hay nada más que
+      // cerrar: un `pop` se llevaría la pantalla de debajo.
       if (mounted) {
-        Navigator.of(context).pop(code);
+        closeRoute(ModalRoute.of(context), code);
       }
     });
   }

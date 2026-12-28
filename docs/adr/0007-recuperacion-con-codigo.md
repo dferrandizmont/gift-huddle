@@ -679,7 +679,12 @@ diario. Preparar exige r=1 y rid nuevo en la cabecera, mismo propietario y lími
 diario; a lo sumo una candidata por lista, expira a 24 h sin afectar a la vieja.
 GET con la capacidad nueva puede descargar la candidata para comprobarla;
 claim sobre candidata devuelve 409 recovery_not_active y jamás cambia credencial.
-Tras GET + abrir se guarda intención de commit. Commit comprueba móvil vigente,
+Tras GET + abrir se guardan las palabras candidatas para mostrarlas. El diario
+solo permite enviar commit después de guardar la confirmación de posesión de
+esa candidata. Si la app se cierra antes, la anterior sigue vigente. Si se
+cierra después, se puede reintentar el mismo commit. Los diarios antiguos en
+fase commit sin confirmación consultan cuál es el código activo antes de
+continuar. Commit comprueba móvil vigente,
 propietario, op y CAS de la vieja y, en una transacción del DO de lista, retira
 vieja y activa candidata. No vuelve a cifrar ni cambia la credencial. El recibo
 de commit se conserva en la lápida vieja hasta retirada de lista; reintento

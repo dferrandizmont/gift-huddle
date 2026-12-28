@@ -1134,12 +1134,14 @@ void main() {
     );
 
     test('Nora no ve sus planes en Presupuesto al sincronizar', () async {
+      // Today, so that the celebration is always the current one.
+      final today = DateTime.now();
       final clock = HlcClock(node: family.aritz.id);
       common = common.set(clock, Collections.occasions, 'navidad', {
         'kind': 'santa',
         'name': 'Navidad',
-        'month': 12,
-        'day': 25,
+        'month': today.month,
+        'day': today.day,
         'recurring': true,
         'archived': false,
         'budgetCents': 10000,

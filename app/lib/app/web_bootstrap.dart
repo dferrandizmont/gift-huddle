@@ -7,6 +7,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/l10n/app_localizations_delegate.dart';
 import '../core/prefs/shared_preferences_provider.dart';
 import '../core/motion/pop_in.dart';
 import '../core/theme/app_theme.dart';
@@ -42,6 +43,7 @@ import '../features/web_device/data/web_family_store.dart';
 import '../features/web_device/presentation/web_gate.dart';
 import '../features/web_device/presentation/web_gate_model.dart';
 import '../features/web_device/presentation/web_gate_parts.dart';
+import '../features/web_device/presentation/web_unload_warning.dart';
 import '../features/web_device/presentation/web_update_notice.dart';
 import '../features/web_device/presentation/web_secrets_notice.dart'
     show kWebSecretsSharedNoticeSeenKey;
@@ -67,7 +69,11 @@ class WebBootstrap extends StatefulWidget {
     this.vaultStoreOpener = openVaultStore,
     this.sessionPlatformFactory = createSessionPlatform,
     this.versionCheck,
+    this.unloadWarning = warnBeforeUnload,
   });
+
+  /// El aviso del navegador al cerrar la pestaña (en las pruebas, uno falso).
+  final WebUnloadWarning unloadWarning;
   final WebGateFactory? gateFactory;
   final Future<VaultStore> Function() vaultStoreOpener;
   final SessionPlatform Function() sessionPlatformFactory;
@@ -89,9 +95,16 @@ class _WebBootstrapState extends State<WebBootstrap> {
   BaseSyncTransport? _transport;
   WebVersionCheck? _version;
   final WebPendingWork _pendingWork = WebPendingWork();
+  late final void Function() _stopUnloadWarning;
   @override
   void initState() {
     super.initState();
+    // Cerrar la pestaña con un guardado a medias o fallido lo perdería.
+    _stopUnloadWarning = widget.unloadWarning(() {
+      final engine = _gate?.engine;
+      return engine != null &&
+          (engine.hasUnstoredChanges || engine.hasFailedLocalSave);
+    });
     clearWebPairingLocation();
     _version = widget.versionCheck ?? _createVersionCheck();
     _version?.start();
@@ -339,6 +352,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
 
   @override
   void dispose() {
+    _stopUnloadWarning();
     final gate = _gate;
     _gate = null;
     if (gate != null) unawaited(_closeGate(gate));
@@ -356,6 +370,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
     // No family ProviderContainer exists outside an unlocked session.
     if (gate?.view is WebGateOpen && session != null) {
       return UncontrolledProviderScope(
+        key: ObjectKey(session),
         container: session,
         child: RegalosApp(webSession: true, versionCheck: _version),
       );
@@ -365,7 +380,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
       // desde el primer fotograma, antes de que carguen los textos.
       title: 'Gift Huddle',
       localizationsDelegates: const [
-        AppLocalizations.delegate,
+        RegalosLocalizationsDelegate(),
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,

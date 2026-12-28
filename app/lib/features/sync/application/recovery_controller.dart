@@ -245,7 +245,11 @@ class RecoveryController {
 
   void _ok(RecoveryResponse r) {
     if (r.status != 200) {
-      throw RecoveryTransportException(r.status, r.error ?? 'invalid_response');
+      throw RecoveryTransportException(
+        r.status,
+        r.error ?? 'invalid_response',
+        retryAfter: r.retryAfter,
+      );
     }
   }
 
@@ -332,6 +336,7 @@ class RecoveryController {
       if (j.claimSent) onClaimSent?.call();
       if (j.phase == RecoveryPhase.active ||
           j.phase == RecoveryPhase.needsAttention) {
+        if (j.isUnavailableCodeOnEmptyPhone) await store.abandonRestore();
         return j;
       }
       try {
@@ -414,7 +419,11 @@ class RecoveryController {
           'reason': e.code,
           'resumePhase': j.phase.name,
         });
-        await store.saveRestore(j);
+        if (j.isUnavailableCodeOnEmptyPhone) {
+          await store.abandonRestore();
+        } else {
+          await store.saveRestore(j);
+        }
         return j;
       } on Object catch (e) {
         if (e is! FamilyKeyException &&

@@ -233,6 +233,7 @@ String viewerKeyOf(FamilyIdentity identity) => [
   identity.node,
   identity.selfRecipientId ?? '',
   identity.paired ? '1' : '0',
+  identity.inheritedSharedList ? '1' : '0',
   ([...identity.formerSelf]..sort()).join(','),
 ].join('|');
 

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/widgets/picker_field.dart';
+import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/widgets/filter_pill.dart';
 import 'package:regalos/features/family/presentation/family_screen.dart';
@@ -232,6 +233,33 @@ void main() {
         .map((d) => d.value)
         .toList();
     expect(occasion, contains('seed-kings'));
+  }, size: tall);
+
+  screenTest('con «Cumpleaños», lo añadido es para el de esa persona', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    await openReparto(tester);
+    await pick(tester, 'Cumpleaños');
+    await tester.tap(
+      find.bySemanticsLabel('Nosotros para Aritz: nada todavía, añadir regalo'),
+    );
+    await settle(tester);
+    await tester.tap(find.text('Añadir regalo de Nosotros'));
+    await settle(tester);
+    final birthday = phone.container
+        .read(occasionsProvider)
+        .singleWhere(
+          (o) => o.kind == OccasionKind.birthday && o.recipientId == 'aritz',
+        );
+    expect(
+      tester
+          .widgetList<PickerField<String>>(find.byType(PickerField<String>))
+          .map((d) => d.value),
+      contains(birthday.id),
+    );
   }, size: tall);
 
   screenTest(

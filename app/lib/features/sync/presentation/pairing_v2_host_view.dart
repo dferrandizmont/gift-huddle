@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
@@ -16,7 +17,10 @@ import '../../../core/widgets/soft_note.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart'
-    show giftRecipientAccessProvider;
+    show
+        familyFullViewProvider,
+        familyStateProvider,
+        giftRecipientAccessProvider;
 import '../../sharing/presentation/pairing_qr_view.dart';
 import '../application/family_device_rows.dart';
 import '../application/family_devices.dart' show FamilyDeviceRow;
@@ -96,6 +100,22 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
       }
     });
     super.dispose();
+  }
+
+  /// Si [name] es de alguien que este móvil fue antes: no puede invitar a otro
+  /// móvil para esa persona (su protección no se puede poner desde aquí).
+  bool _wasThisPhone(String name) {
+    final identity = ref.watch(familyStateProvider)?.identity;
+    if (identity == null || name.isEmpty) return false;
+    return ref
+        .watch(familyFullViewProvider)
+        .recipients
+        .any(
+          (p) =>
+              p.name == name &&
+              p.id != identity.selfRecipientId &&
+              identity.formerSelf.contains(p.id),
+        );
   }
 
   /// Pasar a v2 no se puede deshacer: se pregunta antes (hallazgo 8). Si se
@@ -259,10 +279,16 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
           actionLabel: l10n.pairingV2NoticeRead,
           onRestart: _askNotice,
         );
+      case PairingV2HostPhase.failed when state.rateLimited:
+        body = _RateLimited(
+          retryAt: state.retryAt,
+          retryAfter: state.retryAfter,
+          onRestart: _controller.choose,
+        );
       case PairingV2HostPhase.failed:
         body = _Failure(
-          text: state.rateLimited
-              ? pairingRateLimitText(l10n, state.retryAfter)
+          text: state.protectFailed && _wasThisPhone(name)
+              ? l10n.pairingV2FormerSelf(name)
               : state.needsSelfPerson
               ? l10n.inviteForNeedsSelf
               : state.hostPending
@@ -276,7 +302,7 @@ class _PairingV2HostViewState extends ConsumerState<PairingV2HostView> {
               : state.notReady
               ? l10n.pairingV2NotReady
               : l10n.pairingV2HostFailed,
-          onRestart: state.rateLimited ? null : _controller.choose,
+          onRestart: _controller.choose,
         );
     }
     // Cada fase entra con el mismo cambio de paso que las hojas, y la altura
@@ -683,6 +709,86 @@ class _DoneState extends State<_Done> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// El servidor pide una pausa a quien invita: cuánto queda, contado aquí como
+/// para quien se une, y «Volver a empezar» cuando acaba.
+class _RateLimited extends StatefulWidget {
+  const _RateLimited({
+    required this.retryAt,
+    required this.retryAfter,
+    required this.onRestart,
+  });
+
+  /// Cuándo se puede repetir; sin plazo, ya.
+  final DateTime? retryAt;
+  final Duration? retryAfter;
+  final VoidCallback onRestart;
+
+  @override
+  State<_RateLimited> createState() => _RateLimitedState();
+}
+
+class _RateLimitedState extends State<_RateLimited> {
+  Timer? _tick;
+
+  Duration get _left {
+    final at = widget.retryAt;
+    return at == null ? Duration.zero : at.difference(clock.now());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (_left > Duration.zero) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (_left <= Duration.zero) timer.cancel();
+        setState(() {});
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final left = _left;
+    final waiting = left > Duration.zero;
+    final announced = pairingRateLimitText(l10n, widget.retryAfter);
+    // La cuenta solo para esperas cortas: las de una hora o más no son un
+    // plazo exacto y se dicen como hasta ahora.
+    final counting =
+        waiting &&
+        (widget.retryAfter ?? Duration.zero) < const Duration(hours: 1);
+    final text = widget.retryAt != null && !waiting
+        ? l10n.pairingRateLimitOver
+        : counting
+        ? l10n.lockWait(countdownText(left))
+        : announced;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // La cuenta no se anuncia segundo a segundo.
+        Semantics(
+          liveRegion: true,
+          label: counting ? announced : text,
+          excludeSemantics: true,
+          child: WarningBox(text),
+        ),
+        const SizedBox(height: 16),
+        FilledButton(
+          onPressed: waiting ? null : widget.onRestart,
+          child: Text(l10n.joinInviteRestart),
+        ),
+      ],
     );
   }
 }

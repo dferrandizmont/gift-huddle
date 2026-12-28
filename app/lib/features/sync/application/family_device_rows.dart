@@ -44,6 +44,7 @@ final familyDeviceRowsProvider = FutureProvider<List<FamilyDeviceRow>?>((
     selfName: family.identity?.deviceName,
     common: family.doc,
     activePhones: health.activePhones,
+    departedPhones: health.departedDevices,
   );
   if (view.rules != IdentityRules.common4) return rows;
   final saved = await ref.read(familyStoreProvider).readSyncV2State();

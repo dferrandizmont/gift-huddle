@@ -31,6 +31,7 @@ import '../data/family_store.dart';
 import 'authorized_projection_task.dart';
 import 'family_controller.dart';
 import 'person_view_provider.dart';
+import 'self_recipient_provider.dart' show selfPersonSelectionProvider;
 
 enum PersonProtectionStatus { unprotected, requested, active }
 
@@ -776,6 +777,9 @@ enum GiftsReadState {
 
   /// No se han podido leer los regalos en este móvil; siguen guardados.
   unavailable,
+
+  /// The inherited list needs a verified mobile connection.
+  reconnectRequired,
 }
 
 /// Lo que tienen que mirar las pantallas antes de decir que no hay regalos.
@@ -790,6 +794,19 @@ final giftsReadStateProvider = Provider<GiftsReadState>((ref) {
   // El móvil retirado tiene su propio aviso ([giftsHiddenByRemovalProvider]).
   if (ref.watch(syncProjectionRevokedProvider).value == true) {
     return GiftsReadState.ready;
+  }
+  final identity = family.identity;
+  if (identity?.inheritedSharedList == true) {
+    final snapshot = ref.watch(personViewProvider).asData?.value.snapshot;
+    if (snapshot != null &&
+        snapshot.viewer == viewerKeyOf(identity!) &&
+        !snapshot.view.canWrite) {
+      final selection = ref.watch(selfPersonSelectionProvider);
+      if (selection.isLoading) return GiftsReadState.updating;
+      if (selection.asData?.value.canChoose != true) {
+        return GiftsReadState.reconnectRequired;
+      }
+    }
   }
   final painted = ref.watch(_paintedReadProvider);
   if (painted.withheld) return GiftsReadState.updating;

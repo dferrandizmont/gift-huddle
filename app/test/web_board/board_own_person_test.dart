@@ -106,6 +106,11 @@ void main() {
             )
             .first,
       );
+      // La lista ya lo ha montado, pero puede quedar aún por encima del hueco.
+      await tester.ensureVisible(
+        find.bySemanticsLabel(RegExp(r'^Para quién')),
+      );
+      await settle(tester);
       await tester.tap(find.bySemanticsLabel(RegExp(r'^Para quién')));
       await settle(tester);
       await tester.tap(find.text('Nora').last);

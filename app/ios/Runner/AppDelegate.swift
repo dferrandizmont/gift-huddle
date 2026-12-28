@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import AVFoundation
 import CommonCrypto
 import CryptoKit
+import Network
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate,
@@ -46,6 +47,9 @@ import CryptoKit
     let messenger = engineBridge.applicationRegistrar.messenger()
     AppDelegate.registerPinKdf(messenger)
     AppDelegate.registerEd25519(messenger)
+    FlutterEventChannel(
+      name: "com.dferrandizmont.regalos/sync_connectivity", binaryMessenger: messenger
+    ).setStreamHandler(SyncConnectivityEvents())
     let channel = FlutterMethodChannel(
       name: "com.dferrandizmont.regalos/incoming",
       binaryMessenger: messenger
@@ -540,5 +544,32 @@ import CryptoKit
         try? files.removeItem(at: entry)
       }
     }
+  }
+}
+
+private final class SyncConnectivityEvents: NSObject, FlutterStreamHandler {
+  private var monitor: NWPathMonitor?
+  private let queue = DispatchQueue(label: "com.dferrandizmont.regalos.sync_connectivity")
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink)
+    -> FlutterError?
+  {
+    monitor?.cancel()
+    let next = NWPathMonitor()
+    monitor = next
+    next.pathUpdateHandler = { [weak self, weak next] path in
+      DispatchQueue.main.async {
+        guard let next = next, self?.monitor === next else { return }
+        events(path.status == .satisfied)
+      }
+    }
+    next.start(queue: queue)
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    monitor?.cancel()
+    monitor = nil
+    return nil
   }
 }

@@ -20,6 +20,7 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../settings/presentation/verify_owner.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/self_recipient_provider.dart';
 import '../../family/data/recovery_wordlist_loader.dart';
@@ -85,6 +86,9 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
   RecoveryWordlist? _wordlist;
   _Stage _stage = _Stage.entry;
   RecoveryProblem? _problem;
+
+  /// Cuándo se levanta el límite del servidor, si lo ha dicho.
+  DateTime? _retryAt;
 
   // ---- Fichero (ADR 0008)
   late final RecoveryFileController _file;
@@ -482,6 +486,7 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
     setState(() {
       _stage = _Stage.progress;
       _problem = null;
+      _retryAt = null;
       _running = true;
     });
     RecoveryProblem? problem;
@@ -493,6 +498,7 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
       }
     } on RecoveryApplicationException catch (e) {
       problem = recoveryProblemOfException(e);
+      _retryAt = e.retryAt;
     } on RecoveryFileFlowException catch (e) {
       if (e.error == RecoveryFileFlowError.cancelled) {
         // El fichero se soltó o se cambió mientras tanto: sin mensaje.
@@ -1050,7 +1056,11 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
               liveRegion: true,
               child: RecoveryHeading(
                 title: recoveryProblemTitle(l10n, problem),
-                body: recoveryProblemBody(l10n, problem),
+                body: recoveryProblemBody(
+                  l10n,
+                  problem,
+                  retryAt: _retryAt ?? status.retryAt,
+                ),
               ),
             ),
           ],
@@ -1058,6 +1068,14 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
         final other = recoveryProblemAllowsOtherCode(problem);
         final replace = recoveryProblemNeedsReplace(problem);
         final retry = recoveryProblemAllowsRetry(problem);
+        // En un móvil sin lista, un código que ya no existe no deja a nadie
+        // atascado: se puede empezar una lista nueva.
+        final fresh =
+            (problem == RecoveryProblem.wrongCode ||
+                problem == RecoveryProblem.retired ||
+                problem == RecoveryProblem.removed) &&
+            !status.hasPendingRestore &&
+            !(ref.watch(familyControllerProvider).value?.hasFamily ?? false);
         footer = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1089,6 +1107,8 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
                 onPressed: _confirmAbandon,
                 child: Text(l10n.recoverAbandon),
               ),
+            if (fresh)
+              TextButton(onPressed: _exit, child: Text(l10n.recoverBackToStart)),
           ],
         );
       case _Stage.done:

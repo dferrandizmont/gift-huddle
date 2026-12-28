@@ -23,12 +23,27 @@ import 'recovery_file_check_screen.dart';
 import 'recovery_parts.dart';
 import 'recovery_problem.dart';
 
-/// Lo que dice la fila «Código de recuperación» de Ajustes a su derecha.
-String recoveryRowValue(AppLocalizations l10n, RecoveryStatus status) =>
+/// La causa de un cambio que espera a que se confirmen las palabras nuevas.
+const _rotationPending = 'rotation_confirmation_required';
+
+/// La causa de una preparación que se está cancelando.
+const _cancellationPending = 'cancellation_pending';
+
+/// Lo que dice la fila «Código de recuperación» de Ajustes a su derecha. Con
+/// [departed], el código anterior dejó de valer y aún no hay otro.
+String recoveryRowValue(
+  AppLocalizations l10n,
+  RecoveryStatus status, {
+  bool departed = false,
+}) =>
     switch (status.readiness) {
-      RecoveryReadiness.absent => l10n.recoveryValueNone,
+      RecoveryReadiness.absent =>
+        departed ? l10n.recoveryValueDeparted : l10n.recoveryValueNone,
       RecoveryReadiness.prepared => l10n.recoveryValuePrepared,
-      RecoveryReadiness.confirmationPending => l10n.recoveryValueUnconfirmed,
+      RecoveryReadiness.confirmationPending =>
+        status.cause == _rotationPending
+            ? l10n.recoveryValueRotation
+            : l10n.recoveryValueUnconfirmed,
       RecoveryReadiness.updatePending => l10n.recoveryValuePending,
       RecoveryReadiness.needsAttention => l10n.recoveryValueAttention,
       RecoveryReadiness.transferred => l10n.recoveryValueTransferred,
@@ -86,17 +101,28 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
     showRegalosSnackBar(context, SnackBar(content: Text(text)));
   }
 
+  /// El fallo de una operación, con la hora a la que se podrá repetir si el
+  /// servidor la ha dado.
+  void _sayProblem(RecoveryApplicationException e) {
+    final l10n = AppLocalizations.of(context);
+    final problem = recoveryProblemOfException(e);
+    final title = recoveryProblemTitle(l10n, problem);
+    final until = problem == RecoveryProblem.tooMany
+        ? recoveryRetryAtText(l10n, e.retryAt)
+        : null;
+    _say(until == null ? title : '$title. $until');
+  }
+
   Future<void> _retry() async {
     if (_busy) {
       return;
     }
-    final l10n = AppLocalizations.of(context);
     setState(() => _busy = true);
     try {
       await ref.read(recoveryApplicationProvider.notifier).retry();
     } on RecoveryApplicationException catch (e) {
       if (mounted) {
-        _say(recoveryProblemTitle(l10n, recoveryProblemOfException(e)));
+        _sayProblem(e);
       }
     } finally {
       if (mounted) {
@@ -226,7 +252,7 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
       }
     } on RecoveryApplicationException catch (e) {
       if (mounted) {
-        _say(recoveryProblemTitle(l10n, recoveryProblemOfException(e)));
+        _sayProblem(e);
       }
     } finally {
       if (mounted) {
@@ -241,6 +267,8 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
     final t = RegalosTokens.of(context);
     final status = ref.watch(recoveryStatusProvider);
     final readiness = status.readiness;
+    // El código de la lista de la que salió el último móvil.
+    final departed = ref.watch(recoveryDepartureNoticeProvider).value;
 
     var order = 0;
     Widget block(Widget child) => StaggerItem(index: order++, child: child);
@@ -301,13 +329,19 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
           ),
         ]);
       case RecoveryReadiness.confirmationPending:
+        // Un cambio a medias no quita nada: las palabras de antes siguen.
+        final rotation = status.cause == _rotationPending;
         card = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             RecoveryCard(
               leading: RecoveryBadge(icon: SettingsIcons.key),
-              title: l10n.recoveryUnconfirmedTitle,
-              body: l10n.recoveryUnconfirmedBody,
+              title: rotation
+                  ? l10n.recoveryRotationTitle
+                  : l10n.recoveryUnconfirmedTitle,
+              body: rotation
+                  ? l10n.recoveryRotationBody
+                  : l10n.recoveryUnconfirmedBody,
             ),
             const SizedBox(height: 16),
             FilledButton(
@@ -345,7 +379,21 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
               RecoveryCard(
                 leading: RecoveryBadge(icon: SettingsIcons.refresh),
                 title: l10n.recoveryProblemTooManyTitle,
-                body: l10n.recoveryProblemTooManyBody,
+                body: recoveryProblemBody(
+                  l10n,
+                  RecoveryProblem.tooMany,
+                  retryAt: status.retryAt,
+                ),
+              )
+            else if (status.cause == _cancellationPending)
+              RecoveryCard(
+                leading: const SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Center(child: RecoverySpinner(size: 24)),
+                ),
+                title: l10n.recoveryCancellingTitle,
+                body: l10n.recoveryCancellingBody,
               )
             else
               RecoveryCard(
@@ -373,7 +421,10 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
         );
         // Una copia que se pone al día sola no impide anular el código: puede
         // tardar hasta mañana, y alguien puede conocer las palabras.
-        if (!status.hasPendingRestore && !status.canCancel) {
+        // Mientras se cancela no hay nada más que pedir.
+        if (!status.hasPendingRestore &&
+            !status.canCancel &&
+            status.cause != _cancellationPending) {
           actions.add(
             SettingsRow(
               icon: SettingsIcons.trash,
@@ -387,15 +438,21 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
         }
       case RecoveryReadiness.needsAttention:
         final problem = recoveryProblemOf(status.cause);
+        // Un cambio cancelado no deja nada que revisar: el código de antes
+        // sigue valiendo, y el título lo dice.
+        final kept = problem == RecoveryProblem.rotationCancelled;
         card = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             RecoveryCard(
               leading: RecoveryBadge(icon: SettingsIcons.refresh),
-              title: l10n.recoveryAttentionTitle,
-              body:
-                  '${recoveryProblemTitle(l10n, problem)}. '
-                  '${recoveryProblemBody(l10n, problem)}',
+              title: kept
+                  ? recoveryProblemTitle(l10n, problem)
+                  : l10n.recoveryAttentionTitle,
+              body: [
+                if (!kept) '${recoveryProblemTitle(l10n, problem)}.',
+                recoveryProblemBody(l10n, problem, retryAt: status.retryAt),
+              ].join(' '),
             ),
             const SizedBox(height: 16),
             if (status.canDismissFailure)
@@ -446,6 +503,19 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
                 onBack: () =>
                     context.canPop() ? context.pop() : context.go('/settings'),
               ),
+              if (departed != null)
+                block(
+                  Padding(
+                    padding: edge,
+                    child: _DepartureNotice(
+                      onDismiss: () => unawaited(
+                        ref
+                            .read(recoveryApplicationProvider.notifier)
+                            .dismissDepartureNotice(departed),
+                      ),
+                    ),
+                  ),
+                ),
               block(
                 Padding(
                   padding: edge,
@@ -466,6 +536,35 @@ class _RecoveryScreenState extends ConsumerState<RecoveryScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Que el código de antes ya no recupera nada, hasta que se dé por leído.
+class _DepartureNotice extends StatelessWidget {
+  const _DepartureNotice({required this.onDismiss});
+
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          container: true,
+          liveRegion: true,
+          child: WarningBox(l10n.recoveryDepartureNotice),
+        ),
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: TextButton(
+            onPressed: onDismiss,
+            child: Text(l10n.actionUnderstood),
+          ),
+        ),
+      ],
     );
   }
 }

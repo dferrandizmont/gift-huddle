@@ -10,6 +10,7 @@ import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
+import '../../../core/sync/legacy_surprise_conversion.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/protected_doc.dart';
@@ -38,10 +39,13 @@ class StoredSyncV2Local
     required this.keys,
     required this.familyKey,
     this.recoverySource,
+    this.recoveryOpenedSlots = const [],
   });
   final FamilyStore store;
   final DeviceKeysStore deviceKeys;
   final FamilyStore? recoverySource;
+  @override
+  final List<LegacyOpenedSource> recoveryOpenedSlots;
   @override
   final SyncIdentityV2 identity;
   @override
@@ -202,9 +206,17 @@ class StoredSyncV2Local
   Future<void> markCommonKeys() => store.markCommonKeys();
 
   @override
+  Future<void> mergeFullCommon(
+    FamilyDoc doc, {
+    required FamilyDoc authenticatedRemote,
+    required String fromNode,
+  }) => mergeCommon(doc, fromNode: fromNode);
+
+  @override
   Future<bool> installFullCommon(
     FamilyDoc doc, {
     required FamilyDoc replacing,
+    required FamilyDoc authenticatedRemote,
     required String fromNode,
     required Future<void> Function() beforeInstall,
   }) async {

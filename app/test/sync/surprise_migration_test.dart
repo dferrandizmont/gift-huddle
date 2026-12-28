@@ -34,7 +34,7 @@ import 'package:regalos/core/sync/legacy_contribution.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
 import 'package:regalos/core/sync/protected_envelope.dart'
-    show kMaxSurpriseGiftBytes, SealedSlot, surpriseRecordBytes;
+    show kMaxSurpriseGiftBytes, SealedSlot, SlotVersion, surpriseRecordBytes;
 import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/core/sync/wish_plan.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
@@ -57,8 +57,10 @@ import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/application/v2_health_provider.dart';
 import 'package:regalos/features/sync/application/v2_resolution_actions.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
+import 'package:regalos/features/sync/data/sync_connectivity.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/sync/domain/sync_clock.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/presentation/sync_texts.dart';
 import 'package:regalos/l10n/app_localizations_es.dart';
@@ -71,7 +73,7 @@ import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart' show mockPrefs;
 import '../helpers/screens.dart' show driveAsync;
 import 'invite_approval_view_test.dart' show screenApp;
-import 'protected_harness.dart' show registryOf;
+import 'protected_harness.dart' show giftFields, registryOf;
 import 'sync_harness.dart' show eventually;
 
 typedef _Legacy = Family1010Migration;
@@ -89,6 +91,26 @@ class _MigrationFiles extends MemoryFileStore {
       await action?.call();
     }
     return super.read(name);
+  }
+}
+
+class _CountingSlotWorker extends MigrationTestWorker {
+  final slotReads = <String>[];
+
+  @override
+  Future<V2SlotResult> getSlot(
+    V2Auth auth, {
+    required int version,
+    required String personId,
+    required String deviceId,
+  }) {
+    slotReads.add('$personId/$deviceId');
+    return super.getSlot(
+      auth,
+      version: version,
+      personId: personId,
+      deviceId: deviceId,
+    );
   }
 }
 
@@ -408,6 +430,7 @@ void main() {
     SyncTiming timing = const SyncTiming(debounce: Duration(hours: 1)),
     MigrationTestPhone? source,
     V2FamilyLock? lock,
+    Stream<bool>? connectivity,
   }) async {
     final phone = FakePhone(
       files: files,
@@ -419,6 +442,8 @@ void main() {
           syncTransportProvider.overrideWithValue(FakeSyncServer().connect()),
           syncV2TransportProvider.overrideWithValue(worker),
           syncTimingProvider.overrideWithValue(timing),
+          if (connectivity != null)
+            syncConnectivityProvider.overrideWithValue(connectivity),
         ],
       ],
     );
@@ -459,6 +484,738 @@ void main() {
     withinLock: phone.container.read(v2FamilyLockProvider).run,
     delayMigration: (_) async {},
   );
+
+  Future<void> putConfirmedFull(FamilyDoc doc) async {
+    worker.common = await SurpriseMigration.sealSimple(
+      nora,
+      doc,
+      revision: worker.version + 1,
+    );
+    worker
+      ..floor = 4
+      ..mode = CommonKeyMode.simple.wireValue
+      ..version += 1;
+    worker.capabilities.updateAll((_, _) => 4);
+  }
+
+  Future<void> readyInventories() async {
+    for (final phone in [aritz, leo, nora]) {
+      final record = registry.recordByDigest(
+        (await phone.view()).self.recordDigest,
+      )!;
+      worker.capabilities[phone.node] = 4;
+      worker.inventories[phone.node] = await SignedLegacyInventory.sign(
+        LegacyInventory(
+          listId: _Legacy.listId,
+          syncId: _Legacy.syncId,
+          owner: phone.node,
+          ownerRecord: record.digest,
+          revision: 1,
+          entries: const [],
+        ),
+        record: record,
+        signer: phone.keys,
+      );
+    }
+  }
+
+  Future<SurpriseMigration> migrationFor(MigrationTestPhone phone) async =>
+      SurpriseMigration(
+        local: phone,
+        transport: worker,
+        auth: phone.auth,
+        snapshot: (await worker.getList(phone.auth) as V2GetOk).snapshot,
+        registry: phone.reg,
+        view: await phone.view(),
+      );
+
+  Future<void> prepare(MigrationTestPhone phone) async {
+    for (var attempt = 0; attempt < 20; attempt++) {
+      try {
+        await (await migrationFor(phone)).prepare(phone.doc);
+        return;
+      } on SurpriseMigrationRetry catch (retry) {
+        if (!retry.progress) rethrow;
+      }
+    }
+    fail('Migration preparation did not settle');
+  }
+
+  test(
+    'a legacy phone admits RG 4 at 24 hours and retains its later edits',
+    () async {
+      var now = _migrationTestNow;
+      await withClock(Clock(() => now), () async {
+        await start();
+        final remoteTime = now.add(
+          kMaxHlcDrift + const Duration(milliseconds: 1),
+        );
+        final localTime = now.add(const Duration(days: 3));
+        final incoming = withClock(
+          Clock.fixed(remoteTime),
+          () => common.set(
+            HlcClock(node: nora.node),
+            Collections.recipients,
+            'nora',
+            {'colorIndex': 6},
+          ),
+        );
+        final pending = withClock(
+          Clock.fixed(localTime),
+          () => common.set(
+            HlcClock(node: leo.node),
+            Collections.occasions,
+            'late-budget',
+            {Occasion.budgetField: 4200},
+          ),
+        );
+        await putConfirmedFull(incoming);
+        final (phone, local) = await appPhone(initial: pending);
+        final overflow = withClock(
+          Clock.fixed(localTime.add(const Duration(hours: 1))),
+          () => FamilyDoc.empty(common.listId).set(
+            HlcClock(node: leo.node),
+            Collections.gifts,
+            'retained-overflow',
+            giftFields('nora', 'Libro'),
+          ),
+        ).record(Collections.gifts, 'retained-overflow')!;
+        await phone.container.read(familyStoreProvider).saveOverflow('nora', [
+          overflow,
+        ]);
+        await local.saveState(
+          V2SyncState(created: true, version: worker.version - 1),
+        );
+        await SurpriseMigration.accept(local);
+
+        await expectLater(
+          appEngine(phone, local).sync(),
+          throwsA(isA<HlcDriftException>()),
+        );
+        expect(await local.commonFormatFloor(), 1);
+        expect((await local.common()).sameContents(pending), isTrue);
+
+        now = remoteTime.subtract(kMaxHlcDrift);
+        await expectLater(
+          appEngine(phone, local).sync(),
+          throwsA(isA<SyncUploadClockException>()),
+        );
+        final installed = await local.common();
+        expect(await local.commonFormatFloor(), 4);
+        expect(
+          installed.record(Collections.recipients, 'nora')?['colorIndex'],
+          6,
+        );
+        expect(
+          installed.record(Collections.occasions, 'late-budget')!.fields,
+          pending.record(Collections.occasions, 'late-budget')!.fields,
+        );
+        expect(
+          installed.record(Collections.surprises, overflow.id)?.fields,
+          overflow.fields,
+        );
+        await phone.container
+            .read(familyControllerProvider.notifier)
+            .setOccasionBudget('late-budget', 4300);
+        expect(
+          (await local.common())
+              .record(Collections.occasions, 'late-budget')!
+              .fields[Occasion.budgetField]!
+              .stamp
+              .compareTo(overflow.fields['title']!.stamp),
+          greaterThan(0),
+        );
+        expect(worker.fullWrites, 0);
+      });
+    },
+  );
+
+  test(
+    'RG 4 sends a signed removal while the common is ahead of the clock',
+    () async {
+      await withClock(Clock.fixed(_migrationTestNow), () async {
+        await start(floor: 4, withWeb: false);
+        final future = _migrationTestNow.add(const Duration(days: 3));
+        final incoming = withClock(
+          Clock.fixed(future),
+          () => common
+              .set(HlcClock(node: nora.node), Collections.recipients, 'nora', {
+                'colorIndex': 6,
+              })
+              .delete(HlcClock(node: nora.node), Collections.gifts, 'deleted'),
+        );
+        await putConfirmedFull(incoming);
+        final originalCommon = Uint8List.fromList(worker.common!);
+        final originalPackages = List.of(worker.packages);
+        await nora.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
+        await nora.saveCommonKeyMode(CommonKeyMode.simple);
+        final revocation = await revokeDevice(
+          registry: nora.reg,
+          view: await nora.reg.viewFor(
+            me: nora.node,
+            mySigningKey: nora.keys.publicKeys.signing,
+            livePeople: livePeopleOf(nora.doc),
+            rules: IdentityRules.common4,
+          ),
+          myKeys: nora.keys,
+          deviceId: leo.node,
+        );
+        nora.reg = revocation.registry;
+        final before = worker.fullWrites;
+
+        await expectLater(
+          nora.engine(worker).sync(),
+          throwsA(isA<HlcDriftException>()),
+        );
+
+        expect(worker.fullWrites, before + 1);
+        expect(worker.common, originalCommon);
+        expect(worker.packages, originalPackages);
+        expect(worker.registry, revocation.registry.toJson());
+      });
+    },
+  );
+
+  test(
+    'RG 4 keeps receiving while a saved upload waits across restart',
+    () async {
+      final watching = _WatchingWorker();
+      worker = watching;
+      addTearDown(watching.events.close);
+      final corrected = DateTime.fromMillisecondsSinceEpoch(
+        _migrationTestNow.millisecondsSinceEpoch,
+      );
+      final future = corrected.add(const Duration(days: 3));
+      final eligibleAt = future.subtract(kMaxHlcDrift);
+      var now = future;
+      final deadlineTimers = <_MigrationPollTimer>[];
+      await withClock(
+        Clock(() => now),
+        () => runZoned(
+          () async {
+            await start();
+            final remoteClock = HlcClock(
+              node: nora.node,
+              last: common.maxStamp,
+            );
+            final baseline = withClock(
+              Clock.fixed(corrected),
+              () => common
+                  .set(remoteClock, Collections.occasions, 'first', {
+                    Occasion.budgetField: 100,
+                  })
+                  .set(remoteClock, Collections.occasions, 'second', {
+                    Occasion.budgetField: 200,
+                  })
+                  .set(
+                    remoteClock,
+                    Collections.surprises,
+                    'removed',
+                    giftFields('aritz', 'Libro'),
+                  )
+                  .set(
+                    remoteClock,
+                    Collections.surprises,
+                    'own',
+                    giftFields('leo', 'Cometa'),
+                  ),
+            );
+            await putConfirmedFull(baseline);
+            final aheadClock = HlcClock(
+              node: leo.node,
+              last: baseline.maxStamp,
+            );
+            final ahead = baseline
+                .set(aheadClock, Collections.occasions, 'first', {
+                  Occasion.budgetField: 300,
+                })
+                .delete(aheadClock, Collections.surprises, 'removed');
+            final firstStamp = ahead
+                .record(Collections.occasions, 'first')!
+                .fields[Occasion.budgetField]!
+                .stamp;
+            final (phone, initial) = await appPhone(
+              floor: 4,
+              initial: ahead,
+              withController: true,
+            );
+            await phone.container.read(familyStoreProvider).enableRemoteSync();
+            await initial.saveState(
+              V2SyncState(created: true, version: worker.version),
+            );
+            await SurpriseMigration.accept(initial);
+            worker.beforePut = (_) async =>
+                throw StateError('upload interrupted');
+            await expectLater(
+              appEngine(phone, initial).sync(),
+              throwsStateError,
+            );
+            expect(
+              (await initial.readMigrationJournal()).attempts.values.map(
+                (a) => a.kind,
+              ),
+              contains(MigrationAttemptKind.fullWrite),
+            );
+            final committedWrites = worker.fullWrites;
+            final attemptedWrites =
+                worker.writeAttempts[(leo.node, 'PUT common')];
+
+            now = corrected;
+            phone.restart();
+            final local = (await phone.container.read(
+              FutureProvider(AppSyncV2Local.load).future,
+            ))!;
+            final controller = phone.container.read(
+              syncControllerProvider.notifier,
+            );
+            SyncStatus status() => phone.container.read(syncControllerProvider);
+            await controller.syncNow();
+            expect(status().uploadEligibleAt, eligibleAt);
+            expect(phone.container.read(changesUnconfirmedProvider), isTrue);
+            expect(
+              worker.writeAttempts[(leo.node, 'PUT common')],
+              attemptedWrites,
+            );
+            await eventually(() => watching.events.hasListener);
+
+            final invalid = withClock(
+              Clock.fixed(future),
+              () => baseline.set(
+                HlcClock(node: nora.node),
+                Collections.occasions,
+                'future-remote',
+                {Occasion.budgetField: 999},
+              ),
+            );
+            await putConfirmedFull(invalid);
+            watching.events.add(SyncVersionEvent(worker.version));
+            await eventually(() => status().issue == SyncIssue.clockDrift);
+            expect(
+              (await local.common()).record(
+                Collections.occasions,
+                'future-remote',
+              ),
+              isNull,
+            );
+
+            final healthy = baseline.set(
+              remoteClock,
+              Collections.recipients,
+              'nora',
+              {'colorIndex': 6},
+            );
+            await putConfirmedFull(healthy);
+            watching.events.add(SyncVersionEvent(worker.version));
+            await eventually(
+              () async =>
+                  (await local.common()).record(
+                    Collections.recipients,
+                    'nora',
+                  )?['colorIndex'] ==
+                  6,
+            );
+            await controller.waitForCurrentSync();
+            expect(status().uploadEligibleAt, eligibleAt);
+            expect(worker.fullWrites, committedWrites);
+            expect(
+              (await local.common())
+                  .record(Collections.surprises, 'removed')
+                  ?.isDeleted,
+              isTrue,
+            );
+            expect(
+              (await local.migrationPersonView(await local.common())).doc
+                  .record(Collections.surprises, 'own'),
+              isNull,
+            );
+
+            final family = phone.container.read(
+              familyControllerProvider.notifier,
+            );
+            await family.setOccasionBudget('second', 400);
+            final second = (await local.common()).record(
+              Collections.occasions,
+              'second',
+            )!;
+            final secondStamp = second.fields[Occasion.budgetField]!.stamp;
+            expect(secondStamp.millis, firstStamp.millis);
+            expect(secondStamp.compareTo(firstStamp), greaterThan(0));
+            now = eligibleAt.subtract(const Duration(milliseconds: 1));
+            deadlineTimers.lastWhere((timer) => timer.isActive).fire();
+            expect(status().uploadEligibleAt, eligibleAt);
+            expect(worker.fullWrites, committedWrites);
+
+            now = eligibleAt;
+            deadlineTimers.lastWhere((timer) => timer.isActive).fire();
+            await controller.waitForCurrentSync();
+            expect(status().phase, SyncPhase.synced);
+            expect(status().uploadEligibleAt, isNull);
+            expect(worker.fullWrites, committedWrites + 1);
+            final published = (await openCommonEnvelopeV4Simple(
+              worker.common!,
+              expectedListId: _Legacy.listId,
+              expectedSyncId: _Legacy.syncId,
+              familyKey: local.familyKey,
+              purpose: FamilyDocPurpose.sync,
+            )).doc;
+            expect(
+              published
+                  .record(Collections.occasions, 'first')
+                  ?.fields[Occasion.budgetField]
+                  ?.stamp,
+              firstStamp,
+            );
+            expect(
+              published
+                  .record(Collections.occasions, 'second')
+                  ?.fields[Occasion.budgetField],
+              second.fields[Occasion.budgetField],
+            );
+            expect(
+              published.record(Collections.surprises, 'removed')?.isDeleted,
+              isTrue,
+            );
+            expect(
+              published.record(Collections.recipients, 'nora')?['colorIndex'],
+              6,
+            );
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (_, parent, zone, delay, callback) {
+              if (delay != const Duration(milliseconds: 1) &&
+                  delay != const Duration(minutes: 1)) {
+                return parent.createTimer(zone, delay, callback);
+              }
+              final timer = _MigrationPollTimer(callback);
+              deadlineTimers.add(timer);
+              return timer;
+            },
+          ),
+        ),
+      );
+    },
+  );
+
+  for (final prepared in [false, true]) {
+    test(
+      prepared
+          ? 'RG 4 checks a saved cut before sending'
+          : 'RG 4 checks a new cut before sending',
+      () async {
+        var now = _migrationTestNow;
+        final future = now.add(const Duration(days: 3));
+        final eligibleAt = future.subtract(kMaxHlcDrift);
+        await withClock(Clock(() => now), () async {
+          await start();
+          await readyInventories();
+          await SurpriseMigration.accept(aritz);
+          aritz.doc = withClock(
+            Clock.fixed(future),
+            () => common.set(
+              HlcClock(node: aritz.node),
+              Collections.occasions,
+              'cut-budget',
+              {Occasion.budgetField: 350},
+            ),
+          );
+          if (prepared) {
+            now = future;
+            worker.closeOnCut = true;
+            await expectLater(prepare(aritz), throwsStateError);
+            expect(
+              (await aritz.readMigrationJournal()).attempts.values.single.kind,
+              MigrationAttemptKind.cutover,
+            );
+          }
+          final attempts = worker.writeAttempts[(aritz.node, 'PUT cut')] ?? 0;
+          now = eligibleAt.subtract(const Duration(milliseconds: 1));
+          await expectLater(
+            prepare(aritz),
+            throwsA(
+              isA<SyncUploadClockException>().having(
+                (e) => e.eligibleAt.millisecondsSinceEpoch,
+                'eligibleAt',
+                eligibleAt.millisecondsSinceEpoch,
+              ),
+            ),
+          );
+          expect(worker.writeAttempts[(aritz.node, 'PUT cut')] ?? 0, attempts);
+          expect(worker.floor, 1);
+          now = eligibleAt;
+          await expectLater(
+            (await migrationFor(aritz)).prepare(aritz.doc),
+            throwsA(
+              isA<SurpriseMigrationRetry>().having(
+                (e) => e.progress,
+                'progress',
+                true,
+              ),
+            ),
+          );
+          expect(worker.floor, 4);
+          final published = (await openCommonEnvelopeV4Simple(
+            worker.common!,
+            expectedListId: _Legacy.listId,
+            expectedSyncId: _Legacy.syncId,
+            familyKey: aritz.familyKey,
+            purpose: FamilyDocPurpose.sync,
+          )).doc;
+          expect(
+            published.record(Collections.occasions, 'cut-budget')!.fields,
+            aritz.doc.record(Collections.occasions, 'cut-budget')!.fields,
+          );
+        });
+      },
+    );
+  }
+
+  for (final scenario in [
+    'offline reseal',
+    'interrupted upload',
+    'lost receipt',
+    'move',
+    'restart before upload',
+  ]) {
+    test(
+      scenario == 'offline reseal'
+          ? 'an offline reseal keeps the next deletion until it reaches RG 4'
+          : '$scenario keeps the next deletion until it reaches RG 4',
+      () async {
+        final watching = _WatchingWorker();
+        worker = watching;
+        addTearDown(watching.events.close);
+        final linked = await registryOf([family.leo.phone, family.nora.phone]);
+        leo.reg = nora.reg = linked;
+        await start(active: {leo.node, nora.node}, withWeb: false);
+        worker.registry = linked.toJson();
+        final (phone, installed) = await appPhone(
+          source: leo,
+          initialRegistry: linked,
+        );
+        var local = installed;
+        FamilyController controller() =>
+            phone.container.read(familyControllerProvider.notifier);
+        FamilyStore store() => phone.container.read(familyStoreProvider);
+        var engine = appEngine(phone, local);
+        Future<void> restart() async {
+          clearPendingSlotDownloadsForTesting();
+          phone.restart();
+          local = (await phone.container.read(
+            FutureProvider(AppSyncV2Local.load).future,
+          ))!;
+          engine = appEngine(phone, local);
+        }
+
+        await controller().activateProtection('nora');
+        Future<void> add(String id) async {
+          expect(
+            await controller().upsertGift(
+              Gift(
+                id: id,
+                recipientId: 'nora',
+                title: id,
+                status: GiftStatus.idea,
+                rawStatus: 'idea',
+                surprise: false,
+                year: 2026,
+              ),
+            ),
+            isTrue,
+          );
+        }
+
+        for (final id in ['first', 'second', 'kept']) {
+          await add(id);
+        }
+        Future<void> publish(String name) async {
+          await controller().upsertRecipient(
+            Recipient(id: 'leo', name: name, colorIndex: 2, archived: false),
+          );
+          await engine.sync();
+        }
+
+        final row = 'nora/${leo.node}';
+        Future<FamilyDoc> published() async {
+          final slot = worker.slots[row]!.$1;
+          final h = slot.header;
+          return (await slot.open(
+            expectedListId: _Legacy.listId,
+            key: (await local.readKeyring()).keyFor('nora', h.epoch, h.kid)!,
+            signingKey: local.keys.publicKeys.signing,
+          )).doc;
+        }
+
+        await publish('Leo');
+        expect(
+          (await published()).record(Collections.gifts, 'second')?.isDeleted,
+          isFalse,
+        );
+        await SurpriseMigration.accept(local);
+        await controller().deleteGift('first');
+        await publish('Leo 2');
+        expect(
+          (await published()).record(Collections.gifts, 'first')?.isDeleted,
+          isTrue,
+        );
+
+        if (scenario == 'move') {
+          final record = (await published()).record(
+            Collections.gifts,
+            'second',
+          )!;
+          final original = Gift.fromRecord(record)!;
+          expect(
+            await controller().upsertGift(
+              Gift(
+                id: original.id,
+                recipientId: 'aritz',
+                title: original.title,
+                status: original.status,
+                rawStatus: original.rawStatus,
+                surprise: original.surprise,
+                year: original.year,
+              ),
+              original: original,
+            ),
+            isTrue,
+          );
+        } else {
+          await controller().deleteGift('second');
+        }
+        expect(
+          await controller().setGiftStatus('kept', GiftStatus.bought),
+          isTrue,
+        );
+        expect(
+          (await store().readScope('nora'))!
+              .record(Collections.gifts, 'second')
+              ?.isDeleted,
+          isTrue,
+          reason: 'a local reseal must keep a deletion that has never been uploaded',
+        );
+        if (scenario == 'restart before upload') {
+          expect(
+            (await published()).record(Collections.gifts, 'second')?.isDeleted,
+            isFalse,
+          );
+          await restart();
+          expect(
+            (await store().readScope('nora'))!
+                .record(Collections.gifts, 'second')
+                ?.isDeleted,
+            isTrue,
+          );
+        }
+        if (scenario == 'interrupted upload') {
+          worker.beforePut = (body) async {
+            expect(body.slots.any((slot) => slot.personId == 'nora'), isTrue);
+            throw const V2UploadReadTimeout();
+          };
+          await expectLater(
+            publish('Leo 3'),
+            throwsA(isA<V2UploadReadTimeout>()),
+          );
+          expect(
+            (await published()).record(Collections.gifts, 'second')?.isDeleted,
+            isFalse,
+          );
+          await restart();
+          expect(
+            (await store().readScope('nora'))!
+                .record(Collections.gifts, 'second')
+                ?.isDeleted,
+            isTrue,
+          );
+          await engine.sync();
+        } else if (scenario == 'lost receipt') {
+          watching.afterPut = (_) async {
+            watching.afterPut = null;
+            throw StateError('closed before saving the receipt');
+          };
+          await expectLater(publish('Leo 3'), throwsStateError);
+          expect(
+            (await published()).record(Collections.gifts, 'second')?.isDeleted,
+            isTrue,
+          );
+          await restart();
+          expect(
+            await controller().setGiftStatus('kept', GiftStatus.wrapped),
+            isTrue,
+          );
+          await publish('Leo 4');
+        } else {
+          await publish('Leo 3');
+          expect(
+            (await published()).record(Collections.gifts, 'second')?.isDeleted,
+            isTrue,
+          );
+        }
+
+        if (scenario == 'offline reseal') {
+          for (var batch = 0; batch < 4; batch++) {
+            final ids = ['temporary-$batch-a', 'temporary-$batch-b'];
+            for (final id in ids) {
+              await add(id);
+              await controller().deleteGift(id);
+            }
+            await publish('Leo batch $batch');
+            final remote = await published();
+            final localScope = (await store().readScope('nora'))!;
+            for (final doc in [remote, localScope]) {
+              final records = doc.recordsIn(Collections.gifts);
+              expect(
+                records.where((r) => r.isDeleted).map((r) => r.id),
+                unorderedEquals(ids),
+              );
+            }
+            expect(
+              remote.record(Collections.gifts, 'kept')?.isDeleted,
+              isFalse,
+            );
+          }
+        }
+
+        await SurpriseMigration.accept(nora);
+        for (var i = 0; i < 8 && worker.floor < 4; i++) {
+          await nora.engine(worker).sync();
+          await engine.sync();
+        }
+        expect(worker.floor, 4);
+        final doc = (await openCommonEnvelopeV4Simple(
+          worker.common!,
+          familyKey: local.familyKey,
+          expectedListId: _Legacy.listId,
+          expectedSyncId: _Legacy.syncId,
+          purpose: FamilyDocPurpose.sync,
+        )).doc;
+        for (final id in ['first', 'second']) {
+          expect(doc.record(Collections.surprises, id)?.isDeleted, isTrue);
+        }
+        expect(
+          doc.record(Collections.surprises, 'kept')?['status'],
+          scenario == 'lost receipt' ? 'wrapped' : 'bought',
+        );
+        expect(doc.record(Collections.gifts, 'kept'), isNull);
+        final noraView = await nora.migrationPersonView(doc);
+        expect(noraView.giftRecord('kept'), isNull);
+        expect(noraView.giftRecord('second'), isNull);
+        if (scenario == 'move') {
+          final moved =
+              [
+                    ...doc.recordsIn(Collections.gifts),
+                    ...doc.recordsIn(Collections.surprises),
+                  ]
+                  .where(
+                    (record) =>
+                        !record.isDeleted && record['title'] == 'second',
+                  )
+                  .single;
+          expect(moved.id, isNot('second'));
+          expect(moved['recipientId'], 'aritz');
+        }
+      },
+    );
+  }
 
   test('the first RG 4 round bounds secure storage reads', () async {
     final linked = await registryOf([family.nora.phone, family.leo.phone]);
@@ -521,26 +1278,603 @@ void main() {
     expect(total, lessThanOrEqualTo(48));
   });
 
-  Future<SurpriseMigration> migrationFor(MigrationTestPhone phone) async =>
-      SurpriseMigration(
-        local: phone,
-        transport: worker,
-        auth: phone.auth,
-        snapshot: (await worker.getList(phone.auth) as V2GetOk).snapshot,
-        registry: phone.reg,
-        view: await phone.view(),
-      );
+  Future<SealedSlot> publishTestSlot(
+    FamilyDoc doc, {
+    MigrationTestPhone? writer,
+    int? revision,
+    Map<String, SlotVersion> seen = const {},
+  }) async {
+    final phone = writer ?? aritz;
+    final header = family.aritzBranch.header;
+    final key = aritz.keyring.keyFor(
+      header.personId,
+      header.epoch,
+      header.kid,
+    )!;
+    final slot = await SealedSlot.seal(
+      writerKeys: phone.keys,
+      writer: phone.node,
+      revision: revision ?? header.revision + worker.version,
+      key: key,
+      policy: header.policy,
+      doc: doc,
+      seen: seen,
+    );
+    worker.slots['${header.personId}/${phone.node}'] = (slot, ++worker.version);
+    return slot;
+  }
 
-  Future<void> prepare(MigrationTestPhone phone) async {
-    for (var attempt = 0; attempt < 20; attempt++) {
-      try {
-        await (await migrationFor(phone)).prepare(phone.doc);
-        return;
-      } on SurpriseMigrationRetry catch (retry) {
-        if (!retry.progress) rethrow;
-      }
+  /// Aritz vouches for Leo, so that each can read the other's slot.
+  Future<DeviceRegistry> vouchLeo() async {
+    final linked = await registry.withVouch(
+      await Vouch.create(
+        keys: aritz.keys,
+        voucher: aritz.record,
+        record: leo.record,
+      ),
+    );
+    for (final phone in [aritz, leo, nora]) {
+      phone.reg = linked;
     }
-    fail('Migration preparation did not settle');
+    worker.registry = linked.toJson();
+    return linked;
+  }
+
+  FamilyDoc testDeletion() => FamilyDoc.empty(common.listId)
+      .set(aritz.clock, Collections.gifts, 'deleted', {
+        'recipientId': family.aritzBranch.header.personId,
+        'title': 'Tren',
+      })
+      .delete(aritz.clock, Collections.gifts, 'deleted');
+
+  test('an unresolved legacy copy uses a conditional five-minute poll and wakes on evidence', () async {
+    final watching = _WatchingWorker();
+    worker = watching;
+    final connectivity = StreamController<bool>.broadcast();
+    addTearDown(watching.events.close);
+    addTearDown(connectivity.close);
+    final polls = <(Duration, _MigrationPollTimer)>[];
+    const activePoll = Duration(seconds: 20);
+    const evidencePoll = Duration(minutes: 5);
+    var now = _migrationTestNow;
+    await withClock(
+      Clock(() => now),
+      () => runZoned(
+        () async {
+          await start();
+          final linked = await vouchLeo();
+          await readyInventories();
+          final noraInventory = worker.inventories.remove(nora.node)!;
+          final seed = peopleOnly();
+          await seedLegacyCommon(seed);
+          // Leo's gifts, so that nothing here is an edit of Aritz's own.
+          final marks = HlcClock(node: leo.node);
+          const id = 'compacted-copy';
+          final live = FamilyDoc.empty(common.listId)
+              .set(marks, Collections.gifts, id, giftFields('nora', 'Libro'))
+              .set(marks, Collections.gifts, 'gone', giftFields('nora', 'Tren'))
+              .delete(marks, Collections.gifts, 'gone');
+          final slot = await publishTestSlot(
+            live,
+            writer: leo,
+            revision: now.millisecondsSinceEpoch,
+          );
+          final survivor = FamilyDoc.empty(common.listId).set(
+            marks,
+            Collections.gifts,
+            'still-hidden',
+            giftFields('nora', 'Cuaderno'),
+          );
+
+          final (phone, local) = await appPhone(
+            initial: seed,
+            initialRegistry: linked,
+            source: aritz,
+            withController: true,
+            connectivity: connectivity.stream,
+            timing: SyncTiming(
+              debounce: const Duration(hours: 1),
+              delayMigration: (_) async {},
+            ),
+          );
+          await phone.container.read(familyStoreProvider).enableRemoteSync();
+          await phone.container
+              .read(deviceKeysStoreProvider)
+              .saveKeyring(_Legacy.listId, aritz.keyring);
+          await local.saveState(
+            V2SyncState(created: true, version: worker.version),
+          );
+          await SurpriseMigration.accept(local);
+          // This phone received that revision, with its tombstone, before
+          // Leo's next one replaced it: «Libro» is in it, «Tren» is deleted.
+          await SurpriseMigration(
+            local: local,
+            transport: worker,
+            auth: aritz.auth,
+            snapshot: (await worker.getList(aritz.auth) as V2GetOk).snapshot,
+            registry: linked,
+            view: await aritz.view(),
+          ).observeLegacySlots([slot]);
+          expect((await local.readMigrationJournal()).originals, hasLength(1));
+          await publishTestSlot(
+            survivor,
+            writer: leo,
+            revision: slot.header.revision + 1,
+          );
+          final controller = phone.container.read(
+            syncControllerProvider.notifier,
+          );
+          SurpriseMigrationStatus migration() =>
+              phone.container.read(surpriseMigrationStatusProvider);
+          (Duration, _MigrationPollTimer) pendingPoll() =>
+              polls.singleWhere((poll) => poll.$2.isActive);
+          await controller.syncNow();
+          expect(migration(), SurpriseMigrationStatus.waiting);
+          expect(pendingPoll().$1, activePoll);
+          await eventually(() => watching.events.hasListener);
+
+          worker.inventories[nora.node] = noraInventory;
+          watching.events.add(SyncVersionEvent(++worker.version));
+          await eventually(
+            () => migration() == SurpriseMigrationStatus.waitingForEvidence,
+          );
+          await controller.waitForCurrentSync();
+          expect(worker.cutWrites, 0);
+          expect(pendingPoll().$1, evidencePoll);
+          expect((await local.readMigrationJournal()).originals, isNotEmpty);
+
+          final reads = worker.unchangedReads;
+          final manifests = worker.manifestReads;
+          final writes = Map.of(worker.writeAttempts);
+          now = now.add(evidencePoll);
+          pendingPoll().$2.fire();
+          await controller.waitForCurrentSync();
+          expect(worker.unchangedReads, reads + 1);
+          expect(worker.manifestReads, manifests);
+          expect(worker.writeAttempts, writes);
+          expect(pendingPoll().$1, evidencePoll);
+
+          connectivity.add(false);
+          await eventually(() => !watching.events.hasListener);
+          connectivity.add(true);
+          await eventually(() => worker.manifestReads > manifests);
+          await controller.waitForCurrentSync();
+          expect(migration(), SurpriseMigrationStatus.waitingForEvidence);
+          expect(worker.cutWrites, 0);
+
+          final deletion = live.delete(marks, Collections.gifts, id);
+          await publishTestSlot(
+            survivor.merge(deletion),
+            writer: leo,
+            revision: slot.header.revision + 2,
+          );
+          // The service version event is lost.
+          now = now.add(evidencePoll);
+          pendingPoll().$2.fire();
+          await controller.waitForCurrentSync();
+          expect(worker.floor, 4);
+          expect(worker.cutWrites, 1);
+          expect(
+            (await local.common()).record(Collections.surprises, id)?.isDeleted,
+            isTrue,
+          );
+          await SurpriseMigration.accept(nora);
+          await nora.engine(worker).sync();
+          expect(
+            nora.doc.record(Collections.surprises, id)?.isDeleted,
+            isTrue,
+          );
+          expect(
+            nora.doc.record(Collections.surprises, 'still-hidden')?.isDeleted,
+            isFalse,
+          );
+          expect(
+            (await nora.migrationPersonView(nora.doc)).doc
+                .record(Collections.surprises, 'still-hidden'),
+            isNull,
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (_, parent, zone, delay, callback) {
+            if (delay != activePoll && delay != evidencePoll) {
+              return parent.createTimer(zone, delay, callback);
+            }
+            final timer = _MigrationPollTimer(callback);
+            polls.add((delay, timer));
+            return timer;
+          },
+        ),
+      ),
+    );
+  });
+
+  test('a gift that another slot no longer has is kept when nobody deleted it', () async {
+    await start();
+    final linked = await vouchLeo();
+    await readyInventories();
+    final seed = peopleOnly();
+    await seedLegacyCommon(seed);
+    final marks = HlcClock(node: aritz.node);
+    final first = await publishTestSlot(
+      FamilyDoc.empty(
+        common.listId,
+      ).set(marks, Collections.gifts, 'only-aritz', giftFields('nora', 'Libro')),
+    );
+    await publishTestSlot(
+      FamilyDoc.empty(common.listId).set(
+        marks,
+        Collections.gifts,
+        'still-hidden',
+        giftFields('nora', 'Cuaderno'),
+      ),
+      writer: leo,
+      revision: first.header.revision + 1,
+      seen: {
+        aritz.node: SlotVersion(first.header.epoch, first.header.revision),
+      },
+    );
+
+    final (phone, local) = await appPhone(
+      initial: seed,
+      initialRegistry: linked,
+      source: aritz,
+    );
+    await phone.container
+        .read(deviceKeysStoreProvider)
+        .saveKeyring(_Legacy.listId, aritz.keyring);
+    await local.saveState(V2SyncState(created: true, version: worker.version));
+    await SurpriseMigration.accept(local);
+    for (var round = 0; round < 8 && worker.floor < 4; round++) {
+      await appEngine(phone, local).sync();
+    }
+
+    expect(worker.floor, 4);
+    expect(worker.cutWrites, 1);
+    await SurpriseMigration.accept(nora);
+    await nora.engine(worker).sync();
+    for (final id in ['only-aritz', 'still-hidden']) {
+      expect(nora.doc.record(Collections.surprises, id)?.isDeleted, isFalse);
+      expect(
+        (await nora.migrationPersonView(nora.doc)).doc
+            .record(Collections.surprises, id),
+        isNull,
+      );
+    }
+  });
+
+  test('RG 4 second pass keeps a bounded journal with an offline phone', () async {
+    await start(withWeb: false);
+    final deletion = testDeletion();
+    final unique = deletion.set(aritz.clock, Collections.gifts, 'only-live', {
+      'recipientId': family.aritzBranch.header.personId,
+      'title': 'Libro',
+    });
+    final initial = await publishTestSlot(unique);
+    await (await migrationFor(aritz)).observeLegacySlots([initial]);
+    for (var round = 0; round < 260; round++) {
+      final slot = await publishTestSlot(deletion);
+      await (await migrationFor(aritz)).observeLegacySlots([slot]);
+      expect(
+        (await aritz.readMigrationJournal()).originals,
+        hasLength(2),
+        reason:
+            'round $round must keep unique work and only the latest duplicate',
+      );
+    }
+    final journal = await aritz.readMigrationJournal();
+    expect(
+      journal.originals.values.where(
+        (bytes) => utf8.decode(bytes).contains('only-live'),
+      ),
+      hasLength(1),
+    );
+    expect(worker.capabilities[nora.node], 1);
+    expect(worker.floor, 1);
+  });
+
+  test(
+    'RG 4 second pass frees an old full journal before adding a receipt',
+    () async {
+      await start(withWeb: false);
+      final deletion = testDeletion();
+      final oldKeys = <MigrationSourceKey>[];
+      for (var revision = 0; revision < 2; revision++) {
+        final slot = await publishTestSlot(deletion);
+        final observer = MigrationTestPhone(family.aritz, registry, common);
+        await (await migrationFor(observer)).observeLegacySlots([slot]);
+        final receipt = await observer.readMigrationJournal();
+        final key = receipt.originals.keys.single;
+        oldKeys.add(key);
+        await aritz.updateMigrationJournal((journal) {
+          journal.retainOriginal(key, receipt.original(key)!);
+          journal.retainVerifiedSealedSource(key, receipt.sealedSource(key)!);
+        });
+      }
+      await aritz.updateMigrationJournal((journal) {
+        final bytes = Uint8List(journal.remainingPendingBytes);
+        journal.retainEncodedOriginal((
+          sourceId: 'a' * 64,
+          revision: 1,
+          sha256: 'b' * 64,
+        ), bytes);
+      });
+      final next = await publishTestSlot(FamilyDoc.empty(common.listId));
+      final migration = await migrationFor(aritz);
+      await migration.observeLegacySlots([next]);
+      expect(migration.observedLegacySlot(next), isTrue);
+      final journal = await aritz.readMigrationJournal();
+      expect(journal.original(oldKeys.first), isNull);
+      expect(journal.original(oldKeys.last), isNotNull);
+      expect(journal.originals, hasLength(3));
+    },
+  );
+
+  test(
+    'RG 4 second pass syncs the common when a legacy block is full',
+    () async {
+      await start(withWeb: false);
+      final person = family.aritzBranch.header.personId;
+      final stamp = aritz.clock.now();
+      final tombstones = <String, SyncRecord>{};
+      for (var i = 0; i < 6200; i++) {
+        final id = sha256Hex(utf8.encode('deleted gift $i'));
+        tombstones[id] = SyncRecord(
+          id: id,
+          fields: {kDeletedField: FieldValue(value: true, stamp: stamp)},
+        );
+      }
+      aritz.scopes[person] = FamilyDoc(
+        listId: common.listId,
+        collections: {Collections.gifts: tombstones},
+      );
+      aritz.doc = aritz.doc.set(aritz.clock, Collections.recipients, 'aritz', {
+        'name': 'Aritz actualizado',
+      });
+      final result = await aritz.engine(worker).sync();
+      expect(result.uploaded, isTrue);
+      final published = FamilyDoc.fromJson(
+        (await open(
+          worker.common!,
+          key: aritz.familyKey,
+          expectedListId: _Legacy.listId,
+        )).doc,
+      );
+      expect(
+        published.record(Collections.recipients, 'aritz')?['name'],
+        'Aritz actualizado',
+      );
+      expect(
+        aritz.scopes[person]!.recordsIn(Collections.gifts),
+        hasLength(tombstones.length),
+      );
+    },
+  );
+
+  test(
+    'RG 4 second pass inventories one proof for a compacted deletion',
+    () async {
+      await start(withWeb: false);
+      final deletion = testDeletion();
+      final first = await publishTestSlot(deletion);
+      final second = await publishTestSlot(deletion, writer: leo);
+      await (await migrationFor(aritz)).observeLegacySlots([first, second]);
+      await publishTestSlot(FamilyDoc.empty(common.listId));
+      await SurpriseMigration.accept(aritz);
+      await prepare(aritz);
+      expect(
+        worker.inventories[aritz.node]!.inventory.entries.where(
+          (entry) => entry.kind == 'scopeCopy',
+        ),
+        hasLength(1),
+      );
+    },
+  );
+
+  for (final retireWriter in [false, true]) {
+    test(
+      'RG 4 second pass reads a replaced remote slot (retired: $retireWriter)',
+      () async {
+        await start(withWeb: false);
+        final web = family.web.phone.id;
+        final mobiles = await DeviceRegistry.empty(_Legacy.listId)
+            .withDeclarations(
+              records: registry.records.where(
+                (record) => record.deviceId != web,
+              ),
+              vouches: registry.vouches.where(
+                (vouch) => vouch.deviceId != web && vouch.by != web,
+              ),
+              revocations: registry.revocations,
+            );
+        var linked = mobiles;
+        // Leo approved both phones itself: a vouch by Nora alone does not open
+        // Nora's surprises, so it would never trust what Aritz wrote there.
+        for (final (by, other) in [(leo, nora), (nora, leo), (leo, aritz)]) {
+          linked = await linked.withVouch(
+            await Vouch.create(
+              keys: by.keys,
+              voucher: by.record,
+              record: other.record,
+            ),
+          );
+        }
+        worker.registry = linked.toJson();
+        aritz.reg = leo.reg = nora.reg = linked;
+        final deletion = testDeletion();
+        final slot = await publishTestSlot(deletion);
+        // Leo can read the branch: Aritz's surprise key reached it.
+        final header = slot.header;
+        leo.keyring = SurpriseKeyring([
+          ...leo.keyring.keys,
+          aritz.keyring.keyFor(header.personId, header.epoch, header.kid)!,
+        ]);
+        await (await migrationFor(leo)).observeLegacySlots([slot]);
+        expect((await leo.readMigrationJournal()).originals, hasLength(1));
+        await publishTestSlot(FamilyDoc.empty(common.listId));
+        worker.slots.clear();
+        if (retireWriter) {
+          final withdrawn = await linked.withRevocation(
+            await Revocation.create(
+              keys: leo.keys,
+              by: leo.record,
+              deviceId: aritz.node,
+            ),
+          );
+          worker.registry = withdrawn.toJson();
+          leo.reg = nora.reg = withdrawn;
+          await worker.revoke(leo.auth, aritz.node);
+        }
+        await SurpriseMigration.accept(leo);
+        await SurpriseMigration.accept(nora);
+        await worker.announceCommonFormat(leo.auth, 4);
+        await worker.announceCommonFormat(nora.auth, 4);
+        if (!retireWriter) {
+          await SurpriseMigration.accept(aritz);
+          await prepare(aritz);
+        }
+        await prepare(leo);
+        await prepare(nora);
+        expect(
+          worker.requests.values.any((r) => r.assignedTo == leo.node),
+          isTrue,
+        );
+        await expectLater(
+          (await migrationFor(leo)).prepare(leo.doc),
+          throwsA(
+            isA<SurpriseMigrationRetry>().having(
+              (retry) => retry.progress,
+              'progress',
+              isTrue,
+            ),
+          ),
+        );
+        expect(worker.answers, isNotEmpty);
+        expect(worker.floor, 1);
+        await expectLater(
+          (await migrationFor(nora)).prepare(nora.doc),
+          throwsA(
+            isA<SurpriseMigrationRetry>().having(
+              (retry) => retry.progress,
+              'progress',
+              isTrue,
+            ),
+          ),
+        );
+        expect(worker.floor, 4);
+        expect(worker.cutWriter, nora.node);
+        final cut = await openCommonEnvelopeV4Simple(
+          worker.common!,
+          expectedListId: _Legacy.listId,
+          expectedSyncId: _Legacy.syncId,
+          familyKey: nora.familyKey,
+          purpose: FamilyDocPurpose.sync,
+        );
+        expect(
+          cut.doc.record(Collections.surprises, 'deleted')?.isDeleted,
+          isTrue,
+        );
+      },
+    );
+  }
+
+  test(
+    'RG 4 second pass purges the new self from the legacy journal',
+    () async {
+      await start(withWeb: false);
+      final (phone, local) = await appPhone(source: aritz);
+      final store = phone.container.read(familyStoreProvider);
+      final slot = await publishTestSlot(testDeletion());
+      final otherSlot = family.leoScopeSlot;
+      final other = otherSlot.header;
+      worker.slots['${other.personId}/${other.writer}'] = (
+        otherSlot,
+        worker.version,
+      );
+      final migration = SurpriseMigration(
+        local: local,
+        transport: worker,
+        auth: aritz.auth,
+        snapshot: (await worker.getList(aritz.auth) as V2GetOk).snapshot,
+        registry: registry,
+        view: await aritz.view(),
+      );
+      await local.updateKeyring((_) => aritz.keyring);
+      await migration.observeLegacySlots([slot, otherSlot]);
+      final before = await local.readMigrationJournal();
+      final key = before.originals.keys.singleWhere(
+        (key) => key.sha256 == sha256Hex(slot.bytes),
+      );
+      final keep = before.originals.keys.singleWhere((source) => source != key);
+      expect(before.sealedSource(key), isNotNull);
+      await local.updateMigrationJournal((journal) {
+        for (final (id, source) in [('purge', key), ('keep', keep)]) {
+          journal.prepareAttempt(
+            SurpriseMigrationAttempt(
+              id: id,
+              kind: MigrationAttemptKind.contribution,
+              version: worker.version,
+              bytes: const [1],
+              sources: {source: null},
+            ),
+          );
+        }
+      });
+      await store.saveSelfRecipient(slot.header.personId);
+      final after = await local.readMigrationJournal();
+      expect(after.original(key), isNull);
+      expect(after.sealedSource(key), isNull);
+      expect(after.original(keep), before.original(keep));
+      expect(after.sealedSource(keep), before.sealedSource(keep));
+      expect(after.attempts.keys, ['keep']);
+    },
+  );
+
+  for (final localReseal in [false, true]) {
+    test(
+      'RG 4 second pass saves only confirmed old cache entries on retry (resealed: $localReseal)',
+      () async {
+        worker = _CountingSlotWorker();
+        await start(withWeb: false);
+        worker.capabilities.updateAll((_, _) => 4);
+        final exact = await publishTestSlot(testDeletion());
+        final key = '${exact.header.personId}/${exact.header.writer}';
+        final version = worker.slots[key]!.$2;
+        final diskSlot = localReseal
+            ? await publishTestSlot(FamilyDoc.empty(common.listId))
+            : exact;
+        if (localReseal) worker.slots[key] = (exact, version);
+        final (saved, _) = await SlotSet.empty.merge([
+          diskSlot,
+        ], view: await aritz.view());
+        await aritz.saveSlots(saved);
+        await aritz.saveState(
+          V2SyncState(created: true, slotVersions: {key: version}),
+        );
+        await SurpriseMigration.accept(aritz);
+        var attemptedWrite = false;
+        worker.onRequest = (_, write) {
+          if (attemptedWrite || (localReseal && write)) {
+            throw const SyncTransportException(SyncFailure.network, 'Offline');
+          }
+          attemptedWrite = write;
+        };
+        await expectLater(
+          aritz.engine(worker).sync(),
+          throwsA(isA<SyncTransportException>()),
+        );
+        expect(
+          (worker as _CountingSlotWorker).slotReads,
+          localReseal ? [key] : isEmpty,
+        );
+        final signature = (await aritz.readState()).slotSignatures[key];
+        expect(
+          signature,
+          localReseal
+              ? isNot(base64Encode(diskSlot.signature))
+              : base64Encode(exact.signature),
+        );
+      },
+    );
   }
 
   test('Ed25519 workload for a three-phone migration and first RG 4 round', () async {
@@ -2735,10 +4069,7 @@ void main() {
       run: observe,
     );
     await expectLater(
-      migration.prepare(
-        aritz.doc,
-        legacySlots: ([family.aritzBranch], SlotSet.empty),
-      ),
+      migration.prepare(aritz.doc, legacySlots: [family.aritzBranch]),
       throwsA(isA<SurpriseMigrationRetry>()),
     );
     expect(jobs, greaterThan(3));
@@ -4740,7 +6071,7 @@ void main() {
       aritz.scopes[h.personId] = opened.doc;
       final observer = await migrationFor(aritz);
       expect(observer.view.entitled(leo.node, h.personId), isNotNull);
-      await observer.observeLegacySlots([slot], SlotSet.empty);
+      await observer.observeLegacySlots([slot]);
       await expectLater(
         observer.prepare(aritz.doc),
         throwsA(isA<SurpriseMigrationRetry>()),

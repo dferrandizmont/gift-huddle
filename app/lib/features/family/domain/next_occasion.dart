@@ -23,16 +23,17 @@ class NextOccasion {
   String toString() => 'NextOccasion(${occasion.name}, $date, $days days)';
 }
 
-/// El día [day] de [month] de [year]; el 29 de febrero cae el 28 en los años
-/// que no son bisiestos.
+/// Clamps dates from older documents to the last day of the month.
 DateTime _dateOf(int year, int month, int day) {
-  if (month == 2 && day == 29 && !_isLeap(year)) {
-    return DateTime(year, 2, 28);
-  }
-  return DateTime(year, month, day);
+  final lastDay = DateTime.utc(year, month + 1, 0).day;
+  return DateTime(year, month, day > lastDay ? lastDay : day);
 }
 
-bool _isLeap(int year) => (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+bool _hasDateFields(Occasion occasion) =>
+    occasion.month >= 1 &&
+    occasion.month <= 12 &&
+    occasion.day >= 1 &&
+    occasion.day <= 31;
 
 /// El día en que cae [occasion] en [year]: el del Año Nuevo Chino cambia cada
 /// año; el resto repite el día y el mes guardados.
@@ -41,13 +42,22 @@ DateTime _dateIn(Occasion occasion, int year) =>
     ? chineseNewYearOf(year)
     : _dateOf(year, occasion.month, occasion.day);
 
-/// El día y el mes en que cae [occasion] la próxima vez desde [now]; si ya
-/// pasó o no tiene fecha válida, los guardados.
+/// The day of the celebration of [occasion] in [year], or null when its date
+/// is not valid.
+DateTime? celebrationIn(Occasion occasion, int year) =>
+    _hasDateFields(occasion) ? _dateIn(occasion, year) : null;
+
+/// The next day and month, or the original calendar date for a past occasion.
 ///
 /// Es lo que se enseña como fecha: el Año Nuevo Chino se mueve cada año y el
 /// mes y el día guardados solo son los de cuando se creó.
 ({int month, int day}) occasionDayMonth(Occasion occasion, DateTime now) {
-  final date = nextDateOf(occasion, now);
+  final year = occasion.year;
+  final date =
+      nextDateOf(occasion, now) ??
+      (year != null && _hasDateFields(occasion)
+          ? _dateOf(year, occasion.month, occasion.day)
+          : null);
   return date == null
       ? (month: occasion.month, day: occasion.day)
       : (month: date.month, day: date.day);
@@ -56,10 +66,7 @@ DateTime _dateIn(Occasion occasion, int year) =>
 /// Próxima fecha de [occasion] desde [today] (hoy cuenta), o `null` si ya
 /// pasó y no se repite o si su fecha no es válida.
 DateTime? nextDateOf(Occasion occasion, DateTime today) {
-  if (occasion.month < 1 ||
-      occasion.month > 12 ||
-      occasion.day < 1 ||
-      occasion.day > 31) {
+  if (!_hasDateFields(occasion)) {
     return null;
   }
   final start = DateTime(today.year, today.month, today.day);

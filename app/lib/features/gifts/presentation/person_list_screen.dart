@@ -1,5 +1,6 @@
 import '../../web_device/application/web_app_provider.dart';
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:clock/clock.dart';
@@ -60,12 +61,21 @@ import '../../../core/widgets/settings_icons.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/common_v4_notices.dart';
+import '../../deliveries/presentation/content_fade.dart';
+import '../../deliveries/presentation/delivery_actions.dart';
+import '../../deliveries/presentation/delivery_widgets.dart';
+import '../../deliveries/presentation/fold_section.dart';
+import '../../deliveries/presentation/history_view.dart';
+import '../../family/application/deliveries.dart';
+import '../../family/application/edition_providers.dart'
+    show editionWorkViewProvider;
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/application/gifts_notice.dart';
 import '../../family/application/hidden_gifts.dart';
 import '../../family/application/remote_change.dart';
+import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/gifts_pending.dart';
 import '../../family/presentation/pending_gifts_sheet.dart';
@@ -83,6 +93,8 @@ import 'wish_plan_note.dart';
 import 'gift_editor_screen.dart';
 import 'gift_link_actions.dart';
 import 'wish_claim_problem.dart' show wishNoticeInsetProvider;
+import '../../sync/presentation/removed_phone.dart';
+import 'revoked_notice.dart';
 import 'wish_editor.dart';
 
 /// Desde cuántos deseos sin coger una ocasión (o «Sin ocasión») los junta
@@ -126,7 +138,7 @@ class PersonListScreen extends ConsumerStatefulWidget {
 }
 
 class _PersonListScreenState extends ConsumerState<PersonListScreen>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late GiftFilter _filter = widget.initialFilter;
 
   // La cabecera que se pliega al bajar por la lista (0 entera, 1 plegada):
@@ -173,6 +185,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     double scale, {
     required double width,
     required bool notice,
+    required bool history,
   }) {
     // Hasta el doble, la cabecera fija con su plegado todavía deja sitio en un
     // móvil en vertical (bastan 700 de alto), salvo en los muy estrechos,
@@ -183,7 +196,9 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
         : scale <= 2 && width >= 340
         ? (600 * scale - 300).clamp(500.0, 700.0)
         : math.max(500.0, 600 * scale - 300);
-    return notice && scale > 1.15 ? need + 120 * scale : need;
+    // El selector de historial es una fila más en lo que queda fijo.
+    final fixed = history ? need + math.max(40, 30 * scale) : need;
+    return notice && scale > 1.15 ? fixed + 120 * scale : fixed;
   }
 
   /// El alto de la página y el de la ventana, medidos sin teclado: esta
@@ -217,10 +232,100 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
   // Las ocasiones que en esta visita ya juntan sus deseos sin coger aparte.
   final Set<String> _wishBlocks = <String>{};
 
+  // La persona se ha visto alguna vez en esta página.
+  bool _had = false;
+
+  // La ventana de la última vez, para saber si ha cambiado (girar, pantalla
+  // partida) y no es solo el teclado.
+  Size? _viewSize;
+
   @override
   void initState() {
     super.initState();
+    _modeFade = ContentFade(this);
+    _yearFade = ContentFade(this);
     _scroll.addListener(_onScrollTick);
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _viewSize = View.of(context).physicalSize;
+  }
+
+  @override
+  void didChangeMetrics() {
+    final size = View.of(context).physicalSize;
+    if (size == _viewSize) {
+      return;
+    }
+    _viewSize = size;
+    _holdPlace();
+  }
+
+  @override
+  void didChangeTextScaleFactor() => _holdPlace();
+
+  /// Al girar o cambiar la letra, la lista guarda su posición en píxeles
+  /// ([_keepPlace] la corrige si la cabecera cambia de sitio). Con la letra muy
+  /// grande eso no basta: las filas cambian de alto y puede no quedar ningún
+  /// regalo en pantalla. Entonces vuelve el primero que se veía.
+  void _holdPlace() {
+    if (!_scroll.hasClients || _scroll.position.pixels <= 0) {
+      return;
+    }
+    final row = _firstRowInView();
+    if (row == null) {
+      return;
+    }
+    // Dos fotogramas: en el primero se reparte la ventana nueva y [_keepPlace]
+    // corrige la posición; en el segundo se mira lo que ha quedado.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final box = row.mounted ? row.renderObject : null;
+        if (mounted &&
+            box != null &&
+            box.attached &&
+            _scroll.hasClients &&
+            _firstRowInView() == null) {
+          _scroll.position.ensureVisible(box);
+        }
+      });
+      WidgetsBinding.instance.scheduleFrame();
+    });
+  }
+
+  /// La fila de regalo más alta de las que se ven en la lista.
+  Element? _firstRowInView() {
+    final viewport = _scroll.position.context.notificationContext
+        ?.findRenderObject();
+    if (viewport is! RenderBox || !viewport.hasSize) {
+      return null;
+    }
+    final view = viewport.localToGlobal(Offset.zero) & viewport.size;
+    Element? first;
+    var firstTop = double.infinity;
+    void visit(Element element) {
+      if (element.widget is! GiftRow) {
+        element.visitChildren(visit);
+        return;
+      }
+      final box = element.renderObject;
+      if (box is! RenderBox || !box.hasSize) {
+        return;
+      }
+      final row = box.localToGlobal(Offset.zero) & box.size;
+      if (row.bottom > view.top + 24 &&
+          row.top < view.bottom - 24 &&
+          row.top < firstTop) {
+        first = element;
+        firstTop = row.top;
+      }
+    }
+
+    (context as Element).visitChildren(visit);
+    return first;
   }
 
   /// Pliega (`true`) o despliega la cabecera con un movimiento suave: al
@@ -353,6 +458,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _order?.unregister(this);
     _scroll.dispose();
     _fold.dispose();
@@ -360,6 +466,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     _highlight.dispose();
     _cursorReveal?.dispose();
     _wave.dispose();
+    _modeFade.dispose();
+    _yearFade.dispose();
     super.dispose();
   }
 
@@ -369,8 +477,39 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     // Otra persona es otra visita.
     if (oldWidget.recipientId != widget.recipientId) {
       _wishBlocks.clear();
+      _history = false;
+      _historyYear = null;
+      _showDelivered = false;
+      _deliveredSeen = null;
     }
   }
+
+  // La ficha enseña el historial en vez de la lista, y el año que se mira.
+  bool _history = false;
+  int? _historyYear;
+
+  // Fundidos cortos al pasar de «Regalos» a «Historial» y al cambiar de año.
+  late final ContentFade _modeFade;
+  late final ContentFade _yearFade;
+
+  void _showMode(bool history) {
+    if (history == _history) return;
+    _modeFade.run(context);
+    setState(() => _history = history);
+  }
+
+  // «Entregados (n)» desplegado, y cuántos había, para iluminarlo al crecer.
+  bool _showDelivered = false;
+  int? _deliveredSeen;
+
+  /// Lleva ideas de otro año a la celebración que viene.
+  void _carry(Set<String> ids) => unawaited(
+    DeliveryNotices.of(context).run(
+      (service) => service.carryIdeas(ids),
+      (l10n, count) => l10n.ideasMoved(count),
+      buzz: true,
+    ),
+  );
 
   /// Abre el editor y, al volver, ilumina la fila guardada.
   Future<void> _openEditor({
@@ -494,7 +633,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       defaultColorIndex: person.colorIndex,
     );
     if (result != null && mounted) {
-      await saveRecipient(ref, l10n, result);
+      final gone = recordGoneNotice(context, person.name);
+      if (!await saveRecipient(ref, l10n, result, original: person)) gone();
     }
   }
 
@@ -580,6 +720,23 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final VoidCallback? onBack = isDetail && !widget.fromFamily ? null : _back;
     Widget column(Widget child) =>
         ContentWidth(maxWidth: columnWidth, child: child);
+    if (person != null) {
+      _had = true;
+    } else if (_had && ModalRoute.isCurrentOf(context) != false) {
+      // Borrada con la página abierta (desde Ajustes, o en otro móvil): no
+      // queda una ficha vacía, se vuelve a la lista. Con la familia sin leer
+      // todavía tampoco hay persona, y eso no es un borrado.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_had) return;
+        final family = ref.read(familyStateProvider);
+        if (family == null ||
+            family.fullView.recipientsById.containsKey(widget.recipientId)) {
+          return;
+        }
+        _had = false;
+        _back();
+      });
+    }
     if (person == null) {
       return Scaffold(
         body: SafeArea(
@@ -616,17 +773,26 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final reading = ref.watch(giftsNoticeProvider);
     // Con los regalos ocultos, uno nuevo lo estaría también: no se ofrece.
     final offerAdd = canAdd && !hidden;
+    // Quitado de la familia, no se apuntan deseos (ni propios ni para otra
+    // persona) aunque quede algo a la vista.
+    final removed = ref.watch(phoneRemovedProvider);
     // Una persona cuyos regalos este móvil no enseña (solo su bloque) no
     // enseña ninguno: queda su lista de deseos.
-    final gifts = locked
-        ? const <Gift>[]
-        : [
-            ...view.giftsFor(person.id),
-            if (web)
-              for (final row in planRows)
-                for (final plan in row.plans)
-                  wishPlanAsGift(plan, wish: row.wish, year: now.year),
-          ];
+    // Los de ahora, los que quedaron sin entregar, los ya entregados y las
+    // ideas del año pasado, con los deseos cogidos de la web.
+    final lists = locked
+        ? const EditionLists()
+        : ref.watch(personListsProvider(person.id));
+    final history = locked
+        ? const <int, List<HistoryEntry>>{}
+        : ref.watch(personHistoryProvider(person.id));
+    final showHistory = _history && history.isNotEmpty;
+    final current = [
+      ...lists.active,
+      ...lists.pendingBefore,
+      ...lists.delivered,
+    ];
+    final gifts = [...current, ...lists.oldIdeas];
     final shown = [
       for (final g in gifts)
         if (_filter.matches(g, view: view)) g,
@@ -653,9 +819,20 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final palette = personPalette(person.colorIndex);
     final pastel = palette.surfaceOf(t.isDark);
 
-    // Secciones: una por ocasión, por orden de fecha, y al final «sin ocasión».
+    // Secciones: una por celebración, por orden de fecha, y al final «sin
+    // ocasión». Junto a la de ahora puede haber ya apuntado algo para la del
+    // año que viene: cada una va en la suya.
     final byOccasion = <String, List<_ListEntry>>{};
+    int? editionYearOf(_ListEntry e) {
+      final gift = e.gift;
+      return gift == null
+          ? null
+          : editionOf(gift, full.occasionsById[gift.occasionId])?.year;
+    }
+
+    final activeIds = {for (final g in lists.active) g.id};
     for (final e in entries) {
+      if (e.gift != null && !activeIds.contains(e.gift!.id)) continue;
       final key = occasionsById.containsKey(e.occasionId)
           ? e.occasionId!
           : GiftFilter.kNoOccasion;
@@ -673,43 +850,56 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       return AnimatedRowItem.builder(id: id, builder: (_) => build(index));
     }
 
-    AnimatedRowItem giftRow(Gift g) => item(
+    AnimatedRowItem giftRow(Gift g, {Widget? below}) => item(
       g.id,
       (index) => _entrance(
         index,
-        HighlightFlash(
-          id: g.id,
-          signal: _highlight,
-          color: pastel,
-          child: LightWave(
-            id: g.id,
-            signal: _wave,
-            color: pastel.withValues(alpha: 0.4),
-            // La fila pinta el estado recién puesto, aún sin guardar.
-            child: Consumer(
-              builder: (_, rowRef, _) {
-                final status = shownGiftStatus(rowRef, g);
-                // La casilla que da luz: al entregar por una acción del
-                // usuario, el pastel barre la fila desde la casilla.
-                return DeliveredSweep(
-                  delivered: status == GiftStatus.delivered,
-                  consumeArm: () =>
-                      ref.read(deliveredArmsProvider).consume(g.id),
-                  color: pastel,
-                  child: _row(
-                    context,
-                    g,
-                    givers,
-                    people,
-                    l10n,
-                    desktop,
-                    status: status,
-                    table: table,
-                    planRow: planRowOf[g.id],
-                    reader: reader,
+        _below(
+          below == null || table
+              ? below
+              : DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: Border(bottom: BorderSide(color: t.separator)),
                   ),
-                );
-              },
+                  child: below,
+                ),
+          HighlightFlash(
+            id: g.id,
+            signal: _highlight,
+            color: pastel,
+            child: LightWave(
+              id: g.id,
+              signal: _wave,
+              color: pastel.withValues(alpha: 0.4),
+              // La fila pinta el estado recién puesto, aún sin guardar.
+              child: Consumer(
+                builder: (_, rowRef, _) {
+                  final status = shownGiftStatus(rowRef, g);
+                  // La casilla que da luz: al entregar por una acción del
+                  // usuario, el pastel barre la fila desde la casilla.
+                  return DeliveredSweep(
+                    delivered: status == GiftStatus.delivered,
+                    consumeArm: () =>
+                        ref.read(deliveredArmsProvider).consume(g.id),
+                    color: pastel,
+                    child: _row(
+                      context,
+                      g,
+                      givers,
+                      people,
+                      l10n,
+                      desktop,
+                      status: status,
+                      statusEditable: canChangeGiftStatus(rowRef, g),
+                      table: table,
+                      // Con acción debajo, la raya va tras la acción.
+                      bordered: below == null,
+                      planRow: planRowOf[g.id],
+                      reader: reader,
+                    ),
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -782,8 +972,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
         if (value >= kWishBlockFrom) key,
     ]);
     // Las filas de una sección, con sus deseos sin coger aparte si toca.
-    void addRows(String id) {
-      final inOccasion = byOccasion[id]!;
+    void addRows(String id, List<_ListEntry> inOccasion) {
       if (!_wishBlocks.contains(id)) {
         sections.addAll(inOccasion.map(row));
         return;
@@ -821,19 +1010,215 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     }
 
     for (final o in ordered) {
+      final all = byOccasion[o.id]!;
+      final years = {for (final e in all) ?editionYearOf(e)}.toList()..sort();
+      // Con una sola, el año se dice si no es la de ahora: recién pasada la
+      // Navidad, lo nuevo ya es de la siguiente.
+      final here = currentEditionYear(o, now);
+      if (years.isEmpty ||
+          (years.length == 1 && (here == null || years.single == here))) {
+        sections.add(
+          section(
+            'section-${o.id}',
+            labels.of(o),
+            shortDayMonth(o.month, o.day, l10n.localeName),
+          ),
+        );
+        addRows(o.id, all);
+        continue;
+      }
+      // Los deseos son para la que viene: van con la última.
+      for (final year in years) {
+        final date = celebrationIn(o, year);
+        sections.add(
+          section(
+            'section-${o.id}-$year',
+            occasionWithYear(l10n, people, o, year),
+            date == null
+                ? shortDayMonth(o.month, o.day, l10n.localeName)
+                : shortDayMonth(date.month, date.day, l10n.localeName),
+          ),
+        );
+        addRows(o.id, [
+          for (final e in all)
+            if ((editionYearOf(e) ?? years.last) == year) e,
+        ]);
+      }
+    }
+    if (byOccasion[GiftFilter.kNoOccasion] case final List<_ListEntry> none) {
+      sections.add(section('section-none', l10n.giftNoOccasion));
+      addRows(GiftFilter.kNoOccasion, none);
+    }
+
+    // Lo demás de la ficha, por debajo de lo de ahora.
+    int byTitle(Gift a, Gift b) =>
+        a.title.toLowerCase().compareTo(b.title.toLowerCase());
+    List<Gift> shownOf(List<Gift> list) {
+      final ids = {for (final g in list) g.id};
+      return [
+        for (final g in shown)
+          if (ids.contains(g.id)) g,
+      ]..sort(byTitle);
+    }
+
+    final pendingBefore = shownOf(lists.pendingBefore);
+    if (pendingBefore.isNotEmpty) {
+      final from = {
+        for (final g in pendingBefore)
+          editionOf(g, full.occasionsById[g.occasionId])?.year,
+      };
+      sections
+        ..add(
+          section(
+            'section-pending',
+            from.length == 1 && from.single != null
+                ? l10n.pendingBeforeYear(from.single!)
+                : l10n.pendingBefore,
+          ),
+        )
+        ..addAll(pendingBefore.map(giftRow));
+    }
+    final oldIdeas = shownOf(lists.oldIdeas);
+    // El plan de un deseo no se pasa de año (pasarlo no haría nada): se ve,
+    // sin la acción.
+    final planIds = ref.watch(editionWorkViewProvider).planGiftIds;
+    final movable = [
+      for (final g in oldIdeas)
+        if (!planIds.contains(g.id)) g,
+    ];
+    if (oldIdeas.isNotEmpty) {
+      // El año al que irían: el de la próxima celebración de su ocasión.
+      int? yearFor(Gift g) {
+        final occasion = full.occasionsById[g.occasionId];
+        return occasion == null ? null : nextDateOf(occasion, now)?.year;
+      }
+
+      final targets = {for (final g in movable) yearFor(g)};
+      final all = targets.length == 1 ? targets.single : null;
       sections.add(
-        section(
-          'section-${o.id}',
-          labels.of(o),
-          shortDayMonth(o.month, o.day, l10n.localeName),
+        item(
+          'section-old-ideas',
+          (index) => _entrance(
+            index,
+            _sectionInset(
+              table,
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SectionHeader(
+                    title: l10n.oldIdeasTitle,
+                    trailing: l10n.giftCount(oldIdeas.length),
+                    bordered: false,
+                    padding: EdgeInsets.fromLTRB(
+                      table ? 0 : 16,
+                      14,
+                      table ? 0 : 16,
+                      0,
+                    ),
+                  ),
+                  if (movable.isNotEmpty)
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: table ? 0 : 8),
+                      child: Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: TextButton(
+                          key: const ValueKey<String>('old-ideas-all'),
+                          onPressed: () =>
+                              _carry({for (final g in movable) g.id}),
+                          child: Text(
+                            all == null
+                                ? l10n.oldIdeasMoveAllNext
+                                : l10n.oldIdeasMoveAll(all),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
         ),
       );
-      addRows(o.id);
+      for (final g in oldIdeas) {
+        if (planIds.contains(g.id)) {
+          sections.add(giftRow(g));
+          continue;
+        }
+        final year = yearFor(g);
+        sections.add(
+          giftRow(
+            g,
+            below: Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Semantics(
+                  button: true,
+                  label: l10n.oldIdeaMoveLabel(g.title),
+                  excludeSemantics: true,
+                  onTap: () => _carry({g.id}),
+                  child: TextButton(
+                    key: ValueKey<String>('old-idea-${g.id}'),
+                    onPressed: () => _carry({g.id}),
+                    child: Text(
+                      year == null
+                          ? l10n.oldIdeaMoveNext
+                          : l10n.oldIdeaMove(
+                              occasionWithYear(
+                                l10n,
+                                people,
+                                full.occasionsById[g.occasionId]!,
+                                year,
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
     }
-    if (byOccasion.containsKey(GiftFilter.kNoOccasion)) {
-      sections.add(section('section-none', l10n.giftNoOccasion));
-      addRows(GiftFilter.kNoOccasion);
+    final delivered = shownOf(lists.delivered);
+    if (delivered.isNotEmpty) {
+      sections.add(
+        item(
+          'section-delivered',
+          (index) => _entrance(
+            index,
+            _sectionInset(
+              table,
+              HighlightFlash(
+                id: 'section-delivered',
+                signal: _highlight,
+                color: pastel,
+                reveal: false,
+                withSheen: false,
+                child: FoldHeader(
+                  key: const ValueKey<String>('fold-delivered'),
+                  label: l10n.deliveredFold(delivered.length),
+                  count: delivered.length,
+                  open: _showDelivered,
+                  onToggle: () =>
+                      setState(() => _showDelivered = !_showDelivered),
+                  padding: EdgeInsets.symmetric(horizontal: table ? 0 : 16),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (_showDelivered) sections.addAll(delivered.map(giftRow));
     }
+    // Lo que se acaba de entregar va a parar ahí.
+    final seen = _deliveredSeen;
+    if (seen != null && lists.delivered.length > seen && !fromRemote) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _highlight.highlight('section-delivered');
+      });
+    }
+    _deliveredSeen = lists.delivered.length;
 
     if (table) {
       // El orden de las flechas del teclado: el de la tabla.
@@ -935,7 +1320,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     // Con el bloque de la persona cerrado en este móvil (sin su clave) no se
     // le puede guardar una sorpresa, pero sí sugerirle un deseo visible: el
     // botón abre el formulario con «Visible para» fijo.
-    final suggestOnly = locked && !ownPerson && offerAdd && canSuggest;
+    final suggestOnly =
+        locked && !ownPerson && offerAdd && canSuggest && !removed;
     final suggestButton = Padding(
       padding: const EdgeInsets.only(right: 4),
       child: DesktopAddGiftButton(
@@ -981,15 +1367,27 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       if (entries.isNotEmpty)
         column(
           const GiftsUnavailableNote(
-            padding: EdgeInsets.fromLTRB(16, 6, 16, 0),
+            // Sin poder leer no hay tarjeta debajo: los filtros no se pegan.
+            padding: EdgeInsets.fromLTRB(16, 6, 16, 8),
           ),
         ),
     ];
     // La tarjeta de presupuesto y los filtros: se pliegan al bajar.
     final summary = <Widget>[
+      if (history.isNotEmpty)
+        narrowColumn(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+            child: PersonModeToggle(history: showHistory, onChanged: _showMode),
+          ),
+        ),
       // Actualizando guarda su sitio; sin poder leer, un hueco gris no dice
       // nada y empujaría lo que sí lo explica.
-      if (!(desktop && !hasAny && !reading.pending) &&
+      // Con los regalos ocultos, unas cifras a cero dirían que no se ha
+      // gastado nada.
+      if (!showHistory &&
+          !hidden &&
+          !(desktop && !hasAny && !reading.pending) &&
           reading != GiftsNotice.unavailable)
         narrowColumn(
           _entrance(
@@ -1056,7 +1454,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           ),
         ),
       // Sobre una lista que no se puede leer no hay nada que filtrar.
-      if (!(desktop && !hasAny && !reading.pending) &&
+      if (!showHistory &&
+          !(desktop && !hasAny && !reading.pending) &&
           !(reading == GiftsNotice.unavailable && entries.isEmpty))
         column(
           _entrance(
@@ -1163,13 +1562,19 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
             l10n,
             t,
             age: age,
-            slot: giftsSlotText(l10n, reading),
+            slot: giftsSlotText(
+              l10n,
+              reading,
+              reconnect: ref.watch(giftsReconnectProvider),
+            ),
             wishText: freeWishes == 0 ? null : l10n.wishCount(freeWishes),
           )
         : _Subtitle(
             age: age,
-            count: gifts.length,
-            text: hidden ? l10n.giftsHiddenTitle : l10n.giftCount(gifts.length),
+            count: current.length,
+            text: hidden
+                ? l10n.giftsHiddenTitle
+                : l10n.giftCount(current.length),
             // Los deseos sin coger, aparte de los regalos.
             wishText: freeWishes == 0 ? null : l10n.wishCount(freeWishes),
           );
@@ -1212,7 +1617,10 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
       // El «+» se queda a 16 del borde derecho de la columna, no del panel.
       // Con dos paneles no hay «+»: «Añadir regalo» va en la cabecera.
       floatingActionButton:
-          desktop || (locked && !ownPerson && !suggestOnly) || !offerAdd
+          desktop ||
+              (locked && !ownPerson && !suggestOnly) ||
+              !offerAdd ||
+              (removed && ownPerson)
           ? null
           : ValueListenableBuilder<bool>(
               valueListenable: _fabHidden,
@@ -1276,6 +1684,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                   scale,
                   width: room.maxWidth,
                   notice: notice,
+                  history: history.isNotEmpty,
                 );
                 final short = !desktop && height < needed;
                 // En el panel de detalle de una tablet con letra grande y la
@@ -1285,8 +1694,11 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                 final cramped =
                     short ||
                     desktop && isLargeText(context) && window < needed + 60;
-                // Ni la cabecera deja sitio: también ella baja a la lista.
-                final tiny = short && height < 132 + 30 * scale;
+                // Ni la cabecera deja sitio: también ella baja a la lista. En
+                // horizontal con la letra muy grande, con ella fija no cabía
+                // entera ni una fila de regalo.
+                final tiny =
+                    short && height < 132 + (scale > 2 ? 75 : 30) * scale;
                 // Lo de debajo del nombre baja con lo demás cuando la cabecera
                 // tiene que quedarse corta.
                 final slim = short || cramped && window < 280 * scale;
@@ -1353,7 +1765,8 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                       if (desktop && !locked && !ownPerson && offerAdd)
                         addButton,
                       if (desktop && suggestOnly) suggestButton,
-                      if (desktop && ownPerson && offerAdd) wishButton,
+                      if (desktop && ownPerson && offerAdd && !removed)
+                        wishButton,
                       editButton,
                     ],
                   ),
@@ -1418,13 +1831,15 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                                   color: t.bg,
                                   title: l10n.wishEmptyTitle,
                                   message: l10n.wishEmptyMessage,
-                                  action: DesktopAddGiftButton(
-                                    key: const ValueKey<String>(
-                                      'empty-wish-add',
-                                    ),
-                                    label: l10n.wishAdd,
-                                    onPressed: () => _addWish(person.id),
-                                  ),
+                                  action: removed
+                                      ? null
+                                      : DesktopAddGiftButton(
+                                          key: const ValueKey<String>(
+                                            'empty-wish-add',
+                                          ),
+                                          label: l10n.wishAdd,
+                                          onPressed: () => _addWish(person.id),
+                                        ),
                                 ),
                               ),
                           ],
@@ -1460,143 +1875,219 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
                         ),
                       ],
                       Expanded(
-                        child: StateSwitcher(
-                          // Con el presupuesto dentro de la lista no hay fundido
-                          // hacia un estado sin filas ni desde él: las dos copias
-                          // compartirían la tarjeta y su clave.
-                          key: ValueKey<String>(
-                            top == null || (hasAny && entries.isNotEmpty)
-                                ? ''
-                                : (waiting
-                                      ? 'waiting'
-                                      : (hasAny ? 'no-results' : 'empty')),
-                          ),
-                          stateKey: waiting
-                              ? 'waiting'
-                              : !hasAny
-                              ? 'empty'
-                              : (entries.isEmpty ? 'no-results' : 'list'),
-                          child: waiting
-                              ? scrolling(const GiftsPending())
-                              : !hasAny
-                              ? (desktop
-                                    ? column(
-                                        _EmptyPerson(
-                                          title: hidden
-                                              ? l10n.giftsHiddenTitle
-                                              : l10n.giftsEmptyTitle(
-                                                  person.name,
-                                                ),
-                                          message: hidden
-                                              ? l10n.giftsHiddenBody
-                                              : canAdd
-                                              ? l10n.giftsEmptyMessage
-                                              : l10n.giftsEmptyOnlyGivesMessage,
-                                          occasions: [
-                                            for (final next
-                                                in ref
-                                                    .watch(
-                                                      upcomingOccasionsProvider,
-                                                    )
-                                                    .where(
-                                                      (n) =>
-                                                          n
-                                                                  .occasion
-                                                                  .recipientId ==
-                                                              null ||
-                                                          n
-                                                                  .occasion
-                                                                  .recipientId ==
-                                                              person.id,
-                                                    )
-                                                    .take(offerAdd ? 3 : 0))
-                                              (
-                                                id: next.occasion.id,
-                                                label: labels.of(next.occasion),
-                                                date: shortDate(
-                                                  next.date,
-                                                  l10n.localeName,
-                                                ),
-                                              ),
-                                          ],
-                                          onAdd: offerAdd
-                                              ? () => _addGift(person.id)
-                                              : null,
-                                          onAddFor: (id) => _addGift(
-                                            person.id,
-                                            occasionId: id,
+                        child: FadeTransition(
+                          opacity: _modeFade.opacity,
+                          child: showHistory
+                              ? ContentListView(
+                                  key: const ValueKey<String>('person-history'),
+                                  maxWidth: columnWidth,
+                                  padding: const EdgeInsets.only(bottom: 88),
+                                  children: [
+                                    ?top,
+                                    if (lists.pendingBefore.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          4,
+                                          16,
+                                          4,
+                                        ),
+                                        child: TextButton(
+                                          onPressed: () => _showMode(false),
+                                          child: Text(
+                                            l10n.historyStillPending(
+                                              lists.pendingBefore.length,
+                                            ),
                                           ),
                                         ),
-                                      )
-                                    : scrolling(
-                                        EmptyState(
-                                          // Apaisado, más ancho: menos líneas.
-                                          maxWidth: top == null ? 320 : 480,
-                                          icon: hidden
-                                              ? SettingsIcons.cloudOff
-                                              : AppIcons.people,
-                                          color: t.bg,
-                                          title: hidden
-                                              ? l10n.giftsHiddenTitle
-                                              : l10n.giftsEmptyTitle(
-                                                  person.name,
-                                                ),
-                                          message: hidden
-                                              ? l10n.giftsHiddenBody
-                                              : canAdd
-                                              ? l10n.giftsEmptyMessage
-                                              : l10n.giftsEmptyOnlyGivesMessage,
-                                        ),
-                                      ))
-                              : entries.isEmpty
-                              ? scrolling(
-                                  Center(
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          l10n.filterNoResults,
-                                          style: t.styles.body,
-                                        ),
-                                        TextButton(
-                                          onPressed: () => setState(
-                                            () => _filter = const GiftFilter(),
-                                          ),
-                                          child: Text(l10n.filterClear),
-                                        ),
-                                      ],
+                                      ),
+                                    ...historyChildren(
+                                      context,
+                                      history: history,
+                                      year: history.containsKey(_historyYear)
+                                          ? _historyYear!
+                                          : historyStartYear(history, now),
+                                      onYear: (year) {
+                                        _yearFade.run(context);
+                                        setState(() => _historyYear = year);
+                                      },
+                                      fade: _yearFade.opacity,
+                                      people: people,
+                                      rowOf: (g) => _row(
+                                        context,
+                                        g,
+                                        givers,
+                                        people,
+                                        l10n,
+                                        desktop,
+                                        status: g.status,
+                                        statusEditable: false,
+                                        planRow: planRowOf[g.id],
+                                        reader: reader,
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                 )
-                              : _TableFrame(
-                                  enabled: table,
-                                  withData: {
-                                    if (shown.any((g) => _filled(g.store)))
-                                      BoardColumn.store,
-                                    if (shown.any((g) => _filled(g.size)))
-                                      BoardColumn.size,
-                                    if (shown.any(
-                                      (g) =>
-                                          _filled(g.note) ||
-                                          _filled(g.requestNote) ||
-                                          g.requestedBy != null,
-                                    ))
-                                      BoardColumn.note,
-                                    if (shown.any((g) => _filled(g.url)))
-                                      BoardColumn.link,
-                                  },
-                                  child: _list(
-                                    table: table,
-                                    columnWidth: columnWidth,
-                                    rows: sections,
-                                    quiet: fromRemote,
-                                    header: top,
-                                    footer: desktop && offerAdd && !ownPerson
-                                        ? _AddGiftInline(
-                                            onTap: () => _addGift(person.id),
-                                          )
-                                        : null,
+                              : StateSwitcher(
+                                  // Con el presupuesto dentro de la lista no hay fundido
+                                  // hacia un estado sin filas ni desde él: las dos copias
+                                  // compartirían la tarjeta y su clave.
+                                  key: ValueKey<String>(
+                                    top == null ||
+                                            (hasAny && entries.isNotEmpty)
+                                        ? ''
+                                        : (waiting
+                                              ? 'waiting'
+                                              : (hasAny
+                                                    ? 'no-results'
+                                                    : 'empty')),
                                   ),
+                                  stateKey: waiting
+                                      ? 'waiting'
+                                      : !hasAny
+                                      ? 'empty'
+                                      : (entries.isEmpty
+                                            ? 'no-results'
+                                            : 'list'),
+                                  child: waiting
+                                      ? scrolling(const GiftsPending())
+                                      : !hasAny
+                                      ? (desktop
+                                            ? column(
+                                                _EmptyPerson(
+                                                  title: hidden
+                                                      ? l10n.giftsHiddenTitle
+                                                      : l10n.giftsEmptyTitle(
+                                                          person.name,
+                                                        ),
+                                                  message: hidden
+                                                      ? l10n.giftsHiddenBody
+                                                      : canAdd
+                                                      ? l10n.giftsEmptyMessage
+                                                      : l10n.giftsEmptyOnlyGivesMessage,
+                                                  occasions: [
+                                                    for (final next
+                                                        in ref
+                                                            .watch(
+                                                              upcomingOccasionsProvider,
+                                                            )
+                                                            .where(
+                                                              (n) =>
+                                                                  n.occasion.recipientId ==
+                                                                      null ||
+                                                                  n.occasion.recipientId ==
+                                                                      person.id,
+                                                            )
+                                                            .take(
+                                                              offerAdd ? 3 : 0,
+                                                            ))
+                                                      (
+                                                        id: next.occasion.id,
+                                                        label: labels.of(
+                                                          next.occasion,
+                                                        ),
+                                                        date: shortDate(
+                                                          next.date,
+                                                          l10n.localeName,
+                                                        ),
+                                                      ),
+                                                  ],
+                                                  onAdd: offerAdd
+                                                      ? () =>
+                                                            _addGift(person.id)
+                                                      : null,
+                                                  onAddFor: (id) => _addGift(
+                                                    person.id,
+                                                    occasionId: id,
+                                                  ),
+                                                ),
+                                              )
+                                            : scrolling(
+                                                EmptyState(
+                                                  // Apaisado, más ancho: menos líneas.
+                                                  maxWidth: top == null
+                                                      ? 320
+                                                      : 480,
+                                                  icon: hidden
+                                                      ? SettingsIcons.cloudOff
+                                                      : AppIcons.people,
+                                                  color: t.bg,
+                                                  title: hidden
+                                                      ? l10n.giftsHiddenTitle
+                                                      : l10n.giftsEmptyTitle(
+                                                          person.name,
+                                                        ),
+                                                  message: hidden
+                                                      ? l10n.giftsHiddenBody
+                                                      : canAdd
+                                                      ? l10n.giftsEmptyMessage
+                                                      : l10n.giftsEmptyOnlyGivesMessage,
+                                                ),
+                                              ))
+                                      : entries.isEmpty
+                                      ? scrolling(
+                                          Center(
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(
+                                                  l10n.filterNoResults,
+                                                  style: t.styles.body,
+                                                ),
+                                                TextButton(
+                                                  onPressed: () => setState(
+                                                    () => _filter =
+                                                        const GiftFilter(),
+                                                  ),
+                                                  child: Text(l10n.filterClear),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        )
+                                      : _TableFrame(
+                                          enabled: table,
+                                          withData: {
+                                            if (shown.any(
+                                              (g) => _filled(g.store),
+                                            ))
+                                              BoardColumn.store,
+                                            if (shown.any(
+                                              (g) => _filled(g.size),
+                                            ))
+                                              BoardColumn.size,
+                                            if (shown.any(
+                                              (g) =>
+                                                  _filled(g.note) ||
+                                                  _filled(g.requestNote) ||
+                                                  g.requestedBy != null,
+                                            ))
+                                              BoardColumn.note,
+                                            if (shown.any(
+                                              (g) => _filled(g.url),
+                                            ))
+                                              BoardColumn.link,
+                                          },
+                                          child: _list(
+                                            noticeRoom:
+                                                !desktop &&
+                                                lists.delivered.isNotEmpty,
+                                            table: table,
+                                            columnWidth: columnWidth,
+                                            rows: sections,
+                                            quiet: fromRemote,
+                                            header: top,
+                                            footer:
+                                                desktop &&
+                                                    offerAdd &&
+                                                    !ownPerson
+                                                ? _AddGiftInline(
+                                                    onTap: () =>
+                                                        _addGift(person.id),
+                                                  )
+                                                : null,
+                                          ),
+                                        ),
                                 ),
                         ),
                       ),
@@ -1639,9 +2130,12 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     required bool quiet,
     required Widget? header,
     required Widget? footer,
+    required bool noticeRoom,
   }) {
     final padding = EdgeInsets.only(
-      bottom: 88 + ref.watch(wishNoticeInsetProvider),
+      bottom:
+          (noticeRoom ? deliveryNoticeRoom(context) : 88) +
+          ref.watch(wishNoticeInsetProvider),
     );
     final deleted = ref.watch(recentlyDeletedProvider);
     void gone(String id) =>
@@ -1725,10 +2219,20 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     AppLocalizations l10n,
     bool desktop, {
     required GiftStatus status,
+    required bool statusEditable,
     bool table = false,
+    bool bordered = true,
     WishPlanRow? planRow,
     String? reader,
   }) {
+    // El plan de un deseo que cogió otra persona se ve y no se toca: ni con
+    // el toque, ni con la pulsación larga, ni con accesibilidad.
+    final VoidCallback? advance = statusEditable
+        ? () => advanceGiftStatus(context, ref, gift)
+        : null;
+    final VoidCallback? pick = statusEditable
+        ? () => showGiftStatusPicker(context, ref, gift)
+        : null;
     final giver = gift.giverId == null ? null : givers[gift.giverId];
     // Un deseo que alguien ha cogido: se marca como deseo y dice en qué
     // punto está (cogido, dos reservas o quitado de la lista).
@@ -1783,12 +2287,13 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           ref.read(boardGiftCursorProvider).set(gift.id);
           _openEditor(gift: gift);
         },
-        onStatusTap: () => advanceGiftStatus(context, ref, gift),
-        onStatusLongPress: () => showGiftStatusPicker(context, ref, gift),
+        onStatusTap: advance,
+        onStatusLongPress: pick,
       );
     }
     final linkHost = gift.url == null ? null : userLinkHost(gift.url!);
     return GiftRow(
+      bordered: bordered,
       columnsFrom: desktop ? kGiftColumnsFrom : null,
       name: gift.title,
       giverName: giverNameFor(l10n, giver),
@@ -1812,13 +2317,21 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
           ? null
           : () => openGiftLink(context, ref, gift.url!),
       onTap: () => _openEditor(gift: gift),
-      onStatusTap: () => advanceGiftStatus(context, ref, gift),
-      onStatusLongPress: () => showGiftStatusPicker(context, ref, gift),
+      onStatusTap: advance,
+      onStatusLongPress: pick,
     );
   }
 }
 
 bool _filled(String? text) => text != null && text.trim().isNotEmpty;
+
+/// [row] y, si la hay, su acción debajo.
+Widget _below(Widget? below, Widget row) => below == null
+    ? row
+    : Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [row, below],
+      );
 
 /// Una fila de la lista de la persona: un regalo o un deseo.
 class _ListEntry {
@@ -2310,25 +2823,59 @@ class _TableFrame extends StatelessWidget {
 class _BudgetPair extends StatelessWidget {
   const _BudgetPair({required this.person, required this.house});
 
-  final Widget person;
-  final Widget house;
+  final BudgetMeter person;
+  final BudgetMeter house;
+
+  /// La palabra más ancha de los rótulos de las dos barras, con la letra del
+  /// sistema (las cifras ya las ajusta la propia barra).
+  double _widestWord(BuildContext context) {
+    final t = RegalosTokens.of(context);
+    final base = DefaultTextStyle.of(context).style;
+    var width = 0.0;
+    void measure(String? text, TextStyle style) {
+      for (final word in (text ?? '').split(' ')) {
+        final painter = TextPainter(
+          text: TextSpan(text: word, style: base.merge(style)),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        )..layout();
+        width = math.max(width, painter.width);
+        painter.dispose();
+      }
+    }
+
+    for (final meter in [person, house]) {
+      measure(meter.label, t.styles.meta);
+      measure(meter.leadLabel, t.styles.meta);
+    }
+    return width;
+  }
 
   @override
   Widget build(BuildContext context) {
-    final stacked = MediaQuery.textScalerOf(context).scale(16) > 32;
-    return stacked
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [person, const SizedBox(height: 14), house],
-          )
-        : Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(child: person),
-              const SizedBox(width: 20),
-              Expanded(child: house),
-            ],
-          );
+    // En Android la letra grande no llega a doblar los 16: se mide si cada
+    // palabra cabe en media tarjeta.
+    return LayoutBuilder(
+      builder: (context, box) {
+        final stacked =
+            MediaQuery.textScalerOf(context).scale(16) > 32 ||
+            _widestWord(context) > (box.maxWidth - 20) / 2;
+        return stacked
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [person, const SizedBox(height: 14), house],
+              )
+            : Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: person),
+                  const SizedBox(width: 20),
+                  Expanded(child: house),
+                ],
+              );
+      },
+    );
   }
 }

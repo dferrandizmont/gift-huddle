@@ -181,7 +181,7 @@ void main() {
     expect(find.text('Todo comprado'), findsOneWidget);
     expect(find.text('Algo pendiente'), findsNothing);
     // Y la fila de totales: «Total» y cuántos regalos trae cada quien.
-    expect(find.text('Total'), findsOneWidget);
+    expect(find.text('Total estimado'), findsOneWidget);
     expect(find.bySemanticsLabel('Nosotros: 4 regalos'), findsOneWidget);
     expect(find.bySemanticsLabel('Tío Pere: 1 regalo'), findsOneWidget);
   }, size: const Size(390, 1500));

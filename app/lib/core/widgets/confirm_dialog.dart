@@ -180,8 +180,10 @@ class ConfirmDialog extends StatelessWidget {
             header: true,
             child: Text(title, style: t.styles.screenTitleSmall),
           ),
-          const SizedBox(height: 8),
-          Text(body, style: t.styles.body),
+          if (body.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(body, style: t.styles.body),
+          ],
           const SizedBox(height: 20),
           DialogButtonRow(
             cancelLabel: cancelLabel,

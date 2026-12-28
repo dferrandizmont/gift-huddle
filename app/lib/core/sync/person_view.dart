@@ -556,19 +556,21 @@ final class PersonView {
         if (gifts.containsKey(plan.planId)) continue;
         final source = doc.record(Collections.wishes, plan.sourceWishId);
         final wish = source == null ? null : Wish.fromRecord(source);
+        final schedule = plan.scheduleFor(wish, currentYear);
         final gift = plan.toGiftForAuthorizedView(
-          year: wish?.year ?? currentYear,
-          occasionId: wish?.occasionId,
+          year: schedule.year,
+          occasionId: schedule.occasionId,
         );
-        final stamp = doc
-            .record(Collections.wishPlans, plan.planId)!
-            .field('title')!
-            .stamp;
+        final record = doc.record(Collections.wishPlans, plan.planId)!;
+        final stamp = record.field('title')!.stamp;
         gifts[plan.planId] = SyncRecord(
           id: plan.planId,
           fields: {
             for (final field in gift.toFields().entries)
-              field.key: FieldValue(value: field.value, stamp: stamp),
+              field.key: FieldValue(
+                value: field.value,
+                stamp: planFieldStamp(record, field.key) ?? stamp,
+              ),
           },
         );
         planGiftIds.add(plan.planId);
@@ -636,6 +638,7 @@ final class PersonView {
           _sameList(a.allGivers, b.allGivers) &&
           _sameList(a.occasions, b.occasions) &&
           _sameList(a.allGifts, b.allGifts) &&
+          _sameTimes(a.allGifts, b.allGifts) &&
           _sameList(a.allVisibleWishes, b.allVisibleWishes) &&
           a.planGiftIds.length == b.planGiftIds.length &&
           a.planGiftIds.containsAll(b.planGiftIds) &&
@@ -651,6 +654,8 @@ final class PersonView {
             plan.title,
             plan.size,
             plan.url,
+            plan.reservedYear,
+            plan.reservedOccasionId,
             plan.giverId,
             plan.status.name,
             plan.plannedCents,
@@ -666,6 +671,15 @@ final class PersonView {
 Map<String, SyncRecord> _orderedRecords(Map<String, SyncRecord> records) => {
   for (final id in records.keys.toList()..sort()) id: records[id]!,
 };
+
+/// The times of a gift place it in a year and are not part of its equality.
+bool _sameTimes(List<Gift> a, List<Gift> b) {
+  if (identical(a, b)) return true;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].times != b[i].times) return false;
+  }
+  return true;
+}
 
 bool _sameList<T>(List<T> a, List<T> b) {
   if (identical(a, b)) return true;

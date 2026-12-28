@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -11,6 +12,7 @@ import 'package:regalos/core/theme/regalos_tokens.dart';
 import 'package:regalos/core/widgets/confirm_dialog.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
+import 'package:regalos/features/settings/application/erase_all.dart';
 import 'package:regalos/features/settings/presentation/erase_all_dialog.dart';
 import 'package:regalos/features/settings/presentation/pin_verify_screen.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
@@ -25,6 +27,7 @@ import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
+import '../helpers/settings_column.dart';
 import '../sync/sync_harness.dart' show kFastTiming, kTestHost;
 import 'family_grid_test.dart' show expectNoRoundShapes;
 
@@ -38,7 +41,9 @@ void main() {
       'Antes, este móvil sale de la sincronización de la familia. Si no queda '
       'otro móvil ni la web conectados, también se borra la copia cifrada para '
       'sincronizar.';
-  const failedTitle = 'No se ha podido contactar con el servidor';
+  const stillListed = 'Se han borrado los datos de Gift Huddle de este móvil';
+  const leaving =
+      'Saliendo de la familia antes de borrar. Puede tardar unos segundos.';
 
   late Directory temp;
   setUpAll(() => temp = Directory.systemTemp.createTempSync('regalos_erase_'));
@@ -143,6 +148,44 @@ void main() {
     expect(state.hasFamily, isTrue);
     expect(state.view.recipients, hasLength(3));
     expect(phone.files.files, isNotEmpty);
+  }
+
+  const webOpen =
+      'La web que conectaste con este móvil podría seguir viendo la lista.'
+      '\n\nEn otro móvil de la familia, quita este móvil en «Móviles de la '
+      'familia». Después, en ese navegador, abre Ajustes y elige «Olvidar '
+      'este ordenador».';
+
+  for (final scale in [1.0, 2.0]) {
+    screenTest(
+      'si la web conectada puede seguir viendo la lista, lo dice y qué hacer '
+      '(letra x$scale)',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openSettings(tester);
+        await tapVisible(tester, find.text('Borrar todo'));
+        await tapVisible(tester, find.text('Continuar'));
+        await typeWord(tester, 'BORRAR');
+        await tapVisible(tester, find.byKey(kEraseAllConfirmKey));
+        await settleSaved(tester);
+        expect(find.text(welcome), findsOneWidget);
+        expect(find.text(stillListed), findsOneWidget);
+        expect(find.text(webOpen), findsOneWidget);
+        expect(
+          find.textContaining('Puedes quitarlo desde otro móvil'),
+          findsNothing,
+        );
+        await tapVisible(tester, find.text('Entendido'));
+        expect(find.text(stillListed), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+      textScale: scale,
+      overrides: [
+        tempOverride,
+        eraseAllProvider.overrideWith(_WebStillOpenErase.new),
+      ],
+    );
   }
 
   screenTest(
@@ -365,52 +408,27 @@ void main() {
     final server = FakeSyncServer();
     final transport = server.connect();
     screenTest(
-      'sin red avisa y deja elegir: cancelar no borra nada y reintentar con '
-      'red lo borra todo',
+      'sin red borra este móvil igualmente y al terminar dice que en los '
+      'otros puede seguir saliendo y dónde se quita',
       (tester, phone) async {
-        await seedSyncedSample(tester, phone);
+        await seedSyncedSample(tester, phone, pin: true);
         await pumpRegalos(tester, phone);
         transport.offline = true;
-        await toLastStep(tester);
+        await toLastStep(tester, pin: '1234');
         await confirm(tester);
-
-        // El servidor no responde: tres salidas y nada borrado.
+        // El borrado termina en tiempo real (el almacenamiento) y el aviso sale
+        // sobre el primer uso.
+        await settleSaved(tester);
         expect(server.calls['delete'], 1);
-        expect(find.byType(EraseAllDialog), findsOneWidget);
-        expect(find.text(failedTitle), findsOneWidget);
+        expect(find.text(stillListed), findsOneWidget);
         expect(
-          find.textContaining(
-            'Los demás móviles y la web que tengan acceso podrán seguir usando',
-          ),
+          find.textContaining('Puedes quitarlo desde otro móvil de la familia.'),
           findsOneWidget,
         );
-        for (final label in [
-          'Reintentar',
-          'Borrar solo en este móvil',
-          'Cancelar',
-        ]) {
-          expect(find.text(label), findsOneWidget, reason: label);
-        }
-        expectNoRoundShapes(tester, find.byType(EraseAllDialog));
+        expectNoRoundShapes(tester, find.byType(RegalosDialogSurface));
         expect(tester.takeException(), isNull);
-
-        // Reintentar sin red vuelve al mismo aviso.
-        await tapText(tester, 'Reintentar');
-        expect(server.calls['delete'], 2);
-        expect(find.text(failedTitle), findsOneWidget);
-
-        // Cancelar lo deja todo como estaba.
-        await tapText(tester, 'Cancelar');
-        await expectUntouched(tester, phone);
-
-        // Otra vez, y ahora vuelve la red antes de reintentar.
-        await tapText(tester, 'Borrar todo');
-        await tapText(tester, 'Continuar');
-        await confirm(tester);
-        expect(find.text(failedTitle), findsOneWidget);
-        transport.offline = false;
-        await tapText(tester, 'Reintentar');
-        expect(server.calls['delete'], 4);
+        await tapText(tester, 'Entendido');
+        expect(find.text(stillListed), findsNothing);
         await expectFirstUse(tester, phone);
       },
       size: tall,
@@ -436,7 +454,7 @@ void main() {
       },
     );
     screenTest(
-      'tras tres 412 conserva las claves y Ajustes permite reintentar',
+      'tras tres 412 borra este móvil igualmente y lo dice al terminar',
       (tester, phone) async {
         await seedSample(tester, phone);
         final syncId = (await tester.runAsync(() async {
@@ -453,29 +471,26 @@ void main() {
         await pumpRegalos(tester, phone);
         await toLastStep(tester);
         stoppedPath = '/v2/lists/$syncId';
-        final familyKey = familyOf(phone).familyKey;
-        await confirm(tester);
-
-        expect(deletes, 3);
-        expect(reads, 3);
-        expect(worker.hasList(syncId), isTrue);
-        expect(familyOf(phone).familyKey, familyKey);
-        expect((await familyState(tester, phone)).hasFamily, isTrue);
-        expect(find.text(failedTitle), findsOneWidget);
-        expect(find.text('Reintentar'), findsOneWidget);
-
-        await tester.tap(find.text('Reintentar'));
+        await typeWord(tester, 'BORRAR');
+        await tester.tap(find.byKey(kEraseAllConfirmKey));
         // RG 4 erases the migration journal and the generation's encrypted
         // state. Pump frames while the storage work completes in real time.
-        for (var i = 0; i < 100 && find.text(welcome).evaluate().isEmpty; i++) {
+        for (
+          var i = 0;
+          i < 150 && find.text(stillListed).evaluate().isEmpty;
+          i++
+        ) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
           await tester.pump(const Duration(milliseconds: 30));
         }
         await settleSaved(tester);
-        expect(deletes, 4);
-        expect(worker.hasList(syncId), isFalse);
+        expect(deletes, 3);
+        expect(reads, 3);
+        expect(worker.hasList(syncId), isTrue);
+        expect(find.text(stillListed), findsOneWidget);
+        await tapText(tester, 'Entendido');
         await expectFirstUse(tester, phone);
       },
       size: tall,
@@ -488,25 +503,55 @@ void main() {
   }
 
   {
-    final server = FakeSyncServer();
-    final transport = server.connect();
+    final answer = Completer<EraseAllResult>();
     screenTest(
-      'sin red se puede borrar solo este móvil',
+      'mientras sale de la familia lo dice y no se puede cerrar; en '
+      'horizontal y con la letra al doble, los dos avisos caben',
       (tester, phone) async {
-        await seedSyncedSample(tester, phone, pin: true);
+        await seedSample(tester, phone);
         await pumpRegalos(tester, phone);
-        transport.offline = true;
-        await toLastStep(tester, pin: '1234');
-        await confirm(tester);
-        expect(find.text(failedTitle), findsOneWidget);
-        await tapText(tester, 'Borrar solo en este móvil');
-        // El servidor solo recibió el intento que falló.
-        expect(server.calls['delete'], 1);
-        await expectFirstUse(tester, phone);
+        await openSettings(tester);
+        final row = find.text('Borrar todo');
+        await tester.ensureVisible(row);
+        await tester.pump();
+        await tester.tap(row);
+        await settle(tester);
+        await tester.ensureVisible(find.text('Continuar'));
+        await tester.pump();
+        await tapText(tester, 'Continuar');
+        await typeWord(tester, 'BORRAR');
+        final erase = find.byKey(kEraseAllConfirmKey);
+        await tester.ensureVisible(erase);
+        await tester.pump();
+        await tester.tap(erase);
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 120));
+        }
+        expect(find.text(leaving), findsOneWidget);
+        await tester.tapAt(const Offset(5, 5));
+        await tester.binding.handlePopRoute();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(EraseAllDialog), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        answer.complete(EraseAllResult.serverUnconfirmed);
+        await settle(tester);
+        expect(find.byType(EraseAllDialog), findsNothing);
+        expect(find.text(stillListed), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        final ok = find.text('Entendido');
+        await tester.ensureVisible(ok);
+        await tester.pump();
+        await tester.tap(ok);
+        await settle(tester);
+        expect(find.text(stillListed), findsNothing);
       },
-      size: tall,
-      overrides: withServer(transport),
-      syncHost: null,
+      size: const Size(780, 360),
+      textScale: 2,
+      overrides: [
+        tempOverride,
+        eraseAllProvider.overrideWithValue(_SlowErase(answer.future)),
+      ],
     );
   }
 
@@ -542,4 +587,31 @@ void main() {
     textScale: 1.3,
     overrides: [tempOverride],
   );
+}
+
+/// Un borrado que tarda lo que diga la prueba y no toca nada.
+class _SlowErase implements EraseAll {
+  _SlowErase(this.answer);
+
+  final Future<EraseAllResult> answer;
+
+  @override
+  bool get hasServerCopy => true;
+
+  @override
+  Future<EraseAllResult> erase() => answer;
+
+  @override
+  Object? noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Borra de verdad y contesta como si la web conectada siguiera con acceso.
+class _WebStillOpenErase extends EraseAll {
+  _WebStillOpenErase(super.ref);
+
+  @override
+  Future<EraseAllResult> erase() async {
+    await super.erase();
+    return EraseAllResult.webUnconfirmed;
+  }
 }

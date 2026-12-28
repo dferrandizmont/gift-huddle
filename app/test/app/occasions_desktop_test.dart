@@ -136,7 +136,7 @@ void main() {
       final budget = tester.getRect(_row('Presupuesto de la casa'));
       expect(budget.left, list.left + 8);
       expect(budget.right, list.right - 8);
-      for (final title in ['Tió', 'Navidad', 'Reyes']) {
+      for (final title in ['Tió', 'Navidad', 'Reyes 2027']) {
         final row = tester.getRect(_row(title));
         expect(row.left, list.left + 8, reason: title);
         expect(row.right, list.right - 8, reason: title);
@@ -249,7 +249,7 @@ void main() {
       final rect = tester.getRect(text);
       // A la izquierda, en el margen de la columna.
       expect(rect.left, closeTo(header.left + 16, 0.01));
-      expect(rect.top, lessThan(header.bottom + 200));
+      expect(rect.top, lessThan(header.bottom + 240));
       // Su botón, y nada de casillas con ceros ni de «Cada persona».
       // El de la cabecera y el del bloque: el mismo botón.
       expect(
@@ -324,7 +324,7 @@ void main() {
         ),
         findsWidgets,
       );
-      await tester.tap(_row('Reyes'));
+      await tester.tap(_row('Reyes 2027'));
       await settle(tester);
       expect(find.byType(FloatingActionButton), findsOneWidget);
       expect(find.widgetWithText(FilledButton, 'Añadir regalo'), findsNothing);

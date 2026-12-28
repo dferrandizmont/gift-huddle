@@ -158,6 +158,32 @@ class FamilyDoc {
     String collection,
     String id,
     Map<String, Object?> changes,
+  ) => _set(clock.now, collection, id, changes);
+
+  /// Writes related records with the same stamp.
+  FamilyDoc setTogether(
+    HlcClock clock,
+    Iterable<({String collection, String id, Map<String, Object?> fields})>
+    changes,
+  ) {
+    Hlc? stamp;
+    var next = this;
+    for (final change in changes) {
+      next = next._set(
+        () => stamp ??= clock.now(),
+        change.collection,
+        change.id,
+        change.fields,
+      );
+    }
+    return next;
+  }
+
+  FamilyDoc _set(
+    Hlc Function() nextStamp,
+    String collection,
+    String id,
+    Map<String, Object?> changes,
   ) {
     _checkJsonValues(changes);
     final previous = record(collection, id);
@@ -171,7 +197,7 @@ class FamilyDoc {
         'Moving a surprise requires a tombstone and a new ID',
       );
     }
-    final stamp = clock.now();
+    final stamp = nextStamp();
     final nextCollections = Map<String, Map<String, SyncRecord>>.of(
       collections,
     );

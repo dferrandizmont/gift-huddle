@@ -204,6 +204,50 @@ class GenerationStore {
     );
   }
 
+  /// Follow local resets to the generation that still holds removal evidence.
+  Future<bool> wasRevokedBeforeLocalReset(String syncId) async {
+    final directory = await GenerationDirectory.read(_secrets);
+    if (directory == null || !directory.entries.containsKey(syncId)) {
+      return false;
+    }
+    // The archive keeps no data: a reset names its operation after its source.
+    final resets = {
+      for (final entry in await journal.readArchives())
+        if (entry.operationId == entry.sourceSyncId)
+          entry.destinationSyncId: entry.sourceSyncId,
+    };
+    final visited = {syncId};
+    var predecessor = resets[syncId];
+    while (predecessor != null && visited.add(predecessor)) {
+      if (!directory.entries.containsKey(predecessor)) break;
+      final source = await open(predecessor);
+      if (await source.family.syncRevocationConfirmed()) return true;
+      DeviceRegistry? registry;
+      try {
+        registry = await source.family.readRegistry();
+      } on FamilyStoreUnavailable {
+        rethrow; // Reading again can work: until then, nothing is known.
+      } on FamilyStoreException {
+        // A damaged registry holds no evidence, as when the list is gone.
+      }
+      if (registry != null && registry.revocations.isNotEmpty) {
+        final identity = (await source.family.readSyncV2())!;
+        final keys = (await source.deviceKeys.read())!;
+        final view = await registry.viewFor(
+          me: identity.deviceId,
+          mySigningKey: keys.publicKeys.signing,
+          livePeople: const {},
+          rules: identityRulesForCommonFormat(
+            await source.family.readCommonFormatFloor(),
+          ),
+        );
+        if (view.revokedByOthers) return true;
+      }
+      predecessor = resets[predecessor];
+    }
+    return false;
+  }
+
   Future<GenerationContext> open(String syncId) async {
     checkGenerationId(syncId);
     final directory = await GenerationDirectory.read(_secrets);
@@ -510,7 +554,9 @@ class GenerationStore {
       final full =
           await source.family.readCommonFormatFloor() ==
           kCommonEnvelopeV4Version;
-      final continueFamily = pending.data['continueFamily'] == true;
+      final continueFamily =
+          pending.data['continueFamily'] == true ||
+          await source.family.departureConfirmed(pending.sourceSyncId);
       final scopes = full
           ? <String, FamilyDoc>{}
           : await source.family.readRecoveryScopes();
@@ -529,7 +575,12 @@ class GenerationStore {
               deviceName: family.identity.deviceName,
               selfRecipientId: family.identity.selfRecipientId,
             );
-      if (refreshPreparation) {
+      if (refreshPreparation ||
+          (full &&
+              jsonEncode(identity.toJson()) !=
+                  jsonEncode(
+                    (await target.family.load())?.identity.toJson(),
+                  ))) {
         final doc = full
             ? family.doc
             : await _localGenerationDoc(
@@ -561,7 +612,7 @@ class GenerationStore {
             : await source.family.readCommonKeyMode();
         if (mode != null) await target.family.saveCommonKeyMode(mode);
         await target.family.raiseCommonFormatFloor(kCommonEnvelopeV4Version);
-        if (continueFamily) {
+        if (continueFamily && !identity.inheritedSharedList) {
           final sourceSync = (await source.family.readSyncV2())!;
           final sourceKeys = (await source.deviceKeys.read())!;
           final notice = await source.family.readSurpriseMigrationJournal(
@@ -604,10 +655,11 @@ class GenerationStore {
     required bool continueFamily,
   }) async {
     final identity = family.identity;
+    final serviceRevoked = await source.family.syncRevocationConfirmed();
     DeviceRegistry? registry;
     RegistryView? previous;
     try {
-      if (continueFamily) {
+      if (continueFamily && !serviceRevoked) {
         final verified = await source.family.readVerifiedRegistry(family.doc);
         registry = verified?.registry;
         previous = verified?.view;
@@ -623,7 +675,11 @@ class GenerationStore {
     }
     // Somebody deleted from the list belongs to nobody any more.
     final approvedPerson =
-        previous != null && previous.selfApproved && !previous.revokedByOthers
+        previous != null &&
+            previous.self.kind == DeviceKind.mobile &&
+            previous.selfApproved &&
+            !previous.revokedByOthers &&
+            (!identity.inheritedSharedList || previous.admittedByActiveMobile)
         ? previous.self.personId
         : null;
     final continuingPerson =
@@ -631,6 +687,7 @@ class GenerationStore {
         ? approvedPerson
         : null;
     final stayedLocal =
+        !serviceRevoked &&
         !identity.paired &&
         !identity.inheritedSharedList &&
         identity.formerSelf.isEmpty &&
@@ -643,11 +700,6 @@ class GenerationStore {
               record.kind == DeviceKind.mobile &&
               record.personId == identity.selfRecipientId,
         );
-    // A person picked over an inherited list proves nothing about who was
-    // reading it, and no other phone has joined since then to change that.
-    final stillInherited =
-        identity.inheritedSharedList &&
-        (registry?.records.every((r) => r.deviceId == identity.node) ?? true);
     // Cancelar una primera invitación conserva la elección del anfitrión.
     // Al salir de la familia compartida, la identidad pasa al historial.
     return FamilyIdentity(
@@ -657,8 +709,7 @@ class GenerationStore {
       selfRecipientId: stayedLocal
           ? identity.selfRecipientId
           : continuingPerson,
-      inheritedSharedList:
-          !stayedLocal && (continuingPerson == null || stillInherited),
+      inheritedSharedList: !stayedLocal && continuingPerson == null,
       formerSelf: stayedLocal
           ? const <String>{}
           : {
@@ -1219,7 +1270,10 @@ class GenerationStore {
       return null;
     }
     final pending = await journal.read();
-    if (pending == null) return null;
+    if (pending == null) {
+      await _restoreConfirmedDeparture();
+      return null;
+    }
     await _prepared(pending);
     if (pending.data['preparationInstalled'] != true) {
       await _installPreparation(pending);
@@ -1240,6 +1294,80 @@ class GenerationStore {
     }
     return journal.read();
   });
+
+  Future<void> _restoreConfirmedDeparture() async {
+    final activeId = await activeSyncId();
+    if (activeId == null) return;
+    final reset = (await journal.readArchives())
+        .where(
+          (item) =>
+              item.destinationSyncId == activeId &&
+              item.operationId == item.sourceSyncId,
+        )
+        .lastOrNull;
+    if (reset == null ||
+        !(await generationIds()).contains(reset.sourceSyncId)) {
+      return;
+    }
+    final source = await open(reset.sourceSyncId);
+    if (!await source.family.departureConfirmed(reset.sourceSyncId) ||
+        await source.family.readCommonFormatFloor() !=
+            kCommonEnvelopeV4Version) {
+      return;
+    }
+    final active = await open(activeId);
+    if (await active.family.isTransferred() ||
+        await active.family.readCommonFormatFloor() !=
+            kCommonEnvelopeV4Version) {
+      return;
+    }
+    final targetFamily = await active.family.load();
+    if (targetFamily == null ||
+        !targetFamily.identity.inheritedSharedList ||
+        targetFamily.identity.paired ||
+        await active.family.readSyncV2State() != null ||
+        await active.family.remoteSyncEnabled() ||
+        await active.family.recoveryActivationPending()) {
+      return;
+    }
+    final verified = await active.family.readVerifiedRegistry(targetFamily.doc);
+    final oldFamily = await source.family.load();
+    if (verified == null ||
+        !verified.view.alone ||
+        verified.view.revokedByOthers ||
+        oldFamily == null ||
+        oldFamily.identity.listId != targetFamily.identity.listId) {
+      return;
+    }
+    final target = targetFamily.identity;
+    final recovered = await _localCommon4Identity(
+      source,
+      oldFamily,
+      target.node,
+      continueFamily: true,
+    );
+    final person = recovered.selfRecipientId;
+    if (person == null ||
+        recovered.inheritedSharedList ||
+        !verified.view.livePeople.contains(person)) {
+      return;
+    }
+    final restored = FamilyIdentity(
+      listId: target.listId,
+      node: target.node,
+      deviceName: target.deviceName,
+      selfRecipientId: person,
+      formerSelf: {
+        ...target.formerSelf,
+        ...recovered.formerSelf,
+        ?target.selfRecipientId,
+        person,
+      },
+    );
+    // Keep the installed document and its deletions.
+    await _saveOwnRegistry(active, restored, verified.keys);
+    await active.family.saveIdentity(restored);
+  }
 }
 
 final generationStoreProvider = Provider<GenerationStore>(

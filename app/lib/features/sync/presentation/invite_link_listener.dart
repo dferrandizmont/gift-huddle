@@ -77,6 +77,10 @@ class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
     if (_joining ||
         ref.read(joinInvitePresenceProvider).isActive ||
         ref.read(pairingV2GuestProvider.notifier).installing) {
+      // La pantalla abierta lo coge si la suya ya no sirve.
+      if (!ref.read(pairingV2GuestProvider.notifier).installing) {
+        ref.read(joinInvitePresenceProvider).offer(inviteId);
+      }
       ref.read(incomingInviteProvider.notifier).consume();
       return;
     }

@@ -41,6 +41,7 @@ const _syncV2Key = 'family.syncV2';
 const _syncV2StateKey = 'family.syncV2State';
 const _pendingAutomaticRetirementKey = 'family.pendingAutomaticRetirement';
 const _departureMark = 'leaving';
+const _confirmedDepartureMark = 'left';
 const _legacyV1Key = 'family.legacyV1';
 const _v1ProofKey = 'family.v1ProofKey';
 const _pendingV2Key = 'family.pendingV2';
@@ -1355,7 +1356,9 @@ class FamilyStore {
   }) => _inGeneration(() async {
     if (version == null) {
       final pending = await _secrets.read(_pendingAutomaticRetirementKey);
-      if (pending != null && pending.startsWith('$syncId:')) {
+      if (pending != null &&
+          pending.startsWith('$syncId:') &&
+          pending != '$syncId:$_confirmedDepartureMark') {
         await _secrets.delete(_pendingAutomaticRetirementKey);
       }
     } else {
@@ -1363,8 +1366,7 @@ class FamilyStore {
     }
   });
 
-  /// Whether this phone asked the server to let it leave [syncId] and has not
-  /// finished here. A later «revoked» is then the answer to its own request.
+  /// Whether this phone requested departure without a confirmed answer.
   Future<bool> departurePending(String syncId) => _inGeneration(
     () async =>
         await _secrets.read(_pendingAutomaticRetirementKey) ==
@@ -1380,6 +1382,30 @@ class FamilyStore {
       '$syncId:$_departureMark',
     ),
   );
+
+  /// Whether the service confirmed this phone's own departure.
+  Future<bool> departureConfirmed(String syncId) => _inGeneration(
+    () async =>
+        await _secrets.read(_pendingAutomaticRetirementKey) ==
+        '$syncId:$_confirmedDepartureMark',
+  );
+
+  Future<void> confirmDeparture(String syncId) => _inGeneration(() async {
+    if ((await readSyncV2())?.syncId != syncId) return;
+    await _secrets.write(
+      _pendingAutomaticRetirementKey,
+      '$syncId:$_confirmedDepartureMark',
+    );
+  });
+
+  /// Whether this generation has a durable revocation from the service.
+  Future<bool> syncRevocationConfirmed() async {
+    final sync = await readSyncV2State();
+    final health = sync is Map ? sync['health'] : null;
+    return health is Map &&
+        health['revoked'] == true &&
+        health['revocationConfirmed'] == true;
+  }
 
   Future<bool> recoveryRemovalPending() => _inGeneration(
     () async => await _secrets.read('family.recoveryRemovalPending') == 'true',
@@ -1736,7 +1762,17 @@ class FamilyStore {
         // El almacén de claves recuerda la persona de «Yo»: desde ahora no
         // guarda claves suyas, tampoco de un llavero leído antes (hallazgo 11).
         await _deviceKeys.purgePerson(recipientId);
-        if (recipientId != null) await deleteScope(recipientId);
+        if (recipientId != null) {
+          await deleteScope(recipientId);
+          final sync = await readSyncV2();
+          if (sync != null) {
+            await updateSurpriseMigrationJournal(
+              sync,
+              (journal) => journal.purgePerson(recipientId),
+              removeOwnedLegacyCopy: true,
+            );
+          }
+        }
         await saveIdentity(identity.withSelfRecipient(recipientId));
       });
 
@@ -2010,6 +2046,7 @@ class FamilyStore {
     SyncIdentityV2 identity,
     void Function(SurpriseMigrationJournal) edit, {
     SurpriseMigrationJournal? recovered,
+    bool removeOwnedLegacyCopy = false,
   }) => _inGeneration(
     () => GenerationStorageQueue.on(_secrets, _surpriseMigrationFile).run(
       () async {
@@ -2040,7 +2077,17 @@ class FamilyStore {
             ),
           ),
         );
-        if (legacy) await _files.delete(_surpriseMigrationFile);
+        if (legacy ||
+            (removeOwnedLegacyCopy &&
+                await _readMigrationJournalFile(
+                      _surpriseMigrationFile,
+                      _surpriseMigrationAad(identity),
+                      identity,
+                      allowDifferentAad: true,
+                    ) !=
+                    null)) {
+          await _files.delete(_surpriseMigrationFile);
+        }
       },
     ),
   );

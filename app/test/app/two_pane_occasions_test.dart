@@ -77,7 +77,7 @@ void main() {
       // Tió es la próxima (a 45 días), y su dirección es la selección.
       expect(_path(phone), '/occasions/seed-tio');
       expect(_selected(tester, RegExp(r'^Tió\.')), isTrue);
-      expect(_selected(tester, RegExp(r'^Reyes\.')), isFalse);
+      expect(_selected(tester, RegExp(r'^Reyes 2027\.')), isFalse);
       // La lista a la izquierda (80 de raíl, 408 de lista, 1 de filete) y el
       // detalle con el resto.
       final list = _listPane(tester);
@@ -123,7 +123,7 @@ void main() {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
       await _openOccasions(tester);
-      await tester.tap(_row('Reyes'));
+      await tester.tap(_row('Reyes 2027'));
       await settle(tester);
       expect(_path(phone), '/occasions/seed-kings');
       expect(find.byType(OccasionDetailScreen), findsOneWidget);
@@ -134,7 +134,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(_selected(tester, RegExp(r'^Reyes\.')), isTrue);
+      expect(_selected(tester, RegExp(r'^Reyes 2027\.')), isTrue);
       expect(_selected(tester, RegExp(r'^Tió\.')), isFalse);
       // Nada apilado debajo, ni siquiera fuera de la vista.
       expect(
@@ -350,7 +350,7 @@ void main() {
         expect(find.byType(PaneScope), findsOneWidget);
         expect(find.byType(OccasionDetailScreen), findsNothing);
         expect(find.byType(FloatingActionButton), findsOneWidget);
-        await tester.tap(_row('Reyes'));
+        await tester.tap(_row('Reyes 2027'));
         await settle(tester);
         expect(_path(phone), '/occasions/seed-kings');
         expect(find.byType(OccasionDetailScreen), findsOneWidget);
@@ -385,7 +385,7 @@ void main() {
       await settle(tester);
       expect(_path(phone), '/occasions/seed-tio');
       // Ahora la elige el usuario.
-      await tester.tap(_row('Reyes'));
+      await tester.tap(_row('Reyes 2027'));
       await settle(tester);
       await setWindowSize(tester, kTabletPortrait);
       await settle(tester);

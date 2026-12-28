@@ -6,6 +6,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/common_envelope_v4.dart';
@@ -23,6 +24,7 @@ import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/sync/domain/sync_clock.dart';
 import 'package:regalos/features/web_device/application/vault_service.dart';
 import 'package:regalos/features/web_device/application/pending_queue.dart';
 import 'package:regalos/features/web_device/application/web_common.dart';
@@ -1044,6 +1046,33 @@ void main() {
     expect(refused, 1);
     expect(puts - putsBefore, greaterThanOrEqualTo(2), reason: 'reescrito');
     expect(await guest.finish(), isNotNull);
+  });
+
+  test('a checkpoint rewrite rechecks the clock after the response', () async {
+    var now = clock.now();
+    var puts = 0;
+    int? putsAtRefusal;
+    client = SyncV2Client(
+      base: client.base,
+      sendRequest: (method, uri, {body, headers = const {}}) async {
+        if (method == 'PUT' && uri.path == '/v2/lists/$kV2Sync') puts++;
+        if (uri.path.endsWith('/approve') && putsAtRefusal == null) {
+          putsAtRefusal = puts;
+          now = now.subtract(const Duration(days: 3));
+          return _json(409, {'error': 'checkpoint_mismatch'});
+        }
+        return worker.send(method, uri, body: body, headers: headers);
+      },
+    );
+    await withClock(Clock(() => now), () async {
+      final (host, _) = await toCodes();
+      await expectLater(
+        host.confirm(confirmedPersonId: 'leo'),
+        throwsA(isA<SyncUploadClockException>()),
+      );
+      expect(putsAtRefusal, isNotNull);
+      expect(puts, putsAtRefusal);
+    });
   });
 
   test(

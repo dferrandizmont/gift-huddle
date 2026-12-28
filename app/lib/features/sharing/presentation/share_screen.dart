@@ -41,6 +41,7 @@ import '../../sync/presentation/identity_rules_ui.dart';
 import '../../sync/presentation/invite_screen.dart';
 import '../../sync/presentation/join_invite_screen.dart';
 import '../../sync/presentation/surprise_notice.dart' show showSurpriseNotice;
+import '../../sync/presentation/removed_phone.dart';
 import '../../sync/presentation/sync_texts.dart';
 import '../../web_device/presentation/connect_web_flow.dart';
 import '../application/share_service.dart';
@@ -362,8 +363,10 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
     final canStopSync =
         status.active ||
         (status.phase == SyncPhase.disabled && isV2 && reconnect);
+    // Un móvil quitado no invita a nadie: su salida es «Conectar otra vez».
+    final removed = ref.watch(phoneRemovedProvider);
     // Conectar la web empareja en v2: solo si esta versión sincroniza.
-    final canConnectWeb = ref.watch(pairingV2AvailableProvider);
+    final canConnectWeb = ref.watch(pairingV2AvailableProvider) && !removed;
 
     return Scaffold(
       body: StaggerScope(
@@ -562,7 +565,8 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                   ],
                 ),
               ),
-              StaggerItem(
+              if (!removed)
+                StaggerItem(
                 index: 2,
                 dy: 10,
                 child: Padding(
@@ -1113,7 +1117,10 @@ class _StatusCard extends StatelessWidget {
       case SyncPhase.offline:
         leading = mark(SettingsIcons.cloudOff, muted: true);
         title = l10n.devicesOfflineTitle;
-        body = l10n.devicesOfflineBody;
+        final last = syncLastTimeText(l10n, status);
+        body = last == null
+            ? l10n.devicesOfflineBody
+            : '${l10n.devicesOfflineBody} $last.';
         if (likelyBlocked) {
           hint = l10n.syncBlockedHint;
           help = true;

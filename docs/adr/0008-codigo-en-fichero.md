@@ -176,15 +176,19 @@ valiendo las 24 palabras. Para otro fichero hay que cambiar el código.
 
 Solo se puede guardar mientras se enseñan las palabras (crear o cambiar el
 código), con el código que la pantalla recibió de `takeCodeDisplay`; nunca se
-vuelve a leer E de `readMaterial` para reintentar ni se exporta una candidata
-sin activar. La entrega única es una restricción de interfaz: el móvil conserva
+vuelve a leer E de `readMaterial` para reintentar. En un cambio de código, la
+pantalla recibe la candidata verificada. Su fichero solo puede restaurar una
+vez confirmado el cambio. La entrega única del código activo es una
+restricción de interfaz: el móvil conserva
 E para el mantenimiento, no la borra. Mientras la pantalla siga viva se pueden
 guardar varias copias (sal y nonce nuevos cada vez; la protección real es la de
 la copia con la contraseña más débil). Abrir el selector deja la app en segundo
 plano sin cerrar la sesión; si el proceso muere, la entrega ya está consumida y
-no se reabre (igual que hoy con las palabras: queda «Sin comprobar» hasta
-comprobar o cambiar el código). Cualquier confirmación tardía pasa por
-`confirmCode`, que revalida identidad, E vigente, retirada y `transferred`; un
+no se reabre para un código activo. Si era una candidata aún sin confirmar,
+se puede continuar explícitamente con ella tras verificar a la persona.
+Cualquier confirmación tardía pasa por
+`confirmCode`, que revalida identidad, E vigente o candidata entregada,
+retirada y `transferred`; un
 resultado antiguo del selector nunca confirma un código nuevo.
 
 ### Dónde se guarda
@@ -248,7 +252,7 @@ El fichero guarda E, así que hereda la semántica de ADR 0007 sin excepciones:
 
 | Estado | Fichero y palabras viejos |
 |---|---|
-| Rotación preparada, sin confirmar | Siguen valiendo hasta el commit. La E nueva aún no se entrega ni se guarda. |
+| Rotación preparada, sin confirmar | Siguen valiendo hasta el commit. Se pueden comprobar las palabras o el fichero candidatos antes de activarlos. |
 | Candidata cancelada o expirada | Sigue valiendo la E anterior; la candidata no es recuperable. |
 | Cambio de persona o retirada pendiente (offline) | La cápsula vieja sigue accesible hasta confirmar DELETE. No hay invalidación offline. |
 | Rotación o retirada confirmada | Pierden el acceso remoto igual; el rechazo del localizador dura la retención de 400 días. |

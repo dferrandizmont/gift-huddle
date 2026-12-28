@@ -324,6 +324,7 @@ void main() {
         const BudgetTotals(
           plannedCents: 9999,
           spentCents: 4499,
+          pendingCents: 4500,
           expectedCents: 8999,
           boughtCents: 4499,
         ),
@@ -544,9 +545,42 @@ void main() {
     }
     expect(household.total.spentCents, 7500);
     expect(household.total.plannedCents, 10900);
-    expect(household.total.pendingCents, 3900);
+    expect(household.total.pendingCents, 900);
     expect(household.ofRecipientAllGivers('nora'), const BudgetTotals());
   });
+
+  for (final actual in [null, 3500, 0]) {
+    test(
+      'un precio real de $actual liquida el pendiente sin cambiar el estado',
+      () {
+        final gift = _gift(
+          'Libro',
+          4000,
+          actual: actual,
+          status: GiftStatus.decided,
+        );
+        final budget = FamilyView(
+          recipients: const [],
+          givers: const [_household],
+          occasions: [_christmas.copyWith(budgetCents: 10000)],
+          gifts: [gift],
+        ).budget();
+        for (final totals in [
+          budget.total,
+          budget.ofOccasion(_christmas.id),
+          budget.ofRecipient('aritz'),
+          budget.ofRecipientAllGivers('aritz'),
+        ]) {
+          expect(totals.plannedCents, 4000);
+          expect(totals.spentCents, actual ?? 0);
+          expect(totals.pendingCents, actual == null ? 4000 : 0);
+          expect(totals.expectedCents, totals.spentCents + totals.pendingCents);
+          expect(totals.boughtCents, 0);
+        }
+        expect(budget.total.leftIfBoughtCents, 10000 - (actual ?? 4000));
+      },
+    );
+  }
 
   test('los totales de la persona usan solo los regalos visibles del año', () {
     final clock = HlcClock(node: 'aritz');
@@ -579,7 +613,9 @@ void main() {
     for (final totals in [missing.ofOccasion('navidad'), missing.total]) {
       expect(totals.budgetCents, isNull);
       expect(totals.spentCents, 1800);
-      expect(totals.pendingCents, 1500);
+      // The real price settles the gift: 18 spent + 0 pending = 18 estimated.
+      expect(totals.pendingCents, 0);
+      expect(totals.expectedCents, 1800);
       expect(totals.leftCents, isNull);
       expect(totals.leftIfBoughtCents, isNull);
       expect(totals.isOver, isFalse);
@@ -735,7 +771,11 @@ void main() {
       expect(budget.spentOutsideBudgetCents, 0);
       expect(
         budget.ofRecipient('aritz'),
-        const BudgetTotals(plannedCents: 7000, expectedCents: 7000),
+        const BudgetTotals(
+          plannedCents: 7000,
+          pendingCents: 7000,
+          expectedCents: 7000,
+        ),
       );
       expect(budget.total.plannedCents, 7000);
       // La fila de Navidad: presupuesto, gastado y pasado, con la marca.

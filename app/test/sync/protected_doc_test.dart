@@ -825,6 +825,38 @@ void main() {
       },
     );
 
+    test(
+      'C1: malformed policies are distinguishable from valid protection',
+      () {
+        final clock = clockOf('aritz-phone', 1000);
+        final valid = writePublishedPolicy(
+          common,
+          clock,
+          'nora',
+          const PolicyState(hideOwnGifts: true, rev: 0),
+        );
+        final malformed = [
+          valid.delete(clock, Collections.policies, 'nora'),
+          common.set(clock, Collections.policies, 'nora', {
+            kHideOwnGiftsField: false,
+          }),
+          valid.set(clock, Collections.policies, 'nora', {
+            kHideOwnGiftsField: 'false',
+          }),
+          valid.set(clock, Collections.policies, 'nora', {kPolicyRevField: -1}),
+          valid.set(clock, Collections.policies, 'nora', {
+            kPolicyRevField: kMaxPolicyRev + 1,
+          }),
+        ];
+        expect(hasMalformedPublishedPolicy(valid, 'nora'), isFalse);
+        expect(hasMalformedPublishedPolicy(valid, 'leo'), isFalse);
+        for (final doc in malformed) {
+          expect(hasMalformedPublishedPolicy(doc, 'nora'), isTrue);
+          expect(publishedPolicy(doc, 'nora'), publishedPolicy(valid, 'nora'));
+        }
+      },
+    );
+
     test('M2: una lápida en la política se lee como «ocultar» y reconciliar '
         'sigue siendo idempotente', () async {
       final on = activate(

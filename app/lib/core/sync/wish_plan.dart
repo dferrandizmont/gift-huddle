@@ -247,12 +247,15 @@ class WishPlan {
     required this.status,
     this.size,
     this.url,
+    this.reservedYear,
+    this.reservedOccasionId,
     this.giverId,
     this.plannedCents,
     this.actualCents,
     this.store,
     this.purchaseUrl,
     this.giverNote,
+    this.times,
   });
 
   /// Id aleatorio del plan.
@@ -276,6 +279,10 @@ class WishPlan {
   /// Copia del enlace del deseo.
   final String? url;
 
+  /// The schedule copied when an RG 4 reservation was made.
+  final int? reservedYear;
+  final String? reservedOccasionId;
+
   /// Quién regala.
   final String? giverId;
 
@@ -297,7 +304,11 @@ class WishPlan {
   /// Nota de quien regala.
   final String? giverNote;
 
-  /// Los nombres de campo que forman un plan: la lista positiva.
+  /// When it was reserved and when its status was written. Read from the
+  /// record, never saved.
+  final GiftTimes? times;
+
+  /// The legacy inbox allowlist. RG 4 snapshots stay out of these inboxes.
   static const List<String> fieldNames = [
     'recipientId',
     'sourceWishId',
@@ -335,6 +346,7 @@ class WishPlan {
     final giverDeleted =
         giverId != null &&
         common?.record(Collections.givers, giverId)?.isDeleted == true;
+    final reservedYear = record['reservedYear'];
     return WishPlan(
       planId: record.id,
       recipientId: recipientId,
@@ -344,12 +356,18 @@ class WishPlan {
       status: GiftStatus.fromName(rawStatus),
       size: _str(record['size']),
       url: _str(record['url']),
+      reservedYear: reservedYear is int ? reservedYear : null,
+      reservedOccasionId: _str(record['reservedOccasionId']),
       giverId: giverDeleted ? null : giverId,
       plannedCents: _cents(record['plannedCents']),
       actualCents: _cents(record['actualCents']),
       store: _str(record['store']),
       purchaseUrl: _str(record['purchaseUrl']),
       giverNote: _str(record['giverNote']),
+      times: Gift.timesOf({
+        for (final name in const ['occasionId', 'status'])
+          name: ?planFieldStamp(record, name),
+      }),
     );
   }
 
@@ -386,9 +404,14 @@ class WishPlan {
     return plan;
   }
 
-  /// El plan como regalo, solo para quien puede abrir el bloque. [year] y
-  /// [occasionId] los pone quien llama (el plan no los copia). Nunca se
-  /// publica.
+  /// Resolves the schedule for a visible plan. A live wish can clear its occasion.
+  ({int year, String? occasionId}) scheduleFor(Wish? wish, int fallbackYear) =>
+      (
+        year: wish?.year ?? reservedYear ?? fallbackYear,
+        occasionId: wish == null ? reservedOccasionId : wish.occasionId,
+      );
+
+  /// The plan as a gift for an authorized view, using the resolved schedule.
   Gift toGiftForAuthorizedView({required int year, String? occasionId}) => Gift(
     id: planId,
     recipientId: recipientId,
@@ -405,6 +428,7 @@ class WishPlan {
     size: size,
     surprise: true,
     year: year,
+    times: times,
   );
 
   /// Los campos del regalo sorpresa en que se convierte este plan.
@@ -431,6 +455,14 @@ class WishPlan {
     return fields;
   }
 }
+
+/// When [plan] wrote the values that place its gift in time: the same stamps
+/// it keeps when it becomes a surprise. Null for any other field.
+Hlc? planFieldStamp(SyncRecord plan, String giftField) => switch (giftField) {
+  'occasionId' => plan.field('recipientId')?.stamp,
+  'status' => plan.field('status')?.stamp,
+  _ => null,
+};
 
 String? _str(Object? v) => v is String ? v : null;
 
@@ -628,6 +660,8 @@ extension WishPlanScope on FamilyDoc {
       'title': wish.title,
       'size': ?wish.size,
       'url': ?wish.url,
+      if (commonFormat) 'reservedYear': wish.year,
+      if (commonFormat) 'reservedOccasionId': ?wish.occasionId,
       'giverId': ?giverId,
       'status': GiftStatus.decided.name,
     });
@@ -760,9 +794,22 @@ extension WishPlanScope on FamilyDoc {
     }
     // Primero la lápida del plan: el regalo ocupa su sitio en la capacidad.
     final without = delete(scopeClock, ScopeCollections.wishPlans, planId);
+    final source = common.record(Collections.wishes, plan.sourceWishId);
+    final schedule =
+        commonFormat &&
+            (plan.reservedYear != null || plan.reservedOccasionId != null)
+        ? plan.scheduleFor(
+            source == null ? null : Wish.fromRecord(source),
+            year,
+          )
+        : (year: year, occasionId: occasionId);
     final gift = SyncRecord(
       id: id,
-      fields: plan._giftFields(record, year: year, occasionId: occasionId),
+      fields: plan._giftFields(
+        record,
+        year: schedule.year,
+        occasionId: schedule.occasionId,
+      ),
     );
     final next = FamilyDoc(
       listId: listId,

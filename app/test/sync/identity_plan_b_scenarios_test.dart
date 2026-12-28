@@ -3,6 +3,7 @@ library;
 
 import 'dart:io';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/prefs/shared_preferences_provider.dart';
 import 'package:regalos/core/sync/access_policy.dart';
@@ -298,6 +299,10 @@ class _LatestRecordMigrationWorker extends MigrationTestWorker {
     return records.last.digest;
   }
 }
+
+/// Before Christmas: its gifts of 2026 belong to the next celebration.
+Future<void> Function() _inNovember(Future<void> Function() body) =>
+    () => withClock(Clock.fixed(DateTime(2026, 11, 25, 12)), body);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -856,7 +861,7 @@ Future<void> f(dynamic reg) async {
     test(
       'oculta regalos ordinarios, sorpresas y planes de Nora y Leo en todos '
       'los providers, también tras reiniciar',
-      () async {
+      _inNovember(() async {
         final family = await Family.create();
         final familyKey = await FamilyKey.generate();
         var doc = v4BaseDoc();
@@ -1213,7 +1218,7 @@ Future<void> f(dynamic reg) async {
         await phone.container.read(familyControllerProvider.future);
         await phone.container.read(personViewProvider.future);
         await verifyAllSurfacesHidden(phone);
-      },
+      }),
     );
   });
 

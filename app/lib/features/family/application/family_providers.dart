@@ -7,10 +7,10 @@ import '../../../core/sync/person_view.dart' show PersonView;
 import '../../sync/application/sync_controller.dart'
     show localRegistryViewProvider;
 import '../domain/next_occasion.dart';
+import 'edition_providers.dart';
 import 'family_controller.dart';
 import 'gift_logic.dart' show needsBuying;
 import 'protection_providers.dart';
-import 'wish_providers.dart' show webPlanGiftsProvider;
 
 export 'protection_providers.dart';
 export 'wish_providers.dart';
@@ -90,24 +90,34 @@ class YearFilter extends Notifier<int?> {
   void set(int? year) => state = year;
 }
 
-/// Año que filtra los regalos de los providers derivados (presupuesto,
-/// rejilla, duplicados, regalos por persona). Por defecto, todos.
+/// Filtro heredado de las listas por año de anotación. Las celebraciones
+/// resuelven su año a partir de las fechas de los regalos.
 final yearFilterProvider = NotifierProvider<YearFilter, int?>(YearFilter.new);
 
-/// La vista de la familia con el año elegido: sin personas ni quien regala
-/// archivados.
+/// The authorized view before selecting the gifts for current lists.
+final allYearsFamilyViewProvider = Provider<FamilyView>(
+  (ref) => (ref.watch(familyStateProvider) ?? FamilyState.noFamily()).view,
+);
+
+/// La vista de la familia con los regalos de las listas actuales.
 final familyViewProvider = Provider<FamilyView>((ref) {
-  final state = ref.watch(familyStateProvider) ?? FamilyState.noFamily();
+  final view = ref.watch(editionWorkViewProvider);
   final year = ref.watch(yearFilterProvider);
-  return year == null
-      ? state.view
-      : FamilyView.fromDoc(
-          state.doc,
-          year: year,
-          hiddenGiftIds: state.hiddenGiftIds,
-          plansByWish: state.plansByWish,
-          planGiftIds: state.view.planGiftIds,
-        );
+  return FamilyView(
+    recipients: view.recipients,
+    givers: view.givers,
+    occasions: view.occasions,
+    gifts: ref.watch(editionLocalGiftsProvider),
+    allGifts: view.allGifts,
+    allGivers: view.allGivers,
+    allRecipientsById: view.allRecipientsById,
+    visibleWishes: year == null
+        ? view.visibleWishes
+        : view.visibleWishes.where((wish) => wish.year == year).toList(),
+    allVisibleWishes: view.allVisibleWishes,
+    plansByWish: view.plansByWish,
+    planGiftIds: view.planGiftIds,
+  );
 });
 
 /// La vista con todo, también lo archivado y de todos los años: para la
@@ -116,14 +126,18 @@ final familyFullViewProvider = Provider<FamilyView>(
   (ref) => (ref.watch(familyStateProvider) ?? FamilyState.noFamily()).fullView,
 );
 
+// People, givers and occasions do not depend on the year of any gift. The
+// router reads them while the family is still changing: going through the
+// celebrations would compute them twice in the same frame.
+
 /// Las personas a las que se regala (sin archivadas), por nombre.
 final recipientsProvider = Provider<List<Recipient>>(
-  (ref) => ref.watch(familyViewProvider).recipients,
+  (ref) => ref.watch(allYearsFamilyViewProvider).recipients,
 );
 
 /// Quien regala (sin archivados), por nombre.
 final giversProvider = Provider<List<Giver>>(
-  (ref) => ref.watch(familyViewProvider).givers,
+  (ref) => ref.watch(allYearsFamilyViewProvider).givers,
 );
 
 /// People choices for an existing gift in the authorized view. The recipient
@@ -140,7 +154,7 @@ final giftGiverPeopleProvider = Provider.family<List<Recipient>, String>((
 /// Las ocasiones (sin archivadas), por nombre.
 final occasionsProvider = Provider<List<Occasion>>(
   (ref) => [
-    for (final o in ref.watch(familyViewProvider).occasions)
+    for (final o in ref.watch(allYearsFamilyViewProvider).occasions)
       if (!o.archived) o,
   ],
 );
@@ -150,30 +164,28 @@ final giftsForProvider = Provider.family<List<Gift>, String>((
   ref,
   recipientId,
 ) {
-  final gifts = ref.watch(familyViewProvider).giftsFor(recipientId);
-  final plans = ref.watch(webPlanGiftsProvider(recipientId));
-  if (plans.isEmpty) return gifts;
   final year = ref.watch(yearFilterProvider);
-  final giftIds = {for (final gift in gifts) gift.id};
   return [
-    ...gifts,
-    for (final plan in plans)
-      if ((year == null || plan.year == year) && !giftIds.contains(plan.id))
-        plan,
+    for (final gift in ref.watch(familyViewWithWishPlansProvider).allGifts)
+      if (gift.recipientId == recipientId &&
+          (year == null || gift.year == year))
+        gift,
   ]..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
 });
 
 /// Los totales que muestra la fila de una persona en la lista de Personas.
 final personGiftCountsProvider =
     Provider.family<({int total, int pending}), String>((ref, personId) {
-      final gifts = ref.watch(giftsForProvider(personId));
+      final gifts = ref
+          .watch(familyViewWithWishPlansProvider)
+          .giftsFor(personId);
       return (total: gifts.length, pending: gifts.where(needsBuying).length);
     });
 
 /// La rejilla de la familia (personas y quien regala activos, con la fila de
 /// «sin asignar» del modelo).
 final familyGridProvider = Provider<FamilyGrid>(
-  (ref) => ref.watch(familyViewProvider).grid(),
+  (ref) => ref.watch(familyGridForOccasionProvider(null)),
 );
 
 /// Personas activas fuera de Reparto; siguen estando en Personas.
@@ -195,39 +207,11 @@ Set<String>? _repartoOccasionIds(String? key, List<Occasion> occasions) {
   return {key};
 }
 
-/// Añade los planes de la web a la vista autorizada antes de filtrar Reparto.
-final _repartoInputProvider = Provider<FamilyView>((ref) {
-  final view = ref.watch(familyViewProvider);
-  final hidden = ref.watch(ownHiddenPeopleProvider);
-  final year = ref.watch(yearFilterProvider);
-  final ids = {for (final gift in view.allGifts) gift.id};
-  final plans = <Gift>[];
-  for (final person in view.giftRecipients) {
-    if (person.archived || hidden.contains(person.id)) continue;
-    for (final plan in ref.watch(webPlanGiftsProvider(person.id))) {
-      if (ids.add(plan.id)) plans.add(plan);
-    }
-  }
-  if (plans.isEmpty) return view;
-  return FamilyView(
-    recipients: view.recipients,
-    givers: view.givers,
-    occasions: view.occasions,
-    gifts: [
-      ...view.gifts,
-      for (final plan in plans)
-        if (year == null || plan.year == year) plan,
-    ],
-    allGifts: [...view.allGifts, ...plans],
-    allGivers: view.allGivers,
-    includeArchived: view.includeArchived,
-    allRecipientsById: view.allRecipientsById,
-    visibleWishes: view.visibleWishes,
-    allVisibleWishes: view.allVisibleWishes,
-    plansByWish: view.plansByWish,
-    planGiftIds: {...view.planGiftIds, for (final plan in plans) plan.id},
-  );
-});
+/// The authorized working view with visible web reservations. Its allGifts
+/// also holds the earlier editions that can still be searched.
+final familyViewWithWishPlansProvider = Provider<FamilyView>(
+  (ref) => ref.watch(editionWorkViewProvider),
+);
 
 /// Regalos y personas que cuentan en Reparto, para sus listas y totales.
 /// `null` y `all` significan Todas; `birthdays` reúne los cumpleaños activos;
@@ -236,7 +220,7 @@ final repartoFamilyViewProvider = Provider.family<FamilyView, String?>((
   ref,
   occasionKey,
 ) {
-  final view = ref.watch(_repartoInputProvider);
+  final view = ref.watch(editionTotalsViewProvider);
   return view.forReparto(
     occasionKeys: _repartoOccasionIds(occasionKey, view.occasions),
   );
@@ -248,38 +232,18 @@ final familyGridForOccasionProvider = Provider.family<FamilyGrid, String?>((
   ref,
   occasionKey,
 ) {
-  final view = ref.watch(_repartoInputProvider);
+  final view = ref.watch(editionTotalsViewProvider);
   return view.grid(
     occasionKeys: _repartoOccasionIds(occasionKey, view.occasions),
   );
 });
 
 /// El presupuesto de los regalos de las personas activas.
-final budgetProvider = Provider<Budget>((ref) {
-  final view = ref.watch(familyViewProvider);
-  final active = {for (final recipient in view.giftRecipients) recipient.id};
-  final year = ref.watch(yearFilterProvider);
-  final hiddenPeople = ref.watch(ownHiddenPeopleProvider);
-  return FamilyView(
-    recipients: view.recipients,
-    givers: view.givers,
-    occasions: view.occasions,
-    gifts: [
-      for (final gift in view.gifts)
-        if (active.contains(gift.recipientId)) gift,
-    ],
-    allGifts: view.allGifts,
-    allGivers: view.allGivers,
-    planGiftIds: view.planGiftIds,
-  ).budget(
-    wishPlanGifts: [
-      for (final recipientId in active)
-        if (!hiddenPeople.contains(recipientId))
-          for (final plan in ref.watch(webPlanGiftsProvider(recipientId)))
-            if (year == null || plan.year == year) plan,
-    ],
-  );
-});
+final budgetProvider = Provider<Budget>(
+  (ref) => ref
+      .watch(editionTotalsViewProvider)
+      .budget(otherYearGiftIds: ref.watch(editionOtherYearGiftIdsProvider)),
+);
 
 // The ordered inputs include visible recipients: archiving, sorting people,
 // filtering years and hiding gifts can all change the result.
@@ -314,7 +278,9 @@ bool _sameItems<T>(List<T> a, List<T> b) {
 }
 
 final _duplicateIdsProvider = Provider<List<(String, String, String)>>((ref) {
-  final inputs = ref.watch(familyViewProvider.select(_DuplicateInputs.new));
+  final inputs = ref.watch(
+    familyViewWithWishPlansProvider.select(_DuplicateInputs.new),
+  );
   return [
     for (final pair in inputs.view.possibleDuplicates())
       (pair.recipientId, pair.first.id, pair.second.id),
@@ -325,7 +291,7 @@ final _duplicateIdsProvider = Provider<List<(String, String, String)>>((ref) {
 final duplicatesProvider = Provider<List<DuplicatePair>>((ref) {
   final ids = ref.watch(_duplicateIdsProvider);
   if (ids.isEmpty) return const [];
-  final view = ref.watch(familyViewProvider);
+  final view = ref.watch(familyViewWithWishPlansProvider);
   final gifts = {for (final gift in view.gifts) gift.id: gift};
   return [
     for (final (recipient, first, second) in ids)
@@ -335,14 +301,17 @@ final duplicatesProvider = Provider<List<DuplicatePair>>((ref) {
   ];
 });
 
-/// La próxima ocasión y los días que faltan. Usa `clock.now()` al calcular;
-/// se recalcula cuando cambia la familia, no al pasar la medianoche.
-final nextOccasionProvider = Provider<NextOccasion?>(
-  (ref) => nextOccasionFrom(ref.watch(occasionsProvider), clock.now()),
-);
+/// La próxima ocasión y los días que faltan.
+final nextOccasionProvider = Provider<NextOccasion?>((ref) {
+  ref.watch(editionTodayProvider);
+  return nextOccasionFrom(ref.watch(occasionsProvider), clock.now());
+});
 
 /// Las próximas ocasiones para la cuenta atrás de Personas, de la más cercana
 /// a la más lejana, sin archivadas ni las que ya pasaron y no se repiten.
 final upcomingOccasionsProvider = Provider<List<NextOccasion>>(
-  (ref) => upcomingOccasionsFrom(ref.watch(occasionsProvider), clock.now()),
+  (ref) => upcomingOccasionsFrom(
+    ref.watch(occasionsProvider),
+    ref.watch(editionTodayProvider),
+  ),
 );

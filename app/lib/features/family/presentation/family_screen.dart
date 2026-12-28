@@ -11,6 +11,7 @@ import '../../../core/format/dates.dart';
 import '../../../core/motion/flat_fade.dart';
 import '../../../core/platform/gifts_secure_scope.dart';
 import '../../../core/layout/content_width.dart';
+import '../../../core/layout/large_text.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/motion/haptics.dart';
 import '../../../core/sync/model.dart';
@@ -24,6 +25,7 @@ import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../l10n/app_localizations.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
@@ -832,16 +834,43 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                         grid: mode == RepartoView.grid,
                         givers: grid.givers.length,
                       );
+                final toggle = empty
+                    ? null
+                    : RepartoViewToggle(view: mode, onChanged: _setView);
+                // Con letra grande el título no cabe junto al conmutador
+                // («Repartim…»): entonces este baja a su propia línea.
+                var below = false;
+                if (toggle != null && isLargeText(context)) {
+                  final tokens = RegalosTokens.of(context);
+                  final fit = FitText.measure(
+                    text: l10n.navFamily,
+                    effective: DefaultTextStyle.of(context).style
+                        .merge(tokens.styles.screenTitle),
+                    scaler: MediaQuery.textScalerOf(context),
+                    direction: Directionality.of(context),
+                    locale: Localizations.maybeLocaleOf(context),
+                    maxWidth:
+                        math.min(constraints.maxWidth, column ?? 9999) -
+                        16 -
+                        14 -
+                        8 -
+                        2 * (RepartoViewToggle.buttonWidth + 6),
+                  );
+                  below = fit.factor < 1 || !fit.fits;
+                }
                 final header = ScreenHeader(
                   title: l10n.navFamily,
                   // Actualizando, lo dice donde iba el filtro que se ve.
                   subtitle: reading == GiftsNotice.updating
                       ? l10n.giftsUpdatingList
                       : subtitle,
-                  actions: [
-                    if (!empty)
-                      RepartoViewToggle(view: mode, onChanged: _setView),
-                  ],
+                  footer: below
+                      ? Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: toggle,
+                        )
+                      : null,
+                  actions: [if (!below) ?toggle],
                 );
                 return column == null
                     ? header
@@ -953,6 +982,18 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
     final ids = empty
         ? (stats[repartoCellKey(recipient.id, null)]?.ids ?? const <String>[])
         : (cell?.ids ?? const <String>[]);
+    // Con «Cumpleaños», lo que se añade es para el de esa persona: sin ocasión
+    // no saldría en la casilla desde la que se ha añadido.
+    final birthday = occasionKey == kBirthdaysKey
+        ? ref
+              .read(occasionsProvider)
+              .where(
+                (o) =>
+                    o.kind == OccasionKind.birthday &&
+                    o.recipientId == recipient.id,
+              )
+              .firstOrNull
+        : null;
     showRepartoSheet(
       context,
       from: from,
@@ -961,7 +1002,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
       giver: giver,
       giftIds: ids,
       empty: empty,
-      occasionId: single?.id,
+      occasionId: single?.id ?? birthday?.id,
       occasionKey: occasionKey,
       bumps: _bumps,
       onOpenList: () => context.push(
@@ -997,17 +1038,17 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
         e.key: RepartoCellStats(
           count: e.value.length,
           bought: e.value.where((g) => g.status.isBoughtOrLater).length,
-          cents: _centsOf(e.key, grid),
+          cents: _cellAt(e.key, grid)?.cents ?? 0,
+          hasPrice: _cellAt(e.key, grid)?.hasPrice ?? false,
           ids: [for (final g in e.value) g.id],
           settled: settled,
         ),
     };
   }
 
-  static int _centsOf(String key, FamilyGrid grid) {
+  static GridCell? _cellAt(String key, FamilyGrid grid) {
     final cut = key.indexOf('|');
-    return grid.cells[key.substring(0, cut)]?[key.substring(cut + 1)]?.cents ??
-        0;
+    return grid.cells[key.substring(0, cut)]?[key.substring(cut + 1)];
   }
 
   static String _dateText(Occasion occasion, DateTime now, String locale) {
@@ -1070,6 +1111,25 @@ class _DuplicateBanner extends StatelessWidget {
     final fill = warn.surfaceOf(t.isDark);
     final ink = warn.inkOf(t.isDark);
     final action = warn.inkOf(t.isDark);
+    final message = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Semantics(
+        liveRegion: true,
+        child: Text(text.toString(), style: t.styles.meta.copyWith(color: ink)),
+      ),
+    );
+    final review = TextButton(
+      // Esquinas de 8, nunca una píldora.
+      style: TextButton.styleFrom(
+        foregroundColor: action,
+        shape: const RoundedRectangleBorder(borderRadius: RegalosShape.button),
+      ),
+      onPressed: () => context.push('/people/${pair.recipientId}?from=family'),
+      child: Text(l10n.giftDuplicateReview),
+    );
+    // Con letra grande el botón va debajo: al lado, al aviso no le quedaba
+    // sitio ni para una palabra.
+    final stacked = isLargeText(context);
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       padding: const EdgeInsets.only(left: 12),
@@ -1079,29 +1139,23 @@ class _DuplicateBanner extends StatelessWidget {
           StrokeIcon(tablerAlertTriangle, size: 18, color: action),
           const SizedBox(width: 8),
           Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Semantics(
-                liveRegion: true,
-                child: Text(
-                  text.toString(),
-                  style: t.styles.meta.copyWith(color: ink),
-                ),
-              ),
-            ),
+            child: stacked
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 12),
+                          child: message,
+                        ),
+                      ),
+                      review,
+                    ],
+                  )
+                : message,
           ),
-          TextButton(
-            // Esquinas de 8, nunca una píldora.
-            style: TextButton.styleFrom(
-              foregroundColor: action,
-              shape: const RoundedRectangleBorder(
-                borderRadius: RegalosShape.button,
-              ),
-            ),
-            onPressed: () =>
-                context.push('/people/${pair.recipientId}?from=family'),
-            child: Text(l10n.giftDuplicateReview),
-          ),
+          if (!stacked) review,
         ],
       ),
     );

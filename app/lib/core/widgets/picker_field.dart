@@ -12,6 +12,7 @@ import '../theme/regalos_motion.dart';
 import '../theme/regalos_shape.dart';
 import '../theme/regalos_tokens.dart';
 import 'anchored_picker.dart';
+import 'close_route.dart';
 import 'picker_option.dart';
 import 'release_text_focus.dart';
 import 'section_header.dart';
@@ -251,7 +252,7 @@ class _PickerSheetState<T> extends State<_PickerSheet<T>> {
     if (_pause != null) {
       _pause!.cancel();
       _pause = null;
-      Navigator.of(context).pop(value);
+      closeRoute(ModalRoute.of(context), value);
       return;
     }
     context.haptics.selection();
@@ -261,8 +262,9 @@ class _PickerSheetState<T> extends State<_PickerSheet<T>> {
     });
     _pause = Timer(_pickPause, () {
       _pause = null;
+      // Cerrada ya tocando fuera, no se cierra nada más.
       if (mounted) {
-        Navigator.of(context).pop(value);
+        closeRoute(ModalRoute.of(context), value);
       }
     });
   }

@@ -1126,7 +1126,7 @@
   "@giftSurpriseSwitch": {
     "description": "Interruptor de sorpresa."
   },
-  "giftSurpriseHint": "Se marca para que nadie lo cuente delante de quien lo recibe.",
+  "giftSurpriseHint": "Añade una etiqueta para recordar que nadie debe comentarlo delante de quien lo recibe. No cambia quién puede verlo en la app.",
   "@giftSurpriseHint": {
     "description": "Explicación del interruptor de sorpresa."
   },
@@ -1869,6 +1869,10 @@
   "@syncStatusSyncing": {
     "description": "Estado: hablando con el servidor."
   },
+  "syncStatusSyncedRecently": "Sincronizado hace menos de 1 min",
+  "@syncStatusSyncedRecently": {
+    "description": "Última sincronización cuando ahora no hay conexión y fue hace menos de un minuto: nunca se dice «ahora»."
+  },
   "syncStatusSyncedNow": "Sincronizado ahora",
   "@syncStatusSyncedNow": {
     "description": "Estado: sincronizado hace menos de un minuto."
@@ -2381,7 +2385,7 @@
   "@occasionsGroupBirthdays": {
     "description": "Grupo de la lista de ocasiones: los cumpleaños."
   },
-  "familyTotalRow": "Total",
+  "familyTotalRow": "Total estimado",
   "@familyTotalRow": {
     "description": "Fila de totales al pie de la rejilla de Reparto: importe y regalos de cada persona."
   },
@@ -2736,6 +2740,10 @@
       }
     }
   },
+  "deleteCannotUndo": "No se puede deshacer.",
+  "@deleteCannotUndo": {
+    "description": "Final de los avisos de borrado cuando el cambio no llega a otros móviles."
+  },
   "deleteIrreversible": "No se puede deshacer. Se elimina también en los móviles de tu familia.",
   "@deleteIrreversible": {
     "description": "Aviso final de todo diálogo de eliminar."
@@ -2846,6 +2854,10 @@
   "@eraseAllConfirmBody": {
     "description": "Texto del primer diálogo de Borrar todo: qué se borra, que no se puede deshacer y que los demás móviles no cambian."
   },
+  "eraseAllConfirmRecovery": "El código de recuperación creado en este móvil dejará de valer y ya no servirá para recuperar la lista.",
+  "@eraseAllConfirmRecovery": {
+    "description": "Frase del primer diálogo de «Borrar todo», solo si este móvil tiene un código de recuperación activo."
+  },
   "eraseAllConfirmServer": "Antes, este móvil sale de la sincronización de la familia. Si no queda otro móvil ni la web conectados, también se borra la copia cifrada para sincronizar.",
   "@eraseAllConfirmServer": {
     "description": "Frase que se añade al primer diálogo de Borrar todo cuando la app puede sincronizar: este móvil sale antes de la familia y solo el último borra la copia cifrada para sincronizar."
@@ -2878,22 +2890,6 @@
   "eraseAllWorking": "Borrando…",
   "@eraseAllWorking": {
     "description": "Estado del diálogo de Borrar todo mientras se borra la copia cifrada para sincronizar."
-  },
-  "eraseAllServerFailedTitle": "No se ha podido contactar con el servidor",
-  "@eraseAllServerFailedTitle": {
-    "description": "Título del diálogo de Borrar todo cuando el servidor no responde."
-  },
-  "eraseAllServerFailedBody": "Comprueba la conexión e inténtalo de nuevo. Si borras los datos solo aquí, este móvil seguirá en «Móviles de la familia» hasta que alguien lo quite desde otro móvil. Los demás móviles y la web que tengan acceso podrán seguir usando la copia cifrada para sincronizar. Si nadie vuelve a acceder a ella, caducará.",
-  "@eraseAllServerFailedBody": {
-    "description": "Texto del diálogo de Borrar todo cuando el servidor no responde: qué pasa si se borra solo lo local."
-  },
-  "eraseAllRetry": "Reintentar",
-  "@eraseAllRetry": {
-    "description": "Botón del diálogo de Borrar todo cuando el servidor no responde: lo intenta otra vez."
-  },
-  "eraseAllLocalOnly": "Borrar solo en este móvil",
-  "@eraseAllLocalOnly": {
-    "description": "Botón del diálogo de Borrar todo cuando el servidor no responde: borra lo local y deja la copia cifrada para sincronizar."
   },
   "eraseAllFailed": "No se ha podido borrar todo. Inténtalo de nuevo.",
   "@eraseAllFailed": {
@@ -3364,6 +3360,10 @@
   "pairingV2HostFailed": "No se ha podido conectar el otro móvil. Inténtalo de nuevo.",
   "@pairingV2HostFailed": {
     "description": "Error genérico en el móvil que invita."
+  },
+  "pairingRateLimitOver": "Ya puedes volver a intentarlo.",
+  "@pairingRateLimitOver": {
+    "description": "Quien invita, cuando acaba la espera que pidió el servidor."
   },
   "pairingRateLimitWait": "Demasiados intentos. Espera un poco.",
   "pairingRateLimitLong": "Demasiados intentos. Vuelve a intentarlo dentro de una hora o más tarde.",
@@ -3939,7 +3939,7 @@
   "@webGateOtherTabLoseNote": {
     "description": "Aviso en la pantalla de la pestaña duplicada: usar la web aquí cierra la otra pestaña y se pierde lo que se estuviera escribiendo sin guardar."
   },
-  "webGateOtherTabTimedOut": "La otra pestaña no se ha cerrado y puede haberse colgado. Ciérrala o recárgala e inténtalo de nuevo.",
+  "webGateOtherTabTimedOut": "La otra pestaña sigue abierta. Si tienes cambios pendientes, guárdalos antes de cerrarla.",
   "@webGateOtherTabTimedOut": {
     "description": "Explicación cuando la otra pestaña no soltó la web a tiempo (puede estar bloqueada); sustituye al texto normal."
   },
@@ -6718,6 +6718,10 @@
   "@giftNoLongerVisibleWeb": {
     "description": "Aviso en la web cuando el regalo abierto deja de poder verse en este ordenador."
   },
+  "giftUnsavedLost": "Lo que habías cambiado no se ha guardado.",
+  "@giftUnsavedLost": {
+    "description": "Segunda línea del diálogo cuando un editor con cambios sin guardar se cierra solo porque el regalo ya no se puede ver. No dice por qué ni para quién es."
+  },
   "giftOwnRequestRestrictedWeb": "Con la protección activa, no puedes añadir ni ver regalos para ti en este ordenador. Pide a otra persona de la familia que apunte el regalo.",
   "@giftOwnRequestRestrictedWeb": {
     "description": "Aviso del editor en la web cuando la persona elegida es la de este ordenador y está protegida."
@@ -6966,7 +6970,7 @@
       }
     }
   },
-  "giftVisibleHint": "{name} lo verá como un deseo más. Solo {name} podrá cambiarlo.",
+  "giftVisibleHint": "Al activarlo, {name} lo verá como un deseo de su lista y podrá editarlo o quitarlo.",
   "@giftVisibleHint": {
     "description": "Pista del interruptor «Visible para».",
     "placeholders": {
@@ -7293,5 +7297,420 @@
   "webFormatPendingPhone": "Abre Gift Huddle en tu móvil para que estos cambios lleguen a la familia.",
   "@webFormatPendingPhone": {
     "description": "Web: hay cambios en secreto que esperan a pasar por el móvil antes del cambio de formato."
+  },
+  "occasionBuyer": "Quién regala: {name}",
+  "@occasionBuyer": {
+    "description": "Ocasión, «Pendiente de comprar»: quién compra el regalo, cuando no es la propia casa.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recordGoneTitle": "«{name}» ya no está en la lista",
+  "@recordGoneTitle": {
+    "description": "Título del diálogo cuando, al guardar la ficha de una persona o de quien regala, ya se había eliminado desde otro sitio.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryRotationTitle": "Falta confirmar las palabras nuevas",
+  "@recoveryRotationTitle": {
+    "description": "A code change waiting for the new words to be confirmed."
+  },
+  "recoveryRotationBody": "Las palabras anteriores siguen valiendo hasta que confirmes las nuevas. Continúa para verlas y comprobarlas.",
+  "@recoveryRotationBody": {
+    "description": "Explains a code change awaiting confirmation."
+  },
+  "recoveryValueRotation": "Cambio sin confirmar",
+  "@recoveryValueRotation": {
+    "description": "Settings row value for a code change awaiting confirmation."
+  },
+  "recoveryCancellingTitle": "Cancelando la preparación…",
+  "@recoveryCancellingTitle": {
+    "description": "A cancellation of the recovery code work is in progress."
+  },
+  "recoveryCancellingBody": "Si ya tenías un código, sigue valiendo. La cancelación terminará cuando haya conexión.",
+  "@recoveryCancellingBody": {
+    "description": "Body of the cancellation card."
+  },
+  "recoveryTooManyKept": "El servidor ha puesto un límite para proteger tu lista. Se conserva lo que has hecho.",
+  "@recoveryTooManyKept": {
+    "description": "Rate limit explanation, followed by the time to try again."
+  },
+  "recoveryRetryAt": "{hour, plural, =1{Se podrá volver a intentar a la {time}.} other{Se podrá volver a intentar a las {time}.}}",
+  "@recoveryRetryAt": {
+    "description": "When the server limit lifts, today. hour is the hour of the time, for the article.",
+    "placeholders": {
+      "hour": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryRetryAtDay": "{hour, plural, =1{Se podrá volver a intentar el {day} a la {time}.} other{Se podrá volver a intentar el {day} a las {time}.}}",
+  "@recoveryRetryAtDay": {
+    "description": "When the server limit lifts, on another day.",
+    "placeholders": {
+      "hour": {
+        "type": "int"
+      },
+      "day": {
+        "type": "String"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryDepartureNotice": "Tu código de recuperación anterior dejó de valer cuando salió de la familia el último móvil. Esas 24 palabras ya no recuperan la lista.",
+  "@recoveryDepartureNotice": {
+    "description": "The old code died with the departure of the last phone."
+  },
+  "recoveryValueDeparted": "Ya no vale",
+  "@recoveryValueDeparted": {
+    "description": "Settings row value when the old code stopped working."
+  },
+  "recoverBackToStart": "Volver al inicio",
+  "@recoverBackToStart": {
+    "description": "On an empty phone whose code no longer exists: leaves recovery."
+  },
+  "eraseAllLeaving": "Saliendo de la familia antes de borrar. Puede tardar unos segundos.",
+  "@eraseAllLeaving": {
+    "description": "Progress while the phone leaves the family before erasing everything."
+  },
+  "eraseAllStillListedTitle": "Se han borrado los datos de Gift Huddle de este móvil",
+  "@eraseAllStillListedTitle": {
+    "description": "Title after erasing when the server did not confirm the departure."
+  },
+  "eraseAllStillListedBody": "Este móvil podría seguir apareciendo en «Móviles de la familia». Puedes quitarlo desde otro móvil de la familia.",
+  "@eraseAllStillListedBody": {
+    "description": "Body after erasing when the server did not confirm the departure."
+  },
+  "giftsReconnectTitle": "Vuelve a conectar este móvil",
+  "@giftsReconnectTitle": {
+    "description": "Where the gifts would be, when the inherited list needs this phone to reconnect."
+  },
+  "giftsReconnectBody": "La lista sigue guardada. Para verla, conéctalo en persona con otro móvil de la familia.",
+  "@giftsReconnectBody": {
+    "description": "Body under giftsReconnectTitle."
+  },
+  "giftsReconnectAction": "Conectar este móvil",
+  "@giftsReconnectAction": {
+    "description": "Button that leads to reconnecting."
+  },
+  "giftsReconnectShort": "Falta reconectar",
+  "@giftsReconnectShort": {
+    "description": "In place of a gift count in a row."
+  },
+  "connectWebReconnectFirst": "Antes de conectar la web, vuelve a conectar este móvil con otro de la familia.",
+  "@connectWebReconnectFirst": {
+    "description": "Connecting the web refused until this phone reconnects."
+  },
+  "pairingV2GuestPaused": "Volveremos a intentarlo en {time}.",
+  "@pairingV2GuestPaused": {
+    "description": "The invitation is held back by the server; time is a countdown like 0:45.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "pairingV2GuestPausedSemantics": "Volveremos a intentarlo automáticamente.",
+  "@pairingV2GuestPausedSemantics": {
+    "description": "Screen reader text for the pause, without the ticking countdown."
+  },
+  "webLocalSaveFailed": "No se ha guardado en este ordenador. Inténtalo de nuevo antes de cerrar la pestaña.",
+  "@webLocalSaveFailed": {
+    "description": "Web: the encrypted local write failed; the form stays open."
+  },
+  "webGiftMoveWaiting": "{count, plural, one{Hay un cambio pendiente en «Para quién». Abre Gift Huddle en tu móvil para sincronizarlo.} other{Hay {count} cambios pendientes en «Para quién». Abre Gift Huddle en tu móvil para sincronizarlos.}}",
+  "@webGiftMoveWaiting": {
+    "description": "Web status: gift moves waiting for a phone.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "webGiftMoveConflict": "{count, plural, one{Hay un cambio pendiente en «Para quién» porque se han elegido personas distintas para el mismo regalo.} other{Hay {count} cambios pendientes en «Para quién» porque para un mismo regalo se han elegido personas distintas.}}",
+  "@webGiftMoveConflict": {
+    "description": "Web status: gift moves held by a conflict.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pairingV2FormerSelf": "Este móvil ya se usó como {name}. Para invitar a {name}, usa otro móvil de la familia.",
+  "@pairingV2FormerSelf": {
+    "description": "A phone that was this person's before cannot invite a new phone for them.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "eraseAllWebStillOpenBody": "La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil de la familia, quita este móvil en «Móviles de la familia». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
+  "@eraseAllWebStillOpenBody": {
+    "description": "Aviso tras «Borrar todo»: el navegador conectado desde este móvil quizá conserve el acceso. Nombra la pantalla Móviles de la familia y la fila Olvidar este ordenador de la web."
+  },
+  "recoveryProblemRotationCancelledTitle": "No se ha cambiado el código",
+  "@recoveryProblemRotationCancelledTitle": {
+    "description": "Título: el cambio de código se canceló antes de confirmar las palabras nuevas."
+  },
+  "recoveryProblemRotationCancelledBody": "Las palabras nuevas que viste ya no valen, ni el fichero que hayas guardado con ellas. Las anteriores siguen abriendo la lista. Puedes repetir el cambio cuando quieras.",
+  "@recoveryProblemRotationCancelledBody": {
+    "description": "Explicación del cambio de código cancelado."
+  },
+  "deliveryCardMore": "{count, plural, =1{y 1 más} other{y {count} más}}",
+  "@deliveryCardMore": {
+    "description": "Card of pending deliveries: how many older celebrations are not listed.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deliveryCardTitle": "Entregas pendientes",
+  "@deliveryCardTitle": {
+    "description": "Título de la tarjeta de Ocasiones con las celebraciones pasadas que aún tienen regalos sin entregar."
+  },
+  "deliveryReviewAction": "Revisar entregas",
+  "@deliveryReviewAction": {
+    "description": "Botón y título de la hoja para marcar como entregados."
+  },
+  "deliveryBoughtNote": "{count, plural, one{{count} regalo figura como comprado. Desmárcalo si todavía está en camino.} other{{count} regalos figuran como comprados. Desmarca los que todavía estén en camino.}}",
+  "@deliveryBoughtNote": {
+    "description": "Aviso de la hoja de entregas: regalos comprados que van marcados.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deliverySelectAll": "Seleccionar todos",
+  "@deliverySelectAll": {
+    "description": "Casilla que marca todo lo comprado, llegado y envuelto."
+  },
+  "deliveryCountOf": "{selected} de {total}",
+  "@deliveryCountOf": {
+    "description": "Marcados de cuántos.",
+    "placeholders": {
+      "selected": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "deliveryTickedOf": "{total, plural, one{{selected} de {total} marcado} other{{selected} de {total} marcados}}",
+  "@deliveryTickedOf": {
+    "description": "Marcados de una celebración.",
+    "placeholders": {
+      "selected": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "deliveryNotBought": "Sin comprar e ideas",
+  "@deliveryNotBought": {
+    "description": "Grupo aparte de la hoja de entregas."
+  },
+  "deliveryNotBoughtHint": "aparte, sin marcar",
+  "@deliveryNotBoughtHint": {
+    "description": "Junto al grupo de sin comprar e ideas."
+  },
+  "deliveryStaysPending": "Se queda pendiente",
+  "@deliveryStaysPending": {
+    "description": "Regalo comprado que se ha desmarcado."
+  },
+  "deliveryClaimed": "Lo ha reservado otra persona",
+  "@deliveryClaimed": {
+    "description": "Regalo que otra persona reservó: se ve sin casilla."
+  },
+  "deliveryMarkAction": "{count, plural, =0{Marcar como entregados} one{Marcar {count} como entregado} other{Marcar {count} como entregados}}",
+  "@deliveryMarkAction": {
+    "description": "Botón de abajo de la hoja de entregas.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deliveryDone": "{count, plural, one{{count} regalo entregado} other{{count} regalos entregados}}",
+  "@deliveryDone": {
+    "description": "Aviso tras marcar, con «Deshacer».",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deliveryUndonePartly": "{count, plural, one{Se ha deshecho {count}.} other{Se han deshecho {count}.}} Los demás tienen cambios más recientes.",
+  "@deliveryUndonePartly": {
+    "description": "Aviso cuando al deshacer algunos ya habían cambiado.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deliveryUndoneNone": "No se ha deshecho nada: hay cambios más recientes.",
+  "@deliveryUndoneNone": {
+    "description": "Aviso cuando al deshacer todos habían cambiado."
+  },
+  "deliveryNothingLeft": "No queda nada por entregar",
+  "@deliveryNothingLeft": {
+    "description": "La hoja de entregas cuando ya no hay nada."
+  },
+  "deliveryFailed": "No se ha podido guardar. Inténtalo de nuevo.",
+  "@deliveryFailed": {
+    "description": "Fallo al marcar entregas, mover ideas o poner un presupuesto."
+  },
+  "deliveredFold": "Entregados ({count})",
+  "@deliveredFold": {
+    "description": "Fila plegada con lo ya entregado.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sectionToArrive": "Por llegar",
+  "@sectionToArrive": {
+    "description": "Sección de una celebración pasada: lo comprado que no ha llegado."
+  },
+  "sectionToGive": "Por entregar",
+  "@sectionToGive": {
+    "description": "Sección de una celebración pasada: lo llegado o envuelto sin entregar."
+  },
+  "sectionNotBought": "Sin comprar e ideas ({count})",
+  "@sectionNotBought": {
+    "description": "Fila plegada de una celebración pasada.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sectionReceived": "Han recibido",
+  "@sectionReceived": {
+    "description": "Resumen por persona de una celebración pasada."
+  },
+  "pendingBeforeYear": "Pendientes de {year}",
+  "@pendingBeforeYear": {
+    "description": "Regalos de una celebración anterior sin entregar.",
+    "placeholders": {
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "pendingBefore": "Pendientes de antes",
+  "@pendingBefore": {
+    "description": "Regalos de varias celebraciones anteriores sin entregar."
+  },
+  "oldIdeasTitle": "Ideas del año pasado",
+  "@oldIdeasTitle": {
+    "description": "Ideas de una celebración anterior."
+  },
+  "oldIdeasMoveAll": "Pasar todas a {year}",
+  "@oldIdeasMoveAll": {
+    "description": "Lleva todas las ideas a la siguiente celebración.",
+    "placeholders": {
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "oldIdeasMoveAllNext": "Pasar todas",
+  "@oldIdeasMoveAllNext": {
+    "description": "Lleva todas las ideas a la siguiente celebración (varios años)."
+  },
+  "oldIdeaMove": "Pasar a {occasion}",
+  "@oldIdeaMove": {
+    "description": "Lleva una idea a la siguiente celebración.",
+    "placeholders": {
+      "occasion": {
+        "type": "String"
+      }
+    }
+  },
+  "oldIdeaMoveNext": "Pasar",
+  "@oldIdeaMoveNext": {
+    "description": "Lleva una idea a la siguiente celebración."
+  },
+  "oldIdeaMoveLabel": "Pasar «{title}» a la próxima celebración",
+  "@oldIdeaMoveLabel": {
+    "description": "Lector de pantalla: botón de una idea antigua.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "ideasMoved": "{count, plural, one{{count} idea movida} other{{count} ideas movidas}}",
+  "@ideasMoved": {
+    "description": "Aviso tras pasar ideas.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "personTabGifts": "Regalos",
+  "@personTabGifts": {
+    "description": "Selector de la ficha: la lista de ahora."
+  },
+  "personTabHistory": "Historial",
+  "@personTabHistory": {
+    "description": "Selector de la ficha: lo recibido por año."
+  },
+  "historyReceived": "{count, plural, one{Recibió {count} regalo} other{Recibió {count} regalos}}",
+  "@historyReceived": {
+    "description": "Cuántos regalos recibió ese año.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "occasionOfYear": "{name} {year}",
+  "@occasionOfYear": {
+    "description": "Una ocasión con el año de la celebración: «Navidad 2027».",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "year": {
+        "type": "int"
+      }
+    }
+  },
+  "occasionYearLabel": "Año",
+  "@occasionYearLabel": {
+    "description": "Selector de año de una ocasión (lector de pantalla)."
+  },
+  "occasionMore": "Más opciones",
+  "@occasionMore": {
+    "description": "Botón de menú de la cabecera de una ocasión."
+  },
+  "historyStillPending": "{count, plural, one{{count} regalo sigue pendiente} other{{count} regalos siguen pendientes}}",
+  "@historyStillPending": {
+    "description": "En el historial, lo que queda sin entregar de antes.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   }
 }

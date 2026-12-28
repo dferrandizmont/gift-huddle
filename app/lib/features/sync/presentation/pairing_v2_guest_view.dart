@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -14,6 +15,7 @@ import '../../settings/presentation/verify_owner.dart';
 import '../../sharing/presentation/connection_help.dart';
 import '../application/pairing_v2_controller.dart';
 import 'code_card.dart';
+import 'sync_texts.dart';
 
 /// El emparejamiento v2 desde el móvil que entra: abre la invitación
 /// [inviteId], pregunta de quién es este móvil, enseña el número para
@@ -133,6 +135,8 @@ class _PairingV2GuestViewState extends ConsumerState<PairingV2GuestView> {
     final state = ref.watch(pairingV2GuestProvider);
     final Widget body;
     switch (state.phase) {
+      case PairingV2GuestPhase.opening when state.retryAt != null:
+        body = _Paused(retryAt: state.retryAt!, onCancel: _controller.cancel);
       case PairingV2GuestPhase.idle:
       case PairingV2GuestPhase.opening:
       case PairingV2GuestPhase.confirmReplace:
@@ -210,6 +214,60 @@ class _Progress extends StatelessWidget {
     padding: EdgeInsets.symmetric(vertical: 32),
     child: Center(child: CircularProgressIndicator()),
   );
+}
+
+/// El servidor pide una pausa antes de volver a mirar la invitación: cuánto
+/// queda, contado aquí mismo, y «Cancelar».
+class _Paused extends StatefulWidget {
+  const _Paused({required this.retryAt, required this.onCancel});
+
+  final DateTime retryAt;
+  final VoidCallback onCancel;
+
+  @override
+  State<_Paused> createState() => _PausedState();
+}
+
+class _PausedState extends State<_Paused> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    final left = widget.retryAt.difference(clock.now());
+    final time = countdownText(left);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // La cuenta no se anuncia segundo a segundo.
+        Semantics(
+          liveRegion: true,
+          label: l10n.pairingV2GuestPausedSemantics,
+          excludeSemantics: true,
+          child: Text(l10n.pairingV2GuestPaused(time), style: t.styles.body),
+        ),
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 32),
+          child: Center(child: CircularProgressIndicator()),
+        ),
+        TextButton(onPressed: widget.onCancel, child: Text(l10n.actionCancel)),
+      ],
+    );
+  }
 }
 
 class _Waiting extends StatelessWidget {

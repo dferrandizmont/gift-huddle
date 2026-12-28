@@ -1,9 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/family_doc.dart';
 import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/model.dart';
+import 'package:regalos/core/sync/protected_doc.dart' show kPublishSaltField;
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/web_device/application/legacy_queue_migration.dart';
+import 'package:regalos/features/web_device/application/pending_queue.dart';
+import 'package:regalos/features/web_device/application/web_gift_move.dart';
 import 'package:regalos/features/web_device/application/web_sync_engine.dart';
 
 import 'web_gift_move_support.dart';
@@ -22,6 +28,115 @@ List<(String, String)> liveCopies(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('a clean gift tombstone does not confirm an older live edit', () {
+    final clock = HlcClock(node: 'phone');
+    final edit = FamilyDoc.empty('family')
+        .set(clock, Collections.surprises, 'old', {'note': 'De la web'});
+    final moved = edit.delete(clock, Collections.surprises, 'old');
+    expect(
+      isEntryCoveredByConfirmedRg4(PendingEntry('edit', edit), moved),
+      isFalse,
+    );
+  });
+
+  for (final move in [true, false]) {
+    test(
+      'reopening after a lost response confirms a local create and ${move ? 'move' : 'delete'}',
+      () async {
+        final f = MoveFamily();
+        await f.setUp();
+        await f.web.upsertGift(fullGift('g1', 'nora'));
+        if (move) {
+          expect(await f.moveOnWeb('Telescopio', 'leo'), GiftWriteResult.saved);
+        } else {
+          await f.web.deleteGift('g1');
+        }
+        expect(await f.queue.entries(), hasLength(2));
+        f.transport.loseNextPutResponse = true;
+        await expectLater(
+          f.engine.sync(),
+          throwsA(isA<SyncTransportException>()),
+        );
+        final confirmed = await f.remote();
+        expect(
+          confirmed.record(Collections.surprises, 'g1')!.isDeleted,
+          isTrue,
+        );
+        expect(liveCopies(confirmed), [
+          if (move) (Collections.surprises, 'leo'),
+        ]);
+        final puts = f.transport.puts;
+        await f.reopenWeb();
+        expect(await f.queue.entries(), isEmpty);
+        expect(f.transport.puts, puts);
+        expect(liveCopies(await f.remote()), liveCopies(confirmed));
+        expect(f.webTitles, [if (move) 'leo: Telescopio']);
+      },
+    );
+  }
+
+  test(
+    'a create is still unconfirmed when the move successor is missing',
+    () async {
+      final f = MoveFamily();
+      await f.setUp();
+      await f.web.upsertGift(fullGift('g1', 'nora'));
+      expect(await f.moveOnWeb('Telescopio', 'leo'), GiftWriteResult.saved);
+      f.transport.loseNextPutResponse = true;
+      await expectLater(
+        f.engine.sync(),
+        throwsA(isA<SyncTransportException>()),
+      );
+      final doc = await f.remote();
+      final origin = doc.record(Collections.surprises, 'g1')!;
+      expect(origin.isDeleted, isTrue);
+      await f.publish(
+        FamilyDoc(
+          listId: doc.listId,
+          collections: {
+            ...doc.collections,
+            Collections.surprises: {'g1': origin},
+          },
+        ),
+      );
+
+      await f.reopenWeb();
+      expect(
+        (await f.queue.entries()).any(
+          (entry) => entry.newGifts.contains('g1') && entry.setAside,
+        ),
+        isTrue,
+      );
+      expect(liveCopies(await f.remote()), isEmpty);
+    },
+  );
+
+  test('saves during a fixed upload are sent in the following round', () async {
+    final f = MoveFamily();
+    await f.setUp();
+    await f.web.upsertGift(fullGift('g1', 'nora'));
+    final sending = Completer<void>();
+    final release = Completer<void>();
+    f.transport.beforeNextPut = () async {
+      sending.complete();
+      await release.future;
+    };
+    final syncing = f.engine.sync();
+    await sending.future;
+    try {
+      for (var i = 2; i <= 5; i++) {
+        await f.web.upsertGift(fullGift('g$i', 'nora'));
+      }
+      expect(await f.queue.entries(), hasLength(5));
+    } finally {
+      release.complete();
+      await syncing;
+    }
+    expect(await f.queue.entries(), isEmpty);
+    expect(liveCopies(await f.remote()), hasLength(5));
+    expect(f.transport.puts, 2);
+  });
 
   group('every pair the web person may see', () {
     for (final (name, policies) in [
@@ -221,6 +336,49 @@ void main() {
       expect(await f.queue.entries(), isEmpty);
       await f.pull(f.aritz);
       expect(await f.phoneGifts(f.aritz), ['leo: Telescopio']);
+    });
+
+    test('a queued edit follows a gift moved by a phone', () async {
+      await open();
+      final gift = f.webGift('Telescopio');
+      expect(
+        await f.web.upsertGiftResult(
+          withFields(gift, {'note': 'De la web'}),
+          original: gift,
+        ),
+        GiftWriteResult.saved,
+      );
+      await f.moveOnPhone(f.aritz, 'Telescopio', 'leo');
+      await f.push(f.aritz);
+      await f.reopenWeb();
+      expect(f.webTitles, ['leo: Telescopio']);
+      expect(f.webGift('Telescopio').note, 'De la web');
+      expect(await f.queue.entries(), isEmpty);
+      await f.pull(f.leo);
+      expect(await f.phoneGifts(f.leo), isEmpty);
+    });
+
+    test('a converted private edit follows a gift moved by a phone', () async {
+      await open();
+      final doc = await f.remote();
+      final clock = HlcClock(node: kMoveWebId, last: doc.maxStamp);
+      await f.queue.add(
+        FamilyDoc.empty(doc.listId)
+            .set(clock, Collections.surprises, 'g1', {'note': 'De la web'}),
+        giftPeople: {
+          'g1': ['nora'],
+        },
+        commonV4: true,
+        legacyInboxPerson: 'nora',
+      );
+      await f.moveOnPhone(f.aritz, 'Telescopio', 'leo');
+      await f.push(f.aritz);
+      await f.reopenWeb();
+      expect(f.webTitles, ['leo: Telescopio']);
+      expect(f.webGift('Telescopio').note, 'De la web');
+      expect(await f.queue.entries(), isEmpty);
+      await f.pull(f.leo);
+      expect(await f.phoneGifts(f.leo), isEmpty);
     });
 
     for (final (name, policies) in [
@@ -488,6 +646,63 @@ void main() {
   });
 
   group('changes set aside by earlier versions', () {
+    test('an in-place move follows a salted gift moved by a phone', () async {
+      final f = MoveFamily();
+      await f.setUp(
+        seed: (doc, clock) => doc.set(clock, Collections.surprises, 'g1', {
+          ...fullFields('nora'),
+          kPublishSaltField: 'original-salt',
+        }),
+      );
+      final remote = await f.remote();
+      await f.moveOnPhone(f.aritz, 'Telescopio', 'casa');
+      await f.push(f.aritz);
+      final clock = HlcClock(
+        node: kMoveWebId,
+        last: (await f.remote()).maxStamp,
+      );
+      await f.queue.add(
+        FamilyDoc.empty(remote.listId)
+            .set(clock, Collections.gifts, 'g1', {'recipientId': 'leo'}),
+        commonV4: true,
+        setAside: true,
+        giftPeople: {
+          'g1': ['nora', 'leo'],
+        },
+        giftSourceSalts: {'g1': 'original-salt'},
+      );
+      await f.syncWeb();
+      expect(liveCopies(await f.remote()).single.$2, 'leo');
+    });
+
+    test('following a moved gift keeps an unrelated rejection', () async {
+      final f = MoveFamily();
+      await f.setUp(
+        seed: (doc, clock) =>
+            doc.set(clock, Collections.surprises, 'g1', fullFields('nora')),
+      );
+      final doc = await f.remote();
+      final clock = HlcClock(node: kMoveWebId, last: doc.maxStamp);
+      await f.queue.add(
+        FamilyDoc.empty(doc.listId)
+            .delete(clock, Collections.recipients, 'casa')
+            .set(clock, Collections.surprises, 'g1', {'requestedBy': null}),
+        commonV4: true,
+        setAside: true,
+        giftPeople: {
+          'g1': ['nora'],
+        },
+      );
+      await f.moveOnPhone(f.aritz, 'Telescopio', 'leo');
+      await f.push(f.aritz);
+      await f.syncWeb();
+      expect(
+        (await f.remote()).record(Collections.recipients, 'casa')!.isDeleted,
+        isFalse,
+      );
+      expect((await f.queue.entries()).single.setAside, isTrue);
+    });
+
     /// Exactly what the web up to 1.0.17 left in the vault.
     Future<void> aside(
       MoveFamily f,
@@ -619,6 +834,130 @@ void main() {
       expect(await f.queue.entries(), isEmpty);
       await f.syncWeb();
       expect(f.engine.discardedSecretCount, 1, reason: 'said once');
+    });
+
+    test('a move waits for a new gift still in the legacy inbox', () async {
+      final f = MoveFamily();
+      await f.setUp();
+      final doc = await f.remote();
+      final clock = HlcClock(node: kMoveWebId, last: doc.maxStamp);
+      final gift = FamilyDoc.empty(doc.listId)
+          .set(clock, Collections.gifts, 'g1', fullFields('nora'));
+      final id = await f.queue.add(
+        gift,
+        inboxPerson: 'nora',
+        giftPeople: {
+          'g1': ['nora'],
+        },
+        newGifts: {'g1'},
+      );
+      await f.vault.saveData({
+        ...f.vault.opened.data,
+        kWebInboxField: encodeWebInboxHistory({
+          'nora': [
+            WebInboxRecord(epoch: 1, revision: 1, ids: {id}),
+          ],
+        }),
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await aside(f, {'recipientId': 'leo'}, commonV4: false);
+      final edit = await f.queue.add(
+        FamilyDoc.empty(doc.listId)
+            .set(clock, Collections.surprises, 'g1', {'status': 'bought'}),
+        giftPeople: {
+          'g1': ['leo'],
+        },
+        commonV4: true,
+      );
+
+      await f.reopenWeb();
+      expect(
+        (await f.queue.entries())
+            .singleWhere((entry) => entry.id == edit)
+            .setAside,
+        isFalse,
+      );
+      expect((await f.queue.entries()).where((e) => e.setAside), hasLength(1));
+      expect(f.engine.giftMovesWaitingForInbox, 1);
+      expect(f.engine.discardedSecretCount, 0);
+      expect(f.transport.puts, 0);
+
+      await f.publish(
+        doc.merge(
+          FamilyDoc(
+            listId: doc.listId,
+            collections: {
+              Collections.surprises: gift.collections[Collections.gifts]!,
+            },
+          ),
+        ),
+      );
+      await f.syncWeb();
+      expect(f.webTitles, ['leo: Telescopio']);
+      expect(f.webGift('Telescopio').status, GiftStatus.bought);
+      expect(liveCopies(await f.remote()), hasLength(1));
+      expect(await f.queue.entries(), isEmpty);
+    });
+
+    test('a private source conflict cannot report an inbox hold', () async {
+      final f = MoveFamily();
+      await f.setUp(
+        seed: (doc, clock) => doc
+            .set(clock, Collections.surprises, 'g1', fullFields('nora'))
+            .merge(
+              doc.set(clock, Collections.surprises, 'g1', fullFields('aritz')),
+            ),
+      );
+      final doc = await f.remote();
+      final edit = FamilyDoc.empty(doc.listId).set(
+        HlcClock(node: kMoveWebId, last: doc.maxStamp),
+        Collections.gifts,
+        'g1',
+        {'recipientId': 'leo'},
+      );
+      final plan = planGiftMoves(
+        PendingEntry(
+          'move',
+          edit,
+          giftPeople: {
+            'g1': ['nora', 'leo'],
+          },
+        ),
+        doc,
+        f.engine.personView!,
+        node: kMoveWebId,
+        inboxGifts: {'g1'},
+      )!;
+      expect(plan.hold, isNull);
+      expect(plan.lost, isTrue);
+    });
+
+    test('a recipient conflict holds a move in the queue', () async {
+      final f = MoveFamily();
+      await f.setUp(
+        seed: (doc, clock) {
+          final one = doc.set(
+            clock,
+            Collections.surprises,
+            'g1',
+            fullFields('nora'),
+          );
+          final two = doc.set(
+            clock,
+            Collections.surprises,
+            'g1',
+            fullFields('leo'),
+          );
+          return one.merge(two);
+        },
+      );
+      await aside(f, {'recipientId': 'leo'});
+      await f.syncWeb();
+      expect(await f.queue.entries(), hasLength(1));
+      expect(f.engine.giftMoveConflictCount, 1);
+      expect(f.engine.discardedSecretCount, 0);
+      expect(f.webTitles, isEmpty);
+      expect(f.transport.puts, 0);
     });
   });
 }

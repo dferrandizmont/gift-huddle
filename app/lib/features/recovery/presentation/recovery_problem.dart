@@ -1,3 +1,8 @@
+import 'package:clock/clock.dart';
+import 'package:flutter/material.dart' show DateUtils;
+import 'package:intl/intl.dart';
+
+import '../../../core/format/dates.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../sync/application/recovery_providers.dart';
 
@@ -51,6 +56,10 @@ enum RecoveryProblem {
   /// Falta aceptar el aviso de cómo se guardan las sorpresas.
   notice,
 
+  /// El cambio de código se canceló antes de confirmar las palabras nuevas:
+  /// valen las anteriores.
+  rotationCancelled,
+
   /// Cualquier otra cosa.
   other,
 }
@@ -80,6 +89,7 @@ RecoveryProblem recoveryProblemOf(String? code) => switch (code) {
   'publication_pending' => RecoveryProblem.notReady,
   'restore_pending' => RecoveryProblem.restorePending,
   'privacy_notice_required' => RecoveryProblem.notice,
+  'recovery_rotation_cancelled' => RecoveryProblem.rotationCancelled,
   'missing_common_keyring' ||
   'incomplete_remote' ||
   'incomplete_installation' ||
@@ -149,12 +159,53 @@ String recoveryProblemTitle(AppLocalizations l10n, RecoveryProblem problem) =>
       RecoveryProblem.restorePending => l10n.recoveryProblemPendingTitle,
       RecoveryProblem.personChanged => l10n.recoveryProblemPersonTitle,
       RecoveryProblem.notice => l10n.recoveryProblemNoticeTitle,
+      RecoveryProblem.rotationCancelled =>
+        l10n.recoveryProblemRotationCancelledTitle,
       RecoveryProblem.other => l10n.recoveryProblemOtherTitle,
     };
 
-/// La explicación de [problem].
-String recoveryProblemBody(AppLocalizations l10n, RecoveryProblem problem) =>
-    switch (problem) {
+/// «Se podrá volver a intentar a las 18:30», con el día si no es hoy; `null`
+/// si no se sabe cuándo o ya ha pasado.
+String? recoveryRetryAtText(AppLocalizations l10n, DateTime? retryAt) {
+  final now = clock.now();
+  if (retryAt == null || !retryAt.isAfter(now)) {
+    return null;
+  }
+  // La hora se dice sin segundos: con alguno de más, el minuto siguiente,
+  // para no anunciar el reintento antes de que se pueda.
+  final exact = retryAt.toLocal();
+  final over = Duration(
+    seconds: exact.second,
+    milliseconds: exact.millisecond,
+    microseconds: exact.microsecond,
+  );
+  final at = over == Duration.zero
+      ? exact
+      : exact.add(const Duration(minutes: 1) - over);
+  final time = DateFormat.Hm(l10n.localeName).format(at);
+  return DateUtils.isSameDay(at, now.toLocal())
+      ? l10n.recoveryRetryAt(at.hour, time)
+      : l10n.recoveryRetryAtDay(
+          at.hour,
+          longDayMonth(at.month, at.day, l10n.localeName),
+          time,
+        );
+}
+
+/// La explicación de [problem]. Con [retryAt], el límite del servidor dice
+/// cuándo se levanta.
+String recoveryProblemBody(
+  AppLocalizations l10n,
+  RecoveryProblem problem, {
+  DateTime? retryAt,
+}) {
+  final until = problem == RecoveryProblem.tooMany
+      ? recoveryRetryAtText(l10n, retryAt)
+      : null;
+  if (until != null) {
+    return '${l10n.recoveryTooManyKept} $until';
+  }
+  return switch (problem) {
       RecoveryProblem.offline => l10n.recoveryProblemOfflineBody,
       RecoveryProblem.tooMany => l10n.recoveryProblemTooManyBody,
       RecoveryProblem.wrongCode => l10n.recoveryProblemWrongBody,
@@ -169,5 +220,8 @@ String recoveryProblemBody(AppLocalizations l10n, RecoveryProblem problem) =>
       RecoveryProblem.restorePending => l10n.recoveryProblemPendingBody,
       RecoveryProblem.personChanged => l10n.recoveryProblemPersonBody,
       RecoveryProblem.notice => l10n.recoveryProblemNoticeBody,
+      RecoveryProblem.rotationCancelled =>
+        l10n.recoveryProblemRotationCancelledBody,
       RecoveryProblem.other => l10n.recoveryProblemOtherBody,
     };
+}

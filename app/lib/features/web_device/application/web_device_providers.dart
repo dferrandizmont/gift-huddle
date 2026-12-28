@@ -103,6 +103,8 @@ class WebDeviceState {
     this.familyAccess = WebFamilyAccess.legacy,
     this.privacyNoticeRequired = false,
     this.ownChangesUnconfirmed = false,
+    this.giftMovesWaitingForInbox = 0,
+    this.giftMoveConflictCount = 0,
   });
 
   /// Si la web opera en RG 4 (ADR 0011). Entonces no hay buzón protegido, ni
@@ -126,6 +128,12 @@ class WebDeviceState {
   /// Si esta web tiene cambios propios sin confirmar en la lista familiar.
   /// Solo habla de lo suyo: ni cuántos ni de qué persona.
   final bool ownChangesUnconfirmed;
+
+  /// Queued moves whose legacy inbox gift needs recovery into the common.
+  final int giftMovesWaitingForInbox;
+
+  /// Queued moves held by a recipient conflict visible to this web.
+  final int giftMoveConflictCount;
 
   /// Wish plans kept in the queue because another phone of the family does
   /// not understand them yet («Actualiza los demás móviles», ADR 0010).
@@ -193,6 +201,8 @@ final webDeviceStateProvider = Provider<WebDeviceState>((ref) {
     familyAccess: engine.familyAccess,
     privacyNoticeRequired: engine.rg4PrivacyNoticeRequired,
     ownChangesUnconfirmed: unconfirmed,
+    giftMovesWaitingForInbox: engine.giftMovesWaitingForInbox,
+    giftMoveConflictCount: engine.giftMoveConflictCount,
     status: engine.status,
     hasRoots: engine.hasRoots,
     setAsideChanges: engine.setAsideCount,

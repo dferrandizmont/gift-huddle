@@ -129,6 +129,10 @@ class BoardGiftCursor extends ChangeNotifier {
   /// El regalo marcado, o `null`.
   String? get current => _current;
 
+  /// Si [id] está en la pantalla que se ve: los atajos solo actúan sobre lo
+  /// que se ve.
+  bool shows(String id) => _order.contains(id);
+
   /// Anota los regalos de la pantalla [owner], por orden; [visible] dice si se
   /// está viendo (solo se pregunta al usar las flechas y al anotar). Se llama
   /// al construir: no notifica. Si el marcado no está en la que se ve, la

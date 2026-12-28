@@ -692,8 +692,35 @@ void main() {
       expect(house.plannedCents, equals(14500));
       expect(house.spentCents, equals(7294));
       expect(house.status, equals(GridStatus.pending));
-      expect(house.cents, equals(7294));
+      expect(house.cents, equals(9794));
     });
+
+    for (final (actual, estimated) in [(null, 6000), (3800, 5800), (0, 2000)]) {
+      test(
+        'la rejilla suma el estimado por regalo con precio real $actual',
+        () {
+          final doc = sampleDoc();
+          final clock = HlcClock(node: 'aritz', last: doc.maxStamp);
+          final updated = doc
+              .set(clock, Collections.gifts, 'g1', {
+                'plannedCents': 4000,
+                'actualCents': actual,
+              })
+              .set(clock, Collections.gifts, 'g2', {'plannedCents': 2000})
+              .set(clock, Collections.gifts, 'g5', {
+                'recipientId': 'r1',
+                'giverId': 'g1',
+                'title': 'Libro',
+                'status': 'idea',
+              'surprise': false,
+                'year': 2026,
+              });
+          final cell = FamilyView.fromDoc(updated).grid().cell('r1', 'g1');
+          expect(cell.giftCount, 3);
+          expect(cell.cents, estimated);
+        },
+      );
+    }
 
     test('una celda vacía', () {
       final view = FamilyView.fromDoc(sampleDoc());
@@ -708,6 +735,22 @@ void main() {
       final unknown = grid.cell('nadie', 'g1');
       expect(unknown.giftCount, equals(0));
       expect(unknown.status, equals(GridStatus.none));
+    });
+
+    test('un precio cero y un precio desconocido distinguen las celdas', () {
+      final doc = sampleDoc();
+      final clock = HlcClock(node: 'aritz', last: doc.maxStamp);
+      final unpriced = doc.set(clock, Collections.gifts, 'g3', {
+        'plannedCents': null,
+      });
+      final free = unpriced.set(clock, Collections.gifts, 'g3', {
+        'actualCents': 0,
+      });
+      final a = FamilyView.fromDoc(unpriced).grid().cell('r2', 'g1');
+      final b = FamilyView.fromDoc(free).grid().cell('r2', 'g1');
+      expect((a.cents, a.hasPrice), (0, false));
+      expect((b.cents, b.hasPrice), (0, true));
+      expect({a, b}, hasLength(2));
     });
 
     test('una celda con todo comprado', () {

@@ -51,7 +51,9 @@ import '../../web_device/application/web_pending_work.dart'
     show webPendingWorkProvider;
 import '../domain/delete_impact.dart';
 import '../domain/family_errors.dart';
+import '../domain/occasion_edition.dart' show EditionKey;
 import 'authorized_projection_task.dart';
+import 'delivery_batch.dart';
 import 'occasion_names.dart';
 import 'remote_change.dart';
 import 'self_person_change.dart';
@@ -62,6 +64,7 @@ export '../domain/family_errors.dart'
     show GiftWriteResult, GiverPersonNeedsPublicAdd;
 
 part 'person_protection.dart';
+part 'mobile_delivery_service.dart';
 
 const _uuid = Uuid();
 
@@ -1229,8 +1232,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       view.selfApproved &&
       !view.revokedByOthers &&
       (!identity.inheritedSharedList ||
-          !view.alone ||
-          await _ownRecordNeverLeft(view, identity));
+          (!await syncServiceRevoked(ref, inheritedSharedList: true) &&
+              (view.admittedByActiveMobile || view.alone)));
 
   /// La elección disponible y si la persona de este móvil RG 4 está fijada.
   Future<({bool canChoose, bool fixed})> readSelfPersonSelection({
@@ -1255,17 +1258,26 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     final read = registryRead ?? await _store.readLocalRegistry(current.doc);
     final registry = await _common4Registry(current.doc, read);
     if (registry != null) {
+      final view = registry.view;
+      final canAssign = await _canAssignCommon4Person(view, identity);
       return (
+        // Without its former person, a name opens nothing here: it has to be
+        // connected again.
         canChoose:
-            await _canAssignCommon4Person(registry.view, identity) &&
-            registry.view.self.personId == null,
-        fixed: registry.view.self.personId != null,
+            canAssign &&
+            view.self.personId == null &&
+            (!identity.inheritedSharedList ||
+                view.admittedByActiveMobile ||
+                identity.formerSelf.isNotEmpty),
+        fixed:
+            (!identity.inheritedSharedList || canAssign) &&
+            view.self.personId != null,
       );
     }
     return (
       canChoose:
           !read.hasV2Identity && local && identity.selfRecipientId == null,
-      fixed: identity.selfRecipientId != null,
+      fixed: !identity.inheritedSharedList && identity.selfRecipientId != null,
     );
   }
 
@@ -1614,8 +1626,14 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<void> mergeCommonWithinLock(
     FamilyDoc remote, {
     required String fromNode,
+    FamilyDoc? authenticatedRemote,
   }) async {
-    await _mergeRemoteWithinLock(remote, fromNode: fromNode, summarize: false);
+    await _mergeRemoteWithinLock(
+      remote,
+      fromNode: fromNode,
+      summarize: false,
+      authenticatedRemote: authenticatedRemote,
+    );
   }
 
   Future<PersonView> migrationPersonViewWithinLock(FamilyDoc doc) async =>
@@ -1631,6 +1649,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<bool> installMigratedCommonWithinLock(
     FamilyDoc doc, {
     required FamilyDoc replacing,
+    required FamilyDoc authenticatedRemote,
     required String fromNode,
     required Future<void> Function() beforeInstall,
   }) async {
@@ -1640,6 +1659,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       fromNode: fromNode,
       summarize: false,
       replacing: replacing,
+      authenticatedRemote: authenticatedRemote,
       beforeInstall: () async {
         await beforeInstall();
         installs = true;
@@ -1653,6 +1673,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     required String fromNode,
     required bool summarize,
     FamilyDoc? replacing,
+    FamilyDoc? authenticatedRemote,
     Future<void> Function()? beforeInstall,
   }) => _serial(() async {
     _store.requireMobileOperation('import');
@@ -1670,13 +1691,20 @@ class FamilyController extends AsyncNotifier<FamilyState> {
             purpose: FamilyDocPurpose.sync,
           )
         : remote.wishBoundary();
-    final remoteMax = remote.maxStamp;
+    final remoteMax = (authenticatedRemote ?? remote).maxStamp;
     if (remoteMax != null) {
       // Antes de tocar nada: si el otro móvil va muy adelantado se rechaza.
       try {
         _clock!.receive(remoteMax);
       } on HlcDriftException catch (e) {
         throw ImportClockDriftException(ahead: e.lead);
+      }
+    }
+    if (authenticatedRemote != null) {
+      // Converted local sources already belong to this phone's clock.
+      final retained = remote.maxStamp;
+      if (retained != null && retained > _clock!.last) {
+        _clock = HlcClock(node: identity.node, last: retained);
       }
     }
     var merged = (installMigration ? remote : current.doc.merge(remote))
@@ -1731,7 +1759,10 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     // stopped projection must not hold back a common that is already merged.
     if (!commonV4 && changed) {
       try {
-        final oldView = await _authorizedView(current.doc, policySource: merged);
+        final oldView = await _authorizedView(
+          current.doc,
+          policySource: merged,
+        );
         final newView = await _authorizedView(merged);
         final viewChanged = !PersonView.sameFamilyView(oldView, newView);
         if (summarize) {
@@ -1844,14 +1875,36 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   ///
   /// Lanza [DevicePersonException] (y no escribe nada) si con esto se
   /// archivaría a la persona de un móvil de la familia.
-  Future<void> upsertRecipient(Recipient recipient) => _protectionSerial(
-    () => _commitNow((doc, clock) async {
-      if (recipient.archived) {
+  ///
+  /// With [original], saves the form's edits over the current record.
+  /// [createBirthdayOccasion] adds a missing occasion with the profile date.
+  /// Returns false when the record is unavailable.
+  Future<bool> upsertRecipient(
+    Recipient recipient, {
+    Recipient? original,
+    bool createBirthdayOccasion = false,
+  }) => _protectionSerial(() async {
+    assert(original == null || original.id == recipient.id);
+    var available = true;
+    await _commitNow((doc, clock) async {
+      final record = doc.record(Collections.recipients, recipient.id);
+      if (record?.isDeleted == true || (record == null && original != null)) {
+        available = false;
+        return doc;
+      }
+      if (recipient.archived && original?.archived != true) {
         await _refuseArchivingDevicePerson(doc, recipient.id);
       }
-      return _withRecipient(doc, clock, recipient);
-    }),
-  );
+      return _withRecipient(
+        doc,
+        clock,
+        recipient,
+        original: original,
+        createBirthdayOccasion: createBirthdayOccasion,
+      );
+    });
+    return available;
+  });
 
   /// Lanza [DevicePersonException] si [id] es de una persona que existe, es
   /// dueña de un móvil de la familia (`FamilyState.isDevicePerson`) y todavía
@@ -1916,67 +1969,125 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }, onlyExisting: true);
   });
 
-  FamilyDoc _withRecipient(FamilyDoc doc, HlcClock clock, Recipient recipient) {
+  FamilyDoc _withRecipient(
+    FamilyDoc doc,
+    HlcClock clock,
+    Recipient recipient, {
+    Recipient? original,
+    bool createBirthdayOccasion = false,
+  }) {
+    final id = recipient.id;
+    final previous = doc.record(Collections.recipients, id);
     final fields = recipient.toFields();
-    if (doc.record(Collections.recipients, recipient.id) != null) {
-      // Un editor puede reconstruir Recipient con los valores por defecto.
-      // Conservamos en doc inReparto y TODAS las entradas skipOccasions,
-      // incluidas las lápidas false, sin volver a sellarlas ni materializar
-      // los valores por defecto de documentos antiguos.
+    final birthday = {
+      'birthMonth': fields.remove('birthMonth'),
+      'birthDay': fields.remove('birthDay'),
+      'birthYear': fields.remove('birthYear'),
+    };
+    if (previous != null) {
+      // Reparto settings have their own write actions.
       fields.removeWhere(
         (key, _) =>
             key == 'inReparto' ||
             key.startsWith(Recipient.skipOccasionFieldPrefix),
       );
     }
-    var next = _writeChanged(
-      doc,
-      clock,
-      Collections.recipients,
-      recipient.id,
-      fields,
+    final before = original?.toFields();
+    final birthdayEdited = birthday.entries.any(
+      (field) =>
+          field.value !=
+          (before == null ? (previous?[field.key]) : before[field.key]),
     );
-    final month = recipient.birthMonth;
-    final day = recipient.birthDay;
-    if (month != null && day != null) {
-      for (final occasion in FamilyView.fromDoc(next).occasions) {
-        if (occasion.kind == OccasionKind.birthday &&
-            occasion.recipientId == recipient.id &&
-            (occasion.month != month || occasion.day != day)) {
-          next = _writeChanged(
-            next,
-            clock,
-            Collections.occasions,
-            occasion.id,
-            {'month': month, 'day': day},
-          );
-        }
+    var next = doc;
+    if (before == null) {
+      next = _writeChanged(doc, clock, Collections.recipients, id, fields);
+    } else {
+      fields.removeWhere(
+        (key, value) =>
+            value == before[key] || (value != null && value == previous?[key]),
+      );
+      if (fields.isNotEmpty) {
+        next = doc.set(clock, Collections.recipients, id, fields);
       }
     }
-    final previous = doc.record(Collections.recipients, recipient.id);
-    if (previous?['name'] != recipient.name ||
-        previous?['colorIndex'] != recipient.colorIndex) {
-      return reconcileGiverCopies(next, clock, onlyPersonId: recipient.id);
+    if (birthdayEdited) {
+      final month = recipient.birthMonth;
+      final day = recipient.birthDay;
+      final changes = [
+        (collection: Collections.recipients, id: id, fields: birthday),
+      ];
+      // Clearing the profile date keeps existing occasions and their history.
+      if (month != null && day != null) {
+        final occasions = FamilyView.fromDoc(doc).occasions.where(
+          (occasion) =>
+              occasion.kind == OccasionKind.birthday &&
+              occasion.recipientId == id,
+        );
+        if (createBirthdayOccasion &&
+            occasions.isEmpty &&
+            next.record(Collections.recipients, id)?['archived'] != true) {
+          final occasion = _birthdayOccasion(id, month, day);
+          if (doc.record(Collections.occasions, occasion.id) == null) {
+            changes.add((
+              collection: Collections.occasions,
+              id: occasion.id,
+              fields: _newOccasionFields(occasion),
+            ));
+          }
+        }
+        for (final occasion in occasions) {
+          changes.add((
+            collection: Collections.occasions,
+            id: occasion.id,
+            fields: {
+              ..._occasionDateFields(occasion),
+              'month': month,
+              'day': day,
+            },
+          ));
+        }
+      }
+      next = next.setTogether(clock, changes);
+    }
+    final saved = next.record(Collections.recipients, id);
+    if (previous?['name'] != saved?['name'] ||
+        previous?['colorIndex'] != saved?['colorIndex']) {
+      return reconcileGiverCopies(next, clock, onlyPersonId: id);
     }
     return next;
   }
 
   /// Da de alta o cambia a alguien que regala.
   /// El vínculo se cambia únicamente con [linkGiver] y [unlinkGiver].
-  Future<void> upsertGiver(Giver giver) => _commit((doc, clock) {
-    final record = doc.record(Collections.givers, giver.id);
-    if (record?.isDeleted == true ||
-        (record == null && giver.id.startsWith(Giver.personIdPrefix))) {
-      return doc;
-    }
-    final fields = giver.toFields()..remove(Giver.recipientIdField);
-    if (record?[Giver.recipientIdField] is String) {
-      fields
-        ..remove('name')
-        ..remove('colorIndex');
-    }
-    return _writeChanged(doc, clock, Collections.givers, giver.id, fields);
-  });
+  ///
+  /// With [original], saves the form's edits over the current record.
+  /// Returns false when the record is unavailable.
+  Future<bool> upsertGiver(Giver giver, {Giver? original}) async {
+    assert(original == null || original.id == giver.id);
+    var available = true;
+    await _commit((doc, clock) {
+      final record = doc.record(Collections.givers, giver.id);
+      if (record?.isDeleted == true ||
+          (record == null &&
+              (original != null ||
+                  giver.id.startsWith(Giver.personIdPrefix)))) {
+        available = false;
+        return doc;
+      }
+      final fields = giver.toFields()..remove(Giver.recipientIdField);
+      if (original != null) {
+        final before = original.toFields();
+        fields.removeWhere((key, value) => before[key] == value);
+      }
+      if (record?[Giver.recipientIdField] is String) {
+        fields
+          ..remove('name')
+          ..remove('colorIndex');
+      }
+      return _writeChanged(doc, clock, Collections.givers, giver.id, fields);
+    });
+    return available;
+  }
 
   /// Links a giver only if its current link matches [expectedPersonId].
   /// A null expectation requires an unlinked giver.
@@ -2027,28 +2138,38 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<void> upsertOccasion(Occasion occasion, {Occasion? original}) =>
       _commit((doc, clock) {
         assert(original == null || original.id == occasion.id);
-        final fields = occasion.toFields();
-        if (original != null) {
-          if (_isGone(doc, Collections.occasions, occasion.id)) return doc;
-          final before = original.toFields();
-          fields.removeWhere(
-            (key, value) =>
-                canonicalJsonOf(value) == canonicalJsonOf(before[key]),
-          );
+        final record = doc.record(Collections.occasions, occasion.id);
+        if (record?.isDeleted == true || (record == null && original != null)) {
+          return doc;
         }
+        final date = _occasionDateFields(occasion);
+        final before = original?.toFields();
+        final dateEdited = date.entries.any(
+          (field) =>
+              field.value !=
+              (before == null ? (record?[field.key]) : before[field.key]),
+        );
+        final fields = occasion.toFields()
+          ..removeWhere(
+            (key, value) =>
+                date.containsKey(key) ||
+                (before != null && value == before[key]),
+          );
         final budgetEdited =
             original != null && fields.containsKey(Occasion.budgetField);
-        final exists = doc.record(Collections.occasions, occasion.id) != null;
-        if (exists) {
+        if (record != null) {
           fields.remove(Occasion.budgetField);
         }
-        final next = _writeChanged(
+        var next = _writeChanged(
           doc,
           clock,
           Collections.occasions,
           occasion.id,
           fields,
         );
+        if (dateEdited) {
+          next = next.set(clock, Collections.occasions, occasion.id, date);
+        }
         // Un cambio explícito de presupuesto lleva un sello incluso para null.
         return budgetEdited
             ? next.set(clock, Collections.occasions, occasion.id, {
@@ -2589,6 +2710,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       if (!ref.mounted) return true;
       if (!clock.now().isBefore(intent.expiresAt)) {
         _pending[id] = intent;
+        ref.invalidate(pendingGiftDeleteCheckProvider);
         _observeLifecycle();
         await _commitPendingDelete(id);
       } else {
@@ -2609,9 +2731,13 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       return true;
     });
     _deleteIntents[id] = result;
+    ref.invalidate(pendingGiftDeleteCheckProvider);
     unawaited(
       result.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
-        if (identical(_deleteIntents[id], result)) _deleteIntents.remove(id);
+        if (identical(_deleteIntents[id], result)) {
+          _deleteIntents.remove(id);
+          if (ref.mounted) ref.invalidate(pendingGiftDeleteCheckProvider);
+        }
       }),
     );
     return result;
@@ -2861,6 +2987,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
   void _scheduleDelete(String id, GiftDeleteIntent intent) {
     _pending[id] = intent;
+    ref.invalidate(pendingGiftDeleteCheckProvider);
     late final Timer timer;
     timer = Timer(intent.expiresAt.difference(clock.now()), () {
       if (!ref.mounted) return;
@@ -3078,6 +3205,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     _reopenedDeletes.remove(id);
     _pending.remove(id);
     _deleteTimers.remove(id)?.cancel();
+    ref.invalidate(pendingGiftDeleteCheckProvider);
   }
 
   void _observeLifecycle() {
@@ -3187,9 +3315,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
 
     final wasRevoked = await syncServiceRevoked(ref);
     final impact = await readImpact();
-    return !wasRevoked && await syncServiceRevoked(ref)
-        ? readImpact()
-        : impact;
+    return !wasRevoked && await syncServiceRevoked(ref) ? readImpact() : impact;
   });
 
   // See the latest authorized impact inside the same queue as the write.
@@ -3406,17 +3532,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       next = _createOccasion(
         next,
         clock,
-        Occasion(
-          id: 'birthday-${recipient.id}',
-          kind: OccasionKind.birthday,
-          rawKind: OccasionKind.birthday.name,
-          name: kSeedOccasionName,
-          month: month,
-          day: day,
-          recurring: true,
-          recipientId: recipient.id,
-          archived: false,
-        ),
+        _birthdayOccasion(recipient.id, month, day),
       );
     }
     return next;
@@ -3427,12 +3543,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     if (doc.record(Collections.occasions, occasion.id) != null) {
       return doc;
     }
-    return _writeChanged(
-      doc,
+    return doc.set(
       clock,
       Collections.occasions,
       occasion.id,
-      occasion.toFields(),
+      _newOccasionFields(occasion),
     );
   }
 }
@@ -3501,6 +3616,37 @@ FamilyDoc _writeChanged(
   return doc.setChanged(clock, collection, id, fields);
 }
 
+Map<String, Object?> _occasionDateFields(Occasion occasion) => {
+  'month': occasion.month,
+  'day': occasion.day,
+  'year': occasion.year,
+  'recurring': occasion.recurring,
+};
+
+Map<String, Object?> _newOccasionFields(Occasion occasion) =>
+    occasion.toFields()
+      ..removeWhere((key, value) => value == null && key != 'year');
+
+Occasion _birthdayOccasion(String recipientId, int month, int day) => Occasion(
+  id: 'birthday-$recipientId',
+  kind: OccasionKind.birthday,
+  rawKind: OccasionKind.birthday.name,
+  name: kSeedOccasionName,
+  month: month,
+  day: day,
+  recurring: true,
+  recipientId: recipientId,
+  archived: false,
+);
+
 /// Controlador de la familia.
 final familyControllerProvider =
     AsyncNotifierProvider<FamilyController, FamilyState>(FamilyController.new);
+
+/// Whether a visible gift is still awaiting its deletion.
+final pendingGiftDeleteCheckProvider = Provider<bool Function(String)>((ref) {
+  final controller = ref.watch(familyControllerProvider.notifier);
+  return (giftId) =>
+      controller._pendingDeleteId(giftId) != null ||
+      controller._deleteIntents.containsKey(giftId);
+});

@@ -7,8 +7,10 @@ import '../../../core/sync/hlc.dart';
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart';
+import '../../family/application/delivery_batch.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/storage.dart';
+import '../../family/domain/occasion_edition.dart' show EditionKey;
 import '../application/pending_queue.dart';
 import '../application/vault_service.dart';
 import '../application/web_common.dart' show webCommonFloor;
@@ -73,6 +75,16 @@ class WebFamilyStore extends FamilyStore {
   FamilyDoc _requireCandidate() =>
       engine.candidate ?? (throw StateError('No coherent web snapshot'));
 
+  Future<Object?> writeDeliveryBatch(DeliveryBatch batch) async {
+    final access = await engine.writeDeliveryBatch(batch);
+    if (batch.written.isNotEmpty) onSaved?.call();
+    return access;
+  }
+
+  Future<void> writeEditionBudget(EditionKey edition, int? cents) async {
+    if (await engine.writeDeliveryBudget(edition, cents)) onSaved?.call();
+  }
+
   FamilyIdentity get identity => FamilyIdentity(
     listId: engine.listId,
     node: vault.opened.header.deviceId,
@@ -125,19 +137,17 @@ class WebFamilyStore extends FamilyStore {
   @override
   bool get supportsRecovery => false;
   @override
-  Future<int> readCommonFormatFloor() async => webCommonFloor(vault.opened.data);
+  Future<int> readCommonFormatFloor() async =>
+      webCommonFloor(vault.opened.data);
   @override
   Set<String>? get openedSecretPeople =>
       engine.secrets.isOpen ? engine.secrets.openedPeople : null;
   @override
-  Set<String> get writableSecretPeople => engine.secrets.writablePeople;
+  Set<String> get writableSecretPeople => engine.writableSecretPeople;
   @override
   Set<String> get pendingSecretGiftIds => engine.pendingSecretGiftIds;
   @override
-  Set<String> get screenExtraHiddenPeople =>
-      engine.isCommonV4 && engine.personView != null
-      ? engine.personView!.ownPeople
-      : engine.phonePeople;
+  Set<String> get screenExtraHiddenPeople => engine.screenHiddenPeople;
   @override
   Future<void> assertWritable() async {
     // Web writes are gated by the open vault and checked again by the engine

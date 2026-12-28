@@ -71,7 +71,13 @@ enum SyncIssue {
 @immutable
 class SyncStatus {
   /// Crea el estado.
-  const SyncStatus(this.phase, {this.lastSyncAt, this.issue, this.retryAt});
+  const SyncStatus(
+    this.phase, {
+    this.lastSyncAt,
+    this.issue,
+    this.retryAt,
+    this.uploadEligibleAt,
+  });
 
   /// Sin servidor.
   const SyncStatus.notConfigured() : this(SyncPhase.notConfigured);
@@ -86,8 +92,11 @@ class SyncStatus {
   /// Causa, solo con [SyncPhase.error].
   final SyncIssue? issue;
 
-  /// Plazo del servidor, cuando hay que esperar antes de volver a sincronizar.
+  /// Next attempt allowed by the server or the remote document's clock.
   final DateTime? retryAt;
+
+  /// Local changes are saved and can be sent from this wall time.
+  final DateTime? uploadEligibleAt;
 
   /// Si la sincronización está encendida (aunque siga a la espera del segundo
   /// móvil y todavía no hable con el servidor).
@@ -109,6 +118,7 @@ class SyncStatus {
         ? null
         : (issue ?? this.issue),
     retryAt: phase == null || phase == SyncPhase.error ? retryAt : null,
+    uploadEligibleAt: uploadEligibleAt,
   );
 
   @override
@@ -117,10 +127,12 @@ class SyncStatus {
       other.phase == phase &&
       other.lastSyncAt == lastSyncAt &&
       other.issue == issue &&
-      other.retryAt == retryAt;
+      other.retryAt == retryAt &&
+      other.uploadEligibleAt == uploadEligibleAt;
 
   @override
-  int get hashCode => Object.hash(phase, lastSyncAt, issue, retryAt);
+  int get hashCode =>
+      Object.hash(phase, lastSyncAt, issue, retryAt, uploadEligibleAt);
 
   @override
   String toString() => 'SyncStatus($phase, $lastSyncAt, $issue)';

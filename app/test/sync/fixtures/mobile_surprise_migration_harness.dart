@@ -118,9 +118,26 @@ class MigrationTestPhone extends MemoryV2Phone
   }
 
   @override
+  Future<void> mergeFullCommon(
+    FamilyDoc doc, {
+    required FamilyDoc authenticatedRemote,
+    required String fromNode,
+  }) async {
+    final stamp = authenticatedRemote.maxStamp;
+    if (stamp != null) clock.receive(stamp);
+    this.doc = keepProtocolV2(
+      before: this.doc,
+      merged: this.doc.merge(doc),
+      clock: clock,
+    );
+    merges++;
+  }
+
+  @override
   Future<bool> installFullCommon(
     FamilyDoc doc, {
     required FamilyDoc replacing,
+    required FamilyDoc authenticatedRemote,
     required String fromNode,
     required Future<void> Function() beforeInstall,
   }) async {

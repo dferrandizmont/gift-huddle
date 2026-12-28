@@ -18,7 +18,11 @@ class SetAsideNotice extends StatelessWidget {
     super.key,
     required this.count,
     this.message,
+    this.icon,
   });
+
+  /// El dibujo; sin él, el candado.
+  final StrokeIconBuilder? icon;
 
   /// Cambios apartados.
   final int count;
@@ -53,7 +57,7 @@ class SetAsideNotice extends StatelessWidget {
                         Padding(
                           padding: const EdgeInsets.only(top: 1),
                           child: StrokeIcon(
-                            SettingsIcons.lock,
+                            icon ?? SettingsIcons.lock,
                             size: 18,
                             color: t.ink,
                             strokeWidth: 1.9,

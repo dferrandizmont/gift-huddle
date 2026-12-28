@@ -414,7 +414,7 @@ Future<void> showGiftStatusPicker(
     current,
     source: familyViewProvider,
     live: () =>
-        container.read(familyViewProvider).gifts.any((g) => g.id == gift.id),
+        container.read(familyViewProvider).allGifts.any((g) => g.id == gift.id),
   );
   if (chosen != null && chosen != current) {
     // Elegir en la rejilla ya dio su toque de selección: solo entregar,

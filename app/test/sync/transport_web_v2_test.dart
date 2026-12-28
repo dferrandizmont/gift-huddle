@@ -19,6 +19,34 @@ void main() {
     credential: Uint8List(32),
   );
 
+  test('web v2 routes the greeting over the authenticated socket', () async {
+    final client = SyncV2Client(
+      base: Uri.parse('https://sync.test'),
+      sendRequest: (_, _, {body, headers = const {}}) =>
+          throw StateError('The socket uses the subprotocol'),
+      openSocket: (uri, protocols) async* {
+        expect(uri.path, '/v2/lists/$kV2Sync/ws');
+        expect(protocols, [
+          'gift-huddle.v2',
+          'bearer.${encodeBase64Url(auth.credential)}',
+        ]);
+        yield const SyncOpenEvent();
+        for (final text in [
+          '{"type":"hello","version":11}',
+          '{"type":"version","version":12}',
+        ]) {
+          final event = parseSyncEventV2(text);
+          if (event != null) yield event;
+        }
+      },
+    );
+    expect(await client.watch(auth).toList(), [
+      isA<SyncOpenEvent>(),
+      isA<SyncHelloEvent>().having((event) => event.version, 'version', 11),
+      isA<SyncVersionEvent>().having((event) => event.version, 'version', 12),
+    ]);
+  });
+
   test('web announces format 4 and reads migration metadata with the shared client', () async {
     var calls = 0;
     final client = SyncV2Client(

@@ -117,15 +117,18 @@ void main() {
 
     container.read(yearFilterProvider.notifier).set(2025);
     final otherYear = container.read(budgetProvider);
-    expect(otherYear.ofRecipientAllGivers('nora').expectedCents, 0);
-    expect(otherYear.total.expectedCents, 0);
-    expect(container.read(repartoFamilyViewProvider(null)).gifts, isEmpty);
+    expect(otherYear.ofRecipientAllGivers('nora'), plan);
+    expect(otherYear.total, budget.total);
+    expect(
+      container.read(repartoFamilyViewProvider(null)).gifts.single.id,
+      planId,
+    );
     expect(
       container
           .read(familyGridForOccasionProvider(null))
           .cell('nora', 'nosotros')
           .giftCount,
-      0,
+      1,
     );
   });
 }

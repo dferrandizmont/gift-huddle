@@ -43,6 +43,17 @@ class RecoveryJournal {
   final RecoveryPhase phase;
   final Map<String, Object?> data;
 
+  bool get isUnavailableCodeOnEmptyPhone {
+    final source = data['source'];
+    return phase == RecoveryPhase.needsAttention &&
+        data['reason'] == 'not_found' &&
+        data['resumePhase'] == RecoveryPhase.locating.name &&
+        !claimSent &&
+        source is Map &&
+        source['active'] == null &&
+        source['replaceV1'] != true;
+  }
+
   /// True once the claim may have reached the service, including lost replies.
   bool get claimSent => data['claimSent'] == true;
 
@@ -233,7 +244,10 @@ class RecoveryStore {
       throw StateError('maintenance already pending');
     }
     intents[sid] = next;
-    (j['failures'] as Map?)?.remove(sid);
+    // An automatic update must preserve a closed rotation notice.
+    if (kind != RecoveryMaintenanceKind.update) {
+      (j['failures'] as Map?)?.remove(sid);
+    }
     if (kind == RecoveryMaintenanceKind.create ||
         kind == RecoveryMaintenanceKind.rotate) {
       final displays = j['displays'] as Map? ?? <String, Object?>{};
@@ -290,6 +304,24 @@ class RecoveryStore {
         return value == null ? null : _copy(value);
       });
 
+  /// Remains available after switching away from the departed generation.
+  Future<void> recordDepartureWithRecovery(String sid) => _queue.run(() async {
+    final j = await _read();
+    j['departureWithRecovery'] = sid;
+    await _write(j);
+  });
+
+  Future<String?> readDepartureWithRecovery() => _queue.run(
+    () async => (await _read())['departureWithRecovery'] as String?,
+  );
+
+  Future<void> dismissDepartureWithRecovery(String sid) => _queue.run(() async {
+    final j = await _read();
+    if (j['departureWithRecovery'] != sid) return;
+    j.remove('departureWithRecovery');
+    await _write(j);
+  });
+
   Future<void> finishMaintenance(String sid, Map<String, Object?> material) =>
       _queue.run(() async {
         final j = await _read();
@@ -305,8 +337,11 @@ class RecoveryStore {
             'wordsConfirmed': previous['wordsConfirmed'],
         };
         if (material['retired'] == true) (j['displays'] as Map?)?.remove(sid);
-        (j['maintenance'] as Map).remove(sid);
-        (j['failures'] as Map?)?.remove(sid);
+        final record = (j['maintenance'] as Map).remove(sid) as Map?;
+        if (record?['kind'] != RecoveryMaintenanceKind.update.name ||
+            material['retired'] == true) {
+          (j['failures'] as Map?)?.remove(sid);
+        }
         await _write(j);
       });
 
@@ -400,45 +435,83 @@ class RecoveryStore {
     }
   });
 
-  /// Tests availability without revealing or consuming the one-time delivery.
-  Future<bool> hasCodeDisplay(String sid) => _queue.run(() async {
-    final j = await _read();
-    final entropy = (j['displays'] as Map?)?[sid];
+  Map? _rotationAwaitingConfirmation(Map j, String sid) {
+    final pending = (j['maintenance'] as Map)[sid] as Map?;
+    final intent = pending?['intent'] as Map?;
+    return pending?['kind'] == RecoveryMaintenanceKind.rotate.name &&
+            intent?['phase'] == 'awaitConfirmation'
+        ? intent
+        : null;
+  }
+
+  String? _displayEntropy(Map j, String sid, {bool reopenRotation = false}) {
+    final entropy = (j['displays'] as Map?)?[sid] as String?;
+    final rotation = _rotationAwaitingConfirmation(j, sid);
+    if (rotation != null) {
+      return entropy == rotation['entropy'] ||
+              (reopenRotation && rotation['shown'] == true)
+          ? rotation['entropy'] as String
+          : null;
+    }
     final material = (j['material'] as Map)[sid] as Map?;
     return entropy != null &&
-        (j['maintenance'] as Map)[sid] == null &&
-        material?['entropy'] == entropy &&
-        material?['retired'] != true;
-  });
+            (j['maintenance'] as Map)[sid] == null &&
+            material?['entropy'] == entropy &&
+            material?['retired'] != true
+        ? entropy
+        : null;
+  }
+
+  /// Tests availability without revealing or consuming the one-time delivery.
+  Future<bool> hasCodeDisplay(String sid) => _queue.run(
+    () async =>
+        !await _isTransferred(sid) &&
+        _displayEntropy(await _read(), sid) != null,
+  );
 
   /// Consumed durably before returning; secrets never enter provider state.
-  Future<String?> takeCodeDisplay(String sid) => _queue.run(() async {
-    final j = await _read();
-    final displays = j['displays'] as Map?;
-    final entropy = displays?[sid] as String?;
-    final material = (j['material'] as Map)[sid] as Map?;
-    if (entropy == null ||
-        (j['maintenance'] as Map)[sid] != null ||
-        material?['entropy'] != entropy ||
-        material?['retired'] == true) {
-      return null;
-    }
-    displays!.remove(sid);
-    await _write(j);
-    return entropy;
-  });
+  Future<String?> takeCodeDisplay(String sid, {bool reopenRotation = false}) =>
+      _queue.run(() async {
+        if (await _isTransferred(sid)) return null;
+        final j = await _read();
+        final entropy = _displayEntropy(j, sid, reopenRotation: reopenRotation);
+        if (entropy == null) return null;
+        (j['displays'] as Map?)?.remove(sid);
+        _rotationAwaitingConfirmation(j, sid)?['shown'] = true;
+        await _write(j);
+        return entropy;
+      });
 
   /// Confirm only the code delivered to this flow, never a replacement code.
   /// With [checkPerson], the installed code must also belong to [personId]
   /// (the current «Yo»); otherwise `StateError('person changed')`.
-  Future<void> confirmCode(
+  Future<bool> confirmCode(
     String sid,
     String entropy, {
     bool checkPerson = false,
     String? personId,
+    bool fromDisplay = false,
   }) => _queue.run(() async {
     final j = await _read();
     if (await _isTransferred(sid)) throw StateError('transferred');
+    final pending = (j['maintenance'] as Map)[sid] as Map?;
+    final rotation = pending?['kind'] == RecoveryMaintenanceKind.rotate.name
+        ? pending!['intent'] as Map
+        : null;
+    if (rotation != null && rotation['entropy'] == entropy) {
+      if (rotation['shown'] != true ||
+          !const {'awaitConfirmation', 'commit'}.contains(rotation['phase'])) {
+        throw StateError('recovery changed');
+      }
+      if (checkPerson && rotation['personId'] != personId) {
+        throw StateError('person changed');
+      }
+      rotation['phase'] = 'commit';
+      rotation['confirmed'] = true;
+      await _write(j);
+      return true;
+    }
+    if (fromDisplay && rotation != null) throw StateError('recovery changed');
     final material = (j['material'] as Map)[sid] as Map?;
     if (material == null ||
         material['retired'] == true ||
@@ -451,6 +524,7 @@ class RecoveryStore {
     }
     material['wordsConfirmed'] = true;
     await _write(j);
+    return false;
   });
 
   /// Success and maintenance material commit together, before redundant claim

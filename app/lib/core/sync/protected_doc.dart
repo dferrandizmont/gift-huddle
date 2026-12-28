@@ -630,12 +630,14 @@ bool slotPublishDue({
 /// (requisito 17). Tampoco mientras haya un escritor congelado
 /// ([OpenedScope.frozenWriters]): al volver a tener derecho publicaría su
 /// copia, y lo borrado resucitaría (hallazgo 2).
+/// [confirmedOwn] must come from a confirmed service snapshot.
 FamilyDoc compactScope({
   required FamilyDoc doc,
   required OpenedScope opened,
   required RegistryView view,
+  OpenedSlot? confirmedOwn,
 }) {
-  final mine = opened.parts[view.me];
+  final mine = confirmedOwn;
   if (mine == null || opened.frozenWriters.isNotEmpty) return doc;
   final others = <OpenedSlot>[];
   for (final device in view.entitledDevices(opened.personId)) {
@@ -653,7 +655,8 @@ FamilyDoc compactScope({
         in doc.collections[name]?.values ?? const <SyncRecord>[]) {
       final known =
           record.isDeleted &&
-          (mine.doc.record(name, record.id)?.isDeleted ?? false) &&
+          mine.doc.record(name, record.id)?.field(kDeletedField) ==
+              record.field(kDeletedField) &&
           others.every((part) {
             final theirs = part.doc.record(name, record.id);
             if (theirs != null) return theirs.isDeleted;
@@ -671,8 +674,10 @@ FamilyDoc compactScope({
 
 /// Publica la instantánea acumulativa de este escritor para el ámbito de
 /// [opened]: sella [doc] (lo abierto más los cambios locales) con la clave
-/// de la época del registro, compactando lápidas ([compactScope]) y
-/// ajustando al tamaño ([fitScopeToSlot]).
+/// de la época del registro y ajusta al tamaño ([fitScopeToSlot]).
+///
+/// Only pass [confirmedOwnSlot] from a confirmed snapshot whose other
+/// entitled writers match [opened]. Local-only seals keep their tombstones.
 ///
 /// Lanza [SlotPublishBlockedException] si este móvil no puede publicar: no
 /// tiene derecho según [view], lo han revocado, le falta la clave de la
@@ -688,6 +693,7 @@ Future<PublishedSlot> publishScope({
   required PolicyState policy,
   required FamilyDoc doc,
   required int nowMillis,
+  SealedSlot? confirmedOwnSlot,
   int revisionFloor = 0,
   Map<String, SlotVersion> extraSeen = const <String, SlotVersion>{},
   Map<String, SlotVersion> extraRejected = const <String, SlotVersion>{},
@@ -749,7 +755,37 @@ Future<PublishedSlot> publishScope({
         e.key: e.value,
     ...extraPlanInboxSeen,
   };
-  final scope = compactScope(doc: doc, opened: opened, view: view);
+  OpenedSlot? confirmedOwn;
+  if (confirmedOwnSlot != null) {
+    final h = confirmedOwnSlot.header;
+    final current = slots.slotOf(personId, view.me);
+    final confirmedKey = keyring.keyFor(personId, h.epoch, h.kid);
+    if (h.personId == personId &&
+        h.writer == view.me &&
+        h.epoch <= view.epoch &&
+        confirmedKey != null) {
+      if (current != null &&
+          constantTimeEquals(current.signature, confirmedOwnSlot.signature)) {
+        confirmedOwn = previous;
+      } else {
+        try {
+          confirmedOwn = await confirmedOwnSlot.open(
+            expectedListId: view.listId,
+            key: confirmedKey,
+            signingKey: writerKeys.publicKeys.signing,
+          );
+        } on ProtectedEnvelopeException {
+          // Keep the tombstones if the confirmed slot cannot be opened.
+        }
+      }
+    }
+  }
+  final scope = compactScope(
+    doc: doc,
+    opened: opened,
+    view: view,
+    confirmedOwn: confirmedOwn,
+  );
   final maxLive = slotGiftLimitFor([
     for (final device in view.entitledDevices(personId))
       if (device != view.me) opened.parts[device],
@@ -1695,7 +1731,7 @@ AuthorizedProjection composeAuthorized({
 
 /// Un plan visto como el regalo de un lector autorizado: un registro de la
 /// proyección (nunca se publica ni se guarda). Las marcas son la mayor del
-/// plan.
+/// plan, salvo las que sitúan el regalo en su año.
 SyncRecord _planGiftRecord(
   WishPlan plan,
   SyncRecord source, {
@@ -1712,7 +1748,10 @@ SyncRecord _planGiftRecord(
     id: plan.planId,
     fields: {
       for (final e in fields.entries)
-        e.key: FieldValue(value: e.value, stamp: stamp),
+        e.key: FieldValue(
+          value: e.value,
+          stamp: planFieldStamp(source, e.key) ?? stamp,
+        ),
     },
   );
 }

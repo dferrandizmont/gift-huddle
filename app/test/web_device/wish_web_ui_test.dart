@@ -24,6 +24,7 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/gifts/presentation/gift_editor_screen.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/web_board/presentation/board_lanes_view.dart'
@@ -42,6 +43,7 @@ import '../helpers/memory_stores.dart' show FakePhone;
 import '../helpers/screens.dart';
 import 'presentation/gate_test_support.dart';
 import 'web_engine_support.dart';
+import 'web_gift_move_support.dart';
 import 'web_secrets_test.dart' show protectNora;
 
 WebHarness? _h;
@@ -213,6 +215,139 @@ Future<void> _openSearch(WidgetTester tester, String query) async {
 
 void main() {
   setUpAll(loadInter);
+
+  test(
+    'RG 4 counts a visible reservation once and hides it from the recipient',
+    () async {
+      final f = MoveFamily();
+      await f.setUp(
+        seed: (doc, clock) => doc
+            .set(clock, Collections.surprises, 'existing', {
+              'recipientId': 'nora',
+              'title': 'Bicicleta roja',
+              'status': 'idea',
+              'surprise': true,
+              'year': 2026,
+            })
+            .set(clock, Collections.wishes, 'w-bike', {
+              'recipientId': 'nora',
+              'authorPersonId': 'nora',
+              'suggested': false,
+              'title': 'Bicicleta roja',
+              'year': 2026,
+            }),
+      );
+      final claim = await f.engine.claimWish('w-bike');
+      expect(claim.error, isNull);
+      final id = claim.planId!;
+      await f.syncWeb();
+      final webPair = f.container.read(duplicatesProvider).single;
+      expect({webPair.first.id, webPair.second.id}, {'existing', id});
+      expect((await f.remote()).record(Collections.gifts, id), isNull);
+
+      await f.pull(f.aritz);
+      await f.pull(f.nora);
+      final mobilePair = f.aritz.container.read(duplicatesProvider).single;
+      expect({mobilePair.first.id, mobilePair.second.id}, {'existing', id});
+      expect(f.nora.container.read(duplicatesProvider), isEmpty);
+      expect(
+        f.nora.container.read(familyViewWithWishPlansProvider).allGifts,
+        isEmpty,
+      );
+    },
+  );
+
+  for (final action in ['creating', 'renaming', 'moving']) {
+    screenTest(
+      'the editor warns about a legacy web reservation when $action a gift',
+      (tester, phone) async {
+        await _setup(tester, phone);
+        final id = await tester.runAsync(() async {
+          final h = _harness;
+          if (action == 'moving') {
+            h.phone.doc = h.phone.doc.set(
+              h.phone.clock,
+              Collections.gifts,
+              'leo-bike',
+              {
+                'recipientId': 'leo',
+                'title': 'Bicicleta roja',
+                'status': 'idea',
+                'surprise': false,
+                'year': 2026,
+              },
+            );
+            await h.phone.engine(h.client).sync();
+            await h.engine.sync();
+          }
+          if (action == 'renaming') {
+            // protectNora's s1 is enough for the engine, but the app only
+            // reads a gift that has every required field.
+            h.phone.scopes['nora'] = h.phone.scopes['nora']!.set(
+              h.phone.clock,
+              Collections.gifts,
+              's1',
+              {'surprise': false},
+            );
+            h.phone.state = h.phone.state.copyWith(deferred: {'nora'});
+            await h.phone.engine(h.client).sync();
+            await h.engine.sync();
+          }
+          final claim = await h.engine.claimWish('w1');
+          expect(claim.error, isNull);
+          return claim.planId!;
+        });
+        await _mount(tester, phone);
+        phone.container.read(routerProvider).go('/people/nora');
+        await settle(tester);
+        final allGifts = phone.container.read(familyFullViewProvider).allGifts;
+        final original = switch (action) {
+          'renaming' => allGifts.singleWhere((g) => g.id == 's1'),
+          'moving' => allGifts.singleWhere((g) => g.id == 'leo-bike'),
+          _ => null,
+        };
+        expect(allGifts.map((g) => g.id), isNot(contains(id)));
+        unawaited(
+          openGiftEditor(
+            tester.element(find.text('Bicicleta roja').first),
+            gift: original,
+            recipientId: original == null ? 'nora' : null,
+          ),
+        );
+        await settle(tester);
+        if (action == 'moving') {
+          await tester.tap(find.bySemanticsLabel(RegExp(r'^Para quién')).first);
+          await settle(tester);
+          await tester.tap(find.text('Nora').last);
+          await settle(tester);
+        } else {
+          await tester.enterText(
+            find.widgetWithText(TextField, 'Regalo'),
+            'Bicicleta roja',
+          );
+        }
+        await tester.tap(
+          find.widgetWithText(FilledButton, 'Guardar').hitTestable(),
+        );
+        await settle(tester);
+        expect(find.text('Posible duplicado'), findsOneWidget);
+
+        final released = await driveAsync(tester, () async {
+          final result = await _harness.engine.releasePlan('nora', id!);
+          await phone.container
+              .read(familyControllerProvider.notifier)
+              .reloadStoredCandidate();
+          return result;
+        });
+        expect(released.error, isNull);
+        await settle(tester);
+        expect(find.text('Posible duplicado'), findsNothing);
+        expect(find.byType(GiftEditorScreen), findsOneWidget);
+        await _unmount(tester);
+      },
+      overrides: _webOverrides(),
+    );
+  }
 
   for (final (collision, giftDeleted, expectedCents) in [
     ('sin colisión', null, 2500),
@@ -463,7 +598,7 @@ void main() {
 
       // ANTES. Ocasión: el deseo en la ficha de Nora.
       await tapText(tester, 'Ocasiones');
-      await tapText(tester, 'Reyes');
+      await tapText(tester, 'Reyes 2027');
       expect(find.text('Bicicleta roja'), findsOneWidget);
       expect(find.text('Deseo'), findsOneWidget);
       expect(find.text('Lo has cogido tú'), findsNothing);
@@ -526,7 +661,7 @@ void main() {
 
       // DESPUÉS. Ocasión: el deseo cogido sigue ahí, con quién lo cogió.
       await tapText(tester, 'Ocasiones');
-      await tapText(tester, 'Reyes');
+      await tapText(tester, 'Reyes 2027');
       expect(find.text('Bicicleta roja'), findsWidgets);
       expect(find.text('Lo has cogido tú'), findsOneWidget);
       await tester.tap(find.bySemanticsLabel('Volver a Ocasiones'));

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import {
   buildManifest,
@@ -348,4 +349,491 @@ test('only same-origin pages can send messages (skipWaiting, used list)', () => 
     source,
     /if \(event\.origin !== self\.location\.origin \|\| !event\.source\) return;\s*const data = event\.data;[\s\S]*data\.type === 'GH_SKIP_WAITING'[\s\S]*data\.type === 'GH_USED'/,
   );
+});
+
+// --- F2: the version is only promised offline with its program and boot set ---
+
+/** A cache with the few methods the service worker uses. */
+function fakeCache(entries = {}) {
+  const store = new Map(Object.entries(entries));
+  return {
+    async match(key) {
+      return store.get(key) || null;
+    },
+    async put(key, response) {
+      store.set(key, response);
+    },
+    async delete(key) {
+      return store.delete(key);
+    },
+  };
+}
+
+const jsonEntry = (value) =>
+  new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+
+test('a used list without the app program is not enough to promise offline', () => {
+  const m = manifest([
+    entry('/'),
+    entry('/flutter_bootstrap.js', { core: true }),
+    entry('/main.dart.wasm', { size: 100 }),
+    entry('/canvaskit/skwasm.wasm', { size: 50 }),
+  ]);
+  // An engine file arrived late; the program did not.
+  assert.equal(
+    sw.requiredFiles(m, ['/canvaskit/skwasm.wasm'], ['/main.dart.wasm']),
+    null,
+    'no program: nothing promised offline',
+  );
+  assert.deepEqual(
+    sw
+      .requiredFiles(m, ['/main.dart.wasm', '/canvaskit/skwasm.wasm'], ['/main.dart.wasm'])
+      .map((f) => f.path),
+    ['/', '/flutter_bootstrap.js', '/main.dart.wasm', '/canvaskit/skwasm.wasm'],
+  );
+});
+
+test('the boot report from the page names the program and is cleaned', () => {
+  const m = manifest([entry('/'), entry('/main.dart.wasm'), entry('/canvaskit/skwasm.wasm')]);
+  assert.deepEqual(
+    sw.bootReport(
+      {
+        program: ['/main.dart.wasm'],
+        paths: ['/main.dart.wasm', '/nope', '/canvaskit/skwasm.wasm', '/canvaskit/skwasm.wasm'],
+      },
+      m,
+    ),
+    { program: ['/main.dart.wasm'], paths: ['/main.dart.wasm', '/canvaskit/skwasm.wasm'] },
+  );
+  assert.equal(sw.bootReport({ program: [], paths: ['/main.dart.wasm'] }, m), null, 'no program');
+  assert.equal(sw.bootReport({ program: ['/other.wasm'], paths: [] }, m), null, 'unknown program');
+  assert.equal(sw.bootReport(null, m), null);
+  assert.equal(sw.bootReport({ paths: ['/main.dart.wasm'] }, m), null);
+
+  const boot = sw.bootReport(
+    { program: ['/main.dart.wasm'], paths: ['/canvaskit/skwasm.wasm', '/nope'] },
+    m,
+  );
+  assert.deepEqual(
+    sw.bootRequirements(m, boot).map((f) => f.path),
+    ['/', '/main.dart.wasm', '/canvaskit/skwasm.wasm'],
+  );
+  assert.equal(sw.bootRequirements(m, null), null, 'no boot report: nothing promised');
+});
+
+test('the marker needs the program and the boot files, each with its hash', async () => {
+  const m = manifest([
+    entry('/'),
+    entry('/flutter_bootstrap.js', { core: true }),
+    entry('/main.dart.wasm', { size: 100 }),
+    entry('/canvaskit/skwasm.wasm', { size: 50 }),
+  ]);
+  const byPath = new Map(m.files.map((file) => [file.path, file]));
+  const stored = (path, hash = byPath.get(path).sha256) =>
+    new Response('x', { status: 200, headers: { 'x-gh-sha256': hash } });
+  const boot = { program: ['/main.dart.wasm'], paths: ['/main.dart.wasm', '/canvaskit/skwasm.wasm'] };
+  const full = {
+    [sw.BOOT_KEY]: jsonEntry(boot),
+    '/': stored('/'),
+    '/flutter_bootstrap.js': stored('/flutter_bootstrap.js'),
+    '/main.dart.wasm': stored('/main.dart.wasm'),
+    '/canvaskit/skwasm.wasm': stored('/canvaskit/skwasm.wasm'),
+  };
+
+  // The engine file arrived; the program did not. Nothing is promised.
+  const late = fakeCache({
+    [sw.BOOT_KEY]: jsonEntry(boot),
+    '/': stored('/'),
+    '/flutter_bootstrap.js': stored('/flutter_bootstrap.js'),
+    '/canvaskit/skwasm.wasm': stored('/canvaskit/skwasm.wasm'),
+  });
+  assert.equal(await sw.markIfComplete(late, m), false);
+  assert.equal(await late.match(sw.COMPLETE_KEY), null);
+
+  // Everything is there with the hash of the manifest: the marker goes last.
+  const complete = fakeCache(full);
+  assert.equal(await sw.markIfComplete(complete, m), true);
+  assert.equal(await (await complete.match(sw.COMPLETE_KEY)).text(), sw.BUILD_ID);
+
+  // A stored copy whose hash is not the one of the manifest does not count.
+  const tampered = fakeCache({ ...full, '/main.dart.wasm': stored('/main.dart.wasm', sha('other')) });
+  assert.equal(await sw.markIfComplete(tampered, m), false);
+  assert.equal(await tampered.match(sw.COMPLETE_KEY), null);
+
+  // Without a boot report nothing is promised, and an older marker is dropped.
+  const inherited = fakeCache({
+    '/': stored('/'),
+    '/flutter_bootstrap.js': stored('/flutter_bootstrap.js'),
+    '/main.dart.wasm': stored('/main.dart.wasm'),
+    '/canvaskit/skwasm.wasm': stored('/canvaskit/skwasm.wasm'),
+    [sw.COMPLETE_KEY]: new Response(sw.BUILD_ID),
+  });
+  assert.equal(await sw.markIfComplete(inherited, m), false);
+  assert.equal(await inherited.match(sw.COMPLETE_KEY), null);
+});
+
+test('the page reports its boot set after the first frame and watches late resources', async () => {
+  const buildConfig = {
+    builds: [
+      {
+        compileTarget: 'dart2wasm',
+        renderer: 'skwasm',
+        mainWasmPath: 'main.dart.wasm',
+        jsSupportRuntimePath: 'main.dart.mjs',
+      },
+    ],
+  };
+  const source = readFileSync(join(app, 'web', 'flutter_bootstrap.js'), 'utf8')
+    .replace(
+      '{{flutter_js}}',
+      'var _flutter = { loader: { load: function (options) { globalThis.__ghLoad = options; } } };',
+    )
+    .replace('{{flutter_build_config}}', `_flutter.buildConfig = ${JSON.stringify(buildConfig)};`);
+
+  const timers = [];
+  const messages = [];
+  const entries = [
+    { name: `${ORIGIN}/main.dart.mjs` },
+    { name: `${ORIGIN}/main.dart.wasm` },
+    { name: `${ORIGIN}/canvaskit/skwasm.wasm` },
+    { name: 'https://sync.gifthuddle.app/v2/lists/x' },
+    { name: `${ORIGIN}/flutter.js?v=2` },
+  ];
+  let observer = null;
+  const sandbox = {
+    URL,
+    setTimeout: (fn) => timers.push(fn),
+    requestAnimationFrame: (fn) => fn(),
+    performance: { getEntriesByType: () => entries, setResourceTimingBufferSize: () => {} },
+    PerformanceObserver: class {
+      constructor(callback) {
+        observer = callback;
+      }
+      observe() {}
+    },
+    document: { readyState: 'complete', baseURI: `${ORIGIN}/` },
+    location: { href: `${ORIGIN}/w`, origin: ORIGIN },
+    isSecureContext: true,
+    caches: { keys: async () => [] },
+    navigator: {
+      serviceWorker: {
+        getRegistrations: async () => [],
+        register: async () => ({}),
+        ready: Promise.resolve({ active: { postMessage: (message) => messages.push(message) } }),
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  const tick = async () => {
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  // The registration is deferred after `load`.
+  timers.shift()();
+  await tick();
+  assert.ok(messages.some((m) => m.type === 'GH_USED'), 'no inventory after registering');
+
+  // Flutter draws its first frame.
+  await sandbox.__ghLoad.onEntrypointLoaded({
+    initializeEngine: () => Promise.resolve({ runApp: () => Promise.resolve() }),
+  });
+  await tick();
+  const boot = messages.find((m) => m.type === 'GH_BOOT');
+  assert.ok(boot, 'no boot report after the first frame');
+  assert.deepEqual(Array.from(boot.program), ['/main.dart.wasm', '/main.dart.mjs']);
+  assert.ok(boot.paths.includes('/canvaskit/skwasm.wasm'));
+  assert.ok(!boot.paths.some((path) => path.includes('?') || path.startsWith('/v2/')));
+
+  // A resource that only arrives later still reaches the service worker.
+  observer({ getEntries: () => [{ name: `${ORIGIN}/assets/NOTICES` }] });
+  timers.shift()();
+  await tick();
+  const late = messages.filter((m) => m.type === 'GH_USED').pop();
+  assert.ok(late.paths.includes('/assets/NOTICES'), 'a late resource was not reported');
+});
+
+// --- F2: the whole service worker with its listeners, without a browser ---
+
+/** Cache Storage with the few methods the service worker uses. */
+function cacheStorage() {
+  const stores = new Map();
+  return {
+    stores,
+    async open(name) {
+      if (!stores.has(name)) stores.set(name, new Map());
+      const entries = stores.get(name);
+      return {
+        async match(key) {
+          const hit = entries.get(String(key));
+          return hit
+            ? new Response(hit.body.slice(0), { status: 200, headers: hit.headers })
+            : undefined;
+        },
+        async put(key, response) {
+          entries.set(String(key), {
+            body: await response.arrayBuffer(),
+            headers: new Headers(response.headers),
+          });
+        },
+        async delete(key) {
+          return entries.delete(String(key));
+        },
+      };
+    },
+    async keys() {
+      return Array.from(stores.keys());
+    },
+    async delete(name) {
+      return stores.delete(name);
+    },
+  };
+}
+
+/** What is stored at [key] of the cache [name], or `undefined`. */
+function stored(storage, name, key) {
+  const hit = storage.stores.get(name)?.get(key);
+  return hit ? new Response(hit.body.slice(0), { status: 200, headers: hit.headers }) : undefined;
+}
+
+/** The build id written in the complete marker of `gh-web-<buildId>`, or `null`. */
+async function markerOf(storage, buildId) {
+  const marker = stored(storage, `gh-web-${buildId}`, sw.COMPLETE_KEY);
+  return marker ? marker.text() : null;
+}
+
+/** A build of the web: the files the network serves, by path. */
+function webBuild(id, extra = {}) {
+  const files = {
+    '/': `<!DOCTYPE html><title>${id}</title>`,
+    '/flutter_bootstrap.js': 'bootstrap',
+    '/flutter.js': 'loader',
+    '/main.dart.wasm': `program ${id}`,
+    '/main.dart.mjs': `support ${id}`,
+    '/canvaskit/skwasm.js': 'skwasm js',
+    '/canvaskit/skwasm.wasm': 'skwasm wasm',
+    ...extra,
+  };
+  const core = new Set(['/', '/flutter_bootstrap.js', '/flutter.js']);
+  const manifest = {
+    buildId: id,
+    files: Object.entries(files).map(([path, body]) => ({
+      path,
+      size: Buffer.byteLength(body),
+      sha256: sha(body),
+      core: core.has(path),
+    })),
+  };
+  assert.equal(sw.manifestError(manifest, id), null);
+  return { id, files, manifest };
+}
+
+/** The boot report of a page that loaded the whole build. */
+const bootReportOf = (build) => ({
+  type: 'GH_BOOT',
+  program: ['/main.dart.wasm', '/main.dart.mjs'],
+  paths: Object.keys(build.files),
+});
+
+const message = (data) => ({ origin: ORIGIN, source: {}, data });
+const navigate = (path) => ({
+  request: { url: `${ORIGIN}${path}`, method: 'GET', mode: 'navigate' },
+});
+const resource = (path) => ({
+  request: { url: `${ORIGIN}${path}`, method: 'GET', mode: 'cors' },
+});
+
+const contentTypeOf = (path) =>
+  path === '/'
+    ? 'text/html; charset=utf-8'
+    : path.endsWith('.wasm')
+      ? 'application/wasm'
+      : path.endsWith('.js') || path.endsWith('.mjs')
+        ? 'text/javascript'
+        : 'application/octet-stream';
+
+/**
+ * Runs web/sw.js as a service worker over [storage]. The network serves the
+ * build `state.deployed`; `state.offline` cuts it. Returns `fire(type, event)`,
+ * which runs the listeners of that event and resolves with what they answered
+ * (`respondWith`).
+ */
+function worker(builds, storage, state) {
+  const source = readFileSync(join(app, 'web', 'sw.js'), 'utf8').replace(
+    "'__GH_BUILD_ID__'",
+    JSON.stringify(state.buildId),
+  );
+  const listeners = {};
+  class ServiceWorkerGlobalScope {}
+  const self = new ServiceWorkerGlobalScope();
+  Object.assign(self, {
+    location: { origin: ORIGIN },
+    registration: { unregister: async () => {} },
+    addEventListener: (type, listener) => (listeners[type] ||= []).push(listener),
+    skipWaiting: () => {},
+  });
+  const sandbox = {
+    ServiceWorkerGlobalScope,
+    self,
+    caches: storage,
+    navigator: {
+      storage: { estimate: async () => state.estimate || { quota: 1e10, usage: 0 } },
+    },
+    fetch: async (request) => {
+      const url = new URL(typeof request === 'string' ? request : request.url, ORIGIN);
+      if (state.offline) throw new TypeError('Failed to fetch');
+      const deployed = builds[state.deployed];
+      if (url.pathname === '/sw-manifest.json') {
+        return new Response(JSON.stringify(deployed.manifest), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const body = deployed.files[url.pathname];
+      if (body === undefined) {
+        return new Response('missing', { status: 404, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response(body, { headers: { 'content-type': contentTypeOf(url.pathname) } });
+    },
+    crypto: globalThis.crypto,
+    Response,
+    Headers,
+    URL,
+    // The deadline of a navigation never fires: the tests only cut the network.
+    setTimeout: () => 0,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  return async (type, event = {}) => {
+    const pending = [];
+    const answered = [];
+    for (const listener of listeners[type] || []) {
+      listener({
+        ...event,
+        waitUntil: (promise) => pending.push(promise),
+        respondWith: (promise) => answered.push(promise),
+      });
+    }
+    await Promise.all(pending);
+    return answered;
+  };
+}
+
+test('first visit: nothing is promised until the page draws its first frame', async () => {
+  const builds = { B1: webBuild('B1') };
+  const storage = cacheStorage();
+  const state = { buildId: 'B1', deployed: 'B1' };
+  const fire = worker(builds, storage, state);
+
+  await fire('install');
+  await fire('activate');
+  // An engine file arrived; the page has not drawn its first frame yet.
+  await fire('message', message({ type: 'GH_USED', paths: ['/canvaskit/skwasm.wasm'] }));
+  assert.equal(await markerOf(storage, 'B1'), null, 'promised before the first frame');
+  state.offline = true;
+  await assert.rejects((await fire('fetch', navigate('/w')))[0], 'opened without the program');
+
+  // Flutter drew its first frame: now the version is complete.
+  state.offline = false;
+  await fire('message', message(bootReportOf(builds.B1)));
+  assert.equal(await markerOf(storage, 'B1'), 'B1');
+  assert.ok(stored(storage, 'gh-web-B1', '/main.dart.wasm'), 'the program is not stored');
+  assert.ok(stored(storage, 'gh-web-B1', '/canvaskit/skwasm.wasm'), 'the engine is not stored');
+
+  // Without network the shell and the program come from the cache.
+  state.offline = true;
+  const page = await (await fire('fetch', navigate('/w')))[0];
+  assert.equal(await page.text(), builds.B1.files['/']);
+  const program = await (await fire('fetch', resource('/main.dart.wasm')))[0];
+  assert.equal(await program.text(), builds.B1.files['/main.dart.wasm']);
+  assert.equal(program.headers.get('cross-origin-embedder-policy'), 'require-corp');
+});
+
+test('an engine file without the program never promises offline', async () => {
+  const builds = { B1: webBuild('B1') };
+  const storage = cacheStorage();
+  const state = { buildId: 'B1', deployed: 'B1' };
+  const fire = worker(builds, storage, state);
+
+  await fire('install');
+  await fire('activate');
+  const engine = ['/canvaskit/skwasm.wasm', '/canvaskit/skwasm.js'];
+  await fire('message', message({ type: 'GH_USED', paths: engine }));
+  await fire('message', message({ type: 'GH_BOOT', program: [], paths: engine }));
+  assert.equal(await markerOf(storage, 'B1'), null);
+  assert.equal(stored(storage, 'gh-web-B1', sw.BOOT_KEY), undefined, 'kept a useless report');
+
+  state.offline = true;
+  await assert.rejects((await fire('fetch', navigate('/w')))[0]);
+  await assert.rejects((await fire('fetch', resource('/main.dart.wasm')))[0]);
+});
+
+test('no room for the boot set: nothing is promised', async () => {
+  const mb = 1024 * 1024;
+  const builds = { B1: webBuild('B1', { '/main.dart.wasm': 'x'.repeat(11 * mb) }) };
+  const storage = cacheStorage();
+  const state = {
+    buildId: 'B1',
+    deployed: 'B1',
+    estimate: { quota: 200 * mb, usage: 140 * mb },
+  };
+  const fire = worker(builds, storage, state);
+
+  await fire('install');
+  await fire('activate');
+  await fire('message', message(bootReportOf(builds.B1)));
+  assert.equal(await markerOf(storage, 'B1'), null);
+  assert.equal(stored(storage, 'gh-web-B1', '/main.dart.wasm'), undefined);
+  assert.ok(stored(storage, 'gh-web-B1', '/'), 'the core is gone');
+});
+
+test('an update over a version without boot reports is complete when it installs', async () => {
+  const builds = { B1: webBuild('B1'), B2: webBuild('B2') };
+  const storage = cacheStorage();
+  const one = worker(builds, storage, { buildId: 'B1', deployed: 'B1' });
+  await one('install');
+  await one('activate');
+  await one('message', message(bootReportOf(builds.B1)));
+  // What the web published before the reports left behind.
+  storage.stores.get('gh-web-B1').delete(sw.BOOT_KEY);
+
+  const state = { buildId: 'B2', deployed: 'B2' };
+  const two = worker(builds, storage, state);
+  await two('install');
+  assert.equal(await markerOf(storage, 'B2'), 'B2', 'the update would never be ready');
+  await two('activate');
+  assert.equal(storage.stores.has('gh-web-B1'), false, 'versions must not mix');
+  state.offline = true;
+  const page = await (await two('fetch', navigate('/w')))[0];
+  assert.equal(await page.text(), builds.B2.files['/']);
+});
+
+test('a used list without the program gives no report', () => {
+  assert.equal(sw.bootFromUsed(['/canvaskit/skwasm.wasm']), null);
+  assert.deepEqual(sw.bootFromUsed(['/main.dart.wasm', '/x']).program, ['/main.dart.wasm']);
+});
+
+test('an update that inherits the report of the previous version is complete when it installs', async () => {
+  const builds = { B1: webBuild('B1'), B2: webBuild('B2') };
+  const storage = cacheStorage();
+
+  const one = worker(builds, storage, { buildId: 'B1', deployed: 'B1' });
+  await one('install');
+  await one('activate');
+  await one('message', message(bootReportOf(builds.B1)));
+  assert.equal(await markerOf(storage, 'B1'), 'B1');
+
+  const state = { buildId: 'B2', deployed: 'B2' };
+  const two = worker(builds, storage, state);
+  await two('install');
+  assert.equal(await markerOf(storage, 'B2'), 'B2', 'the new version waits for its own page');
+  await two('activate');
+  assert.equal(storage.stores.has('gh-web-B1'), false, 'the previous cache was not dropped');
+
+  state.offline = true;
+  const page = await (await two('fetch', navigate('/w')))[0];
+  assert.equal(await page.text(), builds.B2.files['/']);
+  const program = await (await two('fetch', resource('/main.dart.wasm')))[0];
+  assert.equal(await program.text(), builds.B2.files['/main.dart.wasm']);
 });

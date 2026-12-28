@@ -8,6 +8,7 @@ import '../motion/value_switcher.dart';
 import '../theme/regalos_motion.dart';
 import '../theme/regalos_shape.dart';
 import '../theme/regalos_tokens.dart';
+import 'fit_text.dart';
 import 'pane_list_row.dart';
 import 'pointer_surface.dart';
 import 'stroke_icon.dart';
@@ -136,7 +137,9 @@ class SettingsRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                // Con la letra muy grande se encoge lo justo: una palabra
+                // larga («recuperación») no se parte.
+                FitText(
                   title,
                   style: inList
                       ? PaneListRow.nameStyle(t)

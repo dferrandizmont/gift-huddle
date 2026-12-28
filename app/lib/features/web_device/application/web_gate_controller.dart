@@ -61,6 +61,9 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
       cancelWork: _cancelWork,
       disposeContainer: _disposeFamilyContainer,
       lockVault: vault.lock,
+      pendingLocalSaves: () => engine?.pendingLocalSaves,
+      hasFailedLocalSave: () => hasFailedLocalSave,
+      pendingVaultWork: () => vault.pendingStoreWrite,
       prepareStore: openBrowserStore == null ? null : _prepareBrowserStore,
       unlockVault: (pin) => _openVault(() => vault.unlock(pin)),
       prepareTakeoverUnlock: (pin) async {
@@ -145,6 +148,8 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   WebFamilyAccess? _shownFamilyAccess;
   WebFamilyAccess _disconnectedFamilyAccess = WebFamilyAccess.legacy;
   String? _shownPersonId;
+  Set<String> _shownHiddenPeople = const {};
+  Set<String> _shownOpenedPeople = const {};
 
   /// Family access can be closed while the PIN session continues syncing.
   WebFamilyAccess get familyAccess =>
@@ -152,6 +157,8 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
 
   String? get familyPersonId =>
       familyAccess == WebFamilyAccess.open ? engine?.ownPersonId : null;
+
+  bool get hasFailedLocalSave => engine?.hasFailedLocalSave == true;
 
   /// Si hay un emparejamiento aprobado cuya identidad aún solo está en
   /// memoria: el móvil ya lo aprobó pero no se ha escrito en este ordenador
@@ -218,8 +225,20 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     final current = engine!;
     final access = current.familyAccess;
     final person = familyPersonId;
+    final hidden = current.screenHiddenPeople;
+    final opened = current.secrets.openedPeople;
+    final restricted =
+        !_shownHiddenPeople.containsAll(hidden) ||
+        _shownOpenedPeople.difference(opened).any(
+          (id) =>
+              !current.isCommonV4 ||
+              current.screenView?.livePeople.contains(id) != false,
+        );
+    _shownHiddenPeople = hidden;
+    _shownOpenedPeople = opened;
     if (access == _shownFamilyAccess &&
         person == _shownPersonId &&
+        !restricted &&
         (view is WebGateOpen ||
             view is WebGateLocked ||
             view is WebGateDisconnected)) {
@@ -229,7 +248,9 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     _shownFamilyAccess = access;
     _shownPersonId = person;
     if (access == WebFamilyAccess.legacy || access == WebFamilyAccess.open) {
-      if (personChanged && _hasFamilyContainer) _disposeFamilyContainer();
+      if ((personChanged || restricted) && _hasFamilyContainer) {
+        _disposeFamilyContainer();
+      }
       if (!_hasFamilyContainer) _createFamilyContainer(current);
       _publish(const WebGateOpen());
     } else {
@@ -289,6 +310,8 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     engine = null;
     _shownFamilyAccess = null;
     _shownPersonId = null;
+    _shownHiddenPeople = const {};
+    _shownOpenedPeople = const {};
     cancelTransport?.call();
   }
 
@@ -367,7 +390,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   void _startEngine() {
     final current = engine;
     if (current != null && session.state == WebSessionState.abierta) {
-      unawaited(current.start().catchError((Object _) {}));
+      unawaited(current.start(afterUnlock: true).catchError((Object _) {}));
     }
   }
 

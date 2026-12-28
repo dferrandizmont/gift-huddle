@@ -1,5 +1,6 @@
 import '../../../core/format/dates.dart';
 import '../../../core/format/money.dart';
+import '../../../core/l10n/catalan_localizations.dart';
 import '../../../core/sync/model.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../l10n/app_localizations_ca.dart';
@@ -73,6 +74,11 @@ String giverNameFor(AppLocalizations l10n, Giver? giver) {
       : giver.name;
 }
 
+/// Si [giver] es el «Nosotros» de serie, en cualquier idioma y sin renombrar.
+bool isDefaultUsGiver(Giver giver) =>
+    giver.recipientId == null &&
+    _everyLanguage.any((l) => giver.name.trim() == l.giverUs);
+
 /// La edad de una persona escrita, o `null` si no se sabe su año.
 String? ageText(AppLocalizations l10n, Recipient person, DateTime now) {
   final age = ageOf(person, now);
@@ -96,7 +102,10 @@ String importSummaryText(AppLocalizations l10n, ImportSummary summary) {
 /// guardaron las versiones anteriores (en el idioma del móvil que los creó).
 final List<AppLocalizations> _everyLanguage = <AppLocalizations>[
   AppLocalizationsEs(),
+  // Con y sin apóstrofo: «Aniversari de Aritz» lo guardaron las versiones
+  // anteriores.
   AppLocalizationsCa(),
+  CatalanLocalizations(),
   AppLocalizationsEn(),
 ];
 

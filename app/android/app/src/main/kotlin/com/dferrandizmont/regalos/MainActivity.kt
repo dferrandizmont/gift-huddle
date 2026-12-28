@@ -5,6 +5,9 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +24,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.IOException
@@ -54,6 +58,8 @@ class MainActivity : FlutterFragmentActivity() {
     private var channel: MethodChannel? = null
     private var pinKdfChannel: MethodChannel? = null
     private var ed25519Channel: MethodChannel? = null
+    private var connectivityChannel: EventChannel? = null
+    private var connectivityEvents: SyncConnectivityEvents? = null
 
     /** Versión de tienda (`STORE_BUILD`): FLAG_SECURE siempre puesto. */
     private var secureAlways = false
@@ -314,6 +320,13 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        connectivityEvents = SyncConnectivityEvents(
+            getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        )
+        connectivityChannel = EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.dferrandizmont.regalos/sync_connectivity"
+        ).also { it.setStreamHandler(connectivityEvents) }
         pinKdfChannel = PinKdf.register(flutterEngine.dartExecutor.binaryMessenger)
         ed25519Channel = DeviceEd25519.register(flutterEngine.dartExecutor.binaryMessenger)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
@@ -373,6 +386,10 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        connectivityChannel?.setStreamHandler(null)
+        connectivityChannel = null
+        connectivityEvents?.onCancel(null)
+        connectivityEvents = null
         pinKdfChannel?.setMethodCallHandler(null)
         pinKdfChannel = null
         ed25519Channel?.setMethodCallHandler(null)
@@ -750,5 +767,45 @@ class MainActivity : FlutterFragmentActivity() {
         private const val MAX_BYTES = BoundedRead.MAX_ENVELOPE_BYTES
         private const val PICKER_KIND = "recoveryPickerKind"
         private const val INCOMING_READ_TIMEOUT_MS = 30_000L
+    }
+}
+
+private class SyncConnectivityEvents(
+    private val manager: ConnectivityManager
+) : EventChannel.StreamHandler {
+    private val main = Handler(Looper.getMainLooper())
+    private var callback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+        onCancel(null)
+        var active = manager.activeNetwork
+        val listener = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                active = network
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (active == network) {
+                    events.success(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (active != network) return
+                active = null
+                events.success(false)
+            }
+        }
+        manager.registerDefaultNetworkCallback(listener, main)
+        callback = listener
+        events.success(
+            active?.let(manager::getNetworkCapabilities)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        )
+    }
+
+    override fun onCancel(arguments: Any?) {
+        callback?.let { manager.unregisterNetworkCallback(it) }
+        callback = null
     }
 }

@@ -76,9 +76,13 @@ void main() {
         return filter.contains('android.intent.action.MAIN') ? filter : '';
       });
       String compact(String xml) => xml.replaceAll(RegExp(r'\s+'), '');
+      // La única diferencia: solo la app normal pide saber cuándo vuelve la red.
+      const networkState =
+          '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>';
+      expect(common, contains(networkState));
       expect(
         compact(legacy.replaceFirst('Gift Huddle (antigua)', 'Gift Huddle')),
-        compact(common),
+        compact(common.replaceFirst(networkState, '')),
       );
     },
   );

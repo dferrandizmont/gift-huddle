@@ -5,6 +5,7 @@
 import 'dart:math';
 
 import 'package:clock/clock.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/sync/application/invite_poll_pacer.dart';
 
@@ -18,6 +19,33 @@ void main() {
     elapsed: () => elapsed,
   );
   setUp(() => elapsed = Duration.zero);
+
+  test(
+    'the installation pause only grows and is restored from its deadline',
+    () {
+      fakeAsync((time) {
+        int? until;
+        InviteRetryPause restore() => InviteRetryPause(
+          savedUntilMillis: until,
+          save: (millis) async {
+            until = millis;
+          },
+        );
+        final pause = restore();
+        pause.extend(const Duration(seconds: 40));
+        time.flushMicrotasks();
+        time.elapse(const Duration(seconds: 10));
+        pause.extend(const Duration(seconds: 5));
+        time.flushMicrotasks();
+        expect(pause.remaining, const Duration(seconds: 30));
+        final restarted = restore();
+        expect(restarted.remaining, pause.remaining);
+        time.elapse(const Duration(seconds: 30));
+        expect(restarted.remaining, Duration.zero);
+        expect(restore().remaining, Duration.zero);
+      }, initialTime: DateTime.utc(2026, 12, 27));
+    },
+  );
 
   test('normal waits are 1-2 s with jitter', () {
     final p = pacer();

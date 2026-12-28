@@ -14,9 +14,12 @@
  *   Si algo no cuadra, la instalación falla y sigue la versión anterior.
  * - Solo lo que usa este navegador: el núcleo (`core` en el manifiesto) siempre;
  *   del motor, las rutas que la página dice haber cargado (mensaje GH_USED) o
- *   que pide estando controlada. La lista (`/__gh/used`) pasa a la versión
- *   siguiente. La marca de completa (`/__gh/complete`) significa «núcleo y
- *   usadas guardados»; sin lista no hay marca y no se promete nada sin red.
+ *   que pide estando controlada. La lista (`__gh/used`) pasa a la versión
+ *   siguiente. When it has drawn its first frame the page sends GH_BOOT: the
+ *   app program (named by the loader's own build config) and everything it had
+ *   loaded by then. The complete marker (`/__gh/complete`) means "core, program
+ *   and boot resources stored, each with its hash"; without a usable boot
+ *   report there is no marker and nothing is promised offline.
  * - Sin skipWaiting() automático: lo pide la página (mensaje GH_SKIP_WAITING)
  *   cuando el aviso de versión nueva decide recargar.
  * - Retirada de emergencia: `"kill": true` en sw-manifest.json borra las cachés
@@ -40,6 +43,7 @@ const FONT_CACHE = FONT_PREFIX + BUILD_ID;
 const COMPLETE_KEY = '/__gh/complete';
 const MANIFEST_KEY = '/__gh/manifest';
 const USED_KEY = '/__gh/used';
+const BOOT_KEY = '/__gh/boot';
 const USED_MAX = 300;
 const NAV_TIMEOUT_MS = 4000;
 const MIN_FREE_BYTES = 50 * 1024 * 1024;
@@ -148,16 +152,61 @@ function bytesOf(files) {
 }
 
 /**
- * Lo que tiene que estar en la caché de la versión para darla por completa:
- * el núcleo (`core`) y las rutas que este navegador usa ([used]) que estén en
- * el manifiesto. Sin rutas usadas no hay motor: `null` (no se promete nada
- * sin conexión).
+ * What the cache of this version needs to be called complete: the core
+ * (`core`), the paths this browser uses ([used]) that are in the manifest and,
+ * when the page names them, the app program ([program]). No used paths means
+ * no engine: `null` (nothing is promised offline), and so does a missing
+ * program.
  */
-function requiredFiles(manifest, used) {
+function requiredFiles(manifest, used, program = []) {
   const usedSet = new Set(used);
   const engine = manifest.files.filter((file) => !file.core && usedSet.has(file.path));
   if (engine.length === 0) return null;
+  if (!program.every((path) => usedSet.has(path))) return null;
   return manifest.files.filter((file) => file.core).concat(engine);
+}
+
+/**
+ * The boot report the page sends once it has drawn its first frame: `program`
+ * (the program files this browser loaded, named by the loader's own build
+ * config) and `paths` (every same-origin resource loaded by then). `null` when
+ * there is no program or one is not in the manifest: nothing is promised
+ * offline without knowing what the program is.
+ */
+function bootReport(data, manifest) {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.program)) return null;
+  const known = new Set(manifest.files.map((file) => file.path));
+  const program = [];
+  for (const path of data.program.slice(0, USED_MAX)) {
+    if (typeof path !== 'string' || !known.has(path)) return null;
+    if (!program.includes(path)) program.push(path);
+  }
+  if (program.length === 0) return null;
+  return { program, paths: usedPaths(data.paths, manifest) };
+}
+
+/**
+ * The report for a version installed over one from before the boot reports:
+ * its used list, when it holds the app program ("main.dart.*"). The first page
+ * of the new version replaces it with a real one.
+ */
+function bootFromUsed(used) {
+  const program = used.filter((path) => path.startsWith('/main.dart.'));
+  return program.length > 0 ? { program, paths: used } : null;
+}
+
+/** What a boot report requires: the core, the program and what was used. */
+function bootRequirements(manifest, boot) {
+  if (!boot) return null;
+  return requiredFiles(manifest, boot.paths.concat(boot.program), boot.program);
+}
+
+/**
+ * The required files that [hashes] (path -> stored `x-gh-sha256`) does not
+ * cover with the manifest hash. Only copies whose bytes were checked get there.
+ */
+function unverifiedFiles(required, hashes) {
+  return required.filter((file) => hashes.get(file.path) !== file.sha256);
 }
 
 /**
@@ -400,17 +449,25 @@ async function roomFor(bytes) {
 }
 
 /**
- * Pone la marca de completa si el núcleo y las rutas usadas están todos en
- * la caché (cada uno se guardó tras comprobar su huella). La marca va la
- * última.
+ * Writes the complete marker when the boot report of the page is covered: the
+ * core, the app program and every resource it loaded before its first frame,
+ * each stored with the hash of the manifest. Otherwise the marker is dropped,
+ * so it never promises what is not in the cache.
  */
 async function markIfComplete(cache, manifest) {
-  const used = (await readJson(cache, USED_KEY)) || [];
-  const required = requiredFiles(manifest, used);
-  if (!required) return false;
-  for (const file of required) {
-    const hit = await cache.match(file.path);
-    if (!hit || hit.headers.get(HASH_HEADER) !== file.sha256) return false;
+  const required = bootRequirements(manifest, bootReport(await readJson(cache, BOOT_KEY), manifest));
+  let missing = required;
+  if (required) {
+    const hashes = new Map();
+    for (const file of required) {
+      const hit = await cache.match(file.path);
+      if (hit) hashes.set(file.path, hit.headers.get(HASH_HEADER));
+    }
+    missing = unverifiedFiles(required, hashes);
+  }
+  if (!required || missing.length > 0) {
+    await cache.delete(COMPLETE_KEY);
+    return false;
   }
   await cache.put(
     COMPLETE_KEY,
@@ -444,21 +501,35 @@ async function install() {
   if (await isComplete(cache)) return;
   const previous = [];
   let inherited = [];
+  let inheritedBoot = null;
   for (const other of await caches.keys()) {
     if (!other.startsWith(CACHE_PREFIX) || other === name) continue;
     const old = await caches.open(other);
     previous.push(old);
     inherited = inherited.concat((await readJson(old, USED_KEY)) || []);
+    // The boot report of a previous version is inherited as well, so an update
+    // can be complete before the new page reports; the new page refreshes it.
+    const boot = bootReport(await readJson(old, BOOT_KEY), manifest);
+    if (boot) inheritedBoot = boot;
   }
   // Lo que ya usaba este navegador en la versión anterior (su motor), si
   // sigue en el manifiesto nuevo; si no hay lista, solo el núcleo.
   const used = usedPaths(inherited, manifest);
-  const files = requiredFiles(manifest, used) || manifest.files.filter((f) => f.core);
+  if (!inheritedBoot) inheritedBoot = bootFromUsed(used);
+  const base = requiredFiles(manifest, used) || manifest.files.filter((f) => f.core);
+  const files = [];
+  const seen = new Set();
+  for (const file of base.concat(bootRequirements(manifest, inheritedBoot) || [])) {
+    if (seen.has(file.path)) continue;
+    seen.add(file.path);
+    files.push(file);
+  }
   if (!(await roomFor(bytesOf(files)))) throw new Error('not enough storage');
   try {
     await precacheAll(cache, previous, files);
     await cache.put(MANIFEST_KEY, jsonResponse(manifest));
     await cache.put(USED_KEY, jsonResponse(used));
+    if (inheritedBoot) await cache.put(BOOT_KEY, jsonResponse(inheritedBoot));
     await markIfComplete(cache, manifest);
   } catch (error) {
     await caches.delete(name);
@@ -486,6 +557,38 @@ async function ownManifest(cache) {
 let usedQueue = Promise.resolve();
 
 /**
+ * Adds [paths] to the used list and stores the missing ones with their hash.
+ * [response] is the reply that already came for `paths[0]`, if any. Nothing is
+ * stored when there is no room for what is missing.
+ */
+async function storeUsed(cache, manifest, paths, response) {
+  const before = (await readJson(cache, USED_KEY)) || [];
+  const used = usedPaths(before.concat(paths), manifest);
+  const byPath = new Map(manifest.files.map((file) => [file.path, file]));
+  const missing = [];
+  for (const path of used) {
+    const hit = await cache.match(path);
+    if (!hit || hit.headers.get(HASH_HEADER) !== byPath.get(path).sha256) {
+      missing.push(byPath.get(path));
+    }
+  }
+  const index = response ? missing.findIndex((file) => file.path === paths[0]) : -1;
+  if (index >= 0) {
+    // Bajo demanda: la respuesta que ya llegó, si cuadra su huella.
+    const copy = await verified(response, missing[index]);
+    if (copy) {
+      await cache.put(missing[index].path, copy);
+      missing.splice(index, 1);
+    }
+  }
+  if (missing.length > 0) {
+    if (!(await roomFor(bytesOf(missing)))) return;
+    await precacheAll(cache, [], missing);
+  }
+  await cache.put(USED_KEY, jsonResponse(used));
+}
+
+/**
  * Añade [paths] a las rutas usadas, guarda las que falten (con su huella) y
  * pone la marca si ya está todo. Si una no se puede guardar, no hay marca.
  */
@@ -495,30 +598,35 @@ function addUsed(paths, response) {
       const cache = await caches.open(cacheNameFor(BUILD_ID));
       const manifest = await ownManifest(cache);
       if (!manifest) return;
-      const before = (await readJson(cache, USED_KEY)) || [];
-      const used = usedPaths(before.concat(paths), manifest);
-      const byPath = new Map(manifest.files.map((file) => [file.path, file]));
-      const missing = [];
-      for (const path of used) {
-        const hit = await cache.match(path);
-        if (!hit || hit.headers.get(HASH_HEADER) !== byPath.get(path).sha256) {
-          missing.push(byPath.get(path));
+      await storeUsed(cache, manifest, paths, response);
+      await markIfComplete(cache, manifest);
+    })
+    .catch(() => {});
+  return usedQueue;
+}
+
+/**
+ * Takes the boot report of a page that already drew its first frame: its
+ * program and everything it loaded are stored, and the marker is recomputed.
+ * A report this version cannot use leaves no marker at all.
+ */
+function addBoot(data) {
+  usedQueue = usedQueue
+    .then(async () => {
+      const cache = await caches.open(cacheNameFor(BUILD_ID));
+      const manifest = await ownManifest(cache);
+      if (!manifest) return;
+      const boot = bootReport(data, manifest);
+      if (boot) {
+        await cache.put(BOOT_KEY, jsonResponse(boot));
+        try {
+          await storeUsed(cache, manifest, boot.paths.concat(boot.program), null);
+        } catch (_) {
+          // Whatever could not be stored is found again by the marker below.
         }
+      } else {
+        await cache.delete(BOOT_KEY);
       }
-      const index = response ? missing.findIndex((file) => file.path === paths[0]) : -1;
-      if (index >= 0) {
-        // Bajo demanda: la respuesta que ya llegó, si cuadra su huella.
-        const copy = await verified(response, missing[index]);
-        if (copy) {
-          await cache.put(missing[index].path, copy);
-          missing.splice(index, 1);
-        }
-      }
-      if (missing.length > 0) {
-        if (!(await roomFor(bytesOf(missing)))) return;
-        await precacheAll(cache, [], missing);
-      }
-      await cache.put(USED_KEY, jsonResponse(used));
       await markIfComplete(cache, manifest);
     })
     .catch(() => {});
@@ -615,6 +723,7 @@ if (
     if (data.type === 'GH_USED' && Array.isArray(data.paths)) {
       event.waitUntil(addUsed(data.paths.slice(0, USED_MAX)));
     }
+    if (data.type === 'GH_BOOT') event.waitUntil(addBoot(data));
   });
   self.addEventListener('fetch', (event) => {
     const request = event.request;
@@ -647,17 +756,24 @@ if (typeof module === 'object' && module.exports) {
     MIN_FREE_BYTES,
     NETWORK_ONLY,
     SECURITY_HEADERS,
+    BOOT_KEY,
+    COMPLETE_KEY,
     acceptableResponse,
+    bootFromUsed,
+    bootReport,
+    bootRequirements,
     cacheNameFor,
     contentTypeFor,
     fontCacheable,
     fontsToEvict,
     hasRoomFor,
     manifestError,
+    markIfComplete,
     needsRepair,
     USED_MAX,
     bytesOf,
     requiredFiles,
+    unverifiedFiles,
     usedPaths,
     repairHeaders,
     routeFor,

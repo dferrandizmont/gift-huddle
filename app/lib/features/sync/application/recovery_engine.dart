@@ -7,6 +7,7 @@ import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/family_doc.dart';
+import '../../../core/sync/family_candidate.dart' show sha256Hex;
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/legacy_surprise_conversion.dart';
 import '../../../core/sync/model.dart';
@@ -405,12 +406,67 @@ class EngineRecoveryReader implements RecoveryReader {
     );
     await target.family.saveSyncV2(p.identity);
     final source = includePending ? local?.family : null;
+    final openedSlots = <LegacyOpenedSource>[];
     SurpriseMigrationJournal? recovered;
     if (source != null) {
       recovered = await source.readSurpriseMigrationJournal(p.identity);
       final sourceFloor = await source.readCommonFormatFloor();
+      final stored = await source.load();
+      final sourceRegistry = await source.readRegistry(anchor: p.anchor);
+      if (stored != null && sourceRegistry != null) {
+        final sourceView = await sourceRegistry.viewFor(
+          rules: identityRulesForCommonFormat(sourceFloor),
+          me: p.identity.deviceId,
+          mySigningKey: p.deviceKeys.publicKeys.signing,
+          livePeople: livePeopleOf(stored.doc),
+        );
+        final slots = await source.readSlots();
+        final keys = await local!.deviceKeys.readKeyring(p.identity.listId);
+        for (final person in slots.people) {
+          if (person == p.personId) continue;
+          final opened = await openScope(
+            personId: person,
+            slots: slots,
+            keyring: keys,
+            view: sourceView,
+          );
+          if (opened == null) continue;
+          for (final part in opened.parts.values) {
+            final h = part.header;
+            if (part.foreignRecords != 0 ||
+                h.revision >
+                    clock.now().millisecondsSinceEpoch +
+                        kMaxSlotClockSkew.inMilliseconds) {
+              continue;
+            }
+            final writer = sourceView.entitled(h.writer, person)!;
+            final hash = sha256Hex(slots.slotOf(person, h.writer)!.bytes);
+            openedSlots.add(
+              LegacyOpenedSource(
+                sourceId: 'recovery-$hash',
+                syncId: p.identity.syncId,
+                kind: LegacySourceKind.slot,
+                doc: part.doc,
+                personId: person,
+                slot: (
+                  personId: person,
+                  writer: h.writer,
+                  writerRecord: writer.recordDigest,
+                  epoch: h.epoch,
+                  kid: h.kid,
+                  revision: h.revision,
+                  sha256: hash,
+                ),
+                policy: part.policy,
+                writerPersonId: writer.personId,
+                seen: part.seen,
+              ),
+            );
+          }
+        }
+      }
       final legacyDoc = sourceFloor < kCommonEnvelopeV4Version
-          ? (await source.load())!.doc
+          ? stored?.doc
           : null;
       final late = legacyDoc == null
           ? null
@@ -468,6 +524,7 @@ class EngineRecoveryReader implements RecoveryReader {
       keys: p.deviceKeys,
       familyKey: p.familyKey,
       recoverySource: source,
+      recoveryOpenedSlots: openedSlots,
     );
     final auth = V2Auth(
       syncId: p.identity.syncId,

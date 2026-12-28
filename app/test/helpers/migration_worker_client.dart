@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:regalos/core/sync/device_registry.dart';
@@ -23,13 +24,35 @@ class MigrationMetadata {
 
   /// Names of the clients without a connection.
   final offline = <String>{};
+
+  /// Manifest reads that answered stale: each one is a client that tried.
+  int staleReads = 0;
+  final _staleReads = <Completer<String>>[];
+
+  /// A signal that completes with the client of the next stale manifest read.
+  /// It never answers for a read that already happened.
+  Future<String> staleRead() {
+    final signal = Completer<String>();
+    _staleReads.add(signal);
+    return signal.future;
+  }
+
+  /// Records a stale manifest read by the client [name].
+  void recordStaleRead(String name) {
+    staleReads++;
+    for (final signal in _staleReads) {
+      if (!signal.isCompleted) signal.complete(name);
+    }
+    _staleReads.clear();
+  }
 }
 
 /// A client of [FakeWorkerV2], which has no migration routes, that answers
 /// them from [MigrationMetadata] with the same version as the list.
 class MigrationWorkerClient extends SyncV2Client {
   MigrationWorkerClient(this.worker, this.m, String name)
-    : super(
+    : clientName = name,
+      super(
         base: Uri.parse('https://sync.test'),
         sendRequest: (method, uri, {body, headers = const {}}) {
           if (m.offline.contains(name)) {
@@ -41,6 +64,9 @@ class MigrationWorkerClient extends SyncV2Client {
       );
   final FakeWorkerV2 worker;
   final MigrationMetadata m;
+
+  /// The name this client has in the tests.
+  final String clientName;
 
   void bump(V2Auth auth) =>
       worker.setCommonForTesting(auth.syncId, worker.commonOf(auth.syncId));
@@ -58,6 +84,7 @@ class MigrationWorkerClient extends SyncV2Client {
     required int version,
   }) async {
     if (stale(auth, version) || m.stuck) {
+      m.recordStaleRead(clientName);
       return V2MigrationStale(now(auth));
     }
     final snap = (await super.getList(auth) as V2GetOk).snapshot;

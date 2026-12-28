@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/widgets/browser_back_guard.dart';
 import '../../../core/format/money_input.dart';
 import '../../../core/format/short_title.dart';
 import '../../../core/layout/window_class.dart';
@@ -35,12 +36,16 @@ import '../../family/application/family_providers.dart';
 import '../../family/application/wish_service.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/protection_texts.dart';
+import '../../sync/presentation/removed_phone.dart';
 import '../../web_device/application/web_app_provider.dart';
 import '../../web_device/application/web_pending_work.dart';
+import '../../web_device/presentation/web_operation_guard.dart'
+    show webHasFailedLocalSave;
 import 'gift_actions.dart';
 import 'gift_editor_screen.dart'
     show giftEditorAsDialogProvider, kPickerNone, occasionPickerOptions;
 import 'gift_link_actions.dart';
+import 'revoked_notice.dart';
 import 'wish_claim_problem.dart';
 
 const _editorAutofillHints = kIsWeb ? null : <String>[];
@@ -81,16 +86,22 @@ void showWishProblem(
 }) {
   final l10n = AppLocalizations.of(context);
   ref.read(hapticsProvider).medium();
+  // El servicio de la web solo dice «no se ha hecho»: si fue al escribir en
+  // este ordenador, se dice eso.
+  final unstored =
+      result.problem == WishProblem.failed && webHasFailedLocalSave(ref);
   showRegalosSnackBar(
     context,
     SnackBar(
       content: Text(
-        wishProblemText(
-          l10n,
-          result,
-          name: name,
-          web: ref.read(webAppProvider),
-        ),
+        unstored
+            ? l10n.webLocalSaveFailed
+            : wishProblemText(
+                l10n,
+                result,
+                name: name,
+                web: ref.read(webAppProvider),
+              ),
       ),
     ),
   );
@@ -194,15 +205,23 @@ Future<String?> openWishEditor(
   Wish? wish,
   required String recipientId,
   VisibleWishPatch? draft,
-}) => _openFrame<String>(
-  context,
-  (dialog) => WishEditor(
-    wish: wish,
-    recipientId: recipientId,
-    initialDraft: draft,
-    asDialog: dialog,
-  ),
-);
+}) {
+  // Quitado el móvil de la familia no se apuntan deseos nuevos: las pantallas
+  // no lo ofrecen y los atajos de teclado no abren nada.
+  if (wish == null &&
+      ProviderScope.containerOf(context).read(phoneRemovedProvider)) {
+    return Future.value();
+  }
+  return _openFrame<String>(
+    context,
+    (dialog) => WishEditor(
+      wish: wish,
+      recipientId: recipientId,
+      initialDraft: draft,
+      asDialog: dialog,
+    ),
+  );
+}
 
 /// Abre el deseo de otra persona para leerlo y cogerlo.
 ///
@@ -414,12 +433,20 @@ class _WishEditorState extends ConsumerState<WishEditor> {
       widget.wish?.occasionId ?? widget.initialDraft?.occasionId ?? kPickerNone;
   bool _tried = false;
   final _titleKey = GlobalKey();
+  final _titleFocus = FocusNode(debugLabel: 'WishTitle');
   final _errorReveal = ErrorReveal();
   bool _busy = false;
   bool _closing = false;
   late final String _initial;
   Object? _workToken;
   WebPendingWork? _pendingWork;
+  BrowserBackGuard? _backGuard;
+
+  /// Atrás del navegador: cierra lo de arriba (un selector, un diálogo o el
+  /// propio editor, que pregunta antes).
+  void _onBrowserBack() {
+    if (mounted) Navigator.of(context, rootNavigator: true).maybePop();
+  }
 
   @override
   void initState() {
@@ -431,6 +458,10 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     _initial = widget.initialDraft == null
         ? _signature()
         : ['', kPickerNone, '', '', ''].join('\u0001');
+    if (ref.read(webAppProvider)) {
+      _backGuard = ref.read(browserBackGuardProvider);
+      _backGuard!.hold(_onBrowserBack);
+    }
   }
 
   bool get _isNew => widget.wish == null;
@@ -457,8 +488,10 @@ class _WishEditorState extends ConsumerState<WishEditor> {
 
   @override
   void dispose() {
+    _backGuard?.release(_onBrowserBack);
     final token = _workToken;
     if (token != null) _pendingWork?.unregister(token);
+    _titleFocus.dispose();
     _title.dispose();
     _size.dispose();
     _url.dispose();
@@ -501,7 +534,7 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     setState(() => _tried = true);
     if (_title.text.trim().isEmpty) {
       ref.read(hapticsProvider).medium();
-      unawaited(_errorReveal.show(_titleKey));
+      unawaited(_errorReveal.show(_titleKey, focus: _titleFocus));
       return;
     }
     setState(() => _busy = true);
@@ -576,7 +609,10 @@ class _WishEditorState extends ConsumerState<WishEditor> {
           key: _titleKey,
           autofillHints: _editorAutofillHints,
           controller: _title,
-          autofocus: _isNew,
+          focusNode: _titleFocus,
+          // Solo al abrir: tras un guardado que no sale, el campo que vuelve a
+          // montarse al subir la lista no reabre el teclado.
+          autofocus: _isNew && !_tried,
           textCapitalization: TextCapitalization.sentences,
           textInputAction: TextInputAction.next,
           decoration: InputDecoration(
@@ -935,6 +971,9 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
   final _plannedKey = GlobalKey();
   final _actualKey = GlobalKey();
   final _urlKey = GlobalKey();
+  final _plannedFocus = FocusNode(debugLabel: 'PlanPlanned');
+  final _actualFocus = FocusNode(debugLabel: 'PlanActual');
+  final _urlFocus = FocusNode(debugLabel: 'PlanUrl');
   final _errorReveal = ErrorReveal();
   bool _busy = false;
   bool _closing = false;
@@ -996,18 +1035,11 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
   }
 
   void _revokeAccess() {
-    final l10n = AppLocalizations.of(context);
-    final messenger = ScaffoldMessenger.of(context);
-    final style = regalosSnackBarStyle(context);
-    final notice = regalosSnackBar(
+    // Antes de vaciar los campos: si había cambios sin guardar, se dice.
+    final notice = revokedNotice(
       context,
-      SnackBar(
-        content: Text(
-          ref.read(webAppProvider)
-              ? l10n.giftNoLongerVisibleWeb
-              : l10n.giftNoLongerVisible,
-        ),
-      ),
+      web: ref.read(webAppProvider),
+      lost: _initial != null && _signature() != _initial,
     );
     for (final c in [_planned, _actual, _store, _purchaseUrl, _note]) {
       c.clear();
@@ -1022,9 +1054,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     } else if (route != null && route.isActive) {
       Navigator.of(context).removeRoute(route);
     }
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(notice, snackBarAnimationStyle: style);
+    notice();
   }
 
   String _signature() => [
@@ -1086,6 +1116,9 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
   void dispose() {
     final token = _workToken;
     if (token != null) _pendingWork?.unregister(token);
+    _plannedFocus.dispose();
+    _actualFocus.dispose();
+    _urlFocus.dispose();
     _planned.dispose();
     _actual.dispose();
     _store.dispose();
@@ -1109,11 +1142,12 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
     if (_bad(_planned) || _bad(_actual) || _badUrl) {
       ref.read(hapticsProvider).medium();
       // El primero que falla, de arriba abajo.
-      unawaited(
-        _errorReveal.show(
-          _bad(_planned) ? _plannedKey : (_bad(_actual) ? _actualKey : _urlKey),
-        ),
-      );
+      final (key, focus) = _bad(_planned)
+          ? (_plannedKey, _plannedFocus)
+          : (_bad(_actual)
+                ? (_actualKey, _actualFocus)
+                : (_urlKey, _urlFocus));
+      unawaited(_errorReveal.show(key, focus: focus));
       return true;
     }
     return false;
@@ -1432,8 +1466,12 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                       key: _plannedKey,
                       autofillHints: _editorAutofillHints,
                       controller: _planned,
+                      focusNode: _plannedFocus,
                       keyboardType: moneyKeyboard,
                       inputFormatters: moneyInputFormatters,
+                      onChanged: (_) {
+                        if (_tried) setState(() {});
+                      },
                       decoration: InputDecoration(
                         labelText: l10n.giftFieldPlanned,
                         suffixText: '€',
@@ -1450,8 +1488,12 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                       key: _actualKey,
                       autofillHints: _editorAutofillHints,
                       controller: _actual,
+                      focusNode: _actualFocus,
                       keyboardType: moneyKeyboard,
                       inputFormatters: moneyInputFormatters,
+                      onChanged: (_) {
+                        if (_tried) setState(() {});
+                      },
                       decoration: InputDecoration(
                         labelText: l10n.giftFieldActualPrice,
                         suffixText: '€',
@@ -1476,6 +1518,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
                 key: _urlKey,
                 autofillHints: _editorAutofillHints,
                 controller: _purchaseUrl,
+                focusNode: _urlFocus,
                 keyboardType: TextInputType.url,
                 autocorrect: false,
                 onChanged: (_) => setState(() {}),

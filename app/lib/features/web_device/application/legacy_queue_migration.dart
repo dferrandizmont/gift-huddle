@@ -413,9 +413,9 @@ FamilyDoc rg4DeltaOn(PendingEntry entry, FamilyDoc base) {
     final recipient = base
         .record(Collections.surprises, record.id)
         ?.fields['recipientId'];
-    final expected = <String>{
-      ...?entry.giftPeople[record.id], ?entry.legacyInboxPerson,
-    };
+    final expected =
+        entry.giftPeople[record.id]?.toSet() ??
+        {?entry.legacyInboxPerson};
     if (recipient?.value is String &&
         expected.length == 1 &&
         expected.contains(recipient!.value)) {
@@ -439,11 +439,27 @@ FamilyDoc rg4DeltaOn(PendingEntry entry, FamilyDoc base) {
 /// considera cubierta.
 bool isEntryCoveredByConfirmedRg4(
   PendingEntry entry,
-  FamilyDoc confirmedRg4,
-) {
+  FamilyDoc confirmedRg4, {
+  Set<(String, String)> confirmedGiftTombstones = const {},
+}) {
   if (entry.setAside || entry.publishAfter != null) return false;
   if (entry.delta.collections.values.every((m) => m.isEmpty)) return false;
   final delta = rg4DeltaOn(entry, confirmedRg4);
+  // A gift tombstone may be the source half of a move.
+  for (final collection in [Collections.gifts, Collections.surprises]) {
+    for (final record in delta.recordsIn(collection)) {
+      final saved = confirmedRg4.record(collection, record.id);
+      if (record.isDeleted || saved == null || !saved.isDeleted) continue;
+      final deleted = saved.field(kDeletedField)!.stamp;
+      if (!entry.newGifts.contains(record.id) ||
+          !confirmedGiftTombstones.contains((collection, record.id)) ||
+          record.fields.values.any(
+            (field) => field.stamp.compareTo(deleted) >= 0,
+          )) {
+        return false;
+      }
+    }
+  }
   if (confirmedRg4.covers(delta)) return true;
   if (confirmedRg4.listId != delta.listId) return false;
   return delta.collections.entries.every(
@@ -467,6 +483,38 @@ bool isEntryCoveredByConfirmedRg4(
           );
     }),
   );
+}
+
+/// Finds queued deletions whose stamp and complete effect are on the server.
+Set<(String, String)> confirmedLocalGiftTombstones(
+  Iterable<PendingEntry> newestFirst,
+  FamilyDoc confirmed,
+) {
+  final tombstones = <(String, String)>{};
+  for (final entry in newestFirst) {
+    final ends = <(String, String)>{};
+    for (final collection in [Collections.gifts, Collections.surprises]) {
+      for (final record in entry.delta.recordsIn(collection)) {
+        if (!record.isDeleted) continue;
+        final saved = confirmed.record(collection, record.id);
+        if (saved != null &&
+            saved.isDeleted &&
+            saved.field(kDeletedField)!.stamp ==
+                record.field(kDeletedField)!.stamp) {
+          ends.add((collection, record.id));
+        }
+      }
+    }
+    if (ends.isNotEmpty &&
+        isEntryCoveredByConfirmedRg4(
+          entry,
+          confirmed,
+          confirmedGiftTombstones: tombstones,
+        )) {
+      tombstones.addAll(ends);
+    }
+  }
+  return tombstones;
 }
 
 /// Reconcilia todas las entradas de la cola web al cruzar (o reabrir) RG 4:

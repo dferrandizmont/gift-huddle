@@ -30,7 +30,7 @@ import '../../recovery/presentation/recovery_screen.dart' show recoveryRowValue;
 import '../../sharing/presentation/connection_help.dart';
 import '../../sync/application/family_device_rows.dart';
 import '../../sync/application/recovery_providers.dart'
-    show recoveryStatusProvider;
+    show recoveryDepartureNoticeProvider, recoveryStatusProvider;
 import '../../sync/application/sync_controller.dart';
 import '../../sync/domain/sync_status.dart';
 import '../../sync/presentation/sync_texts.dart';
@@ -168,7 +168,12 @@ class SettingsScreen extends ConsumerWidget {
     final isWeb = ref.watch(webAppProvider);
     final paired = ref.watch(familyStateProvider)?.paired ?? false;
     final sync = ref.watch(syncControllerProvider);
-    final syncShort = syncShortText(l10n, sync);
+    // Con «Móviles de la familia» abierto al lado, el «Sincronizando…» lo dice
+    // su tarjeta: la fila no lo repite.
+    final syncShort =
+        panes && selectedId == 'share' && sync.phase == SyncPhase.syncing
+        ? null
+        : syncShortText(l10n, sync);
     // Cuántos móviles hay: el mismo criterio que «Móviles de la familia»
     // (`share_screen.dart`). En v2 sale del registro firmado (la web cuenta);
     // si retiraron este móvil, es solo este; mientras el registro carga o
@@ -384,6 +389,11 @@ class SettingsScreen extends ConsumerWidget {
                           value: recoveryRowValue(
                             l10n,
                             ref.watch(recoveryStatusProvider),
+                            departed:
+                                ref
+                                    .watch(recoveryDepartureNoticeProvider)
+                                    .value !=
+                                null,
                           ),
                         ),
                       ]),

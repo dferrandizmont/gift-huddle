@@ -58,6 +58,7 @@ final giftsNoticeProvider = Provider.autoDispose<GiftsNotice>((ref) {
     GiftsReadState.ready => GiftsNotice.ready,
     _ when !due => GiftsNotice.holding,
     GiftsReadState.updating => GiftsNotice.updating,
-    GiftsReadState.unavailable => GiftsNotice.unavailable,
+    GiftsReadState.unavailable ||
+    GiftsReadState.reconnectRequired => GiftsNotice.unavailable,
   };
 });

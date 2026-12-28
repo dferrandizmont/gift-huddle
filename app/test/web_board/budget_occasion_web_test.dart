@@ -146,6 +146,55 @@ const _budgets = <String, int?>{'seed-santa': 15000, 'seed-kings': 30000};
 void main() {
   setUpAll(loadInter);
 
+  screenTest(
+    'la web descuenta una sola vez el precio real de un regalo decidido',
+    (tester, phone) async {
+      await _mount(tester, phone);
+      await tester.runAsync(() async {
+        final c = familyOf(phone);
+        await c.upsertOccasion(
+          const Occasion(
+            id: 'fiesta',
+            kind: OccasionKind.custom,
+            rawKind: 'custom',
+            name: 'Fiesta',
+            month: 12,
+            day: 1,
+            recurring: true,
+            archived: false,
+            budgetCents: 10000,
+          ),
+        );
+        await c.upsertGift(
+          const Gift(
+            id: 'paid',
+            recipientId: 'nora',
+            giverId: 'us',
+            occasionId: 'fiesta',
+            title: 'Libro',
+            status: GiftStatus.decided,
+            rawStatus: 'decided',
+            plannedCents: 4000,
+            actualCents: 3500,
+            surprise: false,
+            year: 2026,
+          ),
+        );
+      });
+      await _openBudget(tester, phone);
+      final budget = phone.container.read(budgetProvider).budgeted;
+      expect(budget.spentCents, 3500);
+      expect(budget.pendingCents, 0);
+      expect(budget.leftIfBoughtCents, 6500);
+      expect(
+        find.bySemanticsLabel(eur('Si compras lo que falta, te quedarás con 65 €')),
+        findsOneWidget,
+      );
+    },
+    overrides: _web(),
+    size: const Size(1440, 1000),
+  );
+
   for (final size in const [Size(1440, 1000), Size(800, 1100)]) {
     final at = '${size.width.toInt()}';
 
@@ -969,7 +1018,7 @@ void main() {
         );
         await settle(tester);
         expect(_path(phone), '/occasions/vieja');
-        expect(find.text('Fiesta de Leo'), findsWidgets);
+        expect(find.text('Fiesta de Leo 2024'), findsWidgets);
         final strip = tester.widget<BoardOccasionStrip>(
           find.byType(BoardOccasionStrip),
         );

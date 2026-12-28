@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../../../core/sync/access_policy.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
@@ -26,7 +28,13 @@ const _maxMoves = 16;
 
 /// What [planGiftMoves] decided for one entry.
 final class GiftMovePlan {
-  const GiftMovePlan(this.entry, {this.lost = false, this.ids = const {}});
+  const GiftMovePlan(
+    this.entry, {
+    this.lost = false,
+    this.ids = const {},
+    this.hold,
+    this.waitingIds = const {},
+  });
 
   /// The entry as it can be published now; null when nothing is left to send.
   final PendingEntry? entry;
@@ -38,13 +46,19 @@ final class GiftMovePlan {
   /// The IDs this entry had promised to later entries of the queue and the
   /// gift each one is now (null: none).
   final Map<String, String?> ids;
+
+  final GiftMoveHold? hold;
+  final Set<String> waitingIds;
 }
+
+enum GiftMoveHold { inbox, recipientConflict, unlocatedSource }
 
 /// Whether [entry] was set aside only because it changes who a gift is for.
 /// Versions up to 1.0.17 queued it as an edit of `recipientId`, which no
 /// common can take once either person is protected.
 bool isSetAsideGiftMove(PendingEntry entry) =>
-    entry.setAside && _movedRecords(entry).isNotEmpty;
+    entry.setAside &&
+    (entry.moves.isNotEmpty || _movedRecords(entry).isNotEmpty);
 
 /// The records of [entry] that ask for another person in place, as the family
 /// controller writes them.
@@ -91,6 +105,7 @@ GiftMovePlan? planGiftMoves(
   PersonView view, {
   required String node,
   Map<String, String?> moved = const {},
+  Set<String> inboxGifts = const {},
 }) {
   final inPlace = _movedRecords(entry);
   if (inPlace.isEmpty && entry.moves.isEmpty) return null;
@@ -104,6 +119,7 @@ GiftMovePlan? planGiftMoves(
   final moves = <String, GiftMove>{};
   final ids = <String, String?>{};
   var lost = false;
+  GiftMoveHold? hold;
 
   void put(String collection, SyncRecord record, String person) {
     (collections[collection] ??= {})[record.id] = record;
@@ -119,13 +135,31 @@ GiftMovePlan? planGiftMoves(
 
   void plan(String promised, GiftMove move, SyncRecord wanted) {
     final to = move.toPerson;
-    final now = _currentGift(base, view, move);
+    final now = _currentGift(
+      base,
+      view,
+      id: move.fromId,
+      person: move.fromPerson,
+      salt: move.salt,
+      preferredPerson: to,
+    );
     if (now == null) {
+      if (inboxGifts.contains(move.fromId) &&
+          !base.hasGiftRecipientConflict(move.fromId) &&
+          base.record(Collections.gifts, move.fromId) == null &&
+          base.record(Collections.surprises, move.fromId) == null) {
+        hold ??= GiftMoveHold.inbox;
+        return;
+      }
       lost = true;
       ids[promised] = null;
       return;
     }
     final (:collection, :record) = now;
+    if (record == null) {
+      hold = GiftMoveHold.recipientConflict;
+      return;
+    }
     final person = record['recipientId']! as String;
     final asked = wanted.field('recipientId')!;
     final canMove =
@@ -158,14 +192,23 @@ GiftMovePlan? planGiftMoves(
       };
       ids[promised] = record.id;
       if (edits.isEmpty) return;
-      put(collection, SyncRecord(id: record.id, fields: edits), person);
+      put(collection!, SyncRecord(id: record.id, fields: edits), person);
       if (moving) giftPeople[record.id] = [person, to];
+      return;
+    }
+    if (base.hasGiftRecipientConflict(id)) {
+      if (_visibleConflict(base, view, id)) {
+        hold = GiftMoveHold.recipientConflict;
+      } else {
+        lost = true;
+        ids[promised] = null;
+      }
       return;
     }
     final target = public ? Collections.gifts : Collections.surprises;
     final stamp = _after(record, asked.stamp, node);
     put(
-      collection,
+      collection!,
       SyncRecord(
         id: record.id,
         fields: {
@@ -201,11 +244,19 @@ GiftMovePlan? planGiftMoves(
       fromId: moved[record.id] ?? record.id,
       fromPerson: entry.giftPeople[record.id]!.firstWhere((p) => p != to),
       toPerson: to,
+      salt: entry.giftSourceSalts[record.id],
     );
     take(record.id);
     plan(record.id, move, record);
   }
 
+  if (hold != null) {
+    return GiftMovePlan(
+      null,
+      hold: hold,
+      waitingIds: Set.unmodifiable({...inPlace.keys, ...entry.moves.keys}),
+    );
+  }
   collections.removeWhere((_, records) => records.isEmpty);
   final empty = collections.values.every((records) => records.isEmpty);
   return GiftMovePlan(
@@ -225,6 +276,96 @@ GiftMovePlan? planGiftMoves(
     lost: lost,
     ids: ids,
   );
+}
+
+/// Retargets field edits to a visible successor of the gift they started on.
+PendingEntry rebaseMovedGiftEdits(
+  PendingEntry entry,
+  FamilyDoc base,
+  PersonView view,
+) {
+  if (entry.setAside ||
+      !entry.commonV4 ||
+      entry.moves.isNotEmpty ||
+      entry.publishAfter != null) {
+    return entry;
+  }
+  final ids = <String, String>{};
+  for (final collection in [Collections.gifts, Collections.surprises]) {
+    for (final record in entry.delta.recordsIn(collection)) {
+      final people = entry.giftPeople[record.id];
+      if (people == null ||
+          people.length != 1 ||
+          view.giftCollection(record.id) == collection ||
+          view.ownPeople.contains(people.single) ||
+          record.isDeleted ||
+          record.fields.containsKey('recipientId') ||
+          record.fields.keys.any(_placeFields.contains) ||
+          entry.newGifts.contains(record.id)) {
+        continue;
+      }
+      final now = _currentGift(
+        base,
+        view,
+        id: record.id,
+        person: people.single,
+        salt: entry.giftSourceSalts[record.id],
+      );
+      if (now?.record case final SyncRecord successor) {
+        ids[record.id] = successor.id;
+      }
+    }
+  }
+  if (ids.isEmpty) return entry;
+  return followMovedGifts(entry, ids, view)!;
+}
+
+/// Whether [entry] only edits gifts or reservations that are gone: there is
+/// nothing left to change, as on a phone. Decided from [view] alone, so a gift
+/// that is now for this web's own person looks like a deleted one. A gift that
+/// has not arrived yet is not gone.
+bool editsOnlyGoneGifts(PendingEntry entry, FamilyDoc base, PersonView view) {
+  if (!entry.commonV4 ||
+      entry.setAside ||
+      entry.publishAfter != null ||
+      entry.moves.isNotEmpty ||
+      entry.newGifts.isNotEmpty ||
+      entry.newPlans.isNotEmpty) {
+    return false;
+  }
+  var edits = 0;
+  for (final MapEntry(key: collection, value: records)
+      in entry.delta.collections.entries) {
+    for (final record in records.values) {
+      edits++;
+      if (record.isDeleted || base.record(collection, record.id) == null) {
+        return false;
+      }
+      if (collection == Collections.wishPlans) {
+        if (view.doc.record(collection, record.id)?.isDeleted == false) {
+          return false;
+        }
+        continue;
+      }
+      final people = entry.giftPeople[record.id];
+      if ((collection != Collections.gifts &&
+              collection != Collections.surprises) ||
+          record.fields.containsKey('recipientId') ||
+          people == null ||
+          people.length != 1 ||
+          _currentGift(
+                base,
+                view,
+                id: record.id,
+                person: people.single,
+                salt: entry.giftSourceSalts[record.id],
+              ) !=
+              null) {
+        return false;
+      }
+    }
+  }
+  return edits > 0;
 }
 
 /// [entry] with the gifts of [ids] under the ID each one has now in [view]. A
@@ -250,6 +391,7 @@ PendingEntry? followMovedGifts(
         collection.key: collection.value,
   };
   final giftPeople = Map<String, List<String>>.of(entry.giftPeople);
+  final giftSourceSalts = Map<String, String>.of(entry.giftSourceSalts);
   final moves = Map<String, GiftMove>.of(entry.moves);
   for (final collection in [Collections.gifts, Collections.surprises]) {
     for (final record
@@ -260,6 +402,7 @@ PendingEntry? followMovedGifts(
         continue;
       }
       giftPeople.remove(record.id);
+      giftSourceSalts.remove(record.id);
       final id = ids[record.id];
       final now = id == null ? null : view.giftRecord(id);
       if (now == null) continue;
@@ -270,6 +413,9 @@ PendingEntry? followMovedGifts(
         fields: record.fields,
       );
       giftPeople[id] = [person, if (to is String && to != person) to];
+      if (now[kPublishSaltField] case final String salt) {
+        giftSourceSalts[id] = salt;
+      }
     }
   }
   for (final move in entry.moves.entries) {
@@ -297,16 +443,18 @@ PendingEntry? followMovedGifts(
       : entry.copyWith(
           delta: FamilyDoc(listId: entry.delta.listId, collections: placed),
           giftPeople: giftPeople,
+          giftSourceSalts: giftSourceSalts,
           moves: moves,
         );
 }
 
-/// Whether [a] and [b] would publish exactly the same.
+/// Whether [a] and [b] carry the same planned change.
 bool sameGiftMoveEntry(PendingEntry a, PendingEntry b) =>
     a.setAside == b.setAside &&
     a.commonV4 == b.commonV4 &&
     canonicalJsonOf(a.delta.toJson()) == canonicalJsonOf(b.delta.toJson()) &&
     canonicalJsonOf(a.giftPeople) == canonicalJsonOf(b.giftPeople) &&
+    canonicalJsonOf(a.giftSourceSalts) == canonicalJsonOf(b.giftSourceSalts) &&
     canonicalJsonOf({
           for (final move in a.moves.entries) move.key: move.value.toJson(),
         }) ==
@@ -314,21 +462,25 @@ bool sameGiftMoveEntry(PendingEntry a, PendingEntry b) =>
           for (final move in b.moves.entries) move.key: move.value.toJson(),
         });
 
-/// The live gift that [move] starts from as it is in [base] now, or where
+/// The live gift with [id] in [base] now, or where
 /// another device has taken it since. Only what [view] shows: a gift that
 /// went to this web's own person looks exactly like a deleted one.
-({String collection, SyncRecord record})? _currentGift(
+/// A result without a record denotes a visible recipient conflict.
+({String? collection, SyncRecord? record})? _currentGift(
   FamilyDoc base,
-  PersonView view,
-  GiftMove move,
-) {
+  PersonView view, {
+  required String id,
+  required String person,
+  String? salt,
+  String? preferredPerson,
+}) {
   final people = [
-    move.toPerson,
+    ?preferredPerson,
     for (final person in livePeopleOf(base).toList()..sort())
-      if (person != move.toPerson) person,
+      if (person != preferredPerson) person,
   ];
   final seen = <String>{};
-  var level = [(id: move.fromId, person: move.fromPerson, salt: move.salt)];
+  var level = [(id: id, person: person, salt: salt)];
   for (var i = 0; i < _maxMoves && level.isNotEmpty; i++) {
     final next = <({String id, String person, String? salt})>[];
     for (final at in level) {
@@ -336,6 +488,11 @@ bool sameGiftMoveEntry(PendingEntry a, PendingEntry b) =>
       final collection = view.giftCollection(at.id);
       if (collection != null) {
         return (collection: collection, record: view.giftRecord(at.id)!);
+      }
+      if (base.hasGiftRecipientConflict(at.id)) {
+        return _visibleConflict(base, view, at.id)
+            ? (collection: null, record: null)
+            : null;
       }
       for (final person in people) {
         final id = person == at.person
@@ -355,7 +512,8 @@ bool sameGiftMoveEntry(PendingEntry a, PendingEntry b) =>
                 toPerson: person,
               );
         if (!view.ownPeople.contains(person) &&
-            (base.record(Collections.surprises, id) != null ||
+            (base.hasGiftRecipientConflict(id) ||
+                base.record(Collections.surprises, id) != null ||
                 base.record(Collections.gifts, id) != null)) {
           next.add((id: id, person: person, salt: null));
         }
@@ -364,6 +522,34 @@ bool sameGiftMoveEntry(PendingEntry a, PendingEntry b) =>
     level = next;
   }
   return null;
+}
+
+bool _visibleConflict(FamilyDoc base, PersonView view, String id) {
+  final people = <Object?>{
+    for (final collection in [Collections.gifts, Collections.surprises])
+      if (base.record(collection, id) case final SyncRecord gift
+          when !gift.isDeleted)
+        gift['recipientId'],
+  };
+  final archived = base.record(Collections.surpriseConflicts, id);
+  if (archived != null) {
+    for (final field in archived.fields.values) {
+      if (field.value is! String) return false;
+      try {
+        final value = jsonDecode(field.value as String);
+        if (value case {'recipientId': [final String person, _]}) {
+          people.add(person);
+        } else {
+          return false;
+        }
+      } on FormatException {
+        return false;
+      }
+    }
+  }
+  final live = livePeopleOf(base);
+  return people.length >= 2 &&
+      people.every((p) => live.contains(p) && !view.ownPeople.contains(p));
 }
 
 /// Every field of [record] and [wanted], the newest of each, without the ones

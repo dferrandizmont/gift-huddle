@@ -205,6 +205,27 @@ void main() {
   Future<void> wait(int millis) =>
       Future<void>.delayed(Duration(milliseconds: millis));
 
+  /// Rounds until a client reads a stale manifest: the proof that it asked
+  /// the service to migrate. Null when [limit] passes without any attempt.
+  Future<String?> attemptWithin(
+    Duration limit,
+    Future<void> Function() round,
+  ) async {
+    String? who;
+    unawaited(migration.staleRead().then((name) => who = name));
+    final watch = Stopwatch()..start();
+    while (who == null && watch.elapsed < limit) {
+      await round();
+    }
+    return who;
+  }
+
+  /// The gift as this phone paints it.
+  Gift giftOf(FakePhone p, String id) => p.container
+      .read(familyFullViewProvider)
+      .allGifts
+      .singleWhere((gift) => gift.id == id);
+
   Future<void> gift(FakePhone p, String id, {required String to}) async {
     expect(
       await family(p).upsertGift(
@@ -381,13 +402,26 @@ void main() {
       await shown();
       final screen = _Screen(a, own: 'aritz', other: 'nora');
       migration.offline.clear();
-      final watch = Stopwatch()..start();
-      while (watch.elapsed < Duration(seconds: stuck ? 12 : 60) &&
-          (stuck || await floor(a) != kCommonEnvelopeV4Version)) {
+      Future<void> round() async {
         await sync(a).syncNow();
         await sync(b).syncNow();
         await web.requestSync();
         await wait(500);
+      }
+
+      if (stuck) {
+        // The service answers stale: the phones still have to ask.
+        final attempt = await attemptWithin(const Duration(seconds: 20), round);
+        expect(attempt, isNotNull, reason: 'nobody asked for the migration');
+        // While it cannot advance, the list stays where it was.
+        expect(await floor(a), lessThan(kCommonEnvelopeV4Version));
+        expect(await floor(b), lessThan(kCommonEnvelopeV4Version));
+        screen.expectSteady({'g0', 'g1', 'g2'});
+      }
+      final watch = Stopwatch()..start();
+      while (watch.elapsed < Duration(seconds: stuck ? 12 : 60) &&
+          (stuck || await floor(a) != kCommonEnvelopeV4Version)) {
+        await round();
       }
       final cut = await floor(a) == kCommonEnvelopeV4Version;
       printOnFailure('cut: $cut');
@@ -395,52 +429,72 @@ void main() {
       await family(a).setGiftStatus('g1', GiftStatus.delivered);
       await wait(1500);
       screen.expectSteady({'g0', 'g1', 'g2'});
-      if (!stuck) expect(cut, isTrue);
+      if (!stuck) {
+        expect(cut, isTrue);
+      } else {
+        // Unblocked: both phones cut over and keep the concurrent edit.
+        migration.stuck = false;
+        await eventually(
+          () async {
+            await round();
+            return await floor(a) == kCommonEnvelopeV4Version &&
+                await floor(b) == kCommonEnvelopeV4Version;
+          },
+          timeout: const Duration(seconds: 60),
+          reason: 'the cut',
+        );
+        await wait(1500);
+        expect(giftOf(a, 'g1').status, GiftStatus.delivered);
+        screen.expectSteady({'g0', 'g1', 'g2'});
+      }
     });
   }
 
-  test('a change set aside in a linked browser does not hold the cut back', () async {
-    final web = await linkBrowser();
-    await shown();
-    // Published browsers keep here what they could not send.
-    final before = web.candidate!;
-    final aside = await web.queue.add(
-      FamilyDoc.empty(before.listId).set(
-        HlcClock(node: web.auth.deviceId, last: before.maxStamp),
-        Collections.gifts,
-        'g0',
-        {'title': 'Web g0'},
-      ),
-      giftPeople: const {
-        'g0': ['nora'],
-      },
-      setAside: true,
-    );
-    await a.container.read(_accept.future);
-    await b.container.read(_accept.future);
-    await web.acceptRg4PrivacyNotice();
-    final watch = Stopwatch()..start();
-    while (watch.elapsed < const Duration(seconds: 60) &&
-        await floor(a) != kCommonEnvelopeV4Version) {
-      await sync(a).syncNow();
-      await sync(b).syncNow();
+  test(
+    'a change set aside in a linked browser does not hold the cut back',
+    () async {
+      final web = await linkBrowser();
+      await shown();
+      // Published browsers keep here what they could not send.
+      final before = web.candidate!;
+      final aside = await web.queue.add(
+        FamilyDoc.empty(before.listId).set(
+          HlcClock(node: web.auth.deviceId, last: before.maxStamp),
+          Collections.gifts,
+          'g0',
+          {'title': 'Web g0'},
+        ),
+        giftPeople: const {
+          'g0': ['nora'],
+        },
+        setAside: true,
+      );
+      await a.container.read(_accept.future);
+      await b.container.read(_accept.future);
+      await web.acceptRg4PrivacyNotice();
+      final watch = Stopwatch()..start();
+      while (watch.elapsed < const Duration(seconds: 60) &&
+          await floor(a) != kCommonEnvelopeV4Version) {
+        await sync(a).syncNow();
+        await sync(b).syncNow();
+        await web.requestSync();
+        await wait(100);
+      }
+      expect(await floor(a), kCommonEnvelopeV4Version);
+      // Nothing of it leaves the browser, and it is not lost.
       await web.requestSync();
-      await wait(100);
-    }
-    expect(await floor(a), kCommonEnvelopeV4Version);
-    // Nothing of it leaves the browser, and it is not lost.
-    await web.requestSync();
-    expect((await web.queue.entries()).map((e) => e.id), [aside]);
-    expect(web.setAsideCount, 1);
-    expect(
-      a.container
-          .read(familyViewProvider)
-          .allGifts
-          .singleWhere((g) => g.id == 'g0')
-          .title,
-      'Regalo g0',
-    );
-  });
+      expect((await web.queue.entries()).map((e) => e.id), [aside]);
+      expect(web.setAsideCount, 1);
+      expect(
+        a.container
+            .read(familyViewProvider)
+            .allGifts
+            .singleWhere((g) => g.id == 'g0')
+            .title,
+        'Regalo g0',
+      );
+    },
+  );
 
   test('the cut to RG 4 never empties the lists', () async {
     await pendingSlotAndCut();
@@ -477,14 +531,42 @@ void main() {
     );
     addTearDown(sub.close);
     migration.offline.clear();
-    // Each round gives up after four attempts; the next has a new engine.
-    for (var round = 0; round < 6; round++) {
+    Future<void> round() async {
       await sync(a).syncNow();
       await wait(100);
     }
+
+    // The service answers stale: the phone still has to ask.
+    final attempt = await attemptWithin(const Duration(seconds: 20), round);
+    expect(attempt, isNotNull, reason: 'the phone never asked to migrate');
+    // Each round gives up after four attempts; the next has a new engine.
+    for (var i = 0; i < 5; i++) {
+      await round();
+    }
+    // While it cannot advance, the list stays where it was.
+    expect(await floor(a), lessThan(kCommonEnvelopeV4Version));
+    expect(await floor(b), lessThan(kCommonEnvelopeV4Version));
+    screen.expectSteady({'g0', 'g1', 'g2'});
+    expect(states, everyElement(GiftsReadState.ready));
     await family(a).setGiftStatus('g1', GiftStatus.delivered);
     await wait(1500);
     expect(await floor(a), lessThan(kCommonEnvelopeV4Version));
+    screen.expectSteady({'g0', 'g1', 'g2'});
+    expect(states, everyElement(GiftsReadState.ready));
+    // Unblocked: both phones cut over and keep the concurrent edit.
+    migration.stuck = false;
+    await eventually(
+      () async {
+        await sync(a).syncNow();
+        await sync(b).syncNow();
+        return await floor(a) == kCommonEnvelopeV4Version &&
+            await floor(b) == kCommonEnvelopeV4Version;
+      },
+      timeout: const Duration(seconds: 60),
+      reason: 'the cut',
+    );
+    await wait(1500);
+    expect(giftOf(a, 'g1').status, GiftStatus.delivered);
     screen.expectSteady({'g0', 'g1', 'g2'});
     expect(states, everyElement(GiftsReadState.ready));
   });
@@ -498,9 +580,13 @@ void main() {
       migration.offline.clear();
       SurpriseMigrationStatus status() =>
           a.container.read(surpriseMigrationStatusProvider);
+      // B announces the format and closes the app before it answers. A hears
+      // nothing until then, or both could finish the change first.
+      migration.offline.add('a');
       await sync(b).syncNow();
-      // B announces the format and closes the app before it answers.
-      migration.offline.add('b');
+      migration.offline
+        ..add('b')
+        ..remove('a');
       for (
         var i = 0;
         i < 20 && status() != SurpriseMigrationStatus.waiting;
