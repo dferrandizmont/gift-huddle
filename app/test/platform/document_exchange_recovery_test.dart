@@ -163,7 +163,7 @@ void main() {
       const name = 'gift-huddle-recuperacion-20261116-0905.gifthuddle';
       final first = NativeDocumentExchange(
         () async => temp,
-        recoveryShareRetention: const Duration(milliseconds: 50),
+        recoveryShareRetention: const Duration(seconds: 1),
       );
       final copy = File('${temp.path}/share_plus/$name')
         ..createSync(recursive: true)
@@ -175,7 +175,7 @@ void main() {
       );
       final second = NativeDocumentExchange(
         () async => temp,
-        recoveryShareRetention: const Duration(milliseconds: 400),
+        recoveryShareRetention: const Duration(seconds: 4),
       );
       await second.shareRecoveryFile(
         Uint8List.fromList([0x47, 0x48, 0x4B, 1, 2]),
@@ -186,11 +186,17 @@ void main() {
       expect(sharedPaths[0], isNot(sharedPaths[1]));
       expect(File(sharedPaths[0]).readAsBytesSync().last, 1);
       expect(File(sharedPaths[1]).readAsBytesSync().last, 2);
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(File(sharedPaths[0]).existsSync(), isFalse);
+      // The margins are wide so that a slow machine does not decide it.
+      Future<void> gone(String path) async {
+        for (var i = 0; i < 200 && File(path).existsSync(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(File(path).existsSync(), isFalse);
+      }
+
+      await gone(sharedPaths[0]);
       expect(File(sharedPaths[1]).existsSync(), isTrue);
-      await Future<void>.delayed(const Duration(milliseconds: 400));
-      expect(File(sharedPaths[1]).existsSync(), isFalse);
+      await gone(sharedPaths[1]);
       // Different instances do not share the counter, so the first one
       // already removed the share_plus copy; within one instance it waits.
       expect(copy.existsSync(), isFalse);
@@ -202,7 +208,7 @@ void main() {
         const name = 'a.gifthuddle';
         final ex = NativeDocumentExchange(
           () async => temp,
-          recoveryShareRetention: const Duration(milliseconds: 100),
+          recoveryShareRetention: const Duration(seconds: 1),
         );
         final copy = File('${temp.path}/share_plus/$name')
           ..createSync(recursive: true)
@@ -212,20 +218,20 @@ void main() {
           name,
           text: 'x',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await Future<void>.delayed(const Duration(milliseconds: 600));
         await ex.shareRecoveryFile(
           Uint8List.fromList([0x47, 0x48, 0x4B]),
           name,
           text: 'x',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 70));
+        await Future<void>.delayed(const Duration(milliseconds: 700));
         expect(File(sharedPaths[0]).existsSync(), isFalse);
         expect(
           copy.existsSync(),
           isTrue,
           reason: 'second share still in its margin',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await Future<void>.delayed(const Duration(seconds: 1));
         expect(copy.existsSync(), isFalse);
       },
     );

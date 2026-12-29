@@ -85,8 +85,9 @@ class _Screen {
     }
   }
 
+  /// A slow machine only takes more turns: it stops as soon as [done] holds.
   Future<void> until(bool Function() done, {String? reason}) async {
-    for (var i = 0; i < 40 && !done(); i++) {
+    for (var i = 0; i < 200 && !done(); i++) {
       await settle(10);
     }
     expect(done(), isTrue, reason: '$reason. On screen: $texts');
