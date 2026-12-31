@@ -1836,7 +1836,9 @@ class _GiftMeta extends StatelessWidget {
                   padding: const EdgeInsets.only(right: 5),
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      color: OccasionTheme.forOccasion(o).mark(dark: t.isDark),
+                      color: t
+                          .occasionLook(OccasionTheme.forOccasion(o))
+                          .mark(dark: t.isDark),
                       shape: BoxShape.circle,
                     ),
                     child: const SizedBox.square(dimension: 7),

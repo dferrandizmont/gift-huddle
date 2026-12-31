@@ -780,7 +780,8 @@ class PinPad extends StatelessWidget {
                       ? tablerFaceId
                       : tablerFingerprint,
                   size: 30,
-                  color: t.ink,
+                  // En «Víspera» la tecla llena ya es la tinta.
+                  color: t.vispera ? t.onFill : t.ink,
                   strokeWidth: 1.5,
                 ),
               )

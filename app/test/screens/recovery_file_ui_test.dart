@@ -23,6 +23,7 @@ import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/core/motion/haptics.dart';
 import 'package:regalos/core/platform/document_exchange.dart';
 import 'package:regalos/core/platform/document_exchange_native.dart';
+import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/features/sharing/application/incoming_share.dart';
 import 'package:regalos/features/recovery/application/recovery_hold.dart';
 import 'package:regalos/features/recovery/presentation/recovery_file_save_screen.dart';
@@ -1138,7 +1139,7 @@ void main() {
       phone,
     ) async {
       await pumpRegalos(tester, phone);
-      expect(find.text('Recuperar una copia'), findsOneWidget);
+      expect(find.text('Recuperar una lista'), findsOneWidget);
       await openWelcomeSheet(tester, 'Usar el fichero de recuperación');
       expect(find.text('Usar el código de recuperación'), findsOneWidget);
       expect(find.text('Usar el fichero de recuperación'), findsOneWidget);
@@ -1146,7 +1147,7 @@ void main() {
       await settle(tester);
       expect(find.text('Recuperar con un fichero'), findsOneWidget);
       await tapLabel(tester, 'Atrás');
-      expect(find.text('Recuperar una copia'), findsOneWidget);
+      expect(find.text('Recuperar una lista'), findsOneWidget);
     });
 
     fileTest('el fichero abierto pide confirmación y recupera como las '
@@ -1489,6 +1490,27 @@ void main() {
       await tapText(tester, 'Elegir fichero');
       expect(find.text('No es un fichero de recuperación'), findsOneWidget);
       expect(find.text('Elegir fichero'), findsOneWidget);
+    });
+
+    fileTest('una copia para otro móvil se reconoce y se explica', (
+      tester,
+      phone,
+    ) async {
+      await pumpRegalos(tester, phone);
+      await openFromWelcome(tester);
+      exchange.picked = (await tester.runAsync(
+        () => seal(
+          doc: const {},
+          listId: 'lista',
+          fromNode: 'nodo',
+          at: '0',
+          key: FamilyKey(List<int>.filled(32, 7)),
+        ),
+      ))!;
+      await tapText(tester, 'Elegir fichero');
+      expect(find.text('Es una copia para otro móvil'), findsOneWidget);
+      expect(find.textContaining('No sirve para recuperar'), findsOneWidget);
+      expect(find.text('No es un fichero de recuperación'), findsNothing);
     });
 
     fileTest('un móvil con lista solo avisa de que el fichero es para uno '

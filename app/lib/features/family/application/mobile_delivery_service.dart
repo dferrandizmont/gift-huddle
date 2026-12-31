@@ -103,14 +103,16 @@ extension MobileDeliveryWrites on FamilyController {
         _clock!.node,
         common,
         today: today,
+        stampNow: _editTime,
         registry: registry,
         commonV4: v4,
+        visiblePlanIds: view.planGiftIds,
       );
       for (final target in common) {
         final stamp = batch.written[target.id]?.stamp;
         if (stamp != null && stamp > _clock!.last) {
           // Our own write: never refused, even if the phone's date was ahead.
-          _clock = HlcClock(node: _clock!.node, last: stamp);
+          _clock = _makeEditClock(node: _clock!.node, last: stamp);
         }
       }
       if (context == null || scopes.isEmpty) {
@@ -143,6 +145,7 @@ extension MobileDeliveryWrites on FamilyController {
                 scope.record(target.collection, target.id)?.isDeleted == false,
           ),
           today: today,
+          stampNow: _editTime,
           registry: context.view,
           privateScope: true,
           limits: SlotLimits(
@@ -154,6 +157,7 @@ extension MobileDeliveryWrites on FamilyController {
             },
           ),
           common: doc,
+          visiblePlanIds: view.planGiftIds,
         );
         if (identical(changed, scope)) continue;
         final published = await publishScope(
@@ -164,7 +168,7 @@ extension MobileDeliveryWrites on FamilyController {
           keyring: context.keyring,
           policy: opened.effective(publishedPolicy(doc, person)),
           doc: changed,
-          nowMillis: today.millisecondsSinceEpoch,
+          nowMillis: _editTime().millisecondsSinceEpoch,
         );
         final (merged, rejected) = await slots.merge([
           published.slot,

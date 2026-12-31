@@ -99,9 +99,9 @@ void main() {
     expect(_amount(tester), isEmpty);
 
     await _mergeBudget(tester, phone, 12000);
-    await tester.tap(find.text('Tió'));
+    await tester.tap(find.text('Tió 2026'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Navidad'));
+    await tester.tap(find.text('Navidad 2026'));
     await tester.pumpAndSettle();
     expect(_amount(tester), '120');
 
@@ -119,10 +119,10 @@ void main() {
       });
       await tester.pump();
       await _open(tester, phone);
-      await tester.tap(find.text('Tió'));
+      await tester.tap(find.text('Tió 2026'));
       await tester.pumpAndSettle();
-      expect(find.text('Cumpleaños de Nora'), findsOneWidget);
-      expect(find.text('Cumpleaños de Leo'), findsOneWidget);
+      expect(find.text('Cumpleaños de Nora 2027'), findsOneWidget);
+      expect(find.text('Cumpleaños de Leo 2027'), findsOneWidget);
       expect(find.text('Cumpleaños'), findsNothing);
       expect(tester.takeException(), isNull);
     },
@@ -147,9 +147,9 @@ void main() {
     await _mergeBudget(tester, phone, 12000);
     await settle(tester);
     expect(access, findsNothing);
-    await tester.tap(find.text('Tió').hitTestable());
+    await tester.tap(find.text('Tió 2026').hitTestable());
     await settle(tester);
-    await tester.tap(find.text('Navidad').hitTestable());
+    await tester.tap(find.text('Navidad 2026').hitTestable());
     await settle(tester);
     expect(_amount(tester), '120');
     await tester.enterText(_field, '135');

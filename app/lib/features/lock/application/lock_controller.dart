@@ -16,6 +16,9 @@ const Duration kLockAfterBackground = Duration(seconds: 30);
 
 const _configKey = 'lock.config';
 
+/// On the phone, even direct subscribers wait until startup can use the PIN.
+final lockSecretsReadyProvider = Provider<bool>((ref) => true);
+
 /// Estado del bloqueo.
 class AppLockState {
   /// Crea el estado.
@@ -93,6 +96,14 @@ class LockController extends AsyncNotifier<AppLockState> {
 
   @override
   FutureOr<AppLockState> build() async {
+    if (!ref.watch(lockSecretsReadyProvider)) {
+      return const AppLockState(
+        pinSet: false,
+        enabled: true,
+        biometrics: false,
+        locked: false,
+      );
+    }
     final config = await _readConfig();
     final enabled = config.enabled ?? true;
     final pinSet = await _readPinSet(enabled: enabled);

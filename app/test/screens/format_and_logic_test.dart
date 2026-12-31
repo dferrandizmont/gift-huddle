@@ -183,8 +183,9 @@ void main() {
       expect(const GiftFilter().isActive, isFalse);
     });
 
-    test('falta comprar es idea o decidido; falta envolver, lo que llegó', () {
-      expect(ids(const GiftFilter(needsBuy: true)), ['1', '2']);
+    test('falta comprar es lo decidido, no las ideas; falta envolver, lo que '
+        'llegó', () {
+      expect(ids(const GiftFilter(needsBuy: true)), ['2']);
       expect(ids(const GiftFilter(needsWrap: true)), ['4']);
       expect(ids(const GiftFilter(needsBuy: true, needsWrap: true)), isEmpty);
     });

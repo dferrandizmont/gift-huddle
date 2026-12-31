@@ -611,7 +611,8 @@ Future<_Source> _inspect(
   }
 
   final data = await FamilyStore.readShadowSource(secrets, files, prefix);
-  if (data.missing.any((name) => listedKeys.contains('$prefix$name'))) {
+  if (data.missing.any((name) => listedKeys.contains('$prefix$name')) ||
+      (data.document == null && names.contains('$prefix$kFamilyDocFileName'))) {
     throw silent;
   }
   final active = directory?.active;

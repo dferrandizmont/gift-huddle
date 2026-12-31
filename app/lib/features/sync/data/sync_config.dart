@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'sync_endpoint.dart';
 import 'sync_routes.dart';
+import 'sync_request_limits.dart';
 import 'sync_transport_factory.dart';
 import 'sync_transport.dart';
 import 'sync_transport_common.dart';
@@ -38,6 +40,11 @@ class SyncTiming {
       Duration(seconds: 30),
     ],
     this.watchStableAfter = const Duration(seconds: 30),
+    this.watchPollIntervals = const [
+      Duration(seconds: 45),
+      Duration(seconds: 90),
+      Duration(minutes: 3),
+    ],
     this.eraseRemoteTimeout = const Duration(seconds: 10),
     this.migrationPoll = const Duration(seconds: 20),
     this.capabilityWaitPoll = const Duration(minutes: 5),
@@ -82,6 +89,9 @@ class SyncTiming {
   /// opens and drops at once keeps the growing waits of [watchBackoff]: each
   /// new connection asks for a whole round.
   final Duration watchStableAfter;
+
+  /// Conditional HTTP checks while a shared list has no live connection.
+  final List<Duration> watchPollIntervals;
 
   /// Total time allowed for remote departure before erasing this phone.
   final Duration eraseRemoteTimeout;
@@ -174,7 +184,9 @@ final syncTransportProvider = Provider<SyncTransport?>((ref) {
 /// transporte que v1; las pruebas lo sustituyen por el Worker falso.
 final syncV2TransportProvider = Provider<SyncV2Transport?>((ref) {
   final transport = ref.watch(syncTransportProvider);
-  return transport is BaseSyncTransport ? transport.v2 : null;
+  if (transport is! BaseSyncTransport) return null;
+  if (kIsWeb) return transport.v2;
+  return ref.watch(syncRequestLimitsProvider).wrap(transport.v2);
 });
 
 /// Tiempos de la sincronización.

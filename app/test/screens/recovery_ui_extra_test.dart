@@ -355,6 +355,102 @@ void main() {
   });
 
   group('pegar y cancelar', () {
+    recoveryTest('el atajo de pegar también limpia un código válido', (
+      tester,
+      phone,
+    ) async {
+      await pumpRegalos(tester, phone);
+      await openRecover(tester);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.getData') {
+            return {'text': display.words.join(' ')};
+          }
+          if (call.method == 'Clipboard.setData') {
+            clipboardWrites.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      await tester.tap(find.byType(TextField).first);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await spin(tester);
+      expect(find.text('24 de 24 palabras'), findsOneWidget);
+      expect(clipboardWrites, ['']);
+    });
+
+    recoveryTest('pegar desde un campo también limpia un código válido', (
+      tester,
+      phone,
+    ) async {
+      await pumpRegalos(tester, phone);
+      await openRecover(tester);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.hasStrings') return {'value': true};
+          if (call.method == 'Clipboard.getData') {
+            return {'text': display.words.join(' ')};
+          }
+          if (call.method == 'Clipboard.setData') {
+            clipboardWrites.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      await tester.longPress(find.byType(TextField).first);
+      await spin(tester);
+      final menu = tester.widget<AdaptiveTextSelectionToolbar>(
+        find.byType(AdaptiveTextSelectionToolbar),
+      );
+      menu.buttonItems!
+          .singleWhere((item) => item.type == ContextMenuButtonType.paste)
+          .onPressed!();
+      await spin(tester);
+      expect(find.text('24 de 24 palabras'), findsOneWidget);
+      expect(clipboardWrites, ['']);
+    });
+
+    recoveryTest('conserva el contenido que reemplazó el código copiado', (
+      tester,
+      phone,
+    ) async {
+      await pumpRegalos(tester, phone);
+      await openRecover(tester);
+      var reads = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.getData') {
+            return {
+              'text': reads++ == 0 ? display.words.join(' ') : 'Texto nuevo',
+            };
+          }
+          if (call.method == 'Clipboard.setData') {
+            clipboardWrites.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      await pasteAll(tester, display.words.join(' '));
+      expect(find.text('24 de 24 palabras'), findsOneWidget);
+      expect(clipboardWrites, isEmpty);
+      expect(reads, 2);
+    });
+
+    recoveryTest('pegar texto ajeno de 24 palabras lo conserva', (
+      tester,
+      phone,
+    ) async {
+      await pumpRegalos(tester, phone);
+      await openRecover(tester);
+      await pasteAll(tester, List.filled(24, 'invalida123').join(' '));
+      expect(clipboardWrites, isEmpty);
+    });
+
     recoveryTest('pegar las 24 palabras vacía el portapapeles', (
       tester,
       phone,

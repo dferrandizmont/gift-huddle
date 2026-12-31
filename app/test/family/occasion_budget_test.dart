@@ -20,6 +20,20 @@ const _christmas = Occasion(
   archived: false,
 );
 
+/// Edition limits and inherited budgets, alongside the general limit.
+final _yearBudget = RegExp('^${Occasion.budgetField}_(?:before_)?\\d{4}\$');
+
+Map<String, FieldValue> _withoutYears(SyncRecord record) => {
+  for (final field in record.fields.entries)
+    if (!_yearBudget.hasMatch(field.key)) field.key: field.value,
+};
+
+List<Object?> _yearBudgets(SyncRecord record) => [
+  for (final name
+      in record.fields.keys.where(_yearBudget.hasMatch).toList()..sort())
+    record[name],
+];
+
 void main() {
   late FakePhone phone;
   late FamilyController controller;
@@ -63,7 +77,8 @@ void main() {
     final after = await record();
     final budget = after.field('budgetCents')!;
     expect(budget.value, 50000);
-    expect(after.fields, {...before.fields, 'budgetCents': budget});
+    expect(_withoutYears(after), {...before.fields, 'budgetCents': budget});
+    expect(_yearBudgets(after), [null, 50000, null]);
 
     await controller.upsertOccasion(
       const Occasion(
@@ -86,7 +101,11 @@ void main() {
     final clearedBudget = cleared.field('budgetCents')!;
     expect(clearedBudget.value, isNull);
     expect(clearedBudget.stamp > budget.stamp, isTrue);
-    expect(cleared.fields, {...edited.fields, 'budgetCents': clearedBudget});
+    expect(_withoutYears(cleared), {
+      ..._withoutYears(edited),
+      'budgetCents': clearedBudget,
+    });
+    expect(_yearBudgets(cleared), [null, null, null]);
   });
 
   test('quitar un presupuesto ausente escribe null con sello', () async {
@@ -110,10 +129,11 @@ void main() {
 
       final saved = await record();
       expect(saved[Occasion.budgetField], 15000);
-      expect(saved.fields, {
+      expect(_withoutYears(saved), {
         ...remote.fields,
         Occasion.budgetField: saved.field(Occasion.budgetField),
       });
+      expect(_yearBudgets(saved), [null, 15000, null]);
     },
   );
 

@@ -494,14 +494,23 @@ describe("renewal control", () => {
   it("pinned multi-page log equals all rows and stays immutable across later appends", async () => {
     let id = await setup(); const accepted: RenewalCommand[] = [];
     let now = Date.now(); const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    // The PUT returns the new version and send() remembers its head. Read the
+    // history at the assertions below, without rereading it on every append.
+    const append = async (version: number, action: "reserve" | "replace", fields: Record<string, unknown>) => {
+      const c = await command(id, version, action, fields);
+      const response = await send(id, c);
+      expect(response.status, response.ok ? undefined : await response.clone().text()).toBe(200);
+      accepted.push(c);
+      return (await json<{ version: number }>(response)).version;
+    };
     try {
-      accepted.push((await step(id, "reserve", { participants: ["aritz"], newDeviceId: "aritz-initial", newSigningKey: key(), targetCommitment: key(), inventoryCommitment: key() })).c);
+      let version = await append(1, "reserve", { participants: ["aritz"], newDeviceId: "aritz-initial", newSigningKey: key(), targetCommitment: key(), inventoryCommitment: key() });
       for (let revision = 2; revision <= 280; revision++) {
         // Fresh destinations prepay rows too; keep this history fixture within
         // the daily global budget while still exercising all 280 log entries.
         if (revision % 100 === 0) now += 86400000;
         now += 62000; const previousTargetSyncId = id.targetSyncId; id = { ...id, targetSyncId: b64u(rand(16)) };
-        accepted.push((await step(id, "replace", { revision, previousTargetSyncId, participants: ["aritz"], newDeviceId: `aritz-${revision}`, newSigningKey: key(), targetCommitment: key(), inventoryCommitment: key() })).c);
+        version = await append(version, "replace", { revision, previousTargetSyncId, participants: ["aritz"], newDeviceId: `aritz-${revision}`, newSigningKey: key(), targetCommitment: key(), inventoryCommitment: key() });
       }
       const tip = await get(id); const head = tip.renewal!.head;
       const first = await json<{ commands: RenewalCommand[]; next: number; height: number }>(await call("GET", `${id.path}/renewal/log/${id.operationId}/${head}/0`, { key: id.key }));

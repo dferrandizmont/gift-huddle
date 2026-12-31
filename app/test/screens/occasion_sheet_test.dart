@@ -19,6 +19,7 @@ class _Harness {
     WidgetTester tester, {
     Occasion? initial,
     String? initialName,
+    bool? withBudget,
   }) async {
     await pumpThemed(
       tester,
@@ -29,6 +30,7 @@ class _Harness {
               context,
               initial: initial,
               initialName: initialName,
+              withBudget: withBudget,
             );
             closed = true;
           },
@@ -482,6 +484,19 @@ void main() {
     String text(WidgetTester tester) =>
         tester.widget<TextField>(field).controller!.text;
 
+    clockedTest('una ocasión que ya existe no lo lleva en su editor: se '
+        'pone desde la celebración de cada año, y aquí se conserva', (
+      tester,
+    ) async {
+      final h = _Harness();
+      await h.open(tester, initial: withBudget);
+      expect(field, findsNothing);
+      expect(find.text('Presupuesto (opcional)'), findsNothing);
+      await tester.tap(find.text('Guardar'));
+      await tester.pumpAndSettle();
+      expect(h.result!.budgetCents, 50000);
+    });
+
     clockedTest('es opcional: vacío no pone ninguno', (tester) async {
       final h = _Harness();
       await h.open(tester);
@@ -508,7 +523,7 @@ void main() {
 
     clockedTest('pegar un presupuesto valida el cambio entero', (tester) async {
       final h = _Harness();
-      await h.open(tester, initial: withBudget);
+      await h.open(tester, initial: withBudget, withBudget: true);
       for (final value in ['1', '12', '12,', '12,5', '12,50']) {
         await tester.enterText(field, value);
         expect(text(tester), value);
@@ -560,10 +575,10 @@ void main() {
       expect(h.result!.budgetCents, 1234567);
     });
 
-    clockedTest('al cambiar una ocasión con presupuesto se ve, se cambia y '
-        'se quita', (tester) async {
+    clockedTest('en el primer uso, al cambiar una con presupuesto se ve, se '
+        'cambia y se quita', (tester) async {
       final h = _Harness();
-      await h.open(tester, initial: withBudget);
+      await h.open(tester, initial: withBudget, withBudget: true);
       expect(text(tester), '500');
       await tester.enterText(field, '650,50');
       await tester.tap(find.text('Guardar'));
@@ -572,7 +587,7 @@ void main() {
       expect(h.result!.id, 'navidad');
 
       final other = _Harness();
-      await other.open(tester, initial: withBudget);
+      await other.open(tester, initial: withBudget, withBudget: true);
       await tester.enterText(field, '');
       await tester.tap(find.text('Guardar'));
       await tester.pumpAndSettle();
@@ -582,7 +597,7 @@ void main() {
 
     clockedTest('sin tocarlo se conserva', (tester) async {
       final h = _Harness();
-      await h.open(tester, initial: withBudget);
+      await h.open(tester, initial: withBudget, withBudget: true);
       await tester.tap(find.text('Guardar'));
       await tester.pumpAndSettle();
       expect(h.result, equals(withBudget));
@@ -590,7 +605,7 @@ void main() {
 
     clockedTest('un importe que no vale avisa y no guarda', (tester) async {
       final h = _Harness();
-      await h.open(tester, initial: withBudget);
+      await h.open(tester, initial: withBudget, withBudget: true);
       await tester.enterText(field, '12,345,6');
       await tester.tap(find.text('Guardar'));
       await tester.pumpAndSettle();
@@ -611,7 +626,7 @@ void main() {
       'un importe negativo o fuera de rango no guarda ni envía nada',
       (tester) async {
         final h = _Harness();
-        await h.open(tester, initial: withBudget);
+        await h.open(tester, initial: withBudget, withBudget: true);
         for (final bad in ['-5', '99999999999', '1,2,3']) {
           await tester.enterText(field, bad);
           await tester.tap(find.text('Guardar'));
@@ -632,7 +647,7 @@ void main() {
       },
     );
 
-    clockedTest('también un cumpleaños lleva el campo', (tester) async {
+    clockedTest('en el primer uso, también un cumpleaños lleva el campo', (tester) async {
       const birthday = Occasion(
         id: 'birthday-aritz',
         kind: OccasionKind.birthday,
@@ -645,7 +660,7 @@ void main() {
         recipientId: 'aritz',
       );
       final h = _Harness();
-      await h.open(tester, initial: birthday);
+      await h.open(tester, initial: birthday, withBudget: true);
       expect(field, findsOneWidget);
       await tester.enterText(field, '80');
       await tester.tap(find.text('Guardar'));

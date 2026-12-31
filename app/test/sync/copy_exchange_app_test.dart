@@ -893,6 +893,14 @@ void main() {
         pendingGiftTransfers: const {},
       );
       await env.exchange.receive!(viaIncomingBytes);
+      // Es para la lista de este móvil y puede borrar: primero se pregunta.
+      expect(
+        env.phone.container.read(incomingShareProvider),
+        isA<IncomingNeedsGroup>(),
+      );
+      final sharing = env.phone.container.read(incomingShareProvider.notifier);
+      sharing.consume();
+      await sharing.importConfirmed(viaIncomingBytes);
       expect(
         env.phone.container.read(incomingShareProvider),
         isA<IncomingImported>(),

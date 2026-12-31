@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
-import 'package:flutter/foundation.dart' show mapEquals, setEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, mapEquals, setEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
@@ -46,7 +46,9 @@ import '../../sync/application/recovery_providers.dart'
         requireNoPendingRestore;
 import '../../sync/application/sync_controller.dart'
     show localRegistryReadProvider, syncControllerProvider, syncServiceRevoked;
-import '../../sync/data/sync_transport_v2.dart' show kV2MaxSlotsPerWriter;
+import '../../sync/data/sync_config.dart' show syncV2TransportProvider;
+import '../../sync/data/sync_transport_v2.dart'
+    show SyncV2Transport, V2ServerTime, kV2MaxSlotsPerWriter;
 import '../../sync/application/sync_v2_engine.dart'
     show V2RevokedException, V2SyncState;
 import '../../web_device/application/web_pending_work.dart'
@@ -382,13 +384,16 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     if (supportsRecovery) {
       final recoveryFloor = (await _store.readRecoveryRevisionFloors()).hlc;
       if (recoveryFloor != null && recoveryFloor > _clock!.last) {
-        _clock = HlcClock(node: stored.identity.node, last: recoveryFloor);
+        _clock = _makeEditClock(
+          node: stored.identity.node,
+          last: recoveryFloor,
+        );
       }
     }
     // Las lápidas de versiones anteriores conservaban el contenido de lo
     // borrado: se vuelven a borrar con el reloj de ahora (así el vaciado gana
     // por marca, también en los móviles antiguos) y se guarda el resultado.
-    var doc = stored.doc;
+    var doc = stored.doc.tombstonePlansForDeletedRecipients();
     final dirty = doc.tombstonesWithContent();
     for (final (collection, id) in dirty) {
       doc = doc.delete(_clock!, collection, id);
@@ -470,9 +475,33 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     return _key;
   }
 
+  // The web keeps its own upload clock, next to its engine.
+  SyncV2Transport? get _editTimeTransport =>
+      kIsWeb || _store.rebuildClockFromStoredStamp
+      ? null
+      : ref.read(syncV2TransportProvider);
+
+  DateTime _editTime() {
+    final wall = clock.now();
+    final reference = _editTimeTransport?.serviceStampTime;
+    return reference != null && wall.difference(reference) > kMaxHlcDrift
+        ? reference
+        : wall;
+  }
+
+  DateTime _scopeEditTime() => _editTimeTransport?.hasServiceClock == true
+      ? _editTime()
+      : DateTime.now();
+
+  HlcClock _makeEditClock({required String node, Hlc? last}) =>
+      HlcClock(node: node, last: last, physicalNow: _editTime);
+
   void _adopt(FamilyIdentity identity, FamilyKey key, FamilyDoc doc) {
     _key = key;
-    _clock = HlcClock(node: identity.node, last: _store.latestStoredStamp(doc));
+    _clock = _makeEditClock(
+      node: identity.node,
+      last: _store.latestStoredStamp(doc),
+    );
   }
 
   /// Ejecuta [action] cuando acaben las escrituras anteriores.
@@ -500,6 +529,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// sincronización o a las escrituras anteriores, y hasta que acabe o falle.
   /// Fuera de la web, sin efecto.
   Future<T> _trackLocalWrite<T>(Future<T> Function() action) async {
+    if (_editsPausedForRemoval) throw StateError('group removal in progress');
     final work = ref.read(webPendingWorkProvider);
     final token = work.beginWrite();
     final done = Completer<void>();
@@ -512,6 +542,11 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       done.complete();
     }
   }
+
+  bool _editsPausedForRemoval = false;
+
+  /// Keep the checked copy stable until the removal decision is on disk.
+  void pauseEditsForRemoval(bool paused) => _editsPausedForRemoval = paused;
 
   /// Completes when every edit already asked for has reached the disk, also the
   /// ones that wait for the family lock. Before closing the family.
@@ -560,6 +595,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   Future<void> switchStoredGenerationWithinLock(
     Future<void> Function() activate,
   ) => _serial(() async {
+    if (_editsPausedForRemoval) throw StateError('group removal in progress');
     if (_pendingDeletesDirty) {
       await _savePendingDeletes((await _requireFamily()).identity!);
     }
@@ -588,10 +624,10 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     _key = stored.key;
     final max = _store.latestStoredStamp(stored.doc);
     if (_store.rebuildClockFromStoredStamp) {
-      _clock = HlcClock(node: stored.identity.node, last: max);
+      _clock = _makeEditClock(node: stored.identity.node, last: max);
     } else if (_clock == null ||
         current.identity?.node != stored.identity.node) {
-      _clock = HlcClock(node: stored.identity.node);
+      _clock = _makeEditClock(node: stored.identity.node);
     }
     if (max != null && max > _clock!.last) _clock!.receive(max);
     final otherPeople = await _readOtherActiveDevicePeople(stored.doc);
@@ -668,7 +704,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       node: HlcClock.newNode(),
       deviceName: deviceName.trim(),
     );
-    final clock = HlcClock(node: identity.node);
+    final clock = _makeEditClock(node: identity.node);
     var doc = FamilyDoc.empty(identity.listId);
     for (final recipient in recipients) {
       doc = _withRecipient(doc, clock, recipient);
@@ -961,7 +997,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     final reconciled = reconcileGiverCopies(
       doc,
-      HlcClock(node: node, last: doc.maxStamp),
+      _makeEditClock(node: node, last: doc.maxStamp),
     );
     await _store.saveFamily(
       StoredFamily(identity: identity, key: key, doc: reconciled),
@@ -1738,11 +1774,12 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       // Converted local sources already belong to this phone's clock.
       final retained = remote.maxStamp;
       if (retained != null && retained > _clock!.last) {
-        _clock = HlcClock(node: identity.node, last: retained);
+        _clock = _makeEditClock(node: identity.node, last: retained);
       }
     }
     var merged = (installMigration ? remote : current.doc.merge(remote))
-        .normalizedWishes();
+        .normalizedWishes()
+        .tombstonePlansForDeletedRecipients();
     // Una lápida que el otro móvil aún llena de contenido (un móvil antiguo,
     // o una edición suya posterior al borrado) se borra otra vez con el reloj
     // de ahora: así el vaciado gana por marca en cualquier versión y los dos
@@ -1751,6 +1788,8 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       remote,
       merged,
     )) {
+      // Versions that support plans already clear their tombstones on merge.
+      if (collection == Collections.wishPlans) continue;
       merged = merged.delete(_clock!, collection, id);
     }
     // Una familia v2 no vuelve a v1 por lo que llega (hallazgo 1).
@@ -1882,10 +1921,10 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   }) async {
     final current = await _requireFamily();
     final before = cascade ? await _store.cascadeDoc(current.doc) : current.doc;
-    if (!identical(before, current.doc)) {
-      final latest = _store.latestStoredStamp(before);
-      if (latest != null && latest > _clock!.last) _clock!.receive(latest);
-    }
+    // The store may know newer stamps than the state on screen: the web does
+    // not reload the family for changes that cannot be seen.
+    final latest = _store.latestStoredStamp(before);
+    if (latest != null && latest > _clock!.last) _clock!.receive(latest);
     final next = await change(before, _clock!);
     if (identical(next, before)) {
       return false;
@@ -2170,7 +2209,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// Para cambiar el presupuesto de una ocasión existente, pasa [original]
   /// o usa [setOccasionBudget].
   Future<void> upsertOccasion(Occasion occasion, {Occasion? original}) =>
-      _commit((doc, clock) {
+      _commit((doc, hlc) {
         assert(original == null || original.id == occasion.id);
         final record = doc.record(Collections.occasions, occasion.id);
         if (record?.isDeleted == true || (record == null && original != null)) {
@@ -2196,32 +2235,30 @@ class FamilyController extends AsyncNotifier<FamilyState> {
         }
         var next = _writeChanged(
           doc,
-          clock,
+          hlc,
           Collections.occasions,
           occasion.id,
           fields,
         );
         if (dateEdited) {
-          next = next.set(clock, Collections.occasions, occasion.id, date);
+          next = next.set(hlc, Collections.occasions, occasion.id, date);
         }
-        // Un cambio explícito de presupuesto lleva un sello incluso para null.
         return budgetEdited
-            ? next.set(clock, Collections.occasions, occasion.id, {
-                Occasion.budgetField: occasion.budgetCents,
-              })
+            ? writeCurrentEditionBudget(
+                next,
+                hlc,
+                occasion.id,
+                occasion.budgetCents,
+                clock.now(),
+              )
             : next;
       });
 
   /// Cambia solo el presupuesto de una ocasión existente. `null` lo quita
   /// con un sello propio, aunque el documento local aún no tenga el campo.
-  Future<void> setOccasionBudget(String id, int? cents) =>
-      _commit((doc, clock) {
-        final budgetCents = Occasion.checkedBudgetCents(cents);
-        if (_isGone(doc, Collections.occasions, id)) return doc;
-        return doc.set(clock, Collections.occasions, id, {
-          Occasion.budgetField: budgetCents,
-        });
-      });
+  Future<void> setOccasionBudget(String id, int? cents) => _commit(
+    (doc, hlc) => writeCurrentEditionBudget(doc, hlc, id, cents, clock.now()),
+  );
 
   /// Da de alta o cambia un regalo. Con [original], solo aplica los campos
   /// que el editor cambió desde que se abrió, sobre el documento actual.
@@ -2233,14 +2270,22 @@ class FamilyController extends AsyncNotifier<FamilyState> {
   /// se valida en el alta y cuando cambia uno de los dos roles. Devuelve
   /// `true` si se guardó o si no había nada que cambiar.
   Future<bool> upsertGift(Gift gift, {Gift? original}) async =>
-      await upsertGiftResult(gift, original: original) == GiftWriteResult.saved;
-
-  /// Like [upsertGift], but says why a save was rejected.
-  Future<GiftWriteResult> upsertGiftResult(Gift gift, {Gift? original}) =>
-      _upsertGift(
+      await _upsertGift(
         gift,
         original: original,
         reviewGeneration: _reviewGeneration,
+      ) ==
+      GiftWriteResult.saved;
+
+  /// Like [upsertGift], but says why a save was rejected.
+  Future<GiftWriteResult> upsertGiftResult(Gift gift, {Gift? original}) => ref
+      .read(webPendingWorkProvider)
+      .saveEditor(
+        () => _upsertGift(
+          gift,
+          original: original,
+          reviewGeneration: _reviewGeneration,
+        ),
       );
 
   /// Saves a form and confirms its People choice in the same protected edit.
@@ -2250,12 +2295,16 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     Gift gift,
     String giverPersonId, {
     Gift? original,
-  }) => _upsertGift(
-    gift,
-    original: original,
-    giverPersonId: giverPersonId,
-    reviewGeneration: _reviewGeneration,
-  );
+  }) => ref
+      .read(webPendingWorkProvider)
+      .saveEditor(
+        () => _upsertGift(
+          gift,
+          original: original,
+          giverPersonId: giverPersonId,
+          reviewGeneration: _reviewGeneration,
+        ),
+      );
 
   Future<GiftWriteResult> _upsertGift(
     Gift gift, {
@@ -2644,7 +2693,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       if (view.canWrite && collection != null) {
         await _saveCommonV4(
           current,
-          current.doc.delete(_clock!, collection, id),
+          current.doc.deleteCommonGift(_clock!, collection, id),
         );
       }
       return;
@@ -3157,7 +3206,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
       for (final giftId in {id, ?publishedId}) {
         final collection = _visibleDeleteCollection(view, giftId, id, intent);
         if (collection != null) {
-          doc = doc.delete(_clock!, collection, giftId);
+          doc = doc.deleteCommonGift(_clock!, collection, giftId);
           deletedIds.add(giftId);
         }
       }
@@ -3406,7 +3455,7 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     }
     if (_isGone(before, collection, id)) return;
     if (person) await _refuseDevicePerson(before, id);
-    final clock = HlcClock(node: _clock!.node, last: _clock!.last);
+    final clock = _makeEditClock(node: _clock!.node, last: _clock!.last);
     final latest = _store.latestStoredStamp(before);
     if (latest != null && latest > clock.last) clock.receive(latest);
     // A live giver can have gift references before all its required fields
@@ -3464,7 +3513,14 @@ class FamilyController extends AsyncNotifier<FamilyState> {
     ]) {
       for (final record in _live(doc, collection)) {
         if (personId != null && record['recipientId'] == personId) {
-          next = next.delete(clock, collection, record.id);
+          next = commonV4 && !_store.durableGiftDeletes
+              ? next.deleteCommonGift(
+                  clock,
+                  collection,
+                  record.id,
+                  person: personId,
+                )
+              : next.delete(clock, collection, record.id);
           continue;
         }
         final by = RequestedBy.fromFields(record['requestedBy']);

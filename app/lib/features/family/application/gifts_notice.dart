@@ -8,6 +8,9 @@ import 'protection_providers.dart';
 /// se puede leer): casi siempre dura mucho menos y no debe parpadear nada.
 const Duration kGiftsNoticeDelay = Duration(milliseconds: 300);
 
+final giftsNoticeTimerProvider =
+    Provider<Timer Function(Duration, void Function())>((_) => Timer.new);
+
 /// Lo que tiene que enseñar una pantalla donde irían los regalos.
 enum GiftsNotice {
   /// Lo que hay es lo que hay: una lista vacía está vacía de verdad.
@@ -41,7 +44,10 @@ class _Due extends Notifier<bool> {
   @override
   bool build() {
     if (!ref.watch(_pendingProvider)) return false;
-    final timer = Timer(kGiftsNoticeDelay, () => state = true);
+    final timer = ref.read(giftsNoticeTimerProvider)(
+      kGiftsNoticeDelay,
+      () => state = true,
+    );
     ref.onDispose(timer.cancel);
     return false;
   }

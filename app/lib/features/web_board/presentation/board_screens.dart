@@ -40,6 +40,7 @@ import '../../occasions/application/occasion_year_request.dart';
 import '../../occasions/presentation/budget_parts.dart';
 import '../../occasions/presentation/budget_sheet.dart';
 import '../../occasions/presentation/occasion_garland.dart';
+import '../../people/presentation/vispera_gift_art.dart';
 import '../../settings/application/appearance_provider.dart';
 import '../application/board_lanes.dart';
 import '../application/board_occasion_order.dart';
@@ -117,6 +118,7 @@ class BoardHomeScreen extends ConsumerWidget {
           const _BoardPending(),
           BoardOccasionStrip(
             occasions: shown,
+            cover: true,
             onOpen: (o) {
               askNextEdition(ref, o);
               context.go('/occasions/${o.id}');
@@ -649,7 +651,7 @@ class _OccasionHeader extends ConsumerWidget {
       if (count.total == 0)
         l10n.boardNoGiftsYet
       else
-        l10n.occasionGiftsBoughtShort(count.bought, count.total),
+        boughtSummaryText(l10n, count),
       // Contra el límite va lo gastado por casa, no lo que suman todos los
       // regalos (ideas y lo que paga otra persona no cuentan).
       if (budget != null)
@@ -658,6 +660,11 @@ class _OccasionHeader extends ConsumerWidget {
             '${l10n.budgetOf} ${formatCents(budget, l10n.localeName)}'
       else if (cents > 0)
         formatCents(cents, l10n.localeName),
+      ?inheritedBudgetText(
+        l10n,
+        occasion,
+        edition.year == currentEditionYear(occasion, now) ? edition.year : null,
+      ),
     ];
     // La guirnalda de la ficha bajo la cabecera, en la tinta de la ocasión
     // (Navidad y Tió, Reyes y cumpleaños), que se dibuja pieza a pieza al
@@ -666,7 +673,38 @@ class _OccasionHeader extends ConsumerWidget {
       appearanceProvider.select((a) => a.occasionThemes),
     );
     final occasionTheme = OccasionTheme.forOccasion(occasion);
-    final motif = themed ? GarlandMotif.forTheme(occasionTheme) : null;
+    final look = t.occasionLook(occasionTheme);
+    final motif = themed ? GarlandMotif.forTheme(look) : null;
+    final heading = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(
+                edition.year == now.year
+                    ? title
+                    : l10n.occasionOfYear(title, edition.year),
+                style: t.styles.screenTitle,
+              ),
+            ),
+            EditionYearSelector(
+              years: years,
+              selected: edition.year,
+              onChanged: onYear,
+              padding: EdgeInsets.zero,
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(parts.join(' · '), style: t.styles.meta),
+      ],
+    );
     // Con sitio, el título a la izquierda y las acciones a la derecha; si no
     // caben a la vez, las acciones bajan.
     final header = Wrap(
@@ -675,36 +713,18 @@ class _OccasionHeader extends ConsumerWidget {
       spacing: 16,
       runSpacing: 10,
       children: [
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 12,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Semantics(
-                  header: true,
-                  child: Text(
-                    edition.year == now.year
-                        ? title
-                        : l10n.occasionOfYear(title, edition.year),
-                    style: t.styles.screenTitle,
-                  ),
-                ),
-                EditionYearSelector(
-                  years: years,
-                  selected: edition.year,
-                  onChanged: onYear,
-                  padding: EdgeInsets.zero,
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(parts.join(' · '), style: t.styles.meta),
-          ],
-        ),
+        // Con Víspera, el dibujo de la fiesta delante del nombre.
+        if (t.vispera)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              VisperaArtTile(look: themed ? look : null),
+              const SizedBox(width: 12),
+              Flexible(child: heading),
+            ],
+          )
+        else
+          heading,
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -788,6 +808,7 @@ class _OccasionHeader extends ConsumerWidget {
                   accent: t.accent,
                   brightness: t.brightness,
                   occasion: occasionTheme,
+                  occasionColors: t.occasionColors,
                 ),
               ),
             ),

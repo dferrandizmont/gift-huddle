@@ -69,7 +69,7 @@ void main() {
     await _gift(tester, phone, 'idea', 'leo', 'Peonza');
     await pumpRegalos(tester, phone);
     expect(
-      find.bySemanticsLabel(RegExp(r'^Leo\. .*todo comprado · 1 idea')),
+      find.bySemanticsLabel(RegExp(r'^Leo\. .*todo comprado\s·\s1\sidea')),
       findsOneWidget,
     );
     expect(
@@ -101,11 +101,11 @@ void main() {
     await withClock(Clock.fixed(DateTime(2027, 2, 1, 10)), () async {
       await pumpRegalos(tester, phone);
       expect(
-        find.bySemanticsLabel(RegExp(r'^Leo\. .*1 idea del año pasado')),
+        find.bySemanticsLabel(RegExp(r'^Leo\. .*1 idea anterior')),
         findsOneWidget,
       );
       await tapText(tester, 'Leo');
-      expect(find.bySemanticsLabel('1 idea del año pasado'), findsOneWidget);
+      expect(find.bySemanticsLabel('1 idea anterior'), findsOneWidget);
       expect(find.bySemanticsLabel('Sin regalos'), findsNothing);
     });
   }, size: const Size(390, 1500));

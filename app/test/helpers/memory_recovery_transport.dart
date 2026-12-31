@@ -13,9 +13,10 @@ import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 /// Keeps retired IDs/verifiers and exact operation receipts across requests.
 /// Tests may reopen a controller using the same fake to model a durable server.
 class MemoryRecoveryTransport implements RecoveryTransport {
-  MemoryRecoveryTransport({DateTime Function()? now})
+  MemoryRecoveryTransport({DateTime Function()? now, this.onClaim})
     : _now = now ?? DateTime.now;
   final DateTime Function() _now;
+  final void Function(String syncId, String deviceId, String verifier)? onClaim;
   final _assigned = <String, Set<String>>{};
   final _historyReservations = <String, int>{};
   final _mutations = <String, (int, int)>{};
@@ -34,11 +35,20 @@ class MemoryRecoveryTransport implements RecoveryTransport {
 
   Future<void> register(V2Auth auth, {bool mobile = true}) async {
     final verifier = await recoveryCredentialVerifier(auth.credential);
+    registerVerifier(auth.syncId, auth.deviceId, verifier, mobile: mobile);
+  }
+
+  void registerVerifier(
+    String syncId,
+    String deviceId,
+    String verifier, {
+    required bool mobile,
+  }) {
     if (_retiredCredentials.contains(verifier)) {
       throw StateError('retired credential');
     }
-    (_devices[auth.syncId] ??= {})[auth.deviceId] = _Principal(
-      auth.deviceId,
+    (_devices[syncId] ??= {})[deviceId] = _Principal(
+      deviceId,
       verifier,
       mobile,
     );
@@ -307,6 +317,7 @@ class MemoryRecoveryTransport implements RecoveryTransport {
         _cas(r);
         _capsuleSyntax(body['capsule'], rid);
       }
+      final verifier = isClaim ? await _verifier(r) : null;
       final row = _readable(r, rid);
       if (r.method == 'GET' && parts.length == 4) {
         return _response(200, {
@@ -318,7 +329,6 @@ class MemoryRecoveryTransport implements RecoveryTransport {
         _fail(400, 'invalid_recovery');
       }
       if (row.candidate) _fail(409, 'recovery_not_active');
-      final verifier = await _verifier(r);
       final device = _devices[row.sid]![row.deviceId]!;
       final op = body['operationId'];
       final receipt = row.claim;
@@ -356,6 +366,7 @@ class MemoryRecoveryTransport implements RecoveryTransport {
         _ack(rid, cas + 1, operation: operation, deviceId: row.deviceId),
         cas + 1,
       );
+      onClaim?.call(row.sid, row.deviceId, next);
       device.retired.add(device.verifier);
       _retiredCredentials.add(device.verifier);
       device.verifier = next;

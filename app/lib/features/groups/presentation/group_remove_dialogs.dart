@@ -36,6 +36,9 @@ class GroupRemovalCopy {
       return GroupRemovalCopy._(paragraphs, warnings);
     }
     final noCode = group.recovery == GroupRecoveryState.missing;
+    // Desde un navegador no se puede volver a invitar a este móvil: para
+    // recuperar el grupo solo cuentan los otros móviles.
+    final phones = group.otherPhones;
     if (group.sync == GroupSyncState.cannotOpen) {
       // Sin abrirlo no hay cómo sacar este móvil del grupo: solo se borra lo
       // de aquí, y no se promete nada sobre el acceso ni el código.
@@ -48,9 +51,9 @@ class GroupRemovalCopy {
         );
       }
       if (noCode) {
-        warnings.add(switch (group.otherDevices) {
-          0 => l10n.groupsRemoveNoCodeOnly,
-          null => l10n.groupsRemoveNoCodeUnknown,
+        warnings.add(switch (phones) {
+          0 when group.otherDevices == 0 => l10n.groupsRemoveNoCodeOnly,
+          0 || null => l10n.groupsRemoveNoCodeUnknown,
           _ => l10n.groupsRemoveNoCodeOthers,
         });
       }
@@ -69,6 +72,13 @@ class GroupRemovalCopy {
       }
       return GroupRemovalCopy._(paragraphs, warnings);
     }
+    if (phones == 0) {
+      // Quedan navegadores: este móvil los desconecta al salir y con él se
+      // va la lista, con código o sin él.
+      if (!noCode) paragraphs.add(l10n.groupsRemoveCodeStops);
+      warnings.add(l10n.groupsRemoveLastPhone);
+      return GroupRemovalCopy._(paragraphs, warnings);
+    }
     paragraphs.add(
       noCode
           ? l10n.groupsRemoveAccess
@@ -76,10 +86,12 @@ class GroupRemovalCopy {
     );
     if (noCode) {
       warnings.add(
-        group.otherDevices == null
+        phones == null
             ? l10n.groupsRemoveNoCodeUnknown
             : l10n.groupsRemoveNoCodeOthers,
       );
+    } else if (phones == null) {
+      warnings.add(l10n.groupsRemoveMaybeLast);
     }
     if (group.hasPendingChanges) warnings.add(l10n.groupsRemovePending);
     return GroupRemovalCopy._(paragraphs, warnings);

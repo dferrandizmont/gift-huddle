@@ -17,7 +17,7 @@ import '../../../core/widgets/close_route.dart';
 enum _WelcomeChoice { joinQr, joinLink, recoverCode, recoverFile }
 
 /// Los dos botones de debajo de «Empezar» en la bienvenida: «Unirme a una
-/// familia» (QR o enlace) y «Restaurar una copia» (código o fichero).
+/// familia» (QR o enlace) y «Recuperar una lista» (código o fichero).
 ///
 /// Van lado a lado, de medio ancho cada uno. Si no caben (pantalla estrecha o
 /// letra muy grande) se apilan, uno encima del otro, a todo el ancho. Cada uno

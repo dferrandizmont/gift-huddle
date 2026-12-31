@@ -10,6 +10,7 @@ import 'package:regalos/app/root_navigator.dart';
 import 'package:regalos/core/platform/link_source.dart';
 import 'package:regalos/core/platform/link_source_native.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/presentation/person_sheet.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/lock/presentation/lock_screen.dart';
 import 'package:regalos/features/lock/presentation/pin_setup_screen.dart';
@@ -263,5 +264,48 @@ void main() {
         ],
       );
     }
+  }
+
+  for (final keep in [false, true]) {
+    final links = FakeLinks(null);
+    screenTest(
+      'over a half filled sheet the invitation asks first '
+      '(${keep ? 'keep editing' : 'discard'})',
+      (tester, phone) async {
+        addTearDown(links.controller.close);
+        await tester.runAsync(
+          () => familyOf(phone).createFamily(deviceName: 'M'),
+        );
+        await pumpRegalos(tester, phone);
+        unawaited(showPersonSheet(rootContext(tester), defaultColorIndex: 0));
+        await settle(tester);
+        await tester.enterText(find.byType(TextField).first, 'Nora');
+
+        links.controller.add('https://gifthuddle.app/i#$id');
+        await settle(tester);
+        expect(find.byType(JoinInviteScreen), findsNothing);
+        expect(find.text('Tienes algo sin guardar'), findsOneWidget);
+        await tester.tap(find.text(keep ? 'Seguir editando' : 'Descartar'));
+        await settle(tester);
+
+        if (keep) {
+          expect(find.text('Nora'), findsOneWidget);
+          expect(find.byType(JoinInviteScreen), findsNothing);
+          expect(phone.container.read(incomingInviteProvider), id);
+          // Cerrada la hoja, la invitación que esperaba se abre sola.
+          await tester.binding.handlePopRoute();
+          await settle(tester);
+        }
+        expect(find.byType(JoinInviteScreen), findsOneWidget);
+        expect(phone.container.read(incomingInviteProvider), isNull);
+      },
+      syncHost: null,
+      overrides: [
+        lockControllerProvider.overrideWith(TestLock.new),
+        linkSourceProvider.overrideWithValue(links),
+        pairingV2AvailableProvider.overrideWithValue(true),
+        pairingV2GuestProvider.overrideWith(RecordingGuest.new),
+      ],
+    );
   }
 }

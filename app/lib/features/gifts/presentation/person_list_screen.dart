@@ -48,8 +48,7 @@ import '../../../core/widgets/gift_status_map.dart';
 import '../../../core/widgets/giver_dot.dart';
 import '../../../core/widgets/occasion_icons.dart';
 import '../../../core/theme/accent_palette.dart' show AccentPalette;
-import '../../../core/widgets/person_avatar.dart'
-    show PersonAvatar, personPalette;
+import '../../../core/widgets/person_avatar.dart' show PersonAvatar;
 import '../../../core/widgets/pointer_surface.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/secret_block.dart';
@@ -72,7 +71,7 @@ import '../../deliveries/presentation/fold_section.dart';
 import '../../deliveries/presentation/history_view.dart';
 import '../../family/application/deliveries.dart';
 import '../../family/application/edition_providers.dart'
-    show editionWorkViewProvider;
+    show editionCompletionIdeasProvider, editionWorkViewProvider;
 import '../../family/application/family_actions.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
@@ -829,7 +828,7 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
     final people = full.recipientsById;
     final labels = OccasionLabels(l10n, people);
     final age = ageText(l10n, person, now);
-    final palette = personPalette(person.colorIndex);
+    final palette = t.personColors(person.colorIndex);
     final pastel = palette.surfaceOf(t.isDark);
 
     // Secciones: una por celebración, por orden de fecha, y al final «sin
@@ -1613,6 +1612,10 @@ class _PersonListScreenState extends ConsumerState<PersonListScreen>
             hidden: reading.pending,
             child: _CompletionLine(
               completion: completion,
+              ideas: ref
+                  .watch(editionCompletionIdeasProvider(person.id))
+                  .where((g) => g.occasionId == completion.occasion!.id)
+                  .length,
               occasionName: _completionName(
                 l10n,
                 labels.of(completion.occasion!),
@@ -2692,10 +2695,17 @@ String _completionName(
 /// «Reyes · 2 de 3 comprados», o «Todo comprado para Reyes» cuando la persona
 /// está completa. Al completarse, el viejo sale subiendo y el nuevo entra.
 class _CompletionLine extends StatelessWidget {
-  const _CompletionLine({required this.completion, required this.occasionName});
+  const _CompletionLine({
+    required this.completion,
+    required this.occasionName,
+    required this.ideas,
+  });
 
   final PersonCompletion completion;
   final String occasionName;
+
+  /// Las ideas de la misma celebración, que no cuentan para completarla.
+  final int ideas;
 
   /// «Reyes · 2 de 3 comprados» en dos trozos (la ocasión y la cuenta), para
   /// que, si no cabe, corte entre ellos con el «·» al final del primero.
@@ -2738,7 +2748,9 @@ class _CompletionLine extends StatelessWidget {
       dy: 5,
       child: done
           ? Text(
-              l10n.personCompletionDone(occasionName),
+              ideas == 0
+                  ? l10n.personCompletionDone(occasionName)
+                  : l10n.personCompletionDoneIdeas(occasionName, ideas),
               key: const ValueKey('completion-done'),
               style: t.styles.metaStrong.copyWith(
                 color: t.ink,

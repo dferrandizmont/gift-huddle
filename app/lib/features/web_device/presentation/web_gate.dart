@@ -870,6 +870,8 @@ class _UnlockPaneState extends State<_UnlockPane> {
     final left = view.attemptsLeft;
     final String? status = view.connectionError
         ? l10n.webGateUnlockConnectionError
+        : view.serverUnavailable
+        ? l10n.webGateUnlockServerDown
         : switch ((view.wrongPin, left)) {
             (true, final int n) =>
               '${l10n.webGateWrongPin} '

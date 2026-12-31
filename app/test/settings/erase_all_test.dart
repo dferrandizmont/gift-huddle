@@ -32,7 +32,6 @@ import 'package:regalos/features/sharing/application/pairing_service.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
-import 'package:regalos/features/sync/data/sync_endpoint.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
@@ -40,6 +39,7 @@ import 'package:regalos/features/sync/domain/sync_keys.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
 import '../helpers/legacy_family_fixture.dart';
+import '../helpers/groups_harness.dart' show EdgeWithoutV1;
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
 import '../helpers/host_person.dart';
@@ -77,35 +77,6 @@ class _StuckFiles extends MemoryFileStore {
     }
     await super.delete(name);
   }
-}
-
-class _RetiredV1Transport extends BaseSyncTransport {
-  _RetiredV1Transport() : super(SyncEndpoint.parse('https://sync.test')!);
-
-  final requests = <String>[];
-  String responseBody = '<html>Gone</html>';
-
-  @override
-  Future<SyncResponse> send(
-    String method,
-    Uri uri, {
-    SyncCredentials? auth,
-    Object? body,
-    Map<String, String> headers = const {},
-  }) async {
-    requests.add(method);
-    return SyncResponse(
-      410,
-      const {},
-      Uint8List.fromList(utf8.encode(responseBody)),
-    );
-  }
-
-  @override
-  Stream<SyncEvent> watch(SyncCredentials auth) => const Stream.empty();
-
-  @override
-  void close() {}
 }
 
 class _ReviewTrackingFiles extends MemoryFileStore {
@@ -525,79 +496,34 @@ void main() {
 
   for (final publishV2 in [false, true]) {
     final v2Outcome = publishV2 ? 'DELETE v2 correcto' : '404 v2';
-    test('tras $v2Outcome, un fallo al retirar la v1 se puede '
-        'reintentar tras reiniciar', () async {
-      final transport = server.connect();
-      final worker = FakeWorkerV2();
-      final p = await newPhone(
-        transport: transport,
-        v2Transport: worker.client(),
-      );
-      await fill(p, paired: true);
-      final oldSyncId = await SyncKeys.syncId(familyOf(p).familyKey!);
-      final local = await p.container.read(prepareV2)();
-      if (publishV2) {
+    test(
+      'Borrar todo tras $v2Outcome no consulta el servicio v1 retirado',
+      () async {
+        final worker = FakeWorkerV2();
+        final edge = EdgeWithoutV1();
+        final p = await newPhone(transport: edge, v2Transport: worker.client());
+        await fill(p);
         final controller = p.container.read(syncControllerProvider.notifier);
-        controller.setV2Pairing(true);
-        await controller.syncNow();
-      }
-      final v2Key = familyOf(p).familyKey;
-      final store = p.container.read(familyStoreProvider);
-      final legacy = await store.readLegacyV1();
-      expect(legacy, isNotNull);
-      expect(worker.hasList(local.identity.syncId), publishV2);
-      expect(server.hasList(oldSyncId), isTrue);
+        await controller.setEnabled(false);
+        await familyOf(p).markPaired(peerName: 'Nora');
+        final local = await p.container.read(prepareV2)();
+        if (publishV2) {
+          controller.setV2Pairing(true);
+          await controller.setEnabled(true);
+          await controller.syncNow();
+        }
+        final store = p.container.read(familyStoreProvider);
+        expect(await store.readLegacyV1(), isNotNull);
+        expect(worker.hasList(local.identity.syncId), publishV2);
+        edge.requests.clear();
 
-      transport.offline = true;
-      await expectLater(
-        eraserOf(p).eraseServerCopy(),
-        throwsA(
-          isA<SyncTransportException>().having(
-            (error) => error.failure,
-            'failure',
-            SyncFailure.network,
-          ),
-        ),
-      );
-      expect(worker.hasList(local.identity.syncId), isFalse);
-      expect(worker.calls['DELETE list'] ?? 0, publishV2 ? 1 : 0);
-      expect(await store.readLegacyV1(), legacy);
-      expect((await store.readSyncV2())!.syncId, local.identity.syncId);
-      expect(familyOf(p).familyKey, v2Key);
-
-      p.restart(temp: temp);
-      await p.container.read(syncControllerProvider.notifier).syncNow();
-      transport.offline = false;
-      transport.deleteError = const SyncTransportException(
-        SyncFailure.server,
-        '503',
-      );
-      final eraser = eraserOf(p);
-      await expectLater(
-        eraser.eraseServerCopy(),
-        throwsA(
-          isA<SyncTransportException>().having(
-            (error) => error.failure,
-            'failure',
-            SyncFailure.server,
-          ),
-        ),
-      );
-      expect(server.hasList(oldSyncId), isTrue);
-      expect(
-        await p.container.read(familyStoreProvider).readLegacyV1(),
-        legacy,
-      );
-      transport.deleteError = null;
-      await eraser.eraseServerCopy();
-      expect(server.hasList(oldSyncId), isFalse);
-      expect(
-        await p.container.read(familyStoreProvider).readLegacyV1(),
-        isNull,
-      );
-      await eraser.eraseLocal();
-      await expectFirstUse(p);
-    });
+        expect(await eraserOf(p).erase(), EraseAllResult.complete);
+        expect(worker.hasList(local.identity.syncId), isFalse);
+        expect(worker.calls['DELETE list'] ?? 0, publishV2 ? 1 : 0);
+        expect(edge.requests, isEmpty);
+        await expectFirstUse(p);
+      },
+    );
   }
 
   for (final (method, status, responseBody) in [
@@ -736,22 +662,22 @@ void main() {
     ('GET', 410, 'retired'),
     ('DELETE', 410, 'retired'),
   ]) {
-    test('retira la copia v1 tras $method $status $code', () async {
+    test('olvida la copia v1 tras $method $status $code', () async {
       final worker = FakeWorkerV2();
-      final p = await newPhone(
-        transport: server.connect(),
-        v2Transport: worker.client(),
-      );
-      await fill(p, paired: true);
-      final oldSyncId = await SyncKeys.syncId(familyOf(p).familyKey!);
+      final edge = EdgeWithoutV1();
+      final p = await newPhone(transport: edge, v2Transport: worker.client());
+      await fill(p);
+      await p.container.read(syncControllerProvider.notifier).setEnabled(false);
+      await familyOf(p).markPaired(peerName: 'Nora');
       final local = await p.container.read(prepareV2)();
       final id = local.identity.syncId;
       final store = p.container.read(familyStoreProvider);
       final controller = p.container.read(syncControllerProvider.notifier);
       controller.setV2Pairing(true);
+      await controller.setEnabled(true);
       await controller.syncNow();
-      expect(server.hasList(oldSyncId), isTrue);
-      expect(await store.readLegacyV1(), isNotNull);
+      expect(worker.hasList(id), isTrue);
+      edge.requests.clear();
 
       var matched = false;
       worker.tamper = (verb, uri, response) {
@@ -766,8 +692,7 @@ void main() {
       expect(await controller.stopSyncing(), FamilyRemoteExit.confirmed);
       expect(matched, isTrue);
       expect(statusOf(p).phase, SyncPhase.disabled);
-      expect(server.calls['delete'], 1);
-      expect(server.hasList(oldSyncId), isFalse);
+      expect(edge.requests, isEmpty);
       expect(await store.readLegacyV1(), isNull);
       expect((await store.readSyncV2())!.syncId, isNot(id));
     });
@@ -796,19 +721,18 @@ void main() {
   test('credential_replaced marca la generación como traspasada y conserva '
       'la copia v1 y la generación local', () async {
     final worker = FakeWorkerV2();
-    final p = await newPhone(
-      transport: server.connect(),
-      v2Transport: worker.client(),
-    );
-    await fill(p, paired: true);
-    final oldSyncId = await SyncKeys.syncId(familyOf(p).familyKey!);
+    final edge = EdgeWithoutV1();
+    final p = await newPhone(transport: edge, v2Transport: worker.client());
+    await fill(p);
+    await p.container.read(syncControllerProvider.notifier).setEnabled(false);
+    await familyOf(p).markPaired(peerName: 'Nora');
     final local = await p.container.read(prepareV2)();
     final id = local.identity.syncId;
     final store = p.container.read(familyStoreProvider);
     final controller = p.container.read(syncControllerProvider.notifier);
     controller.setV2Pairing(true);
-    await controller.syncNow();
     expect(await store.readLegacyV1(), isNotNull);
+    edge.requests.clear();
 
     var matched = false;
     worker.tamper = (verb, uri, response) {
@@ -829,59 +753,62 @@ void main() {
     // ADR 0007 requires retaining the old installation's copy and generation
     // after learning about a claim: it must neither erase v1 nor start a new
     // local generation, even when «Borrar todo» will continue locally.
-    expect(server.calls['delete'] ?? 0, 0);
-    expect(server.hasList(oldSyncId), isTrue);
+    expect(edge.requests, isEmpty);
     expect(await store.readLegacyV1(), isNotNull);
     expect((await store.readSyncV2())!.syncId, id);
   });
 
-  test('un 410 v1 con HTML conserva la retirada pendiente tras perder '
-      'el acceso v2, hasta recibir gone del Worker', () async {
-    final worker = FakeWorkerV2();
-    final transport = _RetiredV1Transport();
-    final p = await newPhone(
-      transport: transport,
-      v2Transport: worker.client(),
-    );
-    await fill(p);
-    final controller = p.container.read(syncControllerProvider.notifier);
-    await controller.setEnabled(false);
-    await familyOf(p).markPaired(peerName: 'Nora');
-    final local = await p.container.read(prepareV2)();
-    final id = local.identity.syncId;
-    final store = p.container.read(familyStoreProvider);
-    expect(await store.readLegacyV1(), isNotNull);
-    worker.tamper = (method, uri, response) =>
-        method == 'GET' && uri.path == '/v2/lists/$id'
-        ? SyncResponse(
-            403,
-            const {},
-            Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
-          )
-        : response;
-
-    await expectLater(
-      controller.stopSyncing(),
-      throwsA(
-        isA<SyncTransportException>().having(
-          (error) => error.failure,
-          'failure',
-          SyncFailure.server,
+  test(
+    'Dejar de sincronizar tras perder acceso v2 olvida la v1 sin red',
+    () async {
+      final worker = FakeWorkerV2();
+      final edge = EdgeWithoutV1();
+      final p = await newPhone(transport: edge, v2Transport: worker.client());
+      await fill(p);
+      await familyOf(p).upsertRecipient(
+        const Recipient(id: 'leo', name: 'Leo', colorIndex: 2, archived: false),
+      );
+      await familyOf(p).upsertGift(
+        const Gift(
+          id: 'public-gift',
+          recipientId: 'leo',
+          title: 'Libro',
+          status: GiftStatus.idea,
+          rawStatus: 'idea',
+          surprise: false,
+          year: 2026,
         ),
-      ),
-    );
-    expect(transport.requests, ['GET']);
-    expect(await store.readLegacyV1(), isNotNull);
-    expect((await store.readSyncV2())!.syncId, id);
-    expect(statusOf(p).phase, SyncPhase.removed);
+      );
+      final controller = p.container.read(syncControllerProvider.notifier);
+      await controller.setEnabled(false);
+      await familyOf(p).markPaired(peerName: 'Nora');
+      final local = await p.container.read(prepareV2)();
+      final id = local.identity.syncId;
+      final store = p.container.read(familyStoreProvider);
+      expect(await store.readLegacyV1(), isNotNull);
+      edge.requests.clear();
+      worker.tamper = (method, uri, response) =>
+          method == 'GET' && uri.path == '/v2/lists/$id'
+          ? SyncResponse(
+              403,
+              const {},
+              Uint8List.fromList(utf8.encode('{"error":"revoked"}')),
+            )
+          : response;
 
-    transport.responseBody = '{"error":"gone"}';
-    await controller.stopSyncing();
-    expect(transport.requests, ['GET', 'GET']);
-    expect(await store.readLegacyV1(), isNull);
-    expect((await store.readSyncV2())!.syncId, isNot(id));
-    expect(statusOf(p).phase, SyncPhase.disabled);
-  });
+      expect(await controller.stopSyncing(), FamilyRemoteExit.confirmed);
+      expect(edge.requests, isEmpty);
+      expect(await store.readLegacyV1(), isNull);
+      expect((await store.readSyncV2())!.syncId, isNot(id));
+      expect(statusOf(p).phase, SyncPhase.disabled);
+      expect(
+        (await store.load())!.doc
+            .record(Collections.gifts, 'public-gift')
+            ?.isDeleted,
+        isFalse,
+      );
+    },
+  );
 
   test('un 403 revoked permite borrar este móvil', () async {
     final worker = FakeWorkerV2();
@@ -1086,6 +1013,10 @@ void main() {
         EraseAllResult.serverUnconfirmed,
       );
       await round?.timeout(const Duration(seconds: 5));
+      final erase = p.container.read(installationEraseProvider);
+      const notice = (web: false, several: false);
+      expect(await erase.readNotice(), notice);
+      await erase.acknowledgeNotice(notice);
       await expectFirstUse(p);
       expect(
         p.container.read(pairingV2HostProvider).phase,
@@ -1130,13 +1061,13 @@ void main() {
     expect(p.files.files.keys, contains(kInstallMarkerFileName));
     p.restart(temp: temp);
     expect(
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: p.prefs!,
         files: p.files,
         wipeSecureStorage: p.container.read(secureStorageWipeProvider),
         isIOS: true,
       ),
-      isFalse,
+      InstallationRecognition.existing,
     );
     final again = await p.container.read(familyControllerProvider.future);
     expect(again.listId, fresh.listId);

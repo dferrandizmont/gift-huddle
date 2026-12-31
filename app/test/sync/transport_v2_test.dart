@@ -835,6 +835,66 @@ void main() {
   });
 
   group('lista', () {
+    test('an unknown 403 leaves automatic retirement retryable', () async {
+      await client.createList(aritz, _body());
+      worker.tamper = (_, _, _) => SyncResponse(403, {
+        'content-type': 'application/json',
+        'retry-after': '7',
+      }, Uint8List.fromList(utf8.encode('{"error":"edge_denied"}')));
+      await expectLater(
+        client.deleteList(aritz, version: 1, automaticRetirement: true),
+        throwsA(
+          isA<SyncTransportException>()
+              .having((error) => error.failure, 'failure', SyncFailure.server)
+              .having(
+                (error) => error.retryAfter,
+                'retry after',
+                const Duration(seconds: 7),
+              ),
+        ),
+      );
+    });
+
+    test('an unconfirmed 403 on a phone read is recoverable', () async {
+      await client.createList(aritz, _body());
+      Future<V2GetResult> read403(String contentType, String body) {
+        worker.tamper = (_, _, _) => SyncResponse(403, {
+          'content-type': contentType,
+          'retry-after': '7',
+        }, Uint8List.fromList(utf8.encode(body)));
+        return client.getList(aritz);
+      }
+
+      final retry = throwsA(
+        isA<SyncTransportException>()
+            .having((error) => error.failure, 'failure', SyncFailure.server)
+            .having(
+              (error) => error.retryAfter,
+              'retry after',
+              const Duration(seconds: 7),
+            ),
+      );
+      await expectLater(read403('text/html', '<html>Blocked</html>'), retry);
+      await expectLater(
+        read403('application/json', '{"error":"edge_denied"}'),
+        retry,
+      );
+      await expectLater(
+        read403('application/json', '{"error":"revoked","extra":true}'),
+        retry,
+      );
+      await expectLater(
+        read403('application/json', '{"error":"revoked"}'),
+        throwsA(
+          isA<V2ForbiddenException>().having(
+            (error) => error.code,
+            'code',
+            'revoked',
+          ),
+        ),
+      );
+    });
+
     test('upload deadline scales with bytes up to the Worker limit', () {
       const responseTimeout = Duration(seconds: 20);
       expect(syncUploadTimeout(64 * 1024, responseTimeout), responseTimeout);
@@ -1403,6 +1463,39 @@ void main() {
   });
 
   group('invitaciones v2', () {
+    test('classifies genuine reveal and approval Worker errors', () async {
+      late (int, String) error;
+      final transport = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (_, _, {body, headers = const {}}) async => SyncResponse(
+          error.$1,
+          {},
+          utf8.encode(jsonEncode({'error': error.$2})),
+        ),
+      );
+      final auth = _auth('aritz', 1);
+      error = (400, 'bad_reveal');
+      await expectLater(
+        transport.revealInvite(auth, _sync, {}),
+        throwsA(
+          isA<SyncTransportException>()
+              .having((e) => e.failure, 'failure', SyncFailure.protocol)
+              .having((e) => e.message, 'error', 'bad_reveal'),
+        ),
+      );
+      error = (409, 'generation_full');
+      await expectLater(
+        transport.approveInvite(auth, _sync, version: 1, package: {}),
+        throwsA(
+          isA<V2InviteConflictException>().having(
+            (e) => e.code,
+            'code',
+            'generation_full',
+          ),
+        ),
+      );
+    });
+
     Map<String, Object?> offer(String device) => {
       'v': 2,
       'host': {'d': device},
@@ -1426,7 +1519,11 @@ void main() {
           expect(method, 'GET');
           expect(uri.path, '/v2/invites/$_sync/offer');
           expect(uri.queryParameters, pending ? {'pending': '204'} : isEmpty);
-          return SyncResponse(status, const {}, Uint8List(0));
+          return SyncResponse(
+            status,
+            const {},
+            status == 404 ? utf8.encode('{"error":"not_found"}') : Uint8List(0),
+          );
         };
         await expectLater(
           client.getOffer(_sync),
@@ -1443,6 +1540,82 @@ void main() {
         );
       });
     }
+
+    test('only Worker errors confirm invitation state changes', () async {
+      late SyncResponse response;
+      final transport = SyncV2Client(
+        base: Uri.parse('https://sync.test'),
+        sendRequest: (_, _, {body, headers = const {}}) async => response,
+      );
+      final auth = _auth('aritz', 1);
+      Future<Object?> result() =>
+          transport.pollInviteResult(_sync, credential: guestCredential);
+      Future<Object?> checkpoint() =>
+          transport.getInviteCheckpoint(_sync, credential: guestCredential);
+      Future<Object?> withdraw() =>
+          transport.withdrawInvite(_sync, credential: guestCredential);
+      Future<void> answerInvite() => transport.answerInvite(
+        _sync,
+        answer: answer('nora'),
+        verifier: guestVerifier,
+      );
+      for (final code in [401, 403, 404, 409, 410]) {
+        response = SyncResponse(code, {}, utf8.encode('<html>'));
+        for (final request in [
+          result,
+          checkpoint,
+          withdraw,
+          answerInvite,
+          () => transport.deleteInvite(auth, _sync),
+          () => transport.releaseInviteCheckpoint(
+            _sync,
+            credential: guestCredential,
+          ),
+        ]) {
+          await expectLater(request(), throwsA(isA<UnconfirmedWorkerError>()));
+        }
+      }
+
+      response = SyncResponse(404, {}, utf8.encode('{"error":"not_found"}'));
+      expect(await result(), isA<V2InviteGone>());
+      expect(await checkpoint(), isNull);
+      expect(await withdraw(), V2InviteWithdrawal.gone);
+      await expectLater(answerInvite(), throwsA(isA<InviteGoneException>()));
+      await transport.deleteInvite(auth, _sync);
+      await transport.releaseInviteCheckpoint(
+        _sync,
+        credential: guestCredential,
+      );
+
+      response = SyncResponse(401, {}, utf8.encode('{"error":"unauthorized"}'));
+      for (final request in [result, checkpoint]) {
+        await expectLater(
+          request(),
+          throwsA(
+            isA<SyncTransportException>().having(
+              (error) => error.failure,
+              'failure',
+              SyncFailure.unauthorized,
+            ),
+          ),
+        );
+      }
+      response = SyncResponse(
+        409,
+        {},
+        utf8.encode('{"error":"already_approved"}'),
+      );
+      expect(await withdraw(), V2InviteWithdrawal.alreadyApproved);
+      response = SyncResponse(
+        409,
+        {},
+        utf8.encode('{"error":"already_answered"}'),
+      );
+      await expectLater(answerInvite(), throwsA(isA<InviteTakenException>()));
+
+      response = SyncResponse(200, {}, utf8.encode('{"login":true}'));
+      await expectLater(answerInvite(), throwsA(isA<UnconfirmedWorkerError>()));
+    });
 
     test(
       'offer 200 has the same content with and without pending=204',

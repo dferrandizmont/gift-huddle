@@ -2,7 +2,11 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../features/family/data/family_index.dart' show familyIndexTraces;
+import '../features/family/data/generation_storage.dart'
+    show LegacyFamilyStorage, confirmedEraseFile;
 import '../features/family/data/storage.dart';
+import '../features/settings/application/installation_erase.dart'
+    show pendingEraseNoticeFile;
 
 /// Marca de que esta instalación ya ha arrancado alguna vez: un fichero vacío
 /// entre los ficheros privados de la app (Application Support), junto al
@@ -27,6 +31,8 @@ const String kLegacyInstallMarkerKey = 'install.started';
 /// borra al desinstalar: si existe, la app ya se estaba usando.
 const String kFamilyDocFileName = 'family.doc';
 
+enum InstallationRecognition { existing, cleaned, pending }
+
 /// Primer arranque tras instalar en iPhone: vacía el almacén seguro.
 ///
 /// El llavero de iOS sobrevive a desinstalar la app, así que al reinstalarla
@@ -45,65 +51,78 @@ const String kFamilyDocFileName = 'family.doc';
 ///   copias que se hagan desde ahora.
 /// - Si falta la marca pero ya hay huellas locales de la familia, se conserva
 ///   el llavero y se pone la marca para proteger los datos existentes.
-/// - Nunca impide arrancar: si algo falla no se pone la marca y se reintenta
-///   en el siguiente arranque.
+/// - En iOS hay que reconocer la instalación y, si es nueva, verificar el
+///   vaciado antes de abrirla. Una actualización acreditada puede abrirse
+///   aunque falle la migración de su marca.
 ///
-/// Devuelve `true` si ha vaciado el almacén seguro.
-Future<bool> clearKeychainOnFreshInstall({
+/// [wipeSecureStorage] debe vaciar el llavero y verificar que queda vacío.
+Future<InstallationRecognition> recognizeInstallation({
   required SharedPreferences prefs,
   required FileStore files,
   required Future<void> Function() wipeSecureStorage,
   bool? isIOS,
 }) async {
+  final ios = isIOS ?? (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS);
+  var knownInstallation = !ios;
+  var readFailed = false;
+  Future<bool> probe(Future<bool> Function() read) async {
+    try {
+      return await read();
+    } on Object {
+      readFailed = true;
+      return false;
+    }
+  }
+
   try {
-    final legacy = prefs.getBool(kLegacyInstallMarkerKey) ?? false;
-    if (await files.read(kInstallMarkerFileName) != null) {
-      if (legacy) {
-        // Quedó de una migración a medias.
-        await prefs.remove(kLegacyInstallMarkerKey);
+    final legacy = await probe(
+      () async => prefs.getBool(kLegacyInstallMarkerKey) ?? false,
+    );
+    final marked = await probe(
+      () async => await files.read(kInstallMarkerFileName) != null,
+    );
+    knownInstallation = knownInstallation || legacy || marked;
+    if (!knownInstallation) {
+      knownInstallation = await probe(
+        () async => await files.read(kFamilyDocFileName) != null,
+      );
+      if (!knownInstallation && files is ListableFileStore) {
+        knownInstallation = await probe(
+          () async => (await files.listNames()).any(_installationTrace),
+        );
       }
-      return false;
     }
-    if (legacy) {
-      // Actualización desde una versión con la marca en las preferencias.
-      // Primero el fichero: si falla, la preferencia sigue y se reintenta.
-      await files.writeAtomic(kInstallMarkerFileName, Uint8List(0));
-      await prefs.remove(kLegacyInstallMarkerKey);
-      return false;
-    }
-    final ios =
-        isIOS ?? (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS);
-    var wiped = false;
-    if (ios && !await _hasFamilyFiles(files)) {
+    if (!knownInstallation) {
+      if (readFailed || files is! ListableFileStore) {
+        return InstallationRecognition.pending;
+      }
       await wipeSecureStorage();
-      wiped = true;
     }
-    await files.writeAtomic(kInstallMarkerFileName, Uint8List(0));
-    return wiped;
+    if (!marked) {
+      await files.writeAtomic(kInstallMarkerFileName, Uint8List(0));
+    }
+    if (legacy) await prefs.remove(kLegacyInstallMarkerKey);
+    return knownInstallation
+        ? InstallationRecognition.existing
+        : InstallationRecognition.cleaned;
   } on Object {
-    return false;
+    return knownInstallation
+        ? InstallationRecognition.existing
+        : InstallationRecognition.pending;
   }
 }
 
-// On upgrade from a namespaced legacy layout the root document can be absent.
-Future<bool> _hasFamilyFiles(FileStore files) async {
-  if (await files.read(kFamilyDocFileName) != null) return true;
-  // Without a listing nobody can say that there is nothing: the keys stay.
-  if (files is! ListableFileStore) return true;
-  return (await files.listNames()).any(
-    (name) =>
-        name == 'family.doc.tmp' ||
-        familyIndexTraces.any(
-          (trace) => name == trace || name == '$trace.tmp',
-        ) ||
-        name.startsWith('families.') ||
-        name.startsWith('generation.') ||
-        name.startsWith('recovery.read.') ||
-        const [
-          'family.confirmedErase',
-          'family.recoveryJournal',
-          'family.renewalJournal',
-          'family.protection',
-        ].any((marker) => name == marker || name == '$marker.tmp'),
-  );
+// The physical inventory can find files that individual reads missed.
+bool _installationTrace(String name) {
+  final file = name.endsWith('.tmp')
+      ? name.substring(0, name.length - 4)
+      : name;
+  return file == kInstallMarkerFileName ||
+      file == pendingEraseNoticeFile ||
+      file == confirmedEraseFile ||
+      familyIndexTraces.contains(file) ||
+      LegacyFamilyStorage.knows(file, file: true) ||
+      file.startsWith('families.') ||
+      file.startsWith('generation.') ||
+      file.startsWith('recovery.read.');
 }

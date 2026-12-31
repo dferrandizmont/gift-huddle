@@ -129,6 +129,10 @@ class _AppearanceMirror extends AppearanceNotifier {
   @override
   void setOccasionThemes({required bool enabled}) =>
       _appearance.setOccasionThemes(enabled: enabled);
+  @override
+  void setVispera() => _appearance.setVispera();
+  @override
+  bool unlockVispera() => _appearance.unlockVispera();
 }
 
 class _GroupsMirror extends PhoneGroupsNotifier {

@@ -62,6 +62,23 @@ abstract interface class ListableSecretStore implements SecretStore {
   Future<List<String>> listKeys();
 }
 
+/// Physical inventory without filtering names for family operations.
+abstract interface class VerifiableSecretStore implements SecretStore {
+  Future<bool> isPhysicallyEmpty();
+}
+
+/// Require a physical inventory after an installation-wide wipe.
+Future<void> requireEmptySecretStore(SecretStore store) async {
+  final empty = switch (store) {
+    VerifiableSecretStore physical => await physical.isPhysicallyEmpty(),
+    ListableSecretStore listable => (await listable.listKeys()).isEmpty,
+    _ => false,
+  };
+  if (!empty) {
+    throw StateError('secure storage could not be verified empty');
+  }
+}
+
 /// Flat directory inventory independent of encrypted indexes.
 abstract interface class ListableFileStore implements FileStore {
   Future<List<String>> listNames();

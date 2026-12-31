@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -9,6 +10,7 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/notice_dialog.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
@@ -46,6 +48,8 @@ const Key kEraseAllConfirmKey = ValueKey<String>('eraseAllConfirm');
 Future<void> runEraseAll(BuildContext context, WidgetRef ref) async {
   final l10n = AppLocalizations.of(context);
   final eraser = ref.read(eraseAllProvider);
+  final installationErase = kIsWeb ? null : ref.read(installationEraseProvider);
+  final phoneShowsNotice = ref.read(installationErasedProvider) != null;
   // El servicio se toma ya: la pantalla desaparece al borrar.
   final haptics = ref.read(hapticsProvider);
   // La pantalla de Ajustes desaparece al borrar: el aviso de un fallo sale
@@ -95,7 +99,7 @@ Future<void> runEraseAll(BuildContext context, WidgetRef ref) async {
         several
             ? l10n.eraseAllConfirmRecoveryGroups
             : l10n.eraseAllConfirmRecovery,
-    ].join(' '),
+    ].join('\n\n'),
     confirmLabel: l10n.eraseAllContinue,
     cancelLabel: l10n.actionCancel,
   );
@@ -147,48 +151,35 @@ Future<void> runEraseAll(BuildContext context, WidgetRef ref) async {
     sayFailed(l10n.eraseAllFailed);
     return;
   }
-  await _sayPending(
-    result,
-    several: several,
+  final notice = result.notice(several: several);
+  if (phoneShowsNotice || notice == null) return;
+  final dismissed = await sayEraseNotice(
+    notice,
     shownNavigator: shownNavigator,
     ready: () => container.read(familyControllerProvider.future),
   );
+  if (dismissed) {
+    try {
+      await installationErase?.acknowledgeNotice(notice);
+    } on Object {
+      // The warning stays on disk if acknowledgement fails.
+    }
+  }
 }
 
-/// Lo que queda por decir de un «Borrar todo» que se cortó y ha terminado al
-/// volver a abrir la app: los mismos avisos, sobre el primer uso.
-Future<void> sayEraseNotice(
+/// Dice sobre el primer uso qué queda por hacer desde otro sitio.
+/// Devuelve si la persona cerró el aviso con «Entendido».
+Future<bool> sayEraseNotice(
   EraseNotice notice, {
   required NavigatorState? Function() shownNavigator,
   Future<void> Function()? ready,
-}) => _sayPending(
-  notice.web ? EraseAllResult.webUnconfirmed : EraseAllResult.serverUnconfirmed,
-  several: notice.several,
-  shownNavigator: shownNavigator,
-  ready: ready,
-);
-
-/// Dice sobre el primer uso qué queda por hacer desde otro sitio, si algo.
-Future<void> _sayPending(
-  EraseAllResult result, {
-  required bool several,
-  required NavigatorState? Function() shownNavigator,
-  Future<void> Function()? ready,
 }) async {
-  final String Function(AppLocalizations)? pending = switch (result) {
-    EraseAllResult.complete => null,
-    EraseAllResult.serverUnconfirmed =>
-      (AppLocalizations l10n) => several
-          ? l10n.eraseAllStillListedGroups
-          : l10n.eraseAllStillListedBody,
-    EraseAllResult.webUnconfirmed =>
-      (AppLocalizations l10n) => several
-          ? l10n.eraseAllWebStillOpenGroups
-          : l10n.eraseAllWebStillOpenBody,
+  String body(AppLocalizations l10n) => switch (notice) {
+    (web: false, several: false) => l10n.eraseAllStillListedBody,
+    (web: false, several: true) => l10n.eraseAllStillListedGroups,
+    (web: true, several: false) => l10n.eraseAllWebStillOpenBody,
+    (web: true, several: true) => l10n.eraseAllWebStillOpenGroups,
   };
-  if (pending == null) {
-    return;
-  }
   // Sobre el primer uso, no sobre la pantalla que se va: un diálogo puesto
   // antes de que el router cambie de pantalla se iría con ella.
   try {
@@ -201,13 +192,18 @@ Future<void> _sayPending(
     await WidgetsBinding.instance.endOfFrame;
     navigator = shownNavigator();
   }
-  if (navigator == null || !navigator.mounted) {
-    return;
-  }
-  await showRegalosDialog<void>(
+  if (navigator == null || !navigator.mounted) return false;
+  final dismissed = await showRegalosDialog<bool>(
     navigator.context,
-    builder: (_) => _StillListedDialog(body: pending),
+    builder: (dialogContext) {
+      final l10n = AppLocalizations.of(dialogContext);
+      return NoticeDialog(
+        title: l10n.eraseAllStillListedTitle,
+        body: body(l10n),
+      );
+    },
   );
+  return dismissed ?? false;
 }
 
 bool _readingCode = false;
@@ -259,25 +255,23 @@ String _confirmBody(
           l10n.eraseAllConfirmGroupsServer,
         )
       : (l10n.eraseAllConfirmBody, l10n.eraseAllConfirmServer);
-  return server ? '$body $copy' : body;
+  return server ? '$body\n\n$copy' : body;
 }
 
 /// «Borrar todo» desde la reparación, cuando no hay familia que abrir: los
 /// mismos avisos, el PIN y la palabra, sin copia del servidor que se pueda
 /// retirar. [lockIsBack] dice si ha vuelto un PIN que al arrancar no constaba:
 /// entonces la app ya está bloqueada y no se sigue. [erase] hace el borrado y
-/// cuenta lo que pase si falla (y entonces devuelve `null`). Lo que el servidor
-/// no confirmó se dice después, en [shownNavigator], como desde Ajustes.
+/// cuenta lo que pase si falla. Lo que el servidor no confirmó se dice después,
+/// sobre el primer uso, como desde Ajustes.
 Future<void> runEraseAllHere(
   BuildContext context,
   WidgetRef ref, {
   required Future<bool> Function() lockIsBack,
-  required Future<EraseAllResult?> Function() erase,
-  required NavigatorState? Function() shownNavigator,
+  required Future<void> Function() erase,
 }) async {
   final l10n = AppLocalizations.of(context);
   final haptics = ref.read(hapticsProvider);
-  final several = ref.read(phoneGroupsProvider)?.hasSeveral ?? false;
   final go = await showRegalosConfirm(
     context,
     title: l10n.eraseAllConfirmTitle,
@@ -300,9 +294,7 @@ Future<void> runEraseAllHere(
   );
   if (confirmed != true) return;
   haptics.warning();
-  final result = await erase();
-  if (result == null) return;
-  await _sayPending(result, several: several, shownNavigator: shownNavigator);
+  await erase();
 }
 
 /// El paso del PIN de «Borrar todo» ([verifyOwner]).
@@ -511,47 +503,6 @@ class _EraseAllDialogState extends State<EraseAllDialog> {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-/// El móvil ya está borrado, pero el servidor no confirmó que saliera de la
-/// familia.
-class _StillListedDialog extends StatelessWidget {
-  const _StillListedDialog({required this.body});
-
-  /// Lo que queda por hacer: este móvil sigue en la familia, o además el
-  /// navegador conectado desde él puede conservar el acceso.
-  final String Function(AppLocalizations) body;
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context);
-    final t = RegalosTokens.of(context);
-    return RegalosDialogSurface(
-      scrollable: true,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Semantics(
-            header: true,
-            liveRegion: true,
-            child: Text(
-              l10n.eraseAllStillListedTitle,
-              style: t.styles.screenTitleSmall,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(body(l10n), style: t.styles.body),
-          const SizedBox(height: 20),
-          FilledButton(
-            style: regalosDialogPrimaryStyle(t),
-            onPressed: () => closeOwnRoute(context),
-            child: Text(l10n.actionUnderstood),
-          ),
-        ],
       ),
     );
   }

@@ -36,10 +36,10 @@ import '../../../core/widgets/close_route.dart';
 /// Devuelve la ocasión, o `null` si se cancela. No guarda nada. La fecha de
 /// un cumpleaños sale de la persona y no se puede cambiar aquí.
 ///
-/// El presupuesto es opcional, en cualquier tipo de ocasión: vacío es «sin
-/// presupuesto» y vaciarlo lo quita. Para guardar una ocasión que ya existía
-/// hay que pasar la que se abrió como `original` a `upsertOccasion`, o el
-/// presupuesto no se escribe.
+/// El presupuesto, opcional, solo se pide al crearla. El de una que ya existe
+/// se cambia en un único sitio, el de cada celebración, con su año a la vista
+/// (`showBudgetSheet`); aquí se conserva el que traía. [withBudget] lo pide
+/// también con [initial]: en el primer uso, donde aún no hay otro sitio.
 ///
 /// [initialName] es el nombre con que se enseña [initial] (las ocasiones de
 /// serie no guardan el suyo: ver `occasionTitle`). Si se deja tal cual, se
@@ -48,16 +48,26 @@ Future<Occasion?> showOccasionSheet(
   BuildContext context, {
   Occasion? initial,
   String? initialName,
+  bool? withBudget,
 }) => showEditSheet<Occasion>(
   context,
-  (_) => _OccasionSheet(initial: initial, initialName: initialName),
+  (_) => _OccasionSheet(
+    initial: initial,
+    initialName: initialName,
+    withBudget: withBudget ?? initial == null,
+  ),
 );
 
 class _OccasionSheet extends StatefulWidget {
-  const _OccasionSheet({required this.initial, this.initialName});
+  const _OccasionSheet({
+    required this.initial,
+    required this.withBudget,
+    this.initialName,
+  });
 
   final Occasion? initial;
   final String? initialName;
+  final bool withBudget;
 
   @override
   State<_OccasionSheet> createState() => _OccasionSheetState();
@@ -133,9 +143,25 @@ class _OccasionSheetState extends State<_OccasionSheet> {
       _budget.text = centsInputText(cents, _language);
     }
     _budgetFilled = true;
+    _opened ??= _signature();
   }
 
   bool _budgetFilled = false;
+
+  /// Cómo estaba la hoja al abrirse.
+  String? _opened;
+
+  String _signature() => [
+    _name.text.trim(),
+    _budget.text.trim(),
+    _month,
+    _day,
+    _year,
+    _recurring,
+    _kind,
+    _color,
+    _icon,
+  ].join('\u0001');
 
   String get _language => Localizations.localeOf(context).languageCode;
 
@@ -287,6 +313,7 @@ class _OccasionSheetState extends State<_OccasionSheet> {
     final custom = _kind == OccasionKind.custom;
     return SheetFrame(
       reveal: _errorReveal,
+      hasChanges: () => _signature() != _opened,
       title: widget.initial == null ? l10n.occasionNew : l10n.occasionEdit,
       onSave: _save,
       children: [
@@ -461,32 +488,33 @@ class _OccasionSheetState extends State<_OccasionSheet> {
             ),
           ),
         ),
-        const SizedBox(height: 16),
-        KeyedSubtree(
-          key: _budgetKey,
-          child: TextField(
-            key: const ValueKey<String>('occasion-budget-field'),
-            controller: _budget,
-            focusNode: _budgetFocus,
-            keyboardType: moneyKeyboard,
-            inputFormatters: moneyInputFormatters,
-            onChanged: (_) {
-              if (_showError) {
-                setState(() {});
-              }
-            },
-            decoration: InputDecoration(
-              labelText: l10n.occasionBudgetField,
-              helperText: l10n.occasionBudgetHint,
-              helperMaxLines: 3,
-              suffixText: '€',
-              errorText: _showError && !_budgetValue.valid
-                  ? l10n.giftPriceInvalid
-                  : null,
-              errorMaxLines: 3,
+        if (widget.withBudget) const SizedBox(height: 16),
+        if (widget.withBudget)
+          KeyedSubtree(
+            key: _budgetKey,
+            child: TextField(
+              key: const ValueKey<String>('occasion-budget-field'),
+              controller: _budget,
+              focusNode: _budgetFocus,
+              keyboardType: moneyKeyboard,
+              inputFormatters: moneyInputFormatters,
+              onChanged: (_) {
+                if (_showError) {
+                  setState(() {});
+                }
+              },
+              decoration: InputDecoration(
+                labelText: l10n.occasionBudgetField,
+                helperText: l10n.occasionBudgetHint,
+                helperMaxLines: 3,
+                suffixText: '€',
+                errorText: _showError && !_budgetValue.valid
+                    ? l10n.giftPriceInvalid
+                    : null,
+                errorMaxLines: 3,
+              ),
             ),
           ),
-        ),
       ],
     );
   }

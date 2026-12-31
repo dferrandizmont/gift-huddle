@@ -1,10 +1,13 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/fresh_install.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/secure_wipe.dart';
 import 'package:regalos/features/family/data/storage.dart';
+import 'package:regalos/features/family/data/storage_native.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
+import 'package:regalos/features/settings/application/installation_erase.dart';
 
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
@@ -57,16 +60,101 @@ void main() {
 
   tearDown(() => debugDefaultTargetPlatformOverride = null);
 
+  for (final (key, deleteFails) in [
+    ('lock.pin', false),
+    ('legacy/old-key', false),
+    ('lock.pin', true),
+  ]) {
+    test(
+      'physical partial wipe: $key, individual failure $deleteFails',
+      () async {
+        const channel = MethodChannel(
+          'plugins.it_nomads.com/flutter_secure_storage',
+        );
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final physical = <String, String>{};
+        final deleted = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          switch (call.method) {
+            case 'deleteAll':
+              physical.removeWhere((name, _) => name != key);
+              return null;
+            case 'readAll':
+              return Map.of(physical);
+            case 'delete':
+              final name = (call.arguments as Map)['key'] as String;
+              deleted.add(name);
+              if (deleteFails) throw PlatformException(code: 'keychain');
+              physical.remove(name);
+              return null;
+            default:
+              fail('unexpected keychain call: ${call.method}');
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final store = FlutterSecretStore();
+        Future<void> wipe() async {
+          await store.eraseAllSecrets();
+          await requireEmptySecretStore(store);
+        }
+
+        final prefs = await mockPrefs();
+        for (final confirmedErase in [false, true]) {
+          final disk = MemoryFileStore();
+          physical.addAll({key: 'old', 'family.key': 'old'});
+          if (confirmedErase) {
+            InstallationErase build() => InstallationErase(
+              secrets: store,
+              files: disk,
+              wipeSecrets: wipe,
+              finishLocalReset: () async {},
+            );
+            if (deleteFails) {
+              await expectLater(build().confirm(), throwsA(anything));
+              await expectLater(
+                build().resume(),
+                throwsA(isA<ConfirmedEraseIncomplete>()),
+              );
+              expect(await build().isPending, isTrue);
+            } else {
+              await build().confirm();
+              expect(await build().resume(), isFalse);
+            }
+          } else {
+            for (var boot = 0; boot < 2; boot++) {
+              expect(
+                await recognizeInstallation(
+                  prefs: prefs,
+                  files: disk,
+                  wipeSecureStorage: wipe,
+                  isIOS: true,
+                ),
+                deleteFails
+                    ? InstallationRecognition.pending
+                    : boot == 0
+                    ? InstallationRecognition.cleaned
+                    : InstallationRecognition.existing,
+              );
+            }
+          }
+          expect(physical.keys, deleteFails ? [key] : isEmpty);
+        }
+        expect(deleted, hasLength(deleteFails ? 4 : 2));
+      },
+    );
+  }
+
   test('iPhone sin marca y sin documento: vacía el llavero y pone la marca, '
       'que es un fichero vacío y no una preferencia', () async {
     final prefs = await mockPrefs();
-    final wiped = await clearKeychainOnFreshInstall(
+    final recognition = await recognizeInstallation(
       prefs: prefs,
       files: files,
       wipeSecureStorage: wipe,
       isIOS: true,
     );
-    expect(wiped, isTrue);
+    expect(recognition, InstallationRecognition.cleaned);
     expect(wipes, 1);
     expect(files.files.keys, [kInstallMarkerFileName]);
     expect(files.files[kInstallMarkerFileName], isEmpty);
@@ -77,7 +165,7 @@ void main() {
       'siguientes', () async {
     final prefs = await mockPrefs();
     for (var i = 0; i < 3; i++) {
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: files,
         wipeSecureStorage: wipe,
@@ -89,13 +177,13 @@ void main() {
     final already = MemoryFileStore();
     await already.writeAtomic(kInstallMarkerFileName, Uint8List(0));
     wipes = 0;
-    final wiped = await clearKeychainOnFreshInstall(
+    final recognition = await recognizeInstallation(
       prefs: await mockPrefs(),
       files: already,
       wipeSecureStorage: wipe,
       isIOS: true,
     );
-    expect(wiped, isFalse);
+    expect(recognition, InstallationRecognition.existing);
     expect(wipes, 0);
   });
 
@@ -103,13 +191,13 @@ void main() {
       'no borra las claves y pone la marca', () async {
     await files.writeAtomic(kFamilyDocFileName, Uint8List.fromList([1, 2, 3]));
     final prefs = await mockPrefs();
-    final wiped = await clearKeychainOnFreshInstall(
+    final recognition = await recognizeInstallation(
       prefs: prefs,
       files: files,
       wipeSecureStorage: wipe,
       isIOS: true,
     );
-    expect(wiped, isFalse);
+    expect(recognition, InstallationRecognition.existing);
     expect(wipes, 0);
     expect(marked(files), isTrue);
     expect(files.files[kFamilyDocFileName], [1, 2, 3]);
@@ -121,13 +209,13 @@ void main() {
       const manifest = 'families.AAAAAAAAAAAAAAAAAAAAAA.family.manifest';
       await files.writeAtomic(manifest, Uint8List.fromList([7]));
       expect(
-        await clearKeychainOnFreshInstall(
+        await recognizeInstallation(
           prefs: await mockPrefs(),
           files: files,
           wipeSecureStorage: wipe,
           isIOS: true,
         ),
-        isFalse,
+        InstallationRecognition.existing,
       );
       expect(wipes, 0);
       expect(marked(files), isTrue);
@@ -139,26 +227,26 @@ void main() {
     test('se migra al fichero sin borrar nada, y la preferencia se quita '
         'para que no viaje en las copias', () async {
       final prefs = await mockPrefs({kLegacyInstallMarkerKey: true});
-      final wiped = await clearKeychainOnFreshInstall(
+      final recognition = await recognizeInstallation(
         prefs: prefs,
         files: files,
         wipeSecureStorage: wipe,
         isIOS: true,
       );
-      expect(wiped, isFalse);
+      expect(recognition, InstallationRecognition.existing);
       expect(wipes, 0, reason: 'es una actualización, aunque no haya lista');
       expect(marked(files), isTrue);
       expect(prefs.containsKey(kLegacyInstallMarkerKey), isFalse);
 
       // Los siguientes arranques ya solo miran el fichero.
       expect(
-        await clearKeychainOnFreshInstall(
+        await recognizeInstallation(
           prefs: prefs,
           files: files,
           wipeSecureStorage: wipe,
           isIOS: true,
         ),
-        isFalse,
+        InstallationRecognition.existing,
       );
       expect(wipes, 0);
     });
@@ -166,7 +254,7 @@ void main() {
     test('también con la lista ya creada, que no se toca', () async {
       await files.writeAtomic(kFamilyDocFileName, Uint8List.fromList([7]));
       final prefs = await mockPrefs({kLegacyInstallMarkerKey: true});
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: files,
         wipeSecureStorage: wipe,
@@ -183,19 +271,19 @@ void main() {
       final stuck = _ReadOnlyFiles();
       final prefs = await mockPrefs({kLegacyInstallMarkerKey: true});
       expect(
-        await clearKeychainOnFreshInstall(
+        await recognizeInstallation(
           prefs: prefs,
           files: stuck,
           wipeSecureStorage: wipe,
           isIOS: true,
         ),
-        isFalse,
+        InstallationRecognition.existing,
       );
       expect(wipes, 0);
       expect(prefs.getBool(kLegacyInstallMarkerKey), isTrue);
 
       stuck.readOnly = false;
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: stuck,
         wipeSecureStorage: wipe,
@@ -210,7 +298,7 @@ void main() {
         'migración a medias se quita', () async {
       await files.writeAtomic(kInstallMarkerFileName, Uint8List(0));
       final prefs = await mockPrefs({kLegacyInstallMarkerKey: true});
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: files,
         wipeSecureStorage: wipe,
@@ -223,20 +311,20 @@ void main() {
 
   test('en Android no se vacía nada: solo se pone la marca', () async {
     final prefs = await mockPrefs();
-    final wiped = await clearKeychainOnFreshInstall(
+    final recognition = await recognizeInstallation(
       prefs: prefs,
       files: files,
       wipeSecureStorage: wipe,
       isIOS: false,
     );
-    expect(wiped, isFalse);
+    expect(recognition, InstallationRecognition.existing);
     expect(wipes, 0);
     expect(marked(files), isTrue);
   });
 
   test('sin decirle la plataforma, usa la del móvil', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    await clearKeychainOnFreshInstall(
+    await recognizeInstallation(
       prefs: await mockPrefs(),
       files: MemoryFileStore(),
       wipeSecureStorage: wipe,
@@ -244,7 +332,7 @@ void main() {
     expect(wipes, 0);
 
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-    await clearKeychainOnFreshInstall(
+    await recognizeInstallation(
       prefs: await mockPrefs(),
       files: MemoryFileStore(),
       wipeSecureStorage: wipe,
@@ -253,7 +341,7 @@ void main() {
   });
 
   test('si el llavero falla no se pone la marca y se reintenta en el '
-      'siguiente arranque, sin impedir que la app arranque', () async {
+      'siguiente intento', () async {
     final prefs = await mockPrefs();
     var fail = true;
     Future<void> flaky() async {
@@ -264,25 +352,25 @@ void main() {
     }
 
     expect(
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: files,
         wipeSecureStorage: flaky,
         isIOS: true,
       ),
-      isFalse,
+      InstallationRecognition.pending,
     );
     expect(marked(files), isFalse);
 
     fail = false;
     expect(
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: files,
         wipeSecureStorage: flaky,
         isIOS: true,
       ),
-      isTrue,
+      InstallationRecognition.cleaned,
     );
     expect(wipes, 1);
     expect(marked(files), isTrue);
@@ -292,13 +380,13 @@ void main() {
       'nada', () async {
     final prefs = await mockPrefs();
     final broken = _BrokenFiles();
-    final wiped = await clearKeychainOnFreshInstall(
+    final recognition = await recognizeInstallation(
       prefs: prefs,
       files: broken,
       wipeSecureStorage: wipe,
       isIOS: true,
     );
-    expect(wiped, isFalse);
+    expect(recognition, InstallationRecognition.pending);
     expect(wipes, 0);
     expect(broken.written, isEmpty);
     expect(prefs.getKeys(), isEmpty);
@@ -341,13 +429,13 @@ void main() {
       final phone = FakePhone(prefs: prefs, secrets: secrets);
       addTearDown(phone.dispose);
       // Como en main(): antes de leer ninguna clave.
-      final wiped = await clearKeychainOnFreshInstall(
+      final recognition = await recognizeInstallation(
         prefs: prefs,
         files: phone.files,
         wipeSecureStorage: phone.container.read(secureStorageWipeProvider),
         isIOS: true,
       );
-      expect(wiped, isTrue);
+      expect(recognition, InstallationRecognition.cleaned);
       expect(phone.secrets.values, isEmpty);
       final family = await phone.container.read(
         familyControllerProvider.future,
@@ -365,13 +453,13 @@ void main() {
       )).listId;
       phone.restart();
       expect(
-        await clearKeychainOnFreshInstall(
+        await recognizeInstallation(
           prefs: prefs,
           files: phone.files,
           wipeSecureStorage: phone.container.read(secureStorageWipeProvider),
           isIOS: true,
         ),
-        isFalse,
+        InstallationRecognition.existing,
       );
       final again = await phone.container.read(familyControllerProvider.future);
       expect(again.listId, listId);
@@ -384,7 +472,7 @@ void main() {
       final prefs = await mockPrefs({'una.preferencia': 'sage'});
       final used = FakePhone(prefs: prefs);
       addTearDown(used.dispose);
-      await clearKeychainOnFreshInstall(
+      await recognizeInstallation(
         prefs: prefs,
         files: used.files,
         wipeSecureStorage: used.container.read(secureStorageWipeProvider),
@@ -404,13 +492,17 @@ void main() {
       final restored = FakePhone(prefs: prefs, secrets: used.secrets);
       addTearDown(restored.dispose);
       expect(restored.files.files, isEmpty);
-      final wiped = await clearKeychainOnFreshInstall(
+      final recognition = await recognizeInstallation(
         prefs: prefs,
         files: restored.files,
         wipeSecureStorage: restored.container.read(secureStorageWipeProvider),
         isIOS: true,
       );
-      expect(wiped, isTrue, reason: 'con la marca en preferencias no pasaba');
+      expect(
+        recognition,
+        InstallationRecognition.cleaned,
+        reason: 'con la marca en preferencias no pasaba',
+      );
       expect(restored.secrets.values, isEmpty);
       final family = await restored.container.read(
         familyControllerProvider.future,

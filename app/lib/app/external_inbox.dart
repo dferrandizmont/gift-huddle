@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:cryptography/dart.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart' show MissingPluginException, Rect;
 import 'package:share_plus/share_plus.dart';
 
@@ -40,6 +41,7 @@ class ExternalInbox {
 
   final LinkSource _links;
   final DocumentExchange _exchange;
+  final fileRejections = ValueNotifier<int>(0);
   final List<_Entry> _waiting = [];
   StreamSubscription<String>? _subscription;
   _Reader? _reader;
@@ -59,6 +61,9 @@ class ExternalInbox {
     _started = true;
     // Recovery shares left behind when the previous process ended.
     unawaited(_exchange.clearRecoveryShares());
+    if (_exchange case final IncomingFileFailureSource source) {
+      source.onIncomingFileRejected = recordFileRejection;
+    }
     unawaited(_exchange.startReceiving(_onFile));
     try {
       _subscription = _links.links.listen(_onLink, onError: (Object _) {});
@@ -106,6 +111,8 @@ class ExternalInbox {
 
   Future<void> _onFile(Uint8List bytes) async => _add(_Entry.file(bytes));
 
+  void recordFileRejection([int count = 1]) => fileRejections.value += count;
+
   /// Asked again right before each delivery: the lock closes at once, and
   /// [isOpen] is only told a moment later.
   bool Function() mayDeliver = () => true;
@@ -117,7 +124,10 @@ class ExternalInbox {
   }
 
   void _add(_Entry entry) {
-    if (entry.size > kExternalBytes) return;
+    if (entry.size > kExternalBytes) {
+      if (entry.bytes != null) recordFileRejection();
+      return;
+    }
     _waiting.add(entry);
     _trim();
     unawaited(_deliver());
@@ -133,7 +143,7 @@ class ExternalInbox {
   void _trim() {
     while (_waiting.length > kExternalEntries ||
         _waiting.fold(0, (sum, e) => sum + e.size) > kExternalBytes) {
-      _waiting.removeAt(0);
+      if (_waiting.removeAt(0).bytes != null) recordFileRejection();
     }
   }
 
@@ -146,6 +156,7 @@ class ExternalInbox {
         if (reader == null || !reader.ready) return;
         final entry = _waiting.removeAt(0);
         if (clock.now().difference(entry.at).abs() > kExternalEntryLife) {
+          if (entry.bytes != null) recordFileRejection();
           continue;
         }
         if (entry.link case final link?) {
@@ -187,6 +198,10 @@ class ExternalInbox {
     _reader = null;
     unawaited(_subscription?.cancel());
     _exchange.stopReceiving();
+    if (_exchange case final IncomingFileFailureSource source) {
+      source.onIncomingFileRejected = null;
+    }
+    fileRejections.dispose();
   }
 }
 

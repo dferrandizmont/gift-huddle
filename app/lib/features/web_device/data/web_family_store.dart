@@ -11,7 +11,6 @@ import '../../family/application/delivery_batch.dart';
 import '../../family/data/family_store.dart';
 import '../../family/data/storage.dart';
 import '../../family/domain/occasion_edition.dart' show EditionKey;
-import '../application/pending_queue.dart';
 import '../application/vault_service.dart';
 import '../application/web_common.dart' show webCommonFloor;
 import '../application/web_sync_engine.dart';
@@ -98,9 +97,9 @@ class WebFamilyStore extends FamilyStore {
         (engine.isCommonV4 && engine.familyAccess != WebFamilyAccess.open)) {
       return null;
     }
-    final List<PendingEntry> entries;
+    final ({Hlc? legacy, Hlc? rg4}) stamps;
     try {
-      entries = await engine.queue.entries();
+      stamps = await engine.queue.publicStamps();
     } on StateError {
       if (engine.candidate == null) return null;
       rethrow;
@@ -113,15 +112,7 @@ class WebFamilyStore extends FamilyStore {
     }
     // Only the public actions of the queue before RG 4, or admitted visible
     // RG 4 entries after cutover: never leak hidden foreign timestamps.
-    _latest = null;
-    for (final entry in entries) {
-      if ((engine.isCommonV4 && entry.commonV4 && !entry.setAside) ||
-          (!engine.isCommonV4 &&
-              entry.kind == PendingKind.publicChange &&
-              entry.inboxPerson == null)) {
-        _remember(entry.delta.maxStamp);
-      }
-    }
+    _latest = engine.isCommonV4 ? stamps.rg4 : stamps.legacy;
     _remember(engine.publicStamp);
     _displayed = doc;
     return StoredFamily(

@@ -51,6 +51,9 @@ abstract final class Collections {
   /// Original versions of surprises with an unresolved recipient, in RG 4.
   static const String surpriseConflicts = 'surpriseConflicts';
 
+  /// RG 4 links between the physical records of a relocated gift.
+  static const String giftRelocations = 'giftRelocations';
+
   /// Reservas del común RG 4, con ID propio y destinatario estable.
   static const String wishPlans = 'wishPlans';
 
@@ -533,7 +536,12 @@ class Occasion {
 
   static String budgetFieldFor(int year) => '${budgetField}_$year';
 
-  final Map<String, FieldValue> _budgetFields;
+  static const budgetBeforePrefix = '${budgetField}_before_';
+
+  /// The inherited limit for years before this edition.
+  static String budgetFieldBefore(int year) => '$budgetBeforePrefix$year';
+
+  final Map<String, FieldValue> budgetFields;
 
   /// Creates an occasion.
   const Occasion({
@@ -550,20 +558,10 @@ class Occasion {
     this.color,
     this.icon,
     this.budgetCents,
-    this._budgetFields = const {},
+    this.budgetFields = const {},
   });
 
-  /// An explicit null for an edition clears its budget. An absent field
-  /// inherits the base, which older versions can still change.
-  int? budgetCentsFor(int year, {required bool current}) {
-    final edition = _budgetFields[budgetFieldFor(year)];
-    final base = _budgetFields[budgetField];
-    if (edition == null ||
-        (current && base != null && base.stamp > edition.stamp)) {
-      return budgetCents;
-    }
-    return _cents(edition.value);
-  }
+  static int? readBudgetCents(Object? value) => _cents(value);
 
   /// Copies the occasion with a new budget. Pass null to clear it.
   Occasion copyWith({required int? budgetCents}) => Occasion(
@@ -580,7 +578,7 @@ class Occasion {
     color: color,
     icon: icon,
     budgetCents: budgetCents,
-    budgetFields: _budgetFields,
+    budgetFields: budgetFields,
   );
 
   /// Reads an occasion from a record, or null when the record is deleted or
@@ -680,9 +678,9 @@ class Occasion {
           other.color == color &&
           other.icon == icon &&
           other.budgetCents == budgetCents &&
-          other._budgetFields.length == _budgetFields.length &&
-          _budgetFields.entries.every(
-            (field) => other._budgetFields[field.key] == field.value,
+          other.budgetFields.length == budgetFields.length &&
+          budgetFields.entries.every(
+            (field) => other.budgetFields[field.key] == field.value,
           );
 
   @override
@@ -701,7 +699,7 @@ class Occasion {
     icon,
     budgetCents,
     Object.hashAllUnordered(
-      _budgetFields.entries.map((field) => Object.hash(field.key, field.value)),
+      budgetFields.entries.map((field) => Object.hash(field.key, field.value)),
     ),
   );
 

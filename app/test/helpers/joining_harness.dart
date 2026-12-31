@@ -113,6 +113,31 @@ extension JoiningOnPhone on PhoneHarness {
     return joining.groupId!;
   }
 
+  /// Joins the selected family of another installation and opens it here.
+  Future<void> joinOpenGroup(
+    PhoneHarness source, {
+    required String guestPerson,
+  }) async {
+    final host = source.family.read(pairingV2HostProvider.notifier);
+    await host.start(guestPerson: guestPerson);
+    final invitation = source.family.read(pairingV2HostProvider).link!;
+    await ask(invitation.split('#').last);
+    await joinReaches(GroupJoinPhase.compare);
+    await eventually(
+      () =>
+          source.family.read(pairingV2HostProvider).phase ==
+          PairingV2HostPhase.compare,
+    );
+    expect(joining.code, source.family.read(pairingV2HostProvider).code);
+    join.confirmCode();
+    await host.confirm();
+    await joinReaches(GroupJoinPhase.done);
+    expect(await actions.switchTo(joining.groupId!), GroupResult.done);
+    await family
+        .read(syncControllerProvider.notifier)
+        .acceptSurpriseMigrationNotice();
+  }
+
   /// Nothing is left of any join: no place, no note, no name in the disk that
   /// is not of a group of the index.
   Future<void> nothingHalfway({String? reason}) async {

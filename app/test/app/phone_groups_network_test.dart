@@ -2,16 +2,24 @@
 // the first upload of a group and the upkeep of its recovery copy, the two
 // moments in which a round talks to the server with the family in its hands.
 import 'dart:async';
+import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/phone_state.dart';
+import 'package:regalos/core/prefs/family_preferences.dart';
 import 'package:regalos/features/family/data/family_index.dart';
+import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/family_index_migration.dart'
     show FamilyIndexPublication;
 import 'package:regalos/features/groups/application/phone_groups.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart'
     show v2FamilyLockProvider;
+import 'package:regalos/features/sync/application/giving_way.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
+import 'package:regalos/features/sync/data/sync_transport.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
+import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/groups_harness.dart';
 import '../helpers/phone_harness.dart';
@@ -52,6 +60,171 @@ void main() {
         );
   }
 
+  test(
+    'an ambiguous write limit survives switching groups and restarting',
+    () async {
+      var now = DateTime.utc(2026, 12, 30, 12);
+      await withClock(Clock(() => now), () async {
+        final (phone, worker, casa, primos) = await two();
+        final first = await phone.connect();
+        await phone.actions.switchTo(primos);
+        final second = await phone.connect();
+        await phone.actions.switchTo(casa);
+        worker
+          ..limitMethod = 'PUT'
+          ..limitNext = ('/lists/$first', 3600);
+        await phone.addPerson('Nora');
+        await phone.family.read(syncControllerProvider.notifier).syncNow();
+        expect(worker.limitNext, isNull);
+        worker.requests.clear();
+        await phone.actions.switchTo(primos);
+        await phone.addPerson('Aritz', id: 'another');
+        await phone.family.read(syncControllerProvider.notifier).syncNow();
+        await phone.restart();
+        await phone.family.read(syncControllerProvider.notifier).syncNow();
+        expect(
+          worker.requests.where(
+            (r) => r.method == 'PUT' && r.path.endsWith('/lists/$second'),
+          ),
+          isEmpty,
+        );
+        expect(
+          worker.requests.any(
+            (r) => r.method == 'GET' && r.path.endsWith('/lists/$second'),
+          ),
+          isTrue,
+        );
+        now = now.add(const Duration(hours: 1, seconds: 1));
+        await phone.restart();
+        await phone.family
+            .read(syncControllerProvider.notifier)
+            .waitForCurrentSync();
+        expect(
+          worker.requests.any(
+            (r) => r.method == 'PUT' && r.path.endsWith('/lists/$second'),
+          ),
+          isTrue,
+        );
+        await phone.actions.switchTo(casa);
+        await phone.family.read(syncControllerProvider.notifier).syncNow();
+        expect(
+          worker.requests.any(
+            (r) => r.method == 'PUT' && r.path.endsWith('/lists/$first'),
+          ),
+          isTrue,
+        );
+      });
+    },
+  );
+
+  test(
+    'a write limit expires automatically after correcting the clock',
+    () async {
+      var now = DateTime.utc(2026, 12, 30, 14);
+      await withClock(Clock(() => now), () async {
+        final (phone, worker, _, _) = await two();
+        final id = await phone.connect();
+        worker
+          ..limitMethod = 'PUT'
+        ..limitNext = ('/lists/$id', 60);
+      final elapsed = Stopwatch()..start();
+        await phone.addPerson('Nora');
+        await phone.family.read(syncControllerProvider.notifier).syncNow();
+        expect(worker.limitNext, isNull);
+        now = now.subtract(const Duration(hours: 2));
+        worker.requests.clear();
+      await Future<void>.delayed(const Duration(seconds: 55));
+        await eventually(
+          () => worker.requests.any(
+            (r) => r.method == 'PUT' && r.path == '/v2/lists/$id',
+          ),
+        timeout: const Duration(seconds: 8),
+          reason: 'automatic PUT after the real wait',
+        );
+      expect(elapsed.elapsed, greaterThanOrEqualTo(const Duration(seconds: 60)));
+        final prefs = phone.family.read(familyPreferencesProvider);
+        final identity = (await phone.family
+            .read(familyStoreProvider)
+            .readSyncV2())!;
+        expect(
+          prefs.getString(
+            '${FamilyPreferences.rateLimitPrefix}${identity.listId}.write',
+          ),
+          isNull,
+        );
+      });
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  test('a 401 revocation check gives way to a durable save', () async {
+    final (phone, worker, _, _) = await two();
+    final id = await phone.connect();
+    final path = '/v2/lists/$id';
+    worker.tamper = (method, uri, response) =>
+        method == 'GET' && uri.path == path
+        ? SyncResponse(
+            401,
+            const {},
+            Uint8List.fromList('{"error":"unauthorized"}'.codeUnits),
+          )
+        : response;
+    worker
+      ..hold = Completer<void>()
+      ..holds = (method, path, _) =>
+          method == 'GET' && path.endsWith('/migration');
+    final running = phone.family
+        .read(syncControllerProvider.notifier)
+        .syncNow();
+    try {
+      await eventually(() => worker.waiting > 0, reason: 'revocation check');
+      await prompt(() => phone.addPerson('Nora'));
+      expect(
+        (await phone.family.read(familyStoreProvider).load())!
+            .doc
+            .collections['recipients'],
+        contains('Nora'),
+      );
+    } finally {
+      worker.release();
+      await running;
+    }
+  });
+
+  for (final otherPhone in [false, true]) {
+    test(
+      'a read limit in one group allows departure from another ($otherPhone)',
+      () async {
+        final (phone, worker, casa, primos) = await two();
+        final first = await phone.connect();
+        await phone.actions.switchTo(primos);
+        final second = await phone.connect();
+        final store = phone.family.read(familyStoreProvider);
+        final self = (await store.readSyncV2())!.deviceId;
+        if (otherPhone) {
+          worker.addCredentialForTesting(
+            second,
+            'leo-phone',
+            Uint8List(32),
+            advanceVersion: true,
+          );
+        }
+        await phone.actions.switchTo(casa);
+        worker
+          ..limitMethod = 'GET'
+          ..limitNext = ('/lists/$first', 3600);
+        await phone.family.read(syncControllerProvider.notifier).syncNow();
+        expect(worker.limitNext, isNull);
+        await phone.restart();
+        await phone.actions.switchTo(primos);
+        await phone.family.read(syncControllerProvider.notifier).stopSyncing();
+        expect(worker.hasList(second), otherPhone);
+        if (otherPhone) expect(worker.devicesOf(second)[self], isTrue);
+        expect(worker.hasList(first), isTrue);
+      },
+    );
+  }
+
   final stalls = <String, Future<void> Function(PhoneHarness, GroupsWorker)>{
     'the first upload': (phone, worker) async {
       worker
@@ -70,6 +243,52 @@ void main() {
       await eventually(() => worker.waiting > 0, reason: 'the recovery copy');
     },
   };
+
+  for (final (method, path) in [
+    ('GET', '/v2/lists/aritz/migration'),
+    ('PUT', '/v2/lists/aritz/migration/inventory'),
+  ]) {
+    test('a held migration $method gives way to a durable save', () async {
+      final (phone, worker, _, _) = await two();
+      final lock = phone.family.read(v2FamilyLockProvider);
+      final wire =
+          givingWay(worker.recorded, lock, migration: true) as SyncV2Client;
+      worker
+        ..hold = Completer<void>()
+        ..holds = (actualMethod, actualPath, _) =>
+            actualMethod == method && actualPath == path;
+      final running = lock.run(
+        () => wire.sendRequest(method, wire.base.resolve(path)),
+      );
+      final gaveWay = expectLater(
+        running,
+        throwsA(
+          isA<SyncTransportException>().having(
+            (error) => error.failure,
+            'failure',
+            SyncFailure.network,
+          ),
+        ),
+      );
+      await eventually(
+        () => worker.waiting > 0,
+        reason: 'migration on the wire',
+      );
+      try {
+        await prompt(() => phone.addPerson('Nora'));
+        final store = phone.family.read(familyStoreProvider);
+        expect(
+          (await store.load())!.doc.collections['recipients'],
+          contains('Nora'),
+        );
+        await phone.restart();
+        expect(phone.people, contains('Nora'));
+        await gaveWay;
+      } finally {
+        worker.release();
+      }
+    });
+  }
 
   for (final MapEntry(key: name, value: stall) in stalls.entries) {
     group('$name does not answer:', () {

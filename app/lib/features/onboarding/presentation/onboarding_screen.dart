@@ -1184,7 +1184,11 @@ class _OccasionsStep extends StatelessWidget {
             editLabel: l10n.actionEdit,
             removeLabel: l10n.obRemove(o.name),
             onEdit: () async {
-              final result = await showOccasionSheet(context, initial: o);
+              final result = await showOccasionSheet(
+                context,
+                initial: o,
+                withBudget: true,
+              );
               if (result != null) {
                 final index = draft.extraOccasions.indexWhere(
                   (x) => x.id == result.id,

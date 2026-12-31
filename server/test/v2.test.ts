@@ -131,7 +131,7 @@ type State = {
   minCommonFormat?: number;
   commonMode?: number;
   incomingRenewal?: { sourceSyncId: string; sourceVersion: number; operationId: string; hash: string };
-  credentials: { deviceId: string; verifier: string | null; revoked: boolean; records: number[]; approvedBy?: string; createdAt?: number; slotsExpireAt?: number; checkpointPending?: boolean; checkpointUndelivered?: boolean; commonFormat?: number }[];
+  credentials: { deviceId: string; verifier: string | null; revoked: boolean; records: number[]; approvedBy?: string; createdAt?: number; lastRequest?: number; slotsExpireAt?: number; checkpointPending?: boolean; checkpointUndelivered?: boolean; commonFormat?: number }[];
   knownRecords: string[];
   recordTimes: number[];
   approvals: number[];
@@ -140,6 +140,11 @@ const readState = (id: Setup) =>
   runInDurableObject(listStub(id.syncId), (_o, s) => JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data) as State);
 /** Everything a retired list keeps: one state row with the bare marker. */
 const MARKER = JSON.stringify([{ id: 1, data: JSON.stringify({ retired: true }) }]);
+/** An abandoned list: neither the list nor any of its devices was used since. */
+const unusedFor = (m: State, days: number) => {
+  m.lastAccess = Date.now() - days * DAY;
+  for (const c of m.credentials) c.lastRequest = m.lastAccess;
+};
 /** Rewrites the state row of a live list (to place quota stamps in the past). */
 const editState = (id: Setup, edit: (m: State) => void) =>
   runInDurableObject(listStub(id.syncId), (_o, s) => {
@@ -767,7 +772,7 @@ describe("global client invitation reservations", () => {
       else if (action === "revoke") failed = await call("POST", `${id.path}/revoke`, { key: id.key, body: { deviceId: "nora" } });
       else if (action === "delete") failed = await call("DELETE", id.path, { key: id.key, headers: { "If-Match": '"2"' } });
       else {
-        await editState(id, (m) => { m.lastAccess = Date.now() - 401 * DAY; });
+        await editState(id, (m) => unusedFor(m, 401));
         failed = await call("GET", id.path, { key: id.key });
       }
       expect(failed.status).toBe(action === "expiry" ? 404 : 500);
@@ -1234,7 +1239,7 @@ describe("persistent PIN guards", () => {
     if (action === "delete") await lastPhone(id);
     if (action === "delete") expect((await call("DELETE", id.path, { key: id.key, headers: { "If-Match": '"2"' } })).status).toBe(204);
     if (action === "expiry") {
-      await editState(id, (m) => { m.lastAccess = Date.now() - 401 * DAY; });
+      await editState(id, (m) => unusedFor(m, 401));
       expect((await call("GET", id.path, { key: id.key })).status).toBe(404);
     }
     expect((await call("POST", `${web.guardPath}/open`, { body: { proofs: [proof] } })).status).toBe(404);
@@ -2104,9 +2109,7 @@ describe("v2 deletion retires the syncId", () => {
     for (const via of ["request", "alarm"] as const) {
       const id = await setup();
       await pair(id);
-      await editState(id, (m) => {
-        m.lastAccess = Date.now() - 400 * DAY;
-      });
+      await editState(id, (m) => unusedFor(m, 400));
       if (via === "alarm") {
         const stub = listStub(id.syncId);
         await runInDurableObject(stub, (_o, s) => s.storage.setAlarm(Date.now() + DAY));

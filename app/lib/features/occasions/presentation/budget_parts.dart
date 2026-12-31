@@ -13,6 +13,7 @@ import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_controller.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/presentation/occasion_sheet.dart';
+import '../../family/domain/occasion_edition.dart';
 import 'budget_sheet.dart';
 
 /// Piezas que comparten las dos pantallas de Presupuesto (la nativa y la del
@@ -49,6 +50,21 @@ String? budgetIfBoughtText(
 }
 
 /// «Queda 120 €» o «Te pasas 40 €» de [totals]; `null` sin presupuesto.
+/// «Del año pasado», junto al año, cuando el límite que se enseña para [year]
+/// se puso para una celebración anterior; `null` si es de este año.
+String? inheritedBudgetText(
+  AppLocalizations l10n,
+  Occasion? occasion,
+  int? year,
+) {
+  if (occasion == null || year == null) return null;
+  final from = occasion.inheritedBudgetYear(year);
+  if (from == null) return null;
+  return from == year - 1
+      ? l10n.budgetFromLastYear
+      : l10n.budgetFromYear('$from');
+}
+
 String? budgetStatusText(
   AppLocalizations l10n,
   String Function(int cents) money,

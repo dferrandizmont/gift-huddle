@@ -471,9 +471,7 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
     final nextYear = nextDateOf(occasion, clock.now())?.year;
     int? otherYear(Gift gift) {
       final year = editionOf(gift, occasion)?.year;
-      return nextYear == null || year == null || year == nextYear
-          ? null
-          : year;
+      return nextYear == null || year == null || year == nextYear ? null : year;
     }
 
     final coming = <Gift>[];
@@ -581,7 +579,8 @@ class _RepartoOccasionViewState extends ConsumerState<RepartoOccasionView>
                         o,
                         personName: full.recipientsById[o.recipientId]?.name,
                       ),
-                      dot: OccasionTheme.forOccasion(o)
+                      dot: RegalosTokens.of(context)
+                          .occasionLook(OccasionTheme.forOccasion(o))
                           .mark(dark: RegalosTokens.of(context).isDark),
                     ),
                 ],
@@ -787,7 +786,17 @@ class _Band extends StatelessWidget {
     final day = occasionDayMonth(occasion, now);
     final days = daysUntil(occasion, now);
     final colors = _bandColors(t, theme);
-    final toBuy = gifts.where((g) => !g.status.isBoughtOrLater).length;
+    final pending = gifts.where((g) => !g.status.isBoughtOrLater).length;
+    final ideas = gifts.where((g) => g.status == GiftStatus.idea).length;
+    final toBuy = pending - ideas;
+    // La franja es estrecha: las compras y las ideas van en líneas separadas.
+    final buying = [
+      if (toBuy > 0)
+        l10n.repartoOccasionToBuy(toBuy)
+      else if (ideas == 0 || ideas < gifts.length)
+        l10n.personAllBought,
+      if (ideas > 0) l10n.purchaseOnlyIdeas(ideas),
+    ];
     final dateText = longDayMonth(day.month, day.day, l10n.localeName);
     final daysText = days == null ? null : l10n.occasionDaysLeft(days);
     final base = t.styles.body;
@@ -815,16 +824,17 @@ class _Band extends StatelessWidget {
                     color: colors.ink,
                   ),
                 ),
-                GiftFigure(
-                  hidden: unread && toBuy == 0,
-                  child: FitText(
-                    l10n.repartoOccasionToBuy(toBuy),
-                    style: base.copyWith(
-                      fontSize: 13,
-                      color: colors.ink.withValues(alpha: 0.85),
+                for (final line in buying)
+                  GiftFigure(
+                    hidden: unread && toBuy == 0,
+                    child: FitText(
+                      line,
+                      style: base.copyWith(
+                        fontSize: 13,
+                        color: colors.ink.withValues(alpha: 0.85),
+                      ),
                     ),
                   ),
-                ),
               ],
               if (earlierText != null)
                 FitText(
@@ -878,8 +888,7 @@ class _Band extends StatelessWidget {
         ?daysText,
         if (gifts.isNotEmpty || (!unread && earlierText == null))
           l10n.giftCount(gifts.length),
-        if (gifts.isNotEmpty && !(unread && toBuy == 0))
-          l10n.repartoOccasionToBuy(toBuy),
+        if (gifts.isNotEmpty && !(unread && toBuy == 0)) ...buying,
         ?earlierText,
       ].join(', '),
       excludeSemantics: true,
@@ -909,8 +918,14 @@ class _Band extends StatelessWidget {
 
 ({Color fill, Color ink}) _bandColors(RegalosTokens t, OccasionTheme theme) =>
     t.isDark
-    ? (fill: theme.palette.tintD, ink: theme.palette.tintaD)
-    : (fill: theme.palette.pastel, ink: theme.palette.tinta);
+    ? (
+        fill: t.occasionLook(theme).palette.tintD,
+        ink: t.occasionLook(theme).palette.tintaD,
+      )
+    : (
+        fill: t.occasionLook(theme).palette.pastel,
+        ink: t.occasionLook(theme).palette.tinta,
+      );
 
 /// «Cuántos paquetes abre cada uno»: una casilla por persona, de tres en tres.
 /// Con [itemWidth] (una ventana ancha) las casillas miden eso y van las que

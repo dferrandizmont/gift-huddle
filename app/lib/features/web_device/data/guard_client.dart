@@ -20,6 +20,7 @@ enum GuardFailure {
   retired,
   conflict,
   forbidden,
+  serverUnavailable,
   protocol,
 }
 
@@ -93,6 +94,12 @@ class GuardClient {
         retryAfter: response.retryAfter,
       );
     }
+    if (status == 503 && route == 'open') {
+      throw GuardException(
+        GuardFailure.serverUnavailable,
+        retryAfter: response.retryAfter ?? const Duration(seconds: 5),
+      );
+    }
     if (status == 403 && route == 'open') {
       final j = response.json();
       final left = j['left'];
@@ -114,6 +121,7 @@ class GuardClient {
       409 => GuardFailure.conflict,
       410 => GuardFailure.retired,
       423 => GuardFailure.suspended,
+      >= 500 && < 600 => GuardFailure.serverUnavailable,
       _ => GuardFailure.protocol,
     });
   }

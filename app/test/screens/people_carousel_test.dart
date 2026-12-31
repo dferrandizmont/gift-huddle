@@ -154,11 +154,14 @@ void main() {
       find.descendant(of: first, matching: find.text('Tió')),
       findsOneWidget,
     );
-    // Fecha y regalos comprados de la ocasión, en una línea en el móvil.
+    // Fecha y regalos comprados de la ocasión, en una línea en el móvil; con
+    // una idea aparte, la fecha abreviada.
     expect(
       find.descendant(
         of: first,
-        matching: find.textContaining('24 de diciembre · 1 de 2 comprados'),
+        matching: find.textContaining(
+          RegExp(r'24 dic · 1 de 1 comprado\s·\s1\sidea'),
+        ),
       ),
       findsOneWidget,
     );

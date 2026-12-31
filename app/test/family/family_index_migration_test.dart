@@ -776,8 +776,8 @@ void main() {
       final noMarker = phone.files.files.remove(kInstallMarkerFileName);
       expect(noMarker, isNotNull);
       var wipes = 0;
-      Future<bool> clean(InheritedPhone phone) async =>
-          clearKeychainOnFreshInstall(
+      Future<InstallationRecognition> clean(InheritedPhone phone) async =>
+          recognizeInstallation(
             prefs: await mockPrefs(),
             files: phone.files,
             wipeSecureStorage: () async {
@@ -785,11 +785,11 @@ void main() {
             },
             isIOS: true,
           );
-      expect(await clean(phone), isFalse);
+      expect(await clean(phone), InstallationRecognition.existing);
       for (final name in familyIndexTraces) {
         final indexOnly = InheritedPhone();
         indexOnly.files.files[name] = Uint8List(0);
-        expect(await clean(indexOnly), isFalse);
+        expect(await clean(indexOnly), InstallationRecognition.existing);
         expect(indexOnly.files.files, contains(kInstallMarkerFileName));
       }
       expect(wipes, 0);

@@ -24,6 +24,7 @@ import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/wish_boundary.dart';
 import 'package:regalos/features/sync/application/common_v2.dart';
 import 'package:regalos/features/sync/application/common_v2_cutover.dart';
+import 'package:regalos/features/sync/application/family_devices.dart';
 import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
@@ -840,6 +841,23 @@ void main() {
       expect(nora.state.health!.commonBlockedWriter, 'aritz-phone');
       // Nora no pierde lo suyo: sigue en local hasta que alguien decida.
       expect(nora.giftTitles, contains('Bici'));
+      await expectLater(
+        departFamily(transport: client, local: nora, publishLocal: true),
+        throwsA(isA<SyncTransportException>()),
+      );
+      expect(worker.devicesOf(kV2Sync)[nora.identity.deviceId], isFalse);
+      expect(nora.giftTitles, contains('Bici'));
+
+      await vouchPairs([aritz, nora], [(aritz, nora)]);
+      await syncAll([aritz, nora, aritz]);
+      expect(aritz.giftTitles, contains('Bici'));
+      final departure = await departFamily(
+        transport: client,
+        local: nora,
+        publishLocal: true,
+      );
+      expect(departure.confirmed, isTrue);
+      expect(worker.devicesOf(kV2Sync)[nora.identity.deviceId], isTrue);
     });
   });
 

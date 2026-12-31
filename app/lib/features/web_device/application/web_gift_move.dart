@@ -7,6 +7,7 @@ import '../../../core/sync/model.dart';
 import '../../../core/sync/person_view.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
+import 'legacy_queue_migration.dart' show rg4DeltaOn;
 import 'pending_queue.dart';
 
 // Moving a gift to another person from the web, in RG 4 (ADR 0011).
@@ -133,7 +134,12 @@ GiftMovePlan? planGiftMoves(
     newGifts.remove(id);
   }
 
-  void plan(String promised, GiftMove move, SyncRecord wanted) {
+  void plan(
+    String promised,
+    GiftMove move,
+    SyncRecord wanted, {
+    GiftLocation? original,
+  }) {
     final to = move.toPerson;
     final now = _currentGift(
       base,
@@ -168,32 +174,34 @@ GiftMovePlan? planGiftMoves(
         !view.ownPeople.contains(to);
     if (!canMove) lost = true;
     final public = publishedPolicy(base, to)?.hideOwnGifts == false;
-    final id = movedGiftId(
+    final witnessed =
+        base.relocatedGiftAt(move.fromId) != null ||
+            (collection, record.id) == original
+        ? original
+        : null;
+    final from = witnessed ?? (collection!, record.id);
+    final keepPlacement = witnessed != null;
+    final id = relocatedGiftId(
       listId: base.listId,
-      fromPerson: person,
-      giftId: record.id,
-      salt: record[kPublishSaltField],
+      fromPerson: keepPlacement ? move.fromPerson : person,
+      giftId: from.$2,
+      salt: keepPlacement ? move.salt : record[kPublishSaltField],
       toPerson: to,
     );
     final wins = asked.stamp > record.field('recipientId')!.stamp;
-    if (person == to ||
-        !canMove ||
-        !wins ||
-        collection == Collections.gifts && public) {
+    if (!canMove || (!keepPlacement && (person == to || !wins))) {
       // It is already where it has to be, or it can stay in its record: only
       // the fields written after the ones it has now.
-      final moving = person != to && canMove && wins;
       final edits = {
         for (final field in wanted.fields.entries)
           if (!_placeFields.contains(field.key) &&
-              (field.key != 'recipientId' || moving) &&
+              field.key != 'recipientId' &&
               !_covered(record.field(field.key), field.value))
             field.key: field.value,
       };
       ids[promised] = record.id;
       if (edits.isEmpty) return;
       put(collection!, SyncRecord(id: record.id, fields: edits), person);
-      if (moving) giftPeople[record.id] = [person, to];
       return;
     }
     if (base.hasGiftRecipientConflict(id)) {
@@ -208,25 +216,34 @@ GiftMovePlan? planGiftMoves(
     final target = public ? Collections.gifts : Collections.surprises;
     final stamp = _after(record, asked.stamp, node);
     put(
-      collection!,
+      from.$1,
       SyncRecord(
-        id: record.id,
+        id: from.$2,
         fields: {
           for (final name in record.fields.keys)
             name: FieldValue(value: null, stamp: stamp),
           kDeletedField: FieldValue(value: true, stamp: stamp),
         },
       ),
-      person,
+      keepPlacement ? move.fromPerson : person,
     );
-    put(target, SyncRecord(id: id, fields: _newest(record, wanted)), to);
+    put(
+      target,
+      SyncRecord(
+        id: id,
+        fields: keepPlacement ? wanted.fields : _newest(record, wanted),
+      ),
+      to,
+    );
     newGifts.add(id);
-    moves[id] = GiftMove(
-      fromId: record.id,
-      fromPerson: person,
-      toPerson: to,
-      salt: record[kPublishSaltField]?.toString(),
-    );
+    moves[id] = keepPlacement
+        ? move
+        : GiftMove(
+            fromId: from.$2,
+            fromPerson: person,
+            toPerson: to,
+            salt: record[kPublishSaltField]?.toString(),
+          );
     if (id != promised) ids[promised] = id;
   }
 
@@ -236,7 +253,14 @@ GiftMovePlan? planGiftMoves(
         entry.delta.record(Collections.gifts, queued.key);
     take(queued.key);
     take(queued.value.fromId);
-    if (wanted != null) plan(queued.key, queued.value, wanted);
+    if (wanted != null) {
+      plan(
+        queued.key,
+        queued.value,
+        wanted,
+        original: queued.value.sourceIn(entry.delta),
+      );
+    }
   }
   for (final record in inPlace.values) {
     final to = record['recipientId']! as String;
@@ -258,27 +282,38 @@ GiftMovePlan? planGiftMoves(
     );
   }
   collections.removeWhere((_, records) => records.isEmpty);
-  final empty = collections.values.every((records) => records.isEmpty);
-  return GiftMovePlan(
-    empty
-        ? null
-        : entry.copyWith(
-            delta: FamilyDoc(
-              listId: entry.delta.listId,
-              collections: collections,
-            ),
-            giftPeople: giftPeople,
-            newGifts: newGifts,
-            moves: moves,
-            setAside: false,
-            commonV4: true,
+  final planned = collections.isEmpty
+      ? null
+      : entry.copyWith(
+          delta: FamilyDoc(
+            listId: entry.delta.listId,
+            collections: collections,
           ),
-    lost: lost,
-    ids: ids,
-  );
+          giftPeople: giftPeople,
+          newGifts: newGifts,
+          moves: moves,
+          setAside: false,
+          commonV4: true,
+        );
+  if (planned != null && moves.isNotEmpty) {
+    final merged = base.merge(rg4DeltaOn(planned, base));
+    for (final id in moves.keys) {
+      final destination = merged.relocatedGiftAt(id);
+      if (destination != null && destination.$2 != id) {
+        ids[id] = destination.$2;
+      }
+    }
+    for (final item in ids.entries.toList()) {
+      final id = item.value;
+      if (id == null) continue;
+      final destination = merged.relocatedGiftAt(id);
+      if (destination != null) ids[item.key] = destination.$2;
+    }
+  }
+  return GiftMovePlan(planned, lost: lost, ids: ids);
 }
 
-/// Retargets field edits to a visible successor of the gift they started on.
+/// Retargets queued edits and deletions to a successor the viewer can see.
 PendingEntry rebaseMovedGiftEdits(
   PendingEntry entry,
   FamilyDoc base,
@@ -297,9 +332,18 @@ PendingEntry rebaseMovedGiftEdits(
       if (people == null ||
           people.length != 1 ||
           view.giftCollection(record.id) == collection ||
-          view.ownPeople.contains(people.single) ||
-          record.isDeleted ||
-          record.fields.containsKey('recipientId') ||
+          view.ownPeople.contains(people.single)) {
+        continue;
+      }
+      if (record.isDeleted) {
+        final destination = base.relocatedGiftAt(record.id);
+        if (destination != null &&
+            view.giftCollection(destination.$2) == destination.$1) {
+          ids[record.id] = destination.$2;
+        }
+        continue;
+      }
+      if (record.fields.containsKey('recipientId') ||
           record.fields.keys.any(_placeFields.contains) ||
           entry.newGifts.contains(record.id)) {
         continue;
@@ -407,6 +451,16 @@ PendingEntry? followMovedGifts(
       final now = id == null ? null : view.giftRecord(id);
       if (now == null) continue;
       final person = now['recipientId']! as String;
+      final previous = entry.giftPeople[record.id];
+      if (record.isDeleted &&
+          previous?.length == 1 &&
+          previous!.single != person &&
+          entry.delta
+                  .record(Collections.recipients, previous.single)
+                  ?.isDeleted ==
+              true) {
+        continue;
+      }
       final to = record['recipientId'];
       (placed[view.giftCollection(id!)!] ??= {})[id] = SyncRecord(
         id: id,
@@ -474,6 +528,14 @@ bool sameGiftMoveEntry(PendingEntry a, PendingEntry b) =>
   String? salt,
   String? preferredPerson,
 }) {
+  final location = base.relocatedGiftAt(id);
+  if (location != null) {
+    final (collection, successor) = location;
+    final record = view.giftRecord(successor);
+    return record == null || view.giftCollection(successor) != collection
+        ? null
+        : (collection: collection, record: record);
+  }
   final people = [
     ?preferredPerson,
     for (final person in livePeopleOf(base).toList()..sort())

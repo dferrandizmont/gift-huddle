@@ -168,7 +168,7 @@ void main() {
         expect(_logicalWindow(tester).width, closeTo(3440 / 1.3, 0.01));
         await tapText(tester, 'Ajustes');
         expect(find.text('Este ordenador'), findsOneWidget);
-        expect(find.text('Copia de seguridad'), findsNothing);
+        expect(find.text('Copia para otro móvil'), findsNothing);
         expect(tester.takeException(), isNull);
       },
       size: const Size(3440, 1440),

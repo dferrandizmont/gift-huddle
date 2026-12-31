@@ -29,14 +29,18 @@ import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/application/v2_health_provider.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
-import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
-import 'package:regalos/features/sync/domain/sync_keys.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 
-import '../helpers/legacy_family_fixture.dart';
+import 'package:regalos/features/recovery/presentation/recovery_screen.dart';
+import 'package:regalos/features/sync/application/family_device_rows.dart';
+import 'package:regalos/features/sync/application/family_devices.dart';
+import 'package:regalos/features/sync/application/recovery_providers.dart';
+
 import '../helpers/fake_sync_server.dart';
+import '../helpers/legacy_family_fixture.dart';
 import '../helpers/fake_worker_v2.dart';
+import '../helpers/groups_harness.dart' show EdgeWithoutV1;
 import '../helpers/memory_stores.dart';
 
 import 'package:regalos/features/family/application/own_gifts_notice.dart'
@@ -179,37 +183,33 @@ void main() {
   );
 
   {
-    final server = FakeSyncServer();
-    final transport = server.connect();
+    final edge = EdgeWithoutV1();
     final worker = FakeWorkerV2();
     final prepareV2 = Provider(
       (ref) =>
           () => ensureV2Family(ref),
     );
     screenTest(
-      'Compartir permite reintentar la retirada v1 con sincronización apagada',
+      'Compartir deja de sincronizar una lista migrada con la API v1 retirada',
       (tester, phone) async {
         useLegacyFamilyFormat();
         await seedSample(tester, phone);
-        final (v1Id, v2Id) = (await tester.runAsync(() async {
+        final v2Id = (await tester.runAsync(() async {
           final sync = phone.container.read(syncControllerProvider.notifier);
           final store = phone.container.read(familyStoreProvider);
+          await sync.setEnabled(false);
           await familyOf(phone).markPaired(peerName: 'Nora');
-          final v1Id = await SyncKeys.syncId(familyOf(phone).familyKey!);
           final local = await phone.container.read(prepareV2)();
           sync.setV2Pairing(true);
+          await sync.setEnabled(true);
           await sync.syncNow();
           final v2Id = local.identity.syncId;
-          expect(server.hasList(v1Id), isTrue);
           expect(worker.hasList(v2Id), isTrue);
           expect(await store.readLegacyV1(), isNotNull);
-          return (v1Id, v2Id);
+          return v2Id;
         }))!;
 
-        transport.deleteError = const SyncTransportException(
-          SyncFailure.server,
-          '503',
-        );
+        edge.requests.clear();
         // El Worker falso no sirve el manifiesto RG 4. Simula el límite del
         // manifiesto para dejar el corte pendiente en esta generación.
         worker.tamper = (method, uri, response) =>
@@ -229,37 +229,20 @@ void main() {
         }
         expect(notice, findsNothing);
         await openDevices(tester);
-        Future<void> stop() async {
-          await tapText(tester, 'Más opciones');
-          await tapText(tester, 'Dejar de sincronizar');
-          expect(find.text('¿Dejar de sincronizar?'), findsOneWidget);
-          await tapText(tester, 'Dejar de sincronizar');
+        await tapText(tester, 'Más opciones');
+        await tapText(tester, 'Dejar de sincronizar');
+        expect(find.text('¿Dejar de sincronizar?'), findsOneWidget);
+        await tapText(tester, 'Dejar de sincronizar');
+        SyncPhase phase() => phone.container.read(syncControllerProvider).phase;
+        for (var i = 0; i < 10 && phase() != SyncPhase.disabled; i++) {
+          await waitReal(tester);
         }
-
-        await stop();
-        await waitReal(tester);
-        expect(
-          find.textContaining('No se ha podido contactar'),
-          findsOneWidget,
-        );
-        expect(
-          phone.container.read(syncControllerProvider).phase,
-          SyncPhase.disabled,
-        );
-        expect(server.hasList(v1Id), isTrue);
+        expect(phase(), SyncPhase.disabled);
+        expect(edge.requests, isEmpty);
         expect(worker.hasList(v2Id), isFalse);
-
-        transport.deleteError = null;
-        await stop();
-        await waitReal(tester);
-        expect(find.text('Sincronización apagada.'), findsOneWidget);
-        expect(
-          phone.container.read(syncControllerProvider).phase,
-          SyncPhase.disabled,
-        );
-        expect(server.hasList(v1Id), isFalse);
-        expect(server.calls['delete'], 2);
         expect(worker.calls['DELETE list'], 1);
+        final store = phone.container.read(familyStoreProvider);
+        expect(await tester.runAsync(store.readLegacyV1), isNull);
         await tapText(tester, 'Más opciones');
         expect(find.text('Dejar de sincronizar'), findsNothing);
       },
@@ -267,9 +250,97 @@ void main() {
       syncHost: null,
       overrides: [
         syncHostProvider.overrideWithValue(kTestHost),
-        syncTransportProvider.overrideWithValue(transport),
+        syncTransportProvider.overrideWithValue(edge),
         syncV2TransportProvider.overrideWithValue(worker.client()),
         syncTimingProvider.overrideWithValue(kFastTiming),
+      ],
+    );
+  }
+
+  for (final (name, recovery, web) in const [
+    ('con código y una web', true, true),
+    ('sin código ni webs', false, false),
+  ]) {
+    final server = FakeSyncServer();
+    final transport = server.connect();
+    screenTest(
+      'dejar de sincronizar dice lo que se pierde · $name',
+      (tester, phone) async {
+        useLegacyFamilyFormat();
+        await seedSample(tester, phone);
+        await tester.runAsync(() async {
+          await familyOf(phone).markPaired(peerName: 'Nora');
+          await phone.container
+              .read(syncControllerProvider.notifier)
+              .syncNow();
+        });
+        await pumpRegalos(tester, phone);
+        await openDevices(tester);
+        await tapText(tester, 'Más opciones');
+        await tapText(tester, 'Dejar de sincronizar');
+        expect(find.text('¿Dejar de sincronizar?'), findsOneWidget);
+        final count = recovery ? findsOneWidget : findsNothing;
+        expect(
+          find.textContaining(
+            'El código de recuperación de este móvil dejará de funcionar.',
+          ),
+          count,
+        );
+        expect(
+          find.textContaining(
+            'Se desconectarán los navegadores que vinculaste con este móvil.',
+          ),
+          web ? findsOneWidget : findsNothing,
+        );
+      },
+      size: tall,
+      syncHost: null,
+      overrides: [
+        syncHostProvider.overrideWithValue(kTestHost),
+        syncTransportProvider.overrideWithValue(transport),
+        syncTimingProvider.overrideWithValue(kFastTiming),
+        recoveryStatusProvider.overrideWithValue(
+          RecoveryStatus(
+            recovery ? RecoveryReadiness.prepared : RecoveryReadiness.absent,
+          ),
+        ),
+        familyDeviceRowsProvider.overrideWith(
+          (ref) async => [
+            const FamilyDeviceRow(deviceId: 'yo', isSelf: true),
+            if (web)
+              const FamilyDeviceRow(
+                deviceId: 'web',
+                isSelf: false,
+                isWeb: true,
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  for (final pending in const [true, false]) {
+    screenTest(
+      'la copia anterior sin desconectar se avisa · $pending',
+      (tester, phone) async {
+        await seedSample(tester, phone);
+        await pumpRegalos(tester, phone);
+        await openDevices(tester);
+        final count = pending ? findsOneWidget : findsNothing;
+        expect(
+          find.text('El acceso anterior puede seguir activo'),
+          count,
+        );
+        expect(
+          find.textContaining('Todavía no consta que se haya desconectado'),
+          count,
+        );
+      },
+      size: tall,
+      overrides: [
+        replacementDeparturePendingProvider.overrideWith(
+          (ref) async => pending,
+        ),
       ],
     );
   }
@@ -575,6 +646,8 @@ void main() {
       ),
     );
     await waitReal(tester, 800);
+    await tapText(tester, 'Combinar');
+    await waitReal(tester);
     expect(find.text('Cambios recibidos'), findsOneWidget);
     expect(find.text('10 regalos nuevos'), findsOneWidget);
     await tapText(tester, 'Hecho');
@@ -594,6 +667,8 @@ void main() {
       ),
     );
     await waitReal(tester, 800);
+    await tapText(tester, 'Combinar');
+    await waitReal(tester);
     expect(find.text('Ya lo tenías todo al día.'), findsOneWidget);
   }, size: tall);
 
@@ -669,7 +744,7 @@ void main() {
     await tester.tapAt(const Offset(195, 60));
     await settle(tester);
     await tapLabel(tester, 'Volver a Ajustes');
-    await tapText(tester, 'Copia de seguridad');
+    await tapText(tester, 'Copia para otro móvil');
     noSwitch();
   }, size: tall);
 
@@ -693,7 +768,7 @@ void main() {
     }
   }, size: tall);
 
-  screenTest('Copia de seguridad: guardar, recuperar y la nota de hoy', (
+  screenTest('Copia para otro móvil: guardar, recuperar y la nota de hoy', (
     tester,
     phone,
   ) async {
@@ -701,25 +776,51 @@ void main() {
     await pumpRegalos(tester, phone);
     await tester.tap(find.text('Ajustes').last);
     await settle(tester);
-    await tapText(tester, 'Copia de seguridad');
-    for (final text in ['Guardar una copia', 'Recuperar una copia']) {
+    await tapText(tester, 'Copia para otro móvil');
+    for (final text in ['Guardar una copia', 'Abrir una copia']) {
       expect(find.text(text), findsOneWidget, reason: text);
     }
     expect(
       find.textContaining('Solo puedes abrirla en un móvil que ya forme parte'),
       findsOneWidget,
     );
-    // El código de recuperación (ADR 0004) aún no funciona: no se enseña.
-    expect(find.textContaining('Código de recuperación'), findsNothing);
     expect(find.textContaining('Pronto'), findsNothing);
 
-    await tapText(tester, 'Recuperar una copia');
+    await tapText(tester, 'Abrir una copia');
     expect(find.byType(BottomSheet), findsOneWidget);
     expect(find.text('Pegar desde el portapapeles'), findsOneWidget);
     expect(find.textContaining('tócalo en Archivos'), findsOneWidget);
   }, size: tall);
 
-  screenTest('«Recuperar una copia» importa el texto del portapapeles', (
+  screenTest('la copia para otro móvil no se presenta como seguridad', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    await tester.tap(find.text('Ajustes').last);
+    await settle(tester);
+    expect(find.text('Copia de seguridad'), findsNothing);
+    // La recuperación va antes que la copia.
+    expect(
+      tester.getTopLeft(find.text('Código de recuperación')).dy,
+      lessThan(tester.getTopLeft(find.text('Copia para otro móvil')).dy),
+    );
+    await tapText(tester, 'Copia para otro móvil');
+    expect(
+      find.textContaining('No sirve para recuperarla si pierdes este'),
+      findsOneWidget,
+    );
+    // En su pantalla, la recuperación es lo primero que se ofrece.
+    expect(
+      tester.getTopLeft(find.text('Código de recuperación')).dy,
+      lessThan(tester.getTopLeft(find.text('Guardar una copia')).dy),
+    );
+    await tapText(tester, 'Código de recuperación');
+    expect(find.byType(RecoveryScreen), findsOneWidget);
+  }, size: tall);
+
+  screenTest('«Abrir una copia» importa el texto del portapapeles', (
     tester,
     phone,
   ) async {
@@ -745,10 +846,10 @@ void main() {
     );
     await tester.tap(find.text('Ajustes').last);
     await settle(tester);
-    await tapText(tester, 'Copia de seguridad');
+    await tapText(tester, 'Copia para otro móvil');
 
     Future<void> paste() async {
-      await tapText(tester, 'Recuperar una copia');
+      await tapText(tester, 'Abrir una copia');
       await tapText(tester, 'Pegar desde el portapapeles');
     }
 
@@ -767,6 +868,8 @@ void main() {
     // El enlace de un envío de verdad.
     clipboard = envelopeToLink(bytes!);
     await paste();
+    await waitReal(tester);
+    await tapText(tester, 'Combinar');
     await waitReal(tester, 800);
     expect(find.text('Cambios recibidos'), findsOneWidget);
     expect(find.text('10 regalos nuevos'), findsOneWidget);

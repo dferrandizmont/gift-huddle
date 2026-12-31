@@ -6,6 +6,8 @@ import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/domain/occasion_edition.dart';
 
+export '../../family/application/gift_logic.dart' show GiftCount, countOf;
+
 /// Los carriles del tablero: lo que le falta a cada regalo
 /// (la guía de diseño de escritorio, A). Salen de los estados que ya
 /// tiene el modelo, sin campos nuevos.
@@ -112,30 +114,9 @@ final boardEditionLanesProvider = Provider.family<BoardGroups, EditionKey>((
   );
 });
 
-/// Cuántos regalos hay y cuántos ya están comprados (o más allá).
-class BoardCount {
-  /// Crea el recuento.
-  const BoardCount({required this.bought, required this.total});
-
-  /// Los comprados, llegados, envueltos o entregados.
-  final int bought;
-
-  /// Todos.
-  final int total;
-}
-
-/// El recuento de [gifts].
-BoardCount countOf(Iterable<Gift> gifts) {
-  var bought = 0;
-  var total = 0;
-  for (final gift in gifts) {
-    total++;
-    if (gift.status.isBoughtOrLater) {
-      bought++;
-    }
-  }
-  return BoardCount(bought: bought, total: total);
-}
+/// El recuento del tablero: el de toda la app. «Hoy» cuenta [GiftCount.total],
+/// ideas incluidas, porque decidirlas es uno de sus carriles.
+typedef BoardCount = GiftCount;
 
 /// El recuento de todos los regalos de las personas activas.
 final boardCountProvider = Provider<BoardCount>(

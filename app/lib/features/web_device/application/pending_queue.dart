@@ -2,6 +2,7 @@ import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
 import '../../../core/sync/model.dart';
+import '../../family/application/delivery_batch.dart' show DeliverySelection;
 import '../data/vault_store.dart';
 import 'vault_service.dart';
 
@@ -37,6 +38,15 @@ class GiftMove {
   /// The publication salt of the record it ends, if it had one.
   final String? salt;
 
+  GiftLocation? sourceIn(FamilyDoc delta) {
+    for (final collection in [Collections.gifts, Collections.surprises]) {
+      if (delta.record(collection, fromId)?.isDeleted == true) {
+        return (collection, fromId);
+      }
+    }
+    return null;
+  }
+
   Map<String, Object?> toJson() => {
     'from': fromId,
     'person': fromPerson,
@@ -61,6 +71,7 @@ class GiftMove {
 }
 
 typedef ClockField = (String collection, String record, String field);
+typedef _PublicStamps = ({Hlc? legacy, Hlc? rg4});
 
 class PendingEntry {
   PendingEntry(
@@ -83,6 +94,7 @@ class PendingEntry {
     this.moves = const {},
     this.clockEditMillis,
     this.clockReplacedStamps,
+    this.reviewedDelivery,
   });
   final String id;
 
@@ -145,6 +157,10 @@ class PendingEntry {
   /// without this metadata use the last saved snapshot before the new read.
   final Map<ClockField, Hlc>? clockReplacedStamps;
 
+  /// The row the person confirmed, stored with its status delta. Older
+  /// entries, ideas carried forward and undo operations have no review.
+  final DeliverySelection? reviewedDelivery;
+
   bool get needsClockRepair => (clockEditMillis ?? clockStampInRange) >= 0;
 
   /// Whether this entry represents a legacy private/inbox change (either
@@ -153,6 +169,7 @@ class PendingEntry {
       !commonV4 && (kind == PendingKind.privateScope || inboxPerson != null);
 
   PendingEntry copyWith({
+    String? id,
     FamilyDoc? delta,
     bool? setAside,
     List<String>? blockingDevicePersonNames,
@@ -174,7 +191,7 @@ class PendingEntry {
     int? clockEditMillis,
     Map<ClockField, Hlc>? clockReplacedStamps,
   }) => PendingEntry(
-    id,
+    id ?? this.id,
     delta ?? this.delta,
     setAside: setAside ?? this.setAside,
     blockingDevicePersonNames:
@@ -194,6 +211,7 @@ class PendingEntry {
     moves: moves ?? this.moves,
     clockEditMillis: clockEditMillis ?? this.clockEditMillis,
     clockReplacedStamps: clockReplacedStamps ?? this.clockReplacedStamps,
+    reviewedDelivery: reviewedDelivery,
   );
 }
 
@@ -202,6 +220,37 @@ class PendingEntry {
 class PendingQueue {
   PendingQueue(this.vault);
   final VaultService vault;
+
+  // Weak keys tie each summary to one open vault revision. A rewrite or
+  // reopen starts with a fresh key in this cache.
+  final _publicStamps = Expando<_PublicStamps>();
+  static const _PublicStamps _noStamps = (legacy: null, rg4: null);
+
+  Future<({Hlc? legacy, Hlc? rg4})> publicStamps() => vault.serial(() async {
+    final cached = _publicStamps[vault.opened];
+    if (cached != null) return cached;
+    await _entries(null);
+    return _publicStamps[vault.opened]!;
+  });
+
+  static _PublicStamps _includeStamps(
+    _PublicStamps basis,
+    Iterable<PendingEntry> entries,
+  ) {
+    var (:legacy, :rg4) = basis;
+    for (final entry in entries) {
+      final publicLegacy =
+          entry.kind == PendingKind.publicChange && entry.inboxPerson == null;
+      final visibleRg4 = entry.commonV4 && !entry.setAside;
+      if (!publicLegacy && !visibleRg4) continue;
+      final stamp = entry.delta.maxStamp;
+      if (stamp == null) continue;
+      if (publicLegacy && (legacy == null || stamp > legacy)) legacy = stamp;
+      if (visibleRg4 && (rg4 == null || stamp > rg4)) rg4 = stamp;
+    }
+    return (legacy: legacy, rg4: rg4);
+  }
+
   Future<VaultSet> _current() => vault.readCurrent();
 
   Future<void> _write(VaultSet previous, VaultSet next) =>
@@ -237,39 +286,44 @@ class PendingQueue {
       legacyInboxPerson: legacyInboxPerson,
       moves: moves,
     ),
-  ])).single;
+  ])).single.id;
 
   /// Stores all parts of one local action in a single vault replacement.
-  Future<List<String>> addBatch(List<PendingEntry> entries) => vault.serial(
-    () async {
-      final current = await _current();
-      final open = vault.opened;
-      final marks = await _marks(current);
-      var revision = (marks['queueRevision'] as int?) ?? 0;
-      final stored = {...current.entries};
-      final ids = <String>[];
-      for (final entry in entries) {
-        final id = encodeBase64Url(vault.crypto.randomBytes(16));
-        ids.add(id);
-        stored[id] = await vault.crypto.seal(
-          _encodeEntry(entry.copyWith(queueRevision: ++revision)),
-          open.key,
-          open.header,
-          'queue',
-          id,
-        );
-      }
-      marks['queueRevision'] = revision;
-      final sealedMarks = await vault.crypto.seal(
-        marks,
+  Future<List<PendingEntry>> addBatch(
+    List<PendingEntry> entries,
+  ) => vault.serial(() async {
+    final current = await _current();
+    final open = vault.opened;
+    final stamps = current.entries.isEmpty ? _noStamps : _publicStamps[open];
+    final marks = await _marks(current);
+    var revision = (marks['queueRevision'] as int?) ?? 0;
+    final stored = {...current.entries};
+    final appended = <PendingEntry>[];
+    for (final entry in entries) {
+      final id = encodeBase64Url(vault.crypto.randomBytes(16));
+      final written = entry.copyWith(id: id, queueRevision: ++revision);
+      appended.add(written);
+      stored[id] = await vault.crypto.seal(
+        _encodeEntry(written),
         open.key,
         open.header,
-        'blocked',
+        'queue',
+        id,
       );
-      await _write(current, current.copy(entries: stored, marks: sealedMarks));
-      return ids;
-    },
-  );
+    }
+    marks['queueRevision'] = revision;
+    final sealedMarks = await vault.crypto.seal(
+      marks,
+      open.key,
+      open.header,
+      'blocked',
+    );
+    await _write(current, current.copy(entries: stored, marks: sealedMarks));
+    if (stamps != null) {
+      _publicStamps[vault.opened] = _includeStamps(stamps, appended);
+    }
+    return appended;
+  });
 
   static VaultJson _encodeEntry(PendingEntry entry) {
     final hasRg4Private =
@@ -305,6 +359,14 @@ class PendingQueue {
       'legacyInbox': ?entry.legacyInboxPerson,
       'migrationSource': ?entry.migrationSource,
       'clockEditMillis': ?entry.clockEditMillis,
+      if (entry.reviewedDelivery case final review?)
+        'reviewedDelivery': {
+          'person': review.recipientId,
+          'occasion': ?review.occasionId,
+          'year': ?review.edition?.year,
+          'celebration': ?review.celebration?.toIso8601String(),
+          'status': review.status.name,
+        },
       if (entry.clockReplacedStamps case final stamps?)
         'clockReplacedStamps': [
           for (final MapEntry(key: (collection, record, field), value: stamp)
@@ -365,6 +427,23 @@ class PendingQueue {
       legacyInboxPerson: value['legacyInbox'] as String?,
       migrationSource: (value['migrationSource'] as Map?)
           ?.cast<String, Object?>(),
+      reviewedDelivery: switch (value['reviewedDelivery']) {
+        final Map review => (
+          recipientId: review['person'] as String,
+          occasionId: review['occasion'] as String?,
+          edition: review['year'] == null
+              ? null
+              : (
+                  occasionId: review['occasion'] as String?,
+                  year: review['year'] as int,
+                ),
+          celebration: review['celebration'] == null
+              ? null
+              : DateTime.parse(review['celebration'] as String),
+          status: GiftStatus.fromName(review['status'] as String),
+        ),
+        _ => null,
+      },
       // A legacy floor may have replaced the actual time with a future date.
       clockEditMillis: switch (value['clockEditMillis']) {
         final int time when time > 0 && time == value['clockFloorMillis'] => 0,
@@ -394,42 +473,48 @@ class PendingQueue {
   /// Expiry and the returned snapshot share the vault lock with cancellation.
   /// Resolve intents before a publication candidate can admit their deltas.
   Future<List<PendingEntry>> entries({DateTime? expireUndoAt}) =>
-      vault.serial(() async {
-        final current = await _current();
-        final open = vault.opened;
-        final result = <PendingEntry>[];
-        final updated = Map.of(current.entries);
-        var changed = false;
-        for (final entry in current.entries.entries) {
-          final value = Map<String, Object?>.from(
-            await vault.crypto.open(
-              entry.value,
-              open.key,
-              open.header,
-              'queue',
-              entry.key,
-            ) as Map,
-          );
-          final due = value['publishAfter'] as int?;
-          if (expireUndoAt != null &&
-              due != null &&
-              due <= expireUndoAt.millisecondsSinceEpoch) {
-            value.remove('undoGiftId');
-            value.remove('publishAfter');
-            updated[entry.key] = await vault.crypto.seal(
-              value,
-              open.key,
-              open.header,
-              'queue',
-              entry.key,
-            );
-            changed = true;
-          }
-          result.add(_decodeEntry(entry.key, value));
-        }
-        if (changed) await _write(current, current.copy(entries: updated));
-        return result;
-      });
+      vault.serial(() => _entries(expireUndoAt));
+
+  Future<List<PendingEntry>> _entries(DateTime? expireUndoAt) async {
+    final current = await _current();
+    final open = vault.opened;
+    final result = <PendingEntry>[];
+    final updated = Map.of(current.entries);
+    var changed = false;
+    for (final entry in current.entries.entries) {
+      final value = Map<String, Object?>.from(
+        await vault.crypto.open(
+          entry.value,
+          open.key,
+          open.header,
+          'queue',
+          entry.key,
+        ) as Map,
+      );
+      final due = value['publishAfter'] as int?;
+      if (expireUndoAt != null &&
+          due != null &&
+          due <= expireUndoAt.millisecondsSinceEpoch) {
+        value.remove('undoGiftId');
+        value.remove('publishAfter');
+        updated[entry.key] = await vault.crypto.seal(
+          value,
+          open.key,
+          open.header,
+          'queue',
+          entry.key,
+        );
+        changed = true;
+      }
+      result.add(_decodeEntry(entry.key, value));
+    }
+    if (changed) await _write(current, current.copy(entries: updated));
+    _publicStamps[changed ? vault.opened : open] = _includeStamps(
+      _noStamps,
+      result,
+    );
+    return result;
+  }
 
   /// Monotonic durable revision counter for the web queue (0 before any add).
   Future<int> currentRevision() => vault.serial(() async {

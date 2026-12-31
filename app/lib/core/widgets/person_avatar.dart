@@ -31,7 +31,7 @@ class PersonAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
-    final p = personPalette(colorIndex);
+    final p = t.personColors(colorIndex);
     final trimmed = name.trim();
     final initial = trimmed.isEmpty
         ? '?'

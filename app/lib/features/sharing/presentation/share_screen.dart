@@ -60,7 +60,7 @@ import 'v2_health_notices.dart';
 /// Una tarjeta de estado (con «Sincronizar ahora» y los errores), la lista de
 /// móviles conectados, un solo botón para conectar otro y «Más opciones». La
 /// sincronización no tiene interruptor: empieza sola al conectar el segundo
-/// móvil. El fichero `.gifthuddle` vive en «Copia de seguridad».
+/// móvil. El fichero `.gifthuddle` vive en «Copia para otro móvil».
 class ShareScreen extends ConsumerStatefulWidget {
   const ShareScreen({super.key});
 
@@ -430,7 +430,20 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                         ),
                       if (reconnect) ...[
                         const SizedBox(height: 12),
-                        const _ReconnectNotice(),
+                        _PlainNotice(
+                          title: l10n.pairingV2ReconnectTitle,
+                          body: l10n.pairingV2ReconnectBody,
+                        ),
+                      ],
+                      if (ref
+                              .watch(replacementDeparturePendingProvider)
+                              .value ??
+                          false) ...[
+                        const SizedBox(height: 12),
+                        _PlainNotice(
+                          title: l10n.replacedAccessTitle,
+                          body: l10n.replacedAccessBody,
+                        ),
                       ],
                       AnimatedSize(
                         duration: RegalosMotion.of(context).reduce
@@ -793,15 +806,16 @@ class _ReviewNotice extends StatelessWidget {
   }
 }
 
-/// El aviso de volver a conectar los móviles para la sincronización nueva: lo
-/// que hay que hacer y cómo (cada móvil se conecta otra vez comparando un
-/// número).
-class _ReconnectNotice extends StatelessWidget {
-  const _ReconnectNotice();
+/// Un aviso sin botón: volver a conectar los móviles para la sincronización
+/// nueva, o la copia anterior que aún puede tener acceso.
+class _PlainNotice extends StatelessWidget {
+  const _PlainNotice({required this.title, required this.body});
+
+  final String title;
+  final String body;
 
   @override
   Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     return Semantics(
       container: true,
@@ -829,13 +843,13 @@ class _ReconnectNotice extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    l10n.pairingV2ReconnectTitle,
+                    title,
                     style: t.styles.metaStrong.copyWith(
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                   const SizedBox(height: 4),
-                  Text(l10n.pairingV2ReconnectBody, style: t.styles.meta),
+                  Text(body, style: t.styles.meta),
                 ],
               ),
             ),

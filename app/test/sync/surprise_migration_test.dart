@@ -41,6 +41,8 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/protection_providers.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/family_index.dart'
+    show FamilyRemoteExit;
 import 'package:regalos/features/family/data/generation_store.dart';
 import 'package:regalos/features/family/data/surprise_migration_journal.dart';
 import 'package:regalos/features/family/presentation/pending_gifts_sheet.dart';
@@ -3420,8 +3422,7 @@ void main() {
               worker.registry = phones.toJson();
               final omitted = retirement.endsWith('phones omitted');
               if (omitted) {
-                worker.capabilities.remove(nora.node);
-                worker.capabilities.remove(aritz.node);
+                worker.omittedDevices.addAll([nora.node, aritz.node]);
                 worker.approvedBy.remove(web.id);
               }
               var rejectedReseal = false;
@@ -3463,8 +3464,7 @@ void main() {
                 leo.node,
               );
               if (omitted) {
-                worker.capabilities[nora.node] = 4;
-                worker.capabilities[aritz.node] = 4;
+                worker.omittedDevices.clear();
               }
               await retry();
               expect(
@@ -3795,6 +3795,127 @@ void main() {
       );
     }
   }
+
+  for (final peerRemains in [false, true]) {
+    test(
+      'legacy departure collects its browser inbox (peer: $peerRemains)',
+      () async {
+        await start(active: {aritz.node, if (peerRemains) nora.node});
+        if (peerRemains) {
+          nora.keyring = SurpriseKeyring(
+            aritz.keyring.keys.where((key) => key.personId == 'leo'),
+          );
+        }
+        final web = family.web.phone.id;
+        final inbox = family.webInbox;
+        worker
+          ..approvedBy[web] = aritz.node
+          ..slots['leo/$web'] = (inbox, worker.version)
+          ..slots['leo/${family.leoScopeSlot.header.writer}'] = (
+            family.leoScopeSlot,
+            worker.version,
+          );
+        final result = await departFamily(transport: worker, local: aritz);
+        expect(worker.retired.keys, containsAll([web, aritz.node]));
+        expect(result.gone, !peerRemains);
+        expect(worker.slots, isNot(contains('leo/$web')));
+        if (peerRemains) {
+          expect((await nora.engine(worker).sync()).remoteConfirmed, isTrue);
+        } else {
+          expect(worker.common, isNull);
+          expect(worker.slots, isEmpty);
+        }
+        final reader = peerRemains ? nora : aritz;
+        final reopened = await (await reader.reopen()).reopen();
+        expect(
+          (await reopened.readScope('leo'))
+              ?.record(Collections.gifts, _Legacy.inboxGiftId),
+          isNotNull,
+        );
+      },
+    );
+  }
+
+  test(
+    'legacy departure resolves an inbox for a remotely deleted person',
+    () async {
+      await start(active: {aritz.node, nora.node});
+      final web = family.web.phone.id;
+      worker
+        ..approvedBy[web] = aritz.node
+        ..slots['leo/$web'] = (family.webInbox, worker.version);
+      final deleted = common.delete(nora.clock, Collections.recipients, 'leo');
+      final withdrawn = await sealFamilyDoc(
+        doc: deleted,
+        listId: _Legacy.listId,
+        fromNode: nora.node,
+        at: '',
+        key: nora.familyKey,
+      );
+      worker.common = withdrawn;
+      worker.version++;
+      final secondPhone = await (await aritz.reopen()).reopen();
+      final departure = await departFamily(
+        transport: worker,
+        local: secondPhone,
+        publishLocal: true,
+      );
+      expect(departure.confirmed, isTrue);
+      expect(worker.retired.keys, containsAll([web, aritz.node]));
+      final surviving = (await worker.getList(nora.auth) as V2GetOk).snapshot;
+      final opened = await open(
+        surviving.common,
+        key: nora.familyKey,
+        expectedListId: _Legacy.listId,
+      );
+      expect(
+        FamilyDoc.fromJson(opened.doc)
+            .record(Collections.recipients, 'leo')
+            ?.isDeleted,
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'departure keeps an oversized edit that the legacy copy cannot hold',
+    () async {
+      await start(withWeb: false);
+      final (phone, local) = await appPhone(withController: true);
+      final store = phone.container.read(familyStoreProvider);
+      final record = family.aritz.overflowNora.single;
+      final pending =
+          FamilyDoc(
+                listId: _Legacy.listId,
+                collections: {
+                  Collections.gifts: {record.id: record},
+                },
+              )
+              .set(leo.clock, Collections.gifts, record.id, {
+                'note': 'a' * 3300,
+              })
+              .record(Collections.gifts, record.id)!;
+      expect(surpriseRecordBytes(pending), greaterThan(kMaxSurpriseGiftBytes));
+      await store.saveOverflow('nora', [pending]);
+      await SurpriseMigration.accept(local);
+      final outcome = await appEngine(phone, local).sync();
+      expect(outcome.remoteConfirmed, isTrue);
+      expect(outcome.morePending, isFalse);
+      expect(worker.floor, 1);
+      phone.restart();
+      await phone.container.read(familyControllerProvider.future);
+      phone.restart();
+      await phone.container.read(familyControllerProvider.future);
+      final sync = phone.container.read(syncControllerProvider.notifier);
+      expect(await sync.stopSyncingForRemoval(), FamilyRemoteExit.pending);
+      expect(worker.retired, isNot(contains(leo.node)));
+      final reopened = phone.container.read(familyStoreProvider);
+      expect(
+        (await reopened.readOverflow('nora')).single.field('note')?.value,
+        pending.field('note')?.value,
+      );
+    },
+  );
 
   test(
     'QA 56: a missed cut event does not strand an oversized legacy surprise',

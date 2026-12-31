@@ -84,6 +84,7 @@ final class WebGateUnlock extends WebGateView {
     this.wrongPin = false,
     this.takeover = false,
     this.connectionError = false,
+    this.serverUnavailable = false,
   });
 
   /// Intentos que quedan antes de suspender la web, si el Worker lo dijo.
@@ -102,6 +103,9 @@ final class WebGateUnlock extends WebGateView {
   /// (sin red o con el servicio bloqueado): el PIN no se llegó a comprobar.
   /// Distinto de [wrongPin], del límite, de la suspensión y de la revocación.
   final bool connectionError;
+
+  /// La apertura de la guarda recibió una respuesta de indisponibilidad.
+  final bool serverUnavailable;
 }
 
 /// Demasiados intentos: la guarda está suspendida.

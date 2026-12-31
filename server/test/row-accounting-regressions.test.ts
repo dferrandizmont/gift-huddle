@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { ListStorageBudget, StorageBlocksNeeded } from "../src/list-storage-budget";
-import type { RowStatus } from "../src/daily-row-budget";
+import { packRowReports, unpackRowReports, type RowStatus } from "../src/daily-row-budget";
 import { RecoveryStore } from "../src/recovery-store";
 import { recoveryReadVerifier } from "../src/recovery-contract";
 import { canonicalJson } from "../src/v2-contract";
@@ -22,10 +22,18 @@ const create = async () => {
 };
 type Setup = Awaited<ReturnType<typeof create>>;
 type Internal = { budget: ListStorageBudget; rowCounter: (key: string, amount?: number) => Promise<RowStatus>; notify: (m: any) => void };
-const meta = (id: Setup) => runInDurableObject(list(id.syncId), (_o, s) => JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data));
+function readState(sql: SqlStorage) {
+  const m = JSON.parse(sql.exec<{ data: string }>("SELECT data FROM state").one().data);
+  if (m.rowReports) m.rowReports = unpackRowReports(m.rowReports);
+  return m;
+}
+const meta = (id: Setup) => runInDurableObject(list(id.syncId), (_o, s) => readState(s.storage.sql));
+const clientReference = (m: Awaited<ReturnType<typeof meta>>) => Object.keys(m.rowReports.keys).find((key) => key.startsWith("i:"))!;
 const edit = (id: Setup, change: (m: any) => void) => runInDurableObject(list(id.syncId), (_o, s) => {
-  const m = JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data);
-  change(m); s.storage.sql.exec("UPDATE state SET data = ?", JSON.stringify(m));
+  const m = readState(s.storage.sql);
+  change(m);
+  if (m.rowReports) m.rowReports = packRowReports(m.rowReports);
+  s.storage.sql.exec("UPDATE state SET data = ?", JSON.stringify(m));
 });
 const put = (id: Setup, version = 1) => call("PUT", `${id.path}/common`, { key: id.key, ip: id.ip, headers: { "If-Match": `"${version}"` }, body: { common: "BBBB" } });
 const quota = (stub: ReturnType<typeof ledger> | ReturnType<typeof client>) => runInDurableObject(stub, (_o, s) => s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'row_quota'").toArray().length ? s.storage.sql.exec<{ written: number }>("SELECT written FROM row_quota").one().written : 0);
@@ -56,7 +64,7 @@ describe("row accounting at admission and after commit", () => {
         const internal = o as unknown as Internal, counter = internal.rowCounter.bind(internal);
         vi.spyOn(internal, "rowCounter").mockImplementation((k, amount = 0) => {
           if (amount) reports++;
-          else if (k === (kind === "global" ? "global" : `v2:rows:${id.ip}`)) queries++;
+          else if (kind === "global" ? k === "global" : k.startsWith("i:")) queries++;
           return counter(k, amount);
         });
       });
@@ -84,7 +92,7 @@ describe("row accounting at admission and after commit", () => {
     vi.setSystemTime(midnight + 1);
     expect((await call("GET", id.path, { key: id.key, ip: id.ip })).status).toBe(200);
     expect(await quota(ledger())).toBe(saved.rowReports.keys.global.pending);
-    expect(await quota(client(id.ip))).toBe(saved.rowReports.keys[`v2:rows:${id.ip}`].pending);
+    expect(await quota(client(id.ip))).toBe(saved.rowReports.keys[clientReference(saved)].pending);
     const after = await meta(id);
     expect(after.rowReports.keys.global.day).toBe(day + 1);
     expect(after.rowReports.keys.global.pending).toBeLessThan(25);
@@ -120,7 +128,7 @@ describe("row accounting at admission and after commit", () => {
     await runInDurableObject(list(id.syncId), (o) => {
       const internal = o as unknown as Internal, counter = internal.rowCounter.bind(internal);
       vi.spyOn(internal, "rowCounter").mockImplementation((k, amount = 0) => {
-        if (amount) reports++;
+        reports++;
         return counter(k, amount);
       });
     });
@@ -150,7 +158,7 @@ describe("row accounting at admission and after commit", () => {
     vi.setSystemTime(midnight - 1);
     expect((await call("GET", id.path, { key: id.key, ip: id.ip })).status).toBe(200);
     expect(await quota(ledger())).toBe(before.rowReports.keys.global.pending);
-    expect(await quota(client(id.ip))).toBe(before.rowReports.keys[`v2:rows:${id.ip}`].pending);
+    expect(await quota(client(id.ip))).toBe(before.rowReports.keys[clientReference(before)].pending);
     await runInDurableObject(ledger(), (_o, s) => expect(s.storage.sql.exec<{ day: number }>("SELECT day FROM row_quota").one().day).toBe(Math.floor(midnight / 86400000)));
   });
 
@@ -200,9 +208,14 @@ describe("row accounting at admission and after commit", () => {
   it("rejects before commit when a required counter query fails", async () => {
     const id = await create();
     await edit(id, (m) => { for (const e of Object.values(m.rowReports.keys) as any[]) { e.pending = 0; e.checkedAt = 0; } });
-    await runInDurableObject(list(id.syncId), (o) => { vi.spyOn(o as unknown as Internal, "rowCounter").mockRejectedValue(new Error("Counter unavailable")); });
-    expect((await put(id)).status).toBe(429);
+    await runInDurableObject(list(id.syncId), (o) => { vi.spyOn(o as unknown as Internal, "rowCounter").mockRejectedValueOnce(new Error("Counter unavailable")); });
+    const unavailable = await put(id);
+    expect(unavailable.status).toBe(503);
+    expect(Number(unavailable.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(Number(unavailable.headers.get("Retry-After"))).toBeLessThanOrEqual(60);
     expect((await meta(id)).version).toBe(1);
+    expect((await put(id)).status).toBe(200);
+    expect((await meta(id)).version).toBe(2);
   });
 
   it.each(["client", "global"] as const)("preserves a committed PUT and its notification when the %s report throws", async (kind) => {
@@ -215,7 +228,7 @@ describe("row accounting at admission and after commit", () => {
       vi.spyOn(internal, "notify").mockImplementation((m) => { notified = m.version === 2; });
       vi.spyOn(internal, "rowCounter").mockImplementation((k, amount = 0) => {
         const m = JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data);
-        if (amount && m.version === 2 && k === (kind === "global" ? "global" : `v2:rows:${id.ip}`)) { failures++; throw new Error("Counter unavailable"); }
+        if (amount && m.version === 2 && k === (kind === "global" ? "global" : clientReference(initial))) { failures++; throw new Error("Counter unavailable"); }
         return counter(k, amount);
       });
     });
@@ -223,7 +236,7 @@ describe("row accounting at admission and after commit", () => {
     expect(failures).toBe(1); expect(notified).toBe(true);
     const saved = await meta(id);
     expect(saved.version).toBe(2);
-    expect(saved.rowReports.keys[kind === "global" ? "global" : `v2:rows:${id.ip}`].pending).toBeGreaterThanOrEqual(25);
+    expect(saved.rowReports.keys[kind === "global" ? "global" : clientReference(initial)].pending).toBeGreaterThanOrEqual(25);
     await runInDurableObject(list(id.syncId), async (_o, s) => expect(await s.storage.getAlarm()).toBeLessThanOrEqual(Date.now() + 60_000));
     vi.restoreAllMocks(); await evictDurableObject(list(id.syncId));
     expect(await runDurableObjectAlarm(list(id.syncId))).toBe(true);
@@ -299,9 +312,9 @@ describe("row accounting at admission and after commit", () => {
     expect((await meta(id)).version).toBe(1);
   });
 
-  it("reserves the first snapshot including row reports at a storage block boundary", async () => {
+  it("reserves the first snapshot including billed accounting at a storage block boundary", async () => {
     const sample = await create(), saved = await meta(sample), body = snapshot();
-    const oldSize = saved.storedBytes - JSON.stringify(saved.rowReports).length - '\"rowReports\":,'.length;
+    const oldSize = saved.storedBytes - JSON.stringify({ day: saved.rowReports.day, keys: { global: saved.rowReports.keys.global } }).length - '\"rowReports\":,'.length;
     // Leave room under the old estimate, but cross the block once reports fit.
     body.common = "A".repeat(4 + V2_STORAGE_BLOCK_BYTES - oldSize - 80);
     const id = newList();

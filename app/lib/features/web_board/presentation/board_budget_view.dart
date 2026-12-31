@@ -20,9 +20,12 @@ import '../../../core/widgets/pointer_surface.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/family_providers.dart';
+import '../../family/domain/occasion_edition.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../occasions/presentation/budget_parts.dart';
 import '../../occasions/presentation/budget_sheet.dart';
+import '../../occasions/presentation/occasion_garland.dart';
+import '../../people/presentation/vispera_gift_art.dart';
 import '../../settings/application/appearance_provider.dart';
 import '../application/board_occasion_order.dart';
 import 'board_occasion_strip.dart';
@@ -112,12 +115,22 @@ class BoardBudgetView extends ConsumerWidget {
       ))
         _OccasionEntry(
           id: occasion.id,
-          title: labels.of(occasion),
+          title: budgetOccasionName(l10n, labels, occasion, clock.now()),
+          note: inheritedBudgetText(
+            l10n,
+            occasion,
+            currentEditionYear(occasion, clock.now()),
+          ),
           totals: totals,
           palette: themed
-              ? OccasionTheme.forOccasion(occasion).palette
+              ? t.occasionLook(OccasionTheme.forOccasion(occasion)).palette
               : t.accent,
-          icon: themed ? OccasionTheme.forOccasion(occasion).icon : null,
+          icon: themed && !t.vispera
+              ? OccasionTheme.forOccasion(occasion).icon
+              : null,
+          look: themed && t.vispera
+              ? t.occasionLook(OccasionTheme.forOccasion(occasion))
+              : null,
           occasion: occasion,
           archived: occasion.archived,
         ),
@@ -234,11 +247,8 @@ class BoardBudgetView extends ConsumerWidget {
                         : () => openOccasionGifts(context, ref, o.id),
                     onEditBudget: o.occasion == null
                         ? null
-                        : () => editOccasionBudget(
-                            context,
-                            occasion: o.occasion,
-                            title: o.title,
-                          ),
+                        : () =>
+                              editOccasionBudget(context, occasion: o.occasion),
                   ),
               ]),
             ],
@@ -273,18 +283,26 @@ class _OccasionEntry {
   const _OccasionEntry({
     required this.id,
     required this.title,
+    this.note,
     required this.totals,
     required this.palette,
     this.icon,
+    this.look,
     this.occasion,
     this.archived = false,
   });
+
+  /// Con Víspera, la ocasión ya resuelta: su icono y su dibujo.
+  final OccasionTheme? look;
 
   /// Si la ocasión está archivada (no cuenta en el total).
   final bool archived;
 
   final String id;
   final String title;
+
+  /// De qué año viene el límite, si no es de este.
+  final String? note;
   final BudgetTotals totals;
   final AccentPalette palette;
   final IconData? icon;
@@ -398,6 +416,8 @@ class _OccasionCard extends StatelessWidget {
     final over = totals.isOver;
     final status = budgetStatusText(l10n, money, totals);
     final spent = money(totals.spentCents);
+    final look = entry.look;
+    final stroke = look == null ? null : GarlandMotif.iconOf(look);
     final label = [
       entry.title,
       if (entry.archived) l10n.budgetArchivedTag,
@@ -407,6 +427,7 @@ class _OccasionCard extends StatelessWidget {
       ] else ...[
         '$spent ${l10n.budgetOf} ${money(budget)}',
         ?status,
+        ?entry.note,
       ],
     ].join(', ');
     final content = Padding(
@@ -416,6 +437,15 @@ class _OccasionCard extends StatelessWidget {
         children: [
           Row(
             children: [
+              if (stroke != null) ...[
+                StrokeIcon(
+                  stroke,
+                  size: 18,
+                  color: colors.ink,
+                  strokeWidth: 1.6,
+                ),
+                const SizedBox(width: 8),
+              ],
               if (entry.icon != null) ...[
                 Icon(entry.icon, size: 18, color: colors.ink),
                 const SizedBox(width: 8),
@@ -491,6 +521,14 @@ class _OccasionCard extends StatelessWidget {
                   danger: t.dangerOnTint,
                 ),
               ),
+            if (entry.note != null)
+              Padding(
+                padding: EdgeInsets.only(top: status == null ? 6 : 2),
+                child: Text(
+                  entry.note!,
+                  style: t.styles.caption.copyWith(color: colors.ink),
+                ),
+              ),
           ],
         ],
       ),
@@ -525,9 +563,9 @@ class _OccasionCard extends StatelessWidget {
           if (onEditBudget != null)
             Padding(
               padding: const EdgeInsets.only(left: 6, bottom: 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: BudgetActionButton(
+              child: _CardFooter(
+                look: look,
+                button: BudgetActionButton(
                   name: entry.title,
                   hasBudget: budget != null,
                   color: colors.ink,
@@ -535,6 +573,58 @@ class _OccasionCard extends StatelessWidget {
                 ),
               ),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// El pie de la tarjeta: el botón del presupuesto y, con Víspera, el dibujo de
+/// la fiesta en el hueco que sobre. El botón manda: si la tarjeta es estrecha,
+/// el dibujo encoge y, si no cabe, no sale; el texto no se parte por él.
+class _CardFooter extends StatelessWidget {
+  const _CardFooter({required this.look, required this.button});
+
+  final OccasionTheme? look;
+  final Widget button;
+
+  static const double _artWidth = 58;
+  static const double _artMin = 36;
+  static const double _artEnd = 8;
+
+  @override
+  Widget build(BuildContext context) {
+    final look = this.look;
+    if (look == null) {
+      return Align(alignment: Alignment.centerLeft, child: button);
+    }
+    return LayoutBuilder(
+      builder: (context, box) => Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: box.maxWidth),
+            child: button,
+          ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, rest) {
+                final width = math.min(_artWidth, rest.maxWidth - _artEnd);
+                if (width < _artMin) return const SizedBox.shrink();
+                return Align(
+                  alignment: Alignment.bottomRight,
+                  heightFactor: 1,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: _artEnd),
+                    child: SizedBox(
+                      width: width,
+                      child: VisperaGiftArt(look: look, minStroke: 0.9),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -570,7 +660,7 @@ class _PersonCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
-    final colors = boardColorsOf(t, personPalette(colorIndex));
+    final colors = boardColorsOf(t, t.personColors(colorIndex));
     // Sin previsto, solo «Gastado 45 €»: nunca «45 € de 0 €» ni una barra que
     // no mide nada.
     final spentOnly = totals.plannedCents <= 0;

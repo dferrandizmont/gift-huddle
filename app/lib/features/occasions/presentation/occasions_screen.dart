@@ -326,7 +326,9 @@ class _OccasionsScreenState extends ConsumerState<OccasionsScreen> {
         : null;
     final selectionPalette = selectedOccasion == null
         ? null
-        : OccasionTheme.forOccasion(selectedOccasion).palette;
+        : RegalosTokens.of(context)
+              .occasionLook(OccasionTheme.forOccasion(selectedOccasion))
+              .palette;
 
     void openBudget() {
       if (panes) {
@@ -619,7 +621,8 @@ class _OccasionRow extends ConsumerWidget {
       days == null ? l10n.occasionPassed : l10n.occasionDaysLeft(days),
       if (giftsText.isNotEmpty) giftsText,
     ].join(' · ');
-    final motif = GarlandMotif.forTheme(theme);
+    // Con Víspera la guirnalda es la del tema ya resuelto.
+    final motif = GarlandMotif.forTheme(theme == null ? null : t.occasion);
     void open() {
       // La fila cuenta la celebración que viene: su página se abre en ella.
       askNextEdition(ref, occasion);

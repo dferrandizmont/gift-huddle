@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/platform/document_exchange.dart';
 import 'package:regalos/core/platform/link_source.dart';
+import 'package:regalos/core/sync/envelope.dart';
 import 'package:regalos/core/sync/recovery.dart';
 import 'package:regalos/core/sync/recovery_file.dart';
 import 'package:regalos/features/family/domain/family_errors.dart';
@@ -75,7 +76,8 @@ class FakeExchange implements DocumentExchange {
 
   @override
   Future<Uint8List?> openWithPicker({required int maxBytes}) async {
-    expect(maxBytes, kRecoveryFileMaxBytes);
+    // Enough to tell a copy for another phone from a file that is not ours.
+    expect(maxBytes, kMaxEnvelopeBytes);
     final hold = holdPick;
     if (hold != null) return hold.future;
     final error = pickError;
@@ -341,6 +343,21 @@ void main() {
       expect(state().selection!.opened, isTrue);
       await flow().restore();
       expect(recovery.calls, ['file', 'file']);
+    });
+
+    test('a copy for another phone is told apart from a wrong file', () async {
+      exchange.picked = await seal(
+        doc: const {},
+        listId: 'list',
+        fromNode: 'node',
+        at: '0',
+        key: FamilyKey(List<int>.filled(32, 7)),
+      );
+      await expectLater(
+        flow().pickForRestore(),
+        flowFails(RecoveryFileFlowError.exchangeCopy),
+      );
+      expect(state().activity, RecoveryFileActivity.idle);
     });
 
     test('«Recuperar con fichero» picks through the system picker', () async {

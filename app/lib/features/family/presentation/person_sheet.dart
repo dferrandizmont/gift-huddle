@@ -72,7 +72,21 @@ class _PersonSheetState extends State<_PersonSheet> {
     _day = p?.birthDay;
     _year = p?.birthYear;
     _skipYear = p != null && p.birthMonth != null && p.birthYear == null;
+    _opened = _signature();
   }
+
+  /// Cómo estaba la hoja al abrirse.
+  late final String _opened;
+
+  String _signature() => [
+    _name.text.trim(),
+    _relation.text.trim(),
+    _color,
+    _month,
+    _day,
+    _year,
+    _skipYear,
+  ].join('\u0001');
 
   @override
   void dispose() {
@@ -147,6 +161,7 @@ class _PersonSheetState extends State<_PersonSheet> {
         : dateText;
     return SheetFrame(
       reveal: _errorReveal,
+      hasChanges: () => _signature() != _opened,
       title: widget.initial == null ? l10n.personNew : l10n.personEdit,
       onSave: _save,
       children: [

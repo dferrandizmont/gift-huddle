@@ -15,7 +15,6 @@ import '../../../core/layout/large_text.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/motion/haptics.dart';
 import '../../../core/sync/model.dart';
-import '../../../core/theme/accent_palette.dart';
 import '../../../core/theme/occasion_theme.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -28,6 +27,8 @@ import '../../../core/widgets/tabler_icons.dart';
 import '../../../core/widgets/fit_text.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../groups/presentation/group_flows.dart';
+import '../../occasions/presentation/occasion_garland.dart';
+import '../../people/presentation/vispera_gift_art.dart';
 import '../application/family_controller.dart';
 import '../application/family_providers.dart';
 import '../application/gifts_notice.dart';
@@ -512,6 +513,25 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
     });
   }
 
+  /// La ocasión en sus colores de Víspera, o `null` (el regalo en verde) sin
+  /// ocasión o con «Temas de ocasión» apagado.
+  OccasionTheme? _visperaLook(RegalosTokens t, OccasionTheme? theme) =>
+      theme == null || !t.occasionColors ? null : t.occasionLook(theme);
+
+  /// Con Víspera, en el tablero de la web, cada chip lleva el icono de su
+  /// ocasión en vez del punto.
+  Map<String, StrokeIconBuilder> _visperaChipIcons(
+    BuildContext context,
+    List<OccasionGroup> groups,
+  ) {
+    final t = RegalosTokens.of(context);
+    if (!widget.board || !t.vispera || !t.occasionColors) return const {};
+    return {
+      for (final g in groups)
+        g.key: ?GarlandMotif.iconOf(t.occasionLook(g.theme)),
+    };
+  }
+
   /// Quita el aviso de entrada escalonada tras el primer fotograma.
   void _clearEntering() {
     WidgetsBinding.instance.addPostFrameCallback((_) => _entering = false);
@@ -651,12 +671,15 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                               (
                                 key: g.key,
                                 label: g.label,
-                                dot: g.theme.mark(dark: dark),
+                                dot: RegalosTokens.of(context)
+                                    .occasionLook(g.theme)
+                                    .mark(dark: dark),
                               ),
                           ],
                           selectedKey: selectedKey,
                           centered: wide && column == null && !widget.board,
                           fill: column != null || widget.board,
+                          icons: _visperaChipIcons(context, groups),
                           onSelected: (key) => setState(() => _chosen = key),
                         );
                         // Con margen y no con `ContentWidth`: una fila de
@@ -854,8 +877,11 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                 // Con letra grande el título no cabe junto al conmutador
                 // («Repartim…»): entonces este baja a su propia línea.
                 var below = false;
+                final tokens = RegalosTokens.of(context);
+                // Con Víspera, en el tablero, el dibujo de lo que se está
+                // viendo va delante del título.
+                final art = widget.board && tokens.vispera;
                 if (toggle != null && isLargeText(context)) {
-                  final tokens = RegalosTokens.of(context);
                   final fit = FitText.measure(
                     text: l10n.navFamily,
                     effective: DefaultTextStyle.of(context).style
@@ -868,6 +894,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                         16 -
                         14 -
                         8 -
+                        (art ? 68 : 0) -
                         2 * (RepartoViewToggle.buttonWidth + 6),
                   );
                   below = fit.factor < 1 || !fit.fits;
@@ -875,6 +902,18 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
                 final header = WithGroupName(
                   child: ScreenHeader(
                     title: l10n.navFamily,
+                    leading: art
+                        ? VisperaArtTile(
+                            look: _visperaLook(
+                              tokens,
+                              mode == RepartoView.occasion
+                                  ? (tab == null
+                                        ? null
+                                        : OccasionTheme.forOccasion(tab))
+                                  : group?.theme,
+                            ),
+                          )
+                        : null,
                     // Actualizando, lo dice donde iba el filtro que se ve.
                     subtitle: reading == GiftsNotice.updating
                         ? l10n.giftsUpdatingList
@@ -1072,6 +1111,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen> {
         e.key: RepartoCellStats(
           count: e.value.length,
           bought: e.value.where((g) => g.status.isBoughtOrLater).length,
+          ideas: e.value.where((g) => g.status == GiftStatus.idea).length,
           cents: _cellAt(e.key, grid)?.cents ?? 0,
           hasPrice: _cellAt(e.key, grid)?.hasPrice ?? false,
           ids: [for (final g in e.value) g.id],
@@ -1141,7 +1181,7 @@ class _DuplicateBanner extends StatelessWidget {
     }
     // Mantequilla como la maqueta: un aviso, no una alarma. Claro: fondo
     // pastel y texto en su tinta oscura; oscuro: el par oscuro del acento.
-    final warn = AccentId.butter.palette;
+    final warn = t.notice;
     final fill = warn.surfaceOf(t.isDark);
     final ink = warn.inkOf(t.isDark);
     final action = warn.inkOf(t.isDark);

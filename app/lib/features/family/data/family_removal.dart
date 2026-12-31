@@ -87,10 +87,13 @@ class FamilyRemover {
   Future<void> leave(
     FamilyIndexEntry entry, {
     required Future<FamilyRemoteExit> Function()? exit,
+    Future<String?> Function()? activeSyncId,
     bool onlyHere = false,
   }) async {
     if (await isDecided(entry)) return;
-    var removal = await _removalOf(entry) ?? _newRemoval(entry);
+    var removal =
+        await _removalOf(entry) ??
+        _newRemoval(entry, syncId: await activeSyncId?.call());
     await index.saveRemoval(removal);
     await _mark(entry, FamilyEntryState.deleting);
     var outcome = FamilyRemoteExit.none;
@@ -119,12 +122,13 @@ class FamilyRemover {
       (entry.state == FamilyEntryState.deleting &&
           (await _removalOf(entry))?.phase == FamilyRemovalPhase.local);
 
-  FamilyRemoval _newRemoval(FamilyIndexEntry entry) => FamilyRemoval(
-    localFamilyId: entry.localFamilyId,
-    root: entry.root,
-    listId: entry.listId,
-    syncId: entry.syncId,
-  );
+  FamilyRemoval _newRemoval(FamilyIndexEntry entry, {String? syncId}) =>
+      FamilyRemoval(
+        localFamilyId: entry.localFamilyId,
+        root: entry.root,
+        listId: entry.listId,
+        syncId: syncId ?? entry.syncId,
+      );
 
   Future<void> _mark(FamilyIndexEntry entry, FamilyEntryState state) async {
     final read = await index.read();
@@ -329,3 +333,10 @@ final familyIndexPublicationProvider =
 final familyRemovalProvider = Provider<Future<void> Function({bool onlyHere})?>(
   (ref) => null,
 );
+
+/// Whether the installation still has to decide the removal of this group.
+final familyRemovalPendingProvider = Provider<bool Function()?>((ref) => null);
+
+/// The generation recorded before the family's first remote removal attempt.
+final familyRemovalJournalProvider =
+    Provider<Future<FamilyRemoval?> Function()?>((ref) => null);

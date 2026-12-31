@@ -25,6 +25,8 @@ class MigrationMetadata {
   /// Names of the clients without a connection.
   final offline = <String>{};
 
+  Future<void> Function(String client, String method, Uri uri)? beforeRequest;
+
   /// Manifest reads that answered stale: each one is a client that tried.
   int staleReads = 0;
   final _staleReads = <Completer<String>>[];
@@ -54,7 +56,8 @@ class MigrationWorkerClient extends SyncV2Client {
     : clientName = name,
       super(
         base: Uri.parse('https://sync.test'),
-        sendRequest: (method, uri, {body, headers = const {}}) {
+        sendRequest: (method, uri, {body, headers = const {}}) async {
+          await m.beforeRequest?.call(name, method, uri);
           if (m.offline.contains(name)) {
             throw const SyncTransportException(SyncFailure.network, 'offline');
           }

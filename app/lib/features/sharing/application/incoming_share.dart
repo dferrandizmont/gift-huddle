@@ -12,6 +12,7 @@ import '../../../core/sync/recovery_file.dart' show isRecoveryFile;
 import '../../family/domain/family_errors.dart';
 import '../../groups/application/groups_view_provider.dart'
     show hasSeveralGroupsProvider;
+import '../../sync/application/family_snapshot.dart';
 import '../../sync/application/recovery_file_flow.dart';
 import 'share_service.dart';
 
@@ -41,8 +42,9 @@ final class IncomingFailed extends IncomingShareEvent {
   final Object error;
 }
 
-/// Con varios grupos en el móvil, una copia que espera a que la persona diga a
-/// cuál va. Todavía no se ha abierto ni ha tocado nada.
+/// Una copia que espera a la persona antes de combinarse, porque puede borrar:
+/// confirma, y con varios grupos en el móvil dice además a cuál va. Todavía no
+/// se ha abierto ni ha tocado nada.
 final class IncomingNeedsGroup extends IncomingShareEvent {
   /// Crea el evento.
   const IncomingNeedsGroup({required this.copy, required this.listId});
@@ -135,26 +137,40 @@ class IncomingShareController extends Notifier<IncomingShareEvent?> {
     return _receive(() => bytes);
   }
 
-  /// With a single group a copy goes straight in, as always: if it is from
-  /// another list it is refused. With several, the person says where.
+  /// A copy can delete, so the person is asked before it is merged; with
+  /// several groups, also where it goes. With a single group, one from another
+  /// list is refused at once, without asking.
   Future<void> _receive(Uint8List Function() read) async {
-    if (!ref.read(hasSeveralGroupsProvider)) {
-      return _run(
-        () async => ref.read(shareServiceProvider).importEnvelopeBytes(read()),
-      );
-    }
     try {
       final copy = read();
+      if (!ref.read(hasSeveralGroupsProvider)) {
+        String? listId;
+        try {
+          listId = listIdOfCopy(copy);
+        } on Exception {
+          // Lo que no se lee lo rechaza el importador, con su motivo.
+        }
+        final own = listId == null
+            ? null
+            : (await familySnapshot(ref)).identity?.listId;
+        if (!ref.mounted) return;
+        if (listId == null || own != listId) return await importConfirmed(copy);
+        _tell(IncomingNeedsGroup(copy: copy, listId: listId));
+        return;
+      }
       _tell(IncomingNeedsGroup(copy: copy, listId: listIdOfCopy(copy)));
     } on Object catch (error) {
-      _tell(IncomingFailed(error));
+      if (ref.mounted) _tell(IncomingFailed(error));
     }
   }
 
   void _tell(IncomingShareEvent event) {
     if (event is IncomingNeedsGroup) {
       final copies = _untold.whereType<IncomingNeedsGroup>();
-      if (copies.length >= _maxCopies) _untold.remove(copies.first);
+      if (copies.length >= _maxCopies) {
+        _untold.remove(copies.first);
+        ref.read(onIncomingCopyRejectedProvider)?.call();
+      }
     } else if (_untold.lastOrNull case IncomingImported() || IncomingFailed()) {
       // Of what has already happened, the last one is enough.
       _untold.removeLast();
@@ -199,6 +215,8 @@ class IncomingShareController extends Notifier<IncomingShareEvent?> {
     state = _untold.firstOrNull;
   }
 }
+
+final onIncomingCopyRejectedProvider = Provider<void Function()?>((_) => null);
 
 /// Receptor de sobres externos. Se lee una vez al arrancar (`main.dart`).
 final incomingShareProvider =

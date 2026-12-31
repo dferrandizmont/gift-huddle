@@ -33,7 +33,7 @@ Future<void> openDeliveryReview(
 }) async {
   // La tarjeta que la abre puede desaparecer en cuanto se guarde.
   final notices = DeliveryNotices.of(context);
-  final ids = await showRegalosSheet<Set<String>>(
+  final selected = await showRegalosSheet<Map<String, DeliverySelection>>(
     context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -42,9 +42,9 @@ Future<void> openDeliveryReview(
     ),
     builder: (_) => GiftsSecureScope(child: _ReviewSheet(occasionId)),
   );
-  if (ids == null || ids.isEmpty) return;
+  if (selected == null || selected.isEmpty) return;
   await notices.run(
-    (service) => service.deliver(ids),
+    (service) => service.deliver(selected.keys.toSet(), reviewed: selected),
     (l10n, count) => l10n.deliveryDone(count),
     buzz: true,
   );
@@ -62,13 +62,13 @@ class _ReviewSheet extends ConsumerStatefulWidget {
 class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
   /// Lo marcado de cada fila: se decide una vez, al abrir, y desde entonces
   /// solo lo cambia quien mira. Junto a ello, lo que se miraba al decidirlo:
-  /// la celebración, para quién es y si estaba comprado.
-  final Map<String, ({(EditionKey, String, bool) seen, bool on})> _ticks = {};
+  /// la celebración, para quién es y su estado.
+  final Map<String, ({DeliverySelection seen, bool on})> _ticks = {};
   bool _opened = false;
 
   /// Pone al día [_ticks] con lo que hay ahora. Lo que llega después, por
   /// ejemplo de otro móvil, entra sin marcar; lo que cambia de celebración, de
-  /// persona o de comprado hay que volver a marcarlo; lo que se va, se olvida.
+  /// persona o de estado hay que volver a marcarlo; lo que se va, se olvida.
   void _reconcile(List<DeliverySection> sections, {required bool reading}) {
     // Mientras se lee la lista no se olvida lo marcado.
     if (sections.isEmpty && (reading || !_opened)) return;
@@ -78,11 +78,7 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
         for (final p in section.people) ...p.rows,
         ...section.notBought,
       ]) {
-        final seen = (
-          section.edition,
-          row.gift.recipientId,
-          row.gift.status.isBoughtOrLater,
-        );
+        final seen = deliverySelectionOf(row.gift, section.occasion);
         present.add(row.gift.id);
         if (_ticks[row.gift.id]?.seen == seen) continue;
         _ticks[row.gift.id] = (seen: seen, on: !_opened && row.selected);
@@ -149,8 +145,11 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
         for (final p in s.people) ...p.rows,
     ];
     final chosen = {
-      for (final row in [...ready, for (final s in sections) ...s.notBought])
-        if (_on(row)) row.gift.id,
+      for (final row in [
+        ...ready,
+        for (final section in sections) ...section.notBought,
+      ])
+        if (_on(row)) row.gift.id: _ticks[row.gift.id]!.seen,
     };
     final all = _group(ready);
     final stillBought = ready

@@ -14,6 +14,7 @@ import 'group_test_support.dart';
 
 const Key _submit = ValueKey<String>('groups-name-submit');
 const Key _newName = ValueKey<String>('groups-new-name');
+const Key _selfName = ValueKey<String>('groups-self-name');
 const Key _currentName = ValueKey<String>('groups-current-name');
 const Key _importConfirm = ValueKey<String>('groups-import-confirm');
 
@@ -46,11 +47,41 @@ void main() {
       await tester.enterText(find.byKey(_newName), '  Los   primos ');
       await tester.pump();
       expect(find.text(es.groupsCreateNamed('Los primos')), findsOneWidget);
+      // Sin decir quién eres no se crea.
+      expect(_enabled(tester, _submit), isFalse);
+      await tester.enterText(find.byKey(_selfName), ' Leo ');
+      await tester.pump();
       await tester.tap(find.byKey(_submit));
       await tester.pumpAndSettle();
       expect(results, [
-        const GroupNames(newName: 'Los primos', currentName: 'Casa'),
+        const GroupNames(
+          newName: 'Los primos',
+          currentName: 'Casa',
+          selfName: 'Leo',
+        ),
       ]);
+    });
+
+    testWidgets('propone tu nombre y deja cancelar sin crear nada', (
+      tester,
+    ) async {
+      await pumpHost(tester);
+      final results = await _show(
+        tester,
+        () => showGroupNamingSheet(appContext, groups(), selfName: 'Nora'),
+      );
+      expect(
+        tester.widget<TextField>(find.byKey(_selfName)).controller!.text,
+        'Nora',
+      );
+      await tester.enterText(find.byKey(_newName), 'Vecinos');
+      await tester.pump();
+      await tester.ensureVisible(find.text(es.actionCancel));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(es.actionCancel));
+      await tester.pumpAndSettle();
+      expect(find.byType(GroupNamingForm), findsNothing);
+      expect(results, [null]);
     });
 
     testWidgets('con varios, solo el nuevo, y no se repite', (tester) async {
@@ -69,9 +100,10 @@ void main() {
       expect(results, isEmpty);
 
       await tester.enterText(find.byKey(_newName), 'Vecinos');
+      await tester.enterText(find.byKey(_selfName), 'Leo');
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
-      expect(results, [const GroupNames(newName: 'Vecinos')]);
+      expect(results, [const GroupNames(newName: 'Vecinos', selfName: 'Leo')]);
     });
 
     testWidgets('las sugerencias rellenan el campo', (tester) async {
@@ -106,6 +138,8 @@ void main() {
       );
       expect(find.text(es.groupsJoinedTitle), findsOneWidget);
       expect(find.text(es.groupsSaveAndOpen), findsOneWidget);
+      // Al unirse, quién eres lo pregunta la unión, no esta hoja.
+      expect(find.byKey(_selfName), findsNothing);
     });
 
     testWidgets('renombrar: otro nombre, el mismo y uno repetido', (

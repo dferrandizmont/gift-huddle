@@ -127,6 +127,8 @@ class GenerationDirectory {
     this.storagePrefixes = const {},
     this.recoveryArchives = const {},
     this.recoveryRetained = const {},
+    this.replacementDepartures = const {},
+    this.unconfirmedReplacementDepartures = const {},
   });
 
   final String active;
@@ -142,6 +144,13 @@ class GenerationDirectory {
   /// Families explicitly replaced by recovery are retained local data, not
   /// unfinished renewal destinations. They never block the active engine.
   final Set<String> recoveryRetained;
+
+  /// Retained copies whose old server access still needs to be retired.
+  final Set<String> replacementDepartures;
+
+  /// The archived credential is already gone, but we could not hand off
+  /// local changes or verify that its browsers were disconnected.
+  final Set<String> unconfirmedReplacementDepartures;
 
   /// syncId -> {listId, legacy}. Entries are never removed automatically.
   final Map<String, ({String listId, bool legacy})> entries;
@@ -196,8 +205,18 @@ class GenerationDirectory {
       final retained = (json['recoveryRetained'] as List? ?? [])
           .cast<String>()
           .toSet();
+      final departures = (json['replacementDepartures'] as List? ?? [])
+          .cast<String>()
+          .toSet();
+      final unconfirmed =
+          (json['unconfirmedReplacementDepartures'] as List? ?? [])
+              .cast<String>()
+              .toSet();
       if (retained.contains(active) ||
-          !entries.keys.toSet().containsAll(retained)) {
+          !entries.keys.toSet().containsAll(retained) ||
+          !retained.containsAll(departures) ||
+          !retained.containsAll(unconfirmed) ||
+          departures.intersection(unconfirmed).isNotEmpty) {
         throw const FormatException();
       }
       for (final e in archives.entries) {
@@ -217,6 +236,8 @@ class GenerationDirectory {
         storagePrefixes: prefixes,
         recoveryArchives: archives,
         recoveryRetained: retained,
+        replacementDepartures: departures,
+        unconfirmedReplacementDepartures: unconfirmed,
       );
     } on Object {
       // A corrupt directory must never fall back to the old global files.
@@ -233,6 +254,11 @@ class GenerationDirectory {
       'storagePrefixes': storagePrefixes,
       'recoveryArchives': recoveryArchives,
       'recoveryRetained': recoveryRetained.toList()..sort(),
+      if (replacementDepartures.isNotEmpty)
+        'replacementDepartures': replacementDepartures.toList()..sort(),
+      if (unconfirmedReplacementDepartures.isNotEmpty)
+        'unconfirmedReplacementDepartures':
+            unconfirmedReplacementDepartures.toList()..sort(),
       'entries': {
         for (final e in entries.entries)
           e.key: {'listId': e.value.listId, 'legacy': e.value.legacy},

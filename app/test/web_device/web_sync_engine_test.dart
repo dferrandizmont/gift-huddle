@@ -29,6 +29,7 @@ import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/web_device/application/web_sync_controller.dart';
 import 'package:regalos/features/web_device/application/web_sync_engine.dart';
+import 'package:regalos/features/web_device/application/web_pending_work.dart';
 import 'package:regalos/features/web_device/data/web_family_store.dart';
 
 import '../helpers/fake_worker_v2.dart' show kSlotBodyBytesForTesting;
@@ -1095,6 +1096,42 @@ void main() {
     },
   );
 
+  test('a list that is too large is not sent again every minute', () async {
+    await _withFakeTimers((time) async {
+      var reads = 0;
+      final notices = StreamController<SyncEvent>();
+      final engine = WebSyncEngine(
+        transport: SyncV2Client(
+          base: h.client.base,
+          sendRequest: (method, uri, {body, headers = const {}}) {
+            if (method == 'GET') reads++;
+            throw const SyncTransportException(
+              SyncFailure.tooLarge,
+              'too_large',
+            );
+          },
+          openSocket: (_, _) => notices.stream,
+        ),
+        vault: h.vault,
+        queue: h.queue,
+        commonV2Ready: false,
+        now: time.now,
+        monotonicNow: () => time.time.elapsed,
+      );
+      engine.start();
+      await time.elapse(Duration.zero);
+      final initial = reads;
+      expect(initial, greaterThan(0));
+      await time.elapse(const Duration(minutes: 10));
+      expect(reads, initial);
+      unawaited(engine.requestSync());
+      await time.elapse(Duration.zero);
+      expect(reads, greaterThan(initial));
+      engine.stop();
+      await notices.close();
+    });
+  });
+
   test('errors back off and respect Retry-After for every request', () async {
     await _withFakeTimers((time) async {
       var reads = 0;
@@ -1712,6 +1749,114 @@ void main() {
     expect(h.worker.calls['PUT common'], 1);
   });
 
+  test('a corrected draft clears only its own quota failure', () async {
+    final work = WebPendingWork();
+    final container = ProviderContainer(
+      overrides: [
+        familyStoreProvider.overrideWithValue(
+          WebFamilyStore(h.vault, h.engine),
+        ),
+        syncControllerProvider.overrideWith(() => WebSyncController(h.engine)),
+        webPendingWorkProvider.overrideWithValue(work),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(familyControllerProvider.future);
+    final family = container.read(familyControllerProvider.notifier);
+    Future<GiftWriteResult> revise(String id, String title) =>
+        family.upsertGiftResult(
+          Gift(
+            id: id,
+            recipientId: 'nora',
+            title: title,
+            status: GiftStatus.idea,
+            rawStatus: 'idea',
+            surprise: false,
+            year: 2026,
+          ),
+        );
+    var savingFirst = true;
+    var savingSecond = false;
+    final first = work.register(() => savingFirst);
+    final second = work.register(() => savingSecond);
+    h.store.beforeWrite = () => throw StateError('Storage unavailable');
+    final saveError = isA<WebOperationException>().having(
+      (error) => error.operation,
+      'operation',
+      'localSaveFailed',
+    );
+    try {
+      await expectLater(revise('new-gift', 'Libro'), throwsA(saveError));
+      expect(h.engine.hasFailedLocalSave, isTrue);
+      savingFirst = false;
+      savingSecond = true;
+      await expectLater(revise('second-gift', 'Abrigo'), throwsA(saveError));
+    } finally {
+      h.store.beforeWrite = null;
+    }
+    savingFirst = true;
+    savingSecond = false;
+    expect(await revise('corrected-gift', 'Tren'), GiftWriteResult.saved);
+    expect(h.engine.hasFailedLocalSave, isTrue, reason: 'second draft failed');
+    work.unregister(second);
+    expect(h.engine.hasFailedLocalSave, isFalse);
+    expect(await h.queue.entries(), hasLength(1));
+    work.unregister(first);
+    await h.engine.sync();
+    expect(await h.queue.entries(), isEmpty);
+    final remote = await h.remote();
+    expect(remote.record(Collections.gifts, 'new-gift'), isNull);
+    expect(remote.record(Collections.gifts, 'second-gift'), isNull);
+    expect(
+      remote.record(Collections.gifts, 'corrected-gift')?['title'],
+      'Tren',
+    );
+  });
+
+  test('saving a gift in its editor clears a failed status change', () async {
+    final work = WebPendingWork();
+    final container = ProviderContainer(
+      overrides: [
+        familyStoreProvider.overrideWithValue(
+          WebFamilyStore(h.vault, h.engine),
+        ),
+        syncControllerProvider.overrideWith(() => WebSyncController(h.engine)),
+        webPendingWorkProvider.overrideWithValue(work),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(familyControllerProvider.future);
+    final family = container.read(familyControllerProvider.notifier);
+    h.store.beforeWrite = () => throw StateError('Storage unavailable');
+    await expectLater(
+      family.setGiftStatus('gift', GiftStatus.bought),
+      throwsA(isA<WebOperationException>()),
+    );
+    expect(h.engine.hasFailedLocalSave, isTrue);
+    h.store.beforeWrite = null;
+    final editor = work.register(() => true);
+    expect(
+      await family.upsertGiftResult(
+        const Gift(
+          id: 'gift',
+          title: 'Bufanda',
+          recipientId: 'nora',
+          status: GiftStatus.bought,
+          rawStatus: 'bought',
+          surprise: false,
+          year: 2026,
+        ),
+      ),
+      GiftWriteResult.saved,
+    );
+    expect(h.engine.hasFailedLocalSave, isFalse);
+    expect(
+      h.engine.candidate!.record(Collections.gifts, 'gift')?['status'],
+      'bought',
+    );
+    work.unregister(editor);
+  });
+
   for (final tombstone in [false, true]) {
     test(
       'policy false or tombstone blocks an entire action ($tombstone)',
@@ -1733,37 +1878,41 @@ void main() {
           {'name': 'Invierno'},
         );
         await h.engine.save(before, next);
+        final revision = await h.queue.currentRevision();
+        expect((await h.queue.entries()).single.queueRevision, revision);
         await h.engine.sync();
         final entries = await h.queue.entries();
         expect(entries.single.setAside, isTrue);
+        expect(entries.single.queueRevision, revision);
         expect(
           h.engine.candidate!.record(Collections.occasions, 'occasion'),
           isNull,
         );
         expect(h.worker.calls['PUT common'], isNull);
         expect(await h.queue.blockedPeople(), contains('nora'));
+        h.engine.stop();
+        h.vault.lock();
+        await h.vault.unlock('123456');
+        expect((await h.queue.entries()).single.queueRevision, revision);
       },
     );
   }
 
   test('before RG 4, moving a gift to a blocked person or away from one is refused, never queued', () async {
-    Future<void> refused(
-      FamilyDoc before,
-      String person,
-      String blocked,
-    ) => expectLater(
-      h.engine.save(before, edit(before, person)),
-      throwsA(
-        isA<ProtectedPersonException>()
-            .having((e) => e.personId, 'person', blocked)
-            .having((e) => e.savedLocally, 'saved', isFalse)
-            .having(
-              (e) => e.reason,
-              'reason',
-              ProtectedPersonReason.webUseMobile,
-            ),
-      ),
-    );
+    Future<void> refused(FamilyDoc before, String person, String blocked) =>
+        expectLater(
+          h.engine.save(before, edit(before, person)),
+          throwsA(
+            isA<ProtectedPersonException>()
+                .having((e) => e.personId, 'person', blocked)
+                .having((e) => e.savedLocally, 'saved', isFalse)
+                .having(
+                  (e) => e.reason,
+                  'reason',
+                  ProtectedPersonReason.webUseMobile,
+                ),
+          ),
+        );
     await h.publish(
       doc: h.phone.doc.set(h.phone.clock, Collections.policies, 'leo', {
         'hideOwnGifts': false,
@@ -1782,10 +1931,7 @@ void main() {
     await refused(beforeProtection, 'aritz', 'nora');
     expect(await h.queue.entries(), isEmpty);
     expect(h.engine.setAsideCount, 0);
-    expect(
-      h.engine.candidate!.record(Collections.gifts, 'gift'),
-      isNull,
-    );
+    expect(h.engine.candidate!.record(Collections.gifts, 'gift'), isNull);
     expect(
       (await h.remote()).record(Collections.gifts, 'gift')?['recipientId'],
       'nora',
@@ -1958,6 +2104,196 @@ void main() {
       await h.engine.sync().catchError((Object _) {});
       expect(h.engine.status, WebSyncStatus.disconnected);
       expect(h.engine.activity, isNot(WebSyncActivity.offline));
+    });
+
+    for (final (label, responseBody, contentType, disconnected, fallback) in [
+      ('revoked', '{"error":"revoked"}', 'application/json', true, false),
+      (
+        'replacement',
+        '{"error":"credential_replaced"}',
+        'application/json',
+        true,
+        false,
+      ),
+      (
+        'fallback revoked',
+        '{"error":"revoked"}',
+        'application/json',
+        true,
+        true,
+      ),
+      ('HTML 403', '<html>Blocked</html>', 'text/html', false, false),
+    ]) {
+      test(
+        'capability announcement handles $label after a good read',
+        () async {
+          if (!fallback) await h.client.announceCommonFormat(h.engine.auth, 2);
+          h.engine.stop();
+          final formats = <Object?>[];
+          final engine = WebSyncEngine(
+            transport: SyncV2Client(
+              base: h.client.base,
+              sendRequest: (method, uri, {body, headers = const {}}) {
+                if (!uri.path.endsWith('/capability')) {
+                  return h.worker.send(
+                    method,
+                    uri,
+                    body: body,
+                    headers: headers,
+                  );
+                }
+                formats.add((body as Map)['commonFormat']);
+                if (fallback && formats.length == 1) {
+                  return Future.value(
+                    SyncResponse(
+                      400,
+                      const {},
+                      Uint8List.fromList(
+                        utf8.encode('{"error":"common_format_unsupported"}'),
+                      ),
+                    ),
+                  );
+                }
+                return Future.value(
+                  SyncResponse(403, {
+                    'content-type': contentType,
+                  }, Uint8List.fromList(utf8.encode(responseBody))),
+                );
+              },
+              openSocket: (_, _) => const Stream.empty(),
+            ),
+            vault: h.vault,
+            queue: h.queue,
+            commonV2Ready: true,
+          );
+          addTearDown(engine.stop);
+          await engine.acceptRg4PrivacyNotice();
+          final id = await h.queue.add(
+            edit(FamilyDoc.empty(kV2List), 'nora', id: 'queued'),
+            setAside: true,
+          );
+          final queued = (await h.store.read()).current!.entries[id];
+          await engine.sync();
+          if (disconnected) {
+            expect(engine.status, WebSyncStatus.disconnected);
+            expect(engine.candidate, isNull);
+          } else {
+            expect(engine.status, WebSyncStatus.confirmed);
+            expect(engine.candidate, isNotNull);
+          }
+          expect(formats, fallback ? [4, 2] : [4]);
+          expect((await h.store.read()).current!.entries, {id: queued});
+        },
+      );
+    }
+
+    for (final (label, body, contentType) in [
+      ('HTML 403', '<html>Blocked</html>', 'text/html'),
+      ('unknown 403', '{"error":"edge_denied"}', 'application/json'),
+    ]) {
+      test('$label retries a queued edit at Retry-After', () async {
+        final socket = StreamController<SyncEvent>();
+        final errors = <Object>[];
+        final engine = WebSyncEngine(
+          transport: SyncV2Client(
+            base: h.client.base,
+            sendRequest: h.worker.send,
+            openSocket: (_, _) => socket.stream,
+          ),
+          vault: h.vault,
+          queue: h.queue,
+          onError: errors.add,
+        );
+        addTearDown(() {
+          engine.stop();
+          unawaited(socket.close());
+        });
+        await engine.sync();
+        await engine.start(afterUnlock: true);
+        socket.add(const SyncOpenEvent());
+        socket.add(SyncHelloEvent(engine.version));
+        await Future<void>.delayed(Duration.zero);
+        final before = engine.candidate!;
+        await engine.save(before, edit(before, 'nora'));
+        final elapsed = Stopwatch()..start();
+        final retried = Completer<Duration>();
+        var reads = 0;
+        h.worker.tamper = (method, uri, response) {
+          if (method != 'GET' || uri.path != '/v2/lists/$kV2Sync') {
+            return response;
+          }
+          if (++reads != 1) {
+            if (!retried.isCompleted) retried.complete(elapsed.elapsed);
+            return response;
+          }
+          return SyncResponse(403, {
+            'content-type': contentType,
+            'retry-after': '6',
+          }, Uint8List.fromList(utf8.encode(body)));
+        };
+        await engine.requestSync();
+        expect(engine.status, isNot(WebSyncStatus.disconnected));
+        expect(await h.queue.entries(), hasLength(1));
+        expect(
+          errors.single,
+          isA<SyncTransportException>()
+              .having((e) => e.failure, 'failure', SyncFailure.server)
+              .having(
+                (e) => e.retryAfter,
+                'retry after',
+                const Duration(seconds: 6),
+              ),
+        );
+        expect(
+          await retried.future.timeout(const Duration(seconds: 10)),
+          greaterThanOrEqualTo(const Duration(seconds: 6)),
+        );
+        for (var i = 0; i < 50 && (await h.queue.entries()).isNotEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(await h.queue.entries(), isEmpty);
+      });
+    }
+
+    test('a refused action still leaves a backup read scheduled', () async {
+      final socket = StreamController<SyncEvent>();
+      final refreshed = Completer<void>();
+      final errors = <Object>[];
+      final engine = WebSyncEngine(
+        transport: SyncV2Client(
+          base: h.client.base,
+          sendRequest: h.worker.send,
+          openSocket: (_, _) => socket.stream,
+        ),
+        vault: h.vault,
+        queue: h.queue,
+        onError: errors.add,
+        refreshInterval: const Duration(milliseconds: 100),
+      );
+      addTearDown(() {
+        engine.stop();
+        unawaited(socket.close());
+      });
+      await engine.sync();
+      await engine.start(afterUnlock: true);
+      var attempts = 0;
+      h.worker.tamper = (method, uri, response) {
+        if (method != 'GET' || uri.path != '/v2/lists/$kV2Sync') {
+          return response;
+        }
+        if (++attempts == 1) {
+          return SyncResponse(
+            403,
+            const {},
+            Uint8List.fromList(utf8.encode('{"error":"forbidden_role"}')),
+          );
+        }
+        if (!refreshed.isCompleted) refreshed.complete();
+        return response;
+      };
+      await engine.requestSync();
+      expect(errors.single, isA<V2ForbiddenException>());
+      await refreshed.future.timeout(const Duration(seconds: 2));
     });
 
     test('HTML during sync preserves pairing and retries before a Worker 404 '

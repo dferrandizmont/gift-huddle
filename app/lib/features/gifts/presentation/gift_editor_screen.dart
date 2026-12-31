@@ -47,6 +47,7 @@ import '../../../core/widgets/sheet_parts.dart' show WarningBox;
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/unsaved_forms.dart';
 import '../../groups/presentation/group_flows.dart';
 import '../../groups/presentation/group_selector.dart';
 import '../../groups/application/groups_view_provider.dart';
@@ -61,6 +62,7 @@ import '../../family/application/self_recipient_provider.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
 import '../../family/presentation/giver_person_flow.dart';
+import '../../family/presentation/giver_picker.dart' show PickerChip;
 import '../../family/presentation/pending_gifts_sheet.dart';
 import '../../family/presentation/person_sheet.dart';
 import '../../family/presentation/protection_texts.dart';
@@ -335,9 +337,10 @@ void carryGiftEditor(
         draft: draft,
         onReturnToPanel: (latest) {
           request.draft = latest;
-          if (!panel.takeBack(request)) return;
+          if (!panel.takeBack(request)) return false;
           returned = true;
           Navigator.of(sheet).pop();
+          return true;
         },
       ),
     ).then((id) {
@@ -365,8 +368,10 @@ void _closeEditorPopups(NavigatorState navigator, Map<Object, String?> open) {
 
 /// Lo que un editor de regalo lleva escrito y elegido, para volver a montarlo
 /// igual en otro sitio. Solo en memoria.
-class _EditorDraft {
+class _EditorDraft implements GiftEditorDraft {
   const _EditorDraft({
+    required this.pendingWork,
+    required this.work,
     required this.texts,
     required this.recipientId,
     required this.giverId,
@@ -408,6 +413,17 @@ class _EditorDraft {
 
   /// El registro de lo que el editor tenía abierto encima.
   final Map<Object, String?> dialogs;
+
+  /// La identidad del borrador en lo que la web no debe perder: viaja con él,
+  /// así un guardado que falló sigue contando en el sitio nuevo.
+  final WebPendingWork? pendingWork;
+  final Object? work;
+
+  @override
+  void discard() {
+    final token = work;
+    if (token != null) pendingWork?.unregister(token);
+  }
 }
 
 const String _none = '__none__';
@@ -449,8 +465,9 @@ class GiftEditorScreen extends ConsumerStatefulWidget {
   /// Lo que se llevaba escrito al cambiar de sitio (de [carryGiftEditor]).
   final Object? draft;
 
-  /// En la hoja de un editor que venía del panel: lo devuelve a él.
-  final ValueChanged<Object>? onReturnToPanel;
+  /// En la hoja de un editor que venía del panel: lo devuelve a él. `true` si
+  /// el panel se ha quedado con lo escrito.
+  final bool Function(Object draft)? onReturnToPanel;
 
   /// El regalo que se edita, o `null` para uno nuevo.
   final Gift? gift;
@@ -757,15 +774,42 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
   Object? _workToken;
   WebPendingWork? _pendingWork;
 
+  /// Si lo escrito pasa a otra instancia del editor: entonces su identidad en
+  /// [_pendingWork] se va con ella y aquí no se da de baja.
+  bool _handedOver = false;
+
   /// Si guarda o borra ahora: «Actualizar» de la web espera a que acabe (y no
   /// recarga mientras el editor esté abierto).
   bool get _working => _busy || _deleting;
 
+  late final UnsavedForms _forms;
+
+  /// Lo que se sabe de este editor desde fuera: una invitación o un aviso
+  /// preguntan antes de dejarlo.
+  late final UnsavedForm _unsaved = UnsavedForm(
+    hasChanges: () => _dirty && !_closing && !_revoked,
+    busy: () => _working && !_saved && !_closing,
+    save: () async {
+      if (!widget.asPanel) closeAboveOwnRoute(context);
+      await _save();
+      return _saved;
+    },
+    discard: () {
+      if (!widget.asPanel) closeAboveOwnRoute(context);
+      _close();
+    },
+  );
+
   @override
   void initState() {
     super.initState();
+    _forms = ref.read(unsavedFormsProvider)..add(_unsaved);
     _pendingWork = ref.read(webPendingWorkProvider);
-    _workToken = _pendingWork!.register(() => _working);
+    final carried = widget.draft;
+    _workToken = _pendingWork!.resume(
+      carried is _EditorDraft ? carried.work : null,
+      () => _working,
+    );
     _plannedFocus.addListener(() => _tidyPrice(_planned, _plannedFocus));
     _actualFocus.addListener(() => _tidyPrice(_actual, _actualFocus));
     final g = widget.gift;
@@ -828,6 +872,26 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
 
   /// Si la persona ya eligió ocasión: la propuesta no la pisa.
   bool _occasionPicked = false;
+
+  /// Si la persona ya tocó «Quién regala»: un «Sin asignar» elegido a mano no
+  /// vuelve a traer la sugerencia.
+  bool _giverPicked = false;
+
+  /// La próxima ocasión que [recipientId] celebra, para sugerirla en su primer
+  /// regalo: los cumpleaños de otras personas y las que no celebra no valen.
+  Occasion? _nextOccasionFor(FamilyView view, String recipientId) {
+    final recipient = view.recipientsById[recipientId];
+    for (final next in ref.watch(upcomingOccasionsProvider)) {
+      final o = next.occasion;
+      if (o.archived ||
+          (recipient?.skipsOccasion(o.id) ?? false) ||
+          (o.kind == OccasionKind.birthday && o.recipientId != recipientId)) {
+        continue;
+      }
+      return o;
+    }
+    return null;
+  }
 
   /// La ocasión propuesta para [recipientId], o ninguna si no la celebra.
   String _proposedOccasion(FamilyView view, String recipientId) {
@@ -917,6 +981,8 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         : null;
     final index = fields.indexWhere((c) => identical(c, focused));
     return _EditorDraft(
+      pendingWork: _pendingWork,
+      work: _workToken,
       texts: [for (final c in fields) c.value],
       recipientId: _recipientId,
       giverId: _giverId,
@@ -1016,7 +1082,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
         return;
       }
       _returnPending = false;
-      widget.onReturnToPanel!(_snapshot());
+      _handedOver = widget.onReturnToPanel!(_snapshot());
     });
   }
 
@@ -1035,7 +1101,8 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     final request = widget.panelRequest;
     if (request != null) {
       final dirty = _needsConfirm;
-      _panelRef?.stash(request, dirty ? _snapshot() : null);
+      _handedOver =
+          _panelRef?.stash(request, dirty ? _snapshot() : null) ?? false;
       // Sin nada que llevarse, lo que tuviera abierto no se queda suelto.
       final navigator = _rootNavigator;
       if (!dirty && navigator != null && _dialogs.isNotEmpty) {
@@ -1050,13 +1117,14 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
 
   @override
   void dispose() {
+    _forms.remove(_unsaved);
     _backGuard?.release(_onBrowserBack);
     final returning = _returnRef;
     if (returning != null && returning.onHostBack == _returnToPanel) {
       returning.onHostBack = null;
     }
     final token = _workToken;
-    if (token != null) _pendingWork?.unregister(token);
+    if (token != null && !_handedOver) _pendingWork?.unregister(token);
     // Otro editor del panel ya pudo ocupar el sitio: solo se suelta lo propio.
     final panel = _panelRef;
     if (panel != null && panel.dirtyCheck == _isDirty) {
@@ -1632,6 +1700,7 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
     List<GiverPersonCandidate> candidates,
   ) async {
     if (!value.startsWith(_personPrefix)) {
+      _giverPicked = true;
       if (value != currentId || _giverPersonId != null) {
         setState(() {
           _giverId = value;
@@ -1977,6 +2046,20 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
       for (final o in view.occasions)
         if (!o.archived || o.id == widget.gift?.occasionId) o,
     ];
+    // El primer regalo de una persona: la próxima ocasión y «Nosotros» se
+    // sugieren bajo su campo, sin elegirlos por nadie.
+    final firstGift =
+        widget.gift == null &&
+        _recipientId.isNotEmpty &&
+        !view.allGifts.any((g) => g.recipientId == _recipientId);
+    final nextOccasion = firstGift
+        ? _nextOccasionFor(view, _recipientId)
+        : null;
+    final homeGiver = firstGift
+        ? givers.where((g) => !g.archived && isDefaultUsGiver(g)).firstOrNull ??
+              givers.where((g) => !g.archived && g.householdPays).firstOrNull
+        : null;
+    final unassigned = _giverId == _none && chosenPerson == null;
     // Regalos en secreto: las personas protegidas que este móvil no puede
     // elegir salen apagadas, con su motivo.
     final access = {
@@ -2255,6 +2338,18 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                   onChanged: (v) =>
                       _pickGiver(v, selectedGiver?.id, giverPeople),
                 ),
+                _Suggestion(
+                  chipKey: const ValueKey<String>('suggest-giver'),
+                  show: homeGiver != null && unassigned && !_giverPicked,
+                  label: homeGiver == null ? '' : giverNameFor(l10n, homeGiver),
+                  color: t.giver(homeGiver?.colorIndex ?? 0),
+                  onColor: t.giverOn(homeGiver?.colorIndex ?? 0),
+                  onTap: () => setState(() {
+                    _giverPicked = true;
+                    _giverId = homeGiver!.id;
+                    _giverPersonId = null;
+                  }),
+                ),
                 gap,
               ],
             ),
@@ -2269,6 +2364,21 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
             onChanged: (v) => setState(() {
               _occasionPicked = true;
               _occasionId = v;
+            }),
+          ),
+          _Suggestion(
+            chipKey: const ValueKey<String>('suggest-occasion'),
+            show:
+                !visible &&
+                nextOccasion != null &&
+                _occasionId == _none &&
+                !_occasionPicked,
+            label: nextOccasion == null ? '' : labels.of(nextOccasion),
+            color: t.ink,
+            onColor: t.sheet,
+            onTap: () => setState(() {
+              _occasionPicked = true;
+              _occasionId = nextOccasion!.id;
             }),
           ),
           gap,
@@ -2428,6 +2538,29 @@ class _GiftEditorScreenState extends ConsumerState<GiftEditorScreen> {
                       ),
                     ),
                   ],
+                ),
+                // Solo se rehace el aviso mientras se escribe el importe.
+                ListenableBuilder(
+                  listenable: Listenable.merge([_planned, _actual]),
+                  builder: (context, _) => UnfoldSection(
+                    show:
+                        unassigned &&
+                        ((_cents(_planned) ?? 0) > 0 ||
+                            (_cents(_actual) ?? 0) > 0),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 6, 0, 0),
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            l10n.giftAmountNotCounted,
+                            style: t.styles.meta,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
                 gap,
                 SwitchRow(
@@ -2849,6 +2982,60 @@ class _RecipientChooser extends StatelessWidget {
   }
 }
 
+/// Una sugerencia bajo su campo: se elige al tocarla y, si no se toca, no
+/// cambia nada.
+class _Suggestion extends StatelessWidget {
+  const _Suggestion({
+    required this.chipKey,
+    required this.show,
+    required this.label,
+    required this.color,
+    required this.onColor,
+    required this.onTap,
+  });
+
+  final Key chipKey;
+  final bool show;
+  final String label;
+  final Color color;
+  final Color onColor;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final t = RegalosTokens.of(context);
+    return UnfoldSection(
+      show: show,
+      child: SizedBox(
+        width: double.infinity,
+        child: Padding(
+          padding: const EdgeInsets.only(left: 2),
+          child: Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              // El chip ya dice que es una sugerencia.
+              ExcludeSemantics(
+                child: Text(l10n.editorSuggested, style: t.styles.meta),
+              ),
+              PickerChip(
+                key: chipKey,
+                label: label,
+                hint: l10n.editorSuggested,
+                color: color,
+                onColor: onColor,
+                selected: false,
+                onTap: onTap,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Las ocasiones para la hoja de selección: «Sin ocasión» arriba, luego las
 /// fiestas y después los cumpleaños, como en la pantalla Ocasiones.
 List<PickerOption<String>> _occasionOptions(
@@ -2860,7 +3047,7 @@ List<PickerOption<String>> _occasionOptions(
 }) {
   final ordered = occasionsByNextDate(occasions, clock.now());
   PickerOption<String> option(Occasion o, String group) {
-    final p = OccasionTheme.forOccasion(o).palette;
+    final p = t.occasionLook(OccasionTheme.forOccasion(o)).palette;
     return PickerOption(
       value: o.id,
       label: labelOf?.call(o) ?? labels.of(o),

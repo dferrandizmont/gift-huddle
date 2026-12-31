@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/router.dart';
 import 'package:regalos/core/platform/gifts_secure_scope.dart';
@@ -29,6 +30,7 @@ import 'package:regalos/core/widgets/secret_block.dart';
 import 'package:regalos/features/family/application/authorized_projection_task.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
+import 'package:regalos/features/family/application/gifts_notice.dart';
 import 'package:regalos/features/family/application/person_view_provider.dart';
 import 'package:regalos/features/family/presentation/reopened_gift_delete_notice.dart';
 import 'package:regalos/features/family/presentation/secret_blocks.dart';
@@ -254,6 +256,7 @@ void main() {
     bool common4 = false,
     bool paired = true,
     MigrationMetadata? migration,
+    List<Override> extraOverrides = const [],
     Future<T> Function<T>(Future<T> Function()) runDocumentTask = runTask,
   }) async {
     final secrets = MemorySecretStore();
@@ -270,6 +273,7 @@ void main() {
       files: files,
       prefs: worker == null ? null : await mockPrefs({kTourSeenKey: true}),
       extraOverrides: [
+        ...extraOverrides,
         familyStoreProvider.overrideWithValue(store),
         deviceKeysStoreProvider.overrideWithValue(keys),
         if (worker != null) ...[
@@ -2768,6 +2772,13 @@ void main() {
   const secretText = 'Regalos en secreto para';
   const updatingText = 'Actualizando la lista…';
 
+  Override noticeTimer() {
+    final frames = Zone.current;
+    return giftsNoticeTimerProvider.overrideWithValue(
+      (delay, callback) => frames.createTimer(delay, callback),
+    );
+  }
+
   /// The person page with the real providers. Every frame that [frames] pumps
   /// is given to [check].
   Future<void> Function(int count) personPage(
@@ -2776,15 +2787,26 @@ void main() {
     void Function() check,
   ) => (count) async {
     for (var frame = 0; frame < count; frame++) {
-      await tester.runAsync(
-        // Real time: twelve frames have to outlast [kGiftsNoticeDelay], also
-        // on a fast computer.
-        () => Future<void>.delayed(const Duration(milliseconds: 40)),
-      );
       await tester.pump(const Duration(milliseconds: 100));
       check();
     }
   };
+
+  Future<void> waitForProjection(
+    WidgetTester tester,
+    FakePhone phone, {
+    GiftsReadState state = GiftsReadState.ready,
+  }) async {
+    final budget = Stopwatch()..start();
+    while (phone.container.read(giftsReadStateProvider) != state) {
+      if (budget.elapsed > const Duration(seconds: 15)) {
+        fail('The projection did not reach $state');
+      }
+      // Let the document task finish without advancing the frame clock.
+      await tester.runAsync(() => Future<void>(() {}));
+      await tester.pump();
+    }
+  }
 
   Future<void> openPage(WidgetTester tester, FakePhone phone, String person) =>
       pumpThemed(
@@ -2835,8 +2857,9 @@ void main() {
   testWidgets('a withdrawn list says that it is updating, not that it is '
       'secret for this phone', (tester) async {
     final worker = FakeWorkerV2();
+    final timer = noticeTimer();
     final (phone, store, _) = (await tester.runAsync(() async {
-      final made = await createPhone(worker: worker);
+      final made = await createPhone(worker: worker, extraOverrides: [timer]);
       await made.$1.container.read(syncControllerProvider.notifier).syncNow();
       await made.$1.container.read(authorizedProjectionProvider.future);
       return made;
@@ -2877,6 +2900,7 @@ void main() {
     withdrawn = false;
     store.releaseDoc.complete();
     await tester.runAsync(() => round);
+    await waitForProjection(tester, phone);
     await frames(20);
     expect(find.text('Bloques'), findsOneWidget);
     expect(find.text(updatingText), findsNothing);
@@ -2887,6 +2911,7 @@ void main() {
     tester,
   ) async {
     final worker = FakeWorkerV2();
+    final timer = noticeTimer();
     final (phone, store, _) = (await tester.runAsync(() async {
       common = common.set(
         HlcClock(node: family.aritz.id, last: common.maxStamp),
@@ -2901,7 +2926,7 @@ void main() {
           'archived': false,
         },
       );
-      final made = await createPhone(worker: worker);
+      final made = await createPhone(worker: worker, extraOverrides: [timer]);
       final container = made.$1.container;
       await container.read(lockControllerProvider.notifier).skipSetup();
       await container.read(syncControllerProvider.notifier).syncNow();
@@ -2953,6 +2978,7 @@ void main() {
     expect(visited, containsAll(['/people', '/people/nora', '/family']));
     store.releaseDoc.complete();
     await tester.runAsync(() => round);
+    await waitForProjection(tester, phone);
     await personPage(tester, phone, () {})(20);
     container.read(routerProvider).go('/people/nora');
     await personPage(tester, phone, () {})(12);
@@ -2964,8 +2990,9 @@ void main() {
     final format = common4 ? 'RG 4' : 'the previous format';
     testWidgets('opening the app never says that a list is secret before '
         'knowing it ($format)', (tester) async {
+      final timer = noticeTimer();
       final (phone, store, _) = (await tester.runAsync(
-        () => createPhone(common4: common4),
+        () => createPhone(common4: common4, extraOverrides: [timer]),
       ))!;
       phone.restart();
       final container = phone.container;
@@ -2985,6 +3012,7 @@ void main() {
       expect(find.text('Bloques'), findsNothing);
       expect(find.text(updatingText), findsOneWidget);
       registryRead.complete();
+      await waitForProjection(tester, phone);
       await frames(20);
       expect(find.text('Bloques'), findsOneWidget);
     });
@@ -2992,8 +3020,9 @@ void main() {
     testWidgets('the person of this phone is always closed ($format)', (
       tester,
     ) async {
+      final timer = noticeTimer();
       final (phone, store, _) = (await tester.runAsync(
-        () => createPhone(common4: common4),
+        () => createPhone(common4: common4, extraOverrides: [timer]),
       ))!;
       phone.restart();
       final container = phone.container;
@@ -3009,6 +3038,7 @@ void main() {
       });
       await frames(12);
       registryRead.complete();
+      await waitForProjection(tester, phone);
       await frames(20);
       expect(container.read(giftsReadStateProvider), GiftsReadState.ready);
     });
@@ -3017,7 +3047,10 @@ void main() {
   testWidgets('a person this phone cannot open is closed once it is known', (
     tester,
   ) async {
-    final (phone, store, keys) = (await tester.runAsync(createPhone))!;
+    final timer = noticeTimer();
+    final (phone, store, keys) = (await tester.runAsync(
+      () => createPhone(extraOverrides: [timer]),
+    ))!;
     await tester.runAsync(
       () => keys.saveKeyring(kListId, SurpriseKeyring.empty),
     );
@@ -3033,6 +3066,7 @@ void main() {
       expect(container.read(lockedPeopleProvider), {'aritz'});
     })(12);
     registryRead.complete();
+    await waitForProjection(tester, phone);
     await personPage(tester, phone, () {})(20);
     expect(container.read(giftsReadStateProvider), GiftsReadState.ready);
     expect(
@@ -3046,7 +3080,10 @@ void main() {
   testWidgets('a list that cannot be read is not said to be secret', (
     tester,
   ) async {
-    final (phone, store, _) = (await tester.runAsync(createPhone))!;
+    final timer = noticeTimer();
+    final (phone, store, _) = (await tester.runAsync(
+      () => createPhone(extraOverrides: [timer]),
+    ))!;
     phone.restart();
     final container = phone.container;
     await tester.runAsync(
@@ -3054,6 +3091,7 @@ void main() {
     );
     store.failRegistryRead = true;
     await openPage(tester, phone, 'nora');
+    await waitForProjection(tester, phone, state: GiftsReadState.unavailable);
     await personPage(tester, phone, () {
       expect(find.textContaining(secretText), findsNothing);
       expect(find.text('Bloques'), findsNothing);

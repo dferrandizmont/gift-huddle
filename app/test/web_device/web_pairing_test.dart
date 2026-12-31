@@ -41,6 +41,38 @@ void main() {
     h = WebHarness();
   });
 
+  test('a committed web answer with a truncated reply is reused', () async {
+    var answers = 0;
+    var uncertainResult = true;
+    h.worker.tamper = (method, uri, reply) {
+      if (answers == 1 &&
+          uncertainResult &&
+          method == 'GET' &&
+          uri.path.endsWith('/result')) {
+        uncertainResult = false;
+        return SyncResponse(202, {}, Uint8List(0));
+      }
+      if (method == 'POST' && uri.path.endsWith('/answer')) {
+        answers++;
+        if (answers == 1) {
+          expect(reply.status, 201);
+          return SyncResponse(201, {}, Uint8List(0));
+        }
+      }
+      return reply;
+    };
+    await expectLater(h.setup(), throwsA(isA<UnconfirmedWorkerError>()));
+    await h.guest.poll();
+    final answered = (await h.host.poll())!;
+    await h.guest.poll();
+    expect(h.guest.code, answered.code);
+    h.guest.confirmCode();
+    await h.host.confirm(confirmedPersonId: 'leo');
+    await h.guest.poll();
+    expect(h.guest.personName, 'Leo');
+    expect(answers, 1);
+  });
+
   test('approval winning withdrawal preserves the result until the web revokes itself', () async {
     await h.setup(approve: false);
     await h.host.confirm(confirmedPersonId: 'leo');
@@ -85,7 +117,11 @@ void main() {
             expect(uri.queryParameters, {'pending': '204'});
             offers.add(response.status);
             if (response.status == 204 && pendingStatus == 404) {
-              return SyncResponse(404, const {}, Uint8List(0));
+              return SyncResponse(
+                404,
+                const {},
+                utf8.encode('{"error":"not_found"}'),
+              );
             }
           }
           return response;

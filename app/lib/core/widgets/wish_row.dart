@@ -252,7 +252,8 @@ class _WishRowState extends State<WishRow> {
     final accent = widget.accent;
     final dark = t.isDark;
     final fill = accent?.fillOf(dark) ?? t.fill;
-    final ink = accent?.inkOf(dark) ?? t.ink;
+    // En «Víspera» el relleno del tema ya es la tinta.
+    final ink = accent?.inkOf(dark) ?? (t.vispera ? t.onFill : t.ink);
     final border = accent?.borderOf(dark) ?? t.selectionBorder;
     final l10n = AppLocalizations.of(context);
     final reduce = RegalosMotion.of(context).reduce;
@@ -395,8 +396,7 @@ class _WishRowState extends State<WishRow> {
         builder: (context, box) {
           final from = widget.columnsFrom;
           final columns =
-              from != null &&
-              GiftRow.fitsColumns(context, box.maxWidth, from);
+              from != null && GiftRow.fitsColumns(context, box.maxWidth, from);
           return Row(
             children: [
               // El hueco de la casilla de estado: aquí solo una marca

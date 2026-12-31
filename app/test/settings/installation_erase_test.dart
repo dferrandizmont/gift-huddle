@@ -101,10 +101,6 @@ void main() {
     final eraser = await erase(
       secrets,
       files,
-      wipe: () async {
-        await secrets.eraseAllSecrets();
-        await secrets.write('lock.config', 'written by the lock meanwhile');
-      },
       finish: () async => throw StateError('an export could not be deleted'),
     );
     // The first time it is reported; the marker is not kept for it.
@@ -145,6 +141,42 @@ void main() {
     expect(await eraser.isPending, isTrue);
   });
 
+  for (final key in [
+    'lock.pin',
+    'lock.throttle',
+    'lock.config',
+    'other.secret',
+  ]) {
+    test(
+      'a successful native wipe leaving $key keeps the erase pending',
+      () async {
+        final files = MemoryFileStore();
+        final secrets = MemorySecretStore();
+        var partial = true;
+        InstallationErase restart() => InstallationErase(
+          files: files,
+          secrets: secrets,
+          wipeSecrets: () async =>
+              secrets.values.removeWhere((name, _) => !partial || name != key),
+          finishLocalReset: () async {},
+        );
+        await files.writeAtomic(_scoped, Uint8List(1));
+        await secrets.write(key, 'old');
+        await expectLater(restart().confirm(), throwsStateError);
+        expect(await restart().isPending, isTrue);
+        await expectLater(
+          restart().resume(),
+          throwsA(isA<ConfirmedEraseIncomplete>()),
+        );
+        expect(await restart().isPending, isTrue);
+        partial = false;
+        expect(await restart().resume(), isTrue);
+        expect(await restart().resume(), isFalse);
+        expect(secrets.values, isEmpty);
+      },
+    );
+  }
+
   // QA 1.1.0 m1: an erase cut short finished without saying that the phone may
   // still be listed in its groups.
   group('what an interrupted erase leaves to be said', () {
@@ -161,6 +193,57 @@ void main() {
       return next;
     }
 
+    for (final (marker, several) in [
+      ('{"v":2,"left":"server","several":true}', true),
+      ('{"v":2,"left":"server"}', false),
+    ]) {
+      test(
+        'an unresolved 1.1.0 erase preserves the web warning: $marker',
+        () async {
+          final files = MemoryFileStore();
+          final secrets = MemorySecretStore();
+          await files.writeAtomic(
+            confirmedEraseFile,
+            Uint8List.fromList(utf8.encode(marker)),
+          );
+          final first = await resumed(secrets, files);
+          expect(await first.readNotice(), (web: true, several: several));
+          await first.acknowledgeNotice((web: true, several: several));
+          expect(await first.readNotice(), isNull);
+        },
+      );
+    }
+
+    test(
+      'a second interruption after sweeping keeps the web warning',
+      () async {
+        final files = MemoryFileStore();
+        final secrets = MemorySecretStore();
+        final first = await erase(secrets, files);
+        await expectLater(
+          first.leaveBeforeSweep<void>(
+            () async => throw StateError('interrupted departure'),
+            ifCut: (web: true, several: false),
+          ),
+          throwsStateError,
+        );
+        await resumed(secrets, files); // Cut again before showing the warning.
+        final third = InstallationErase(
+          files: files,
+          secrets: secrets,
+          wipeSecrets: secrets.eraseAllSecrets,
+          finishLocalReset: () async {},
+        );
+        await files.writeAtomic(_scoped, Uint8List.fromList([42]));
+        expect(await third.resume(), isFalse);
+        const notice = (web: true, several: false);
+        expect(await third.readNotice(), notice);
+        await third.acknowledgeNotice(notice);
+        expect(await third.readNotice(), isNull);
+        expect(await files.read(_scoped), [42]);
+      },
+    );
+
     test('cut before the departure answers: said once', () async {
       for (final several in [false, true]) {
         final files = MemoryFileStore();
@@ -174,8 +257,10 @@ void main() {
           throwsStateError,
         );
         final next = await resumed(secrets, files);
-        expect(next.takeNotice(), (web: false, several: several));
-        expect(next.takeNotice(), isNull);
+        final notice = (web: false, several: several);
+        expect(await next.readNotice(), notice);
+        await next.acknowledgeNotice(notice);
+        expect(await next.readNotice(), isNull);
       }
     });
 
@@ -194,7 +279,7 @@ void main() {
           after: (_) => answer,
         );
         final next = await resumed(secrets, files);
-        expect(next.takeNotice(), answer);
+        expect(await next.readNotice(), answer);
       });
     }
 
@@ -203,7 +288,7 @@ void main() {
       final secrets = MemorySecretStore();
       final first = await erase(secrets, files);
       await first.leaveBeforeSweep<void>(() async {}, after: (_) => null);
-      expect((await resumed(secrets, files)).takeNotice(), isNull);
+      expect(await (await resumed(secrets, files)).readNotice(), isNull);
     });
 
     test('a note that cannot be written stops neither the departure nor the '
@@ -221,7 +306,8 @@ void main() {
         1,
       );
       await first.confirm();
-      expect(files.files, isEmpty);
+      expect(files.files.keys, [pendingEraseNoticeFile]);
+      expect(await first.readNotice(), server);
       expect(secrets.values, isEmpty);
     });
 
@@ -234,7 +320,7 @@ void main() {
         final files = MemoryFileStore();
         final secrets = MemorySecretStore();
         await files.writeAtomic(confirmedEraseFile, Uint8List.fromList(bytes));
-        expect((await resumed(secrets, files)).takeNotice(), isNull);
+        expect(await (await resumed(secrets, files)).readNotice(), isNull);
       }
     });
 
@@ -247,7 +333,7 @@ void main() {
         after: (_) => (web: true, several: true),
       );
       expect(jsonDecode(utf8.decode(files.files[confirmedEraseFile]!)), {
-        'v': 2,
+        'v': 3,
         'left': 'web',
         'several': true,
       });

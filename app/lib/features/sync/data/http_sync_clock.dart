@@ -5,7 +5,7 @@ import '../../../core/platform/monotonic.dart';
 import '../domain/sync_clock.dart';
 import 'sync_transport.dart';
 
-/// A recent Date from the sync service for the browser.
+/// Time sampled from an uncached HTTP response from the sync service.
 class HttpSyncClock {
   HttpSyncClock({MonotonicNow? elapsed, DateTime Function()? wallNow})
     : _elapsed = elapsed ?? systemMonotonicNow,
@@ -18,6 +18,18 @@ class HttpSyncClock {
   final MonotonicNow _elapsed;
   final DateTime Function() _wallNow;
   ({DateTime date, DateTime wall, Duration elapsed, bool delayed})? _sample;
+
+  /// Estimates service time while both clocks agree on the elapsed time.
+  /// If the device slept or its wall clock changed, a new sample is needed.
+  DateTime? get stampNow {
+    final sample = _sample;
+    if (sample == null ||
+        sample.delayed ||
+        !_clocksAgree(sample.wall, sample.elapsed)) {
+      return null;
+    }
+    return _estimatedServerNow;
+  }
 
   DateTime? get serverNow => needsRefresh ? null : _estimatedServerNow;
 
@@ -36,7 +48,6 @@ class HttpSyncClock {
     if (!(status >= 200 && status < 300 || status == 304 || status == 404)) {
       return;
     }
-    _sample = null;
     final raw = headers['date'];
     if (raw == null || raw.length != 29 || (headers['age'] ?? '0') != '0') {
       return;
@@ -48,12 +59,11 @@ class HttpSyncClock {
         date.isBefore(_earliestDate)) {
       return;
     }
-    _sample = (
-      date: date,
-      wall: wall,
-      elapsed: _elapsed(),
-      delayed: sentAt != null && wall.difference(sentAt).abs() >= _freshness,
-    );
+    final elapsed = _elapsed();
+    final delayed =
+        sentAt != null && wall.difference(sentAt).abs() >= _freshness;
+    if (delayed && _sample != null) return;
+    _sample = (date: date, wall: wall, elapsed: elapsed, delayed: delayed);
   }
 
   bool get needsRefresh {
@@ -64,8 +74,12 @@ class HttpSyncClock {
     // A wall-clock jump calls for a new Date before an upload can be held.
     return sample.delayed ||
         elapsed >= _freshness ||
-        (_wallNow().difference(sample.wall) - elapsed).abs() >= _clockTolerance;
+        !_clocksAgree(sample.wall, sample.elapsed);
   }
+
+  bool _clocksAgree(DateTime wall, Duration elapsed) =>
+      (_wallNow().difference(wall) - (_elapsed() - elapsed)).abs() <
+      _clockTolerance;
 
   Future<void> checkUpload(
     void Function(DateTime? serverNow) check, {

@@ -30,12 +30,16 @@ import 'package:regalos/features/groups/presentation/group_manage_screens.dart';
 import 'package:regalos/features/groups/presentation/group_selector.dart';
 import 'package:regalos/features/groups/presentation/group_switching_view.dart';
 import 'package:regalos/features/lock/application/lock_controller.dart';
+import 'package:regalos/features/sharing/application/incoming_share.dart'
+    show onIncomingCopyRejectedProvider;
 import 'package:regalos/features/lock/application/lock_gate_state.dart';
 import 'package:regalos/features/onboarding/presentation/onboarding_screen.dart';
 import 'package:regalos/features/people/presentation/people_screen.dart';
 import 'package:regalos/features/recovery/presentation/transferred_gate.dart';
 import 'package:regalos/features/lock/presentation/lock_screen.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
+import 'package:regalos/features/settings/application/installation_erase.dart'
+    show pendingEraseNoticeFile;
 import 'package:regalos/features/settings/presentation/erase_all_dialog.dart';
 import 'package:regalos/features/settings/presentation/pin_verify_screen.dart';
 import 'package:regalos/features/sharing/presentation/join_qr_screen.dart'
@@ -48,6 +52,7 @@ import 'package:regalos/features/sync/application/app_sync_v2_local.dart'
     show v2FamilyLockProvider;
 import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/presentation/join_invite_screen.dart';
+import 'package:regalos/features/sync/presentation/who_are_you_gate.dart';
 import 'package:regalos/l10n/app_localizations.dart';
 import 'package:regalos/l10n/app_localizations_es.dart';
 
@@ -234,6 +239,55 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('copies that could not be received are said once', (tester) async {
+    final screen = await open(tester);
+    final phone = screen.phone;
+    final reject = phone.family.read(onIncomingCopyRejectedProvider)!;
+    reject();
+    reject();
+    await screen.settle();
+    expect(screen.shows('Vuelve a abrir las copias'), isTrue);
+    expect(
+      screen.shows(
+        'No se han podido recibir 2 copias. Ábrelas otra vez desde donde te '
+        'llegaron.',
+      ),
+      isTrue,
+    );
+    await screen.tapText(es.actionUnderstood);
+    expect(screen.shows('Vuelve a abrir las copias'), isFalse);
+    expect(phone.phone.incomingFileRejections.value, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a copy refused while locked is said after the PIN', (
+    tester,
+  ) async {
+    final screen = await open(tester);
+    final phone = screen.phone;
+    final reject = phone.family.read(onIncomingCopyRejectedProvider)!;
+    await tester.runAsync(
+      () async => phone.installation
+          .read(lockControllerProvider.notifier)
+          .lockNow(),
+    );
+    await screen.settle();
+    reject();
+    await screen.settle();
+    expect(screen.shows('Vuelve a abrir la copia'), isFalse);
+    await tester.runAsync(
+      () async => unawaited(
+        phone.installation
+            .read(lockControllerProvider.notifier)
+            .unlock(kHarnessPin),
+      ),
+    );
+    await screen.until(
+      () => screen.shows('Vuelve a abrir la copia'),
+      reason: 'the notice after unlocking',
+    );
+  });
+
   testWidgets('adds the second one naming both, and opens it empty', (
     tester,
   ) async {
@@ -250,6 +304,10 @@ void main() {
       find.byKey(const ValueKey('groups-new-name')),
       'Primos',
     );
+    await tester.enterText(
+      find.byKey(const ValueKey('groups-self-name')),
+      'Leo',
+    );
     await screen.settle(5);
     await screen.tapText(es.groupsCreateNamed('Primos'));
     await screen.until(
@@ -260,8 +318,48 @@ void main() {
     expect(find.byType(GroupNameButton), findsOneWidget);
     expect(screen.shows('Primos'), isTrue);
     expect(screen.shows('Aritz'), isFalse);
+    expect(screen.phone.people, {'Leo'});
     expect(screen.shows(es.groupsAddedNotice('Primos')), isTrue);
     expect(screen.phone.opened.identity!.deviceName, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a second group asks who you are before it exists, and it can '
+      'be cancelled', (tester) async {
+    final screen = await open(tester);
+    await settings(screen);
+    await screen.tapText(es.groupsAddTitle);
+    await screen.tapText(es.groupsCreateEmpty);
+    await tester.enterText(
+      find.byKey(const ValueKey('groups-new-name')),
+      'Primos',
+    );
+    await screen.settle(5);
+    await screen.tapText(es.actionCancel);
+    expect(find.byKey(const ValueKey('groups-new-name')), findsNothing);
+    expect(screen.phone.told.groups, hasLength(1));
+    expect(screen.phone.people, {'Aritz'});
+
+    await screen.tapText(es.groupsAddTitle);
+    await screen.tapText(es.groupsCreateEmpty);
+    await tester.enterText(
+      find.byKey(const ValueKey('groups-new-name')),
+      'Primos',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('groups-self-name')),
+      'Leo',
+    );
+    await screen.settle(5);
+    await screen.tapText(es.groupsCreateNamed('Primos'));
+    await screen.until(
+      () => phoneHasSeveral(screen.phone),
+      reason: 'the second group',
+    );
+    await screen.settle(5);
+    // Ya se sabe quién es: nada de «¿Quién eres tú?» sin vuelta atrás.
+    expect(find.byType(SelfPersonRequiredPage), findsNothing);
+    expect(screen.phone.people, {'Leo'});
     expect(tester.takeException(), isNull);
   });
 
@@ -275,6 +373,10 @@ void main() {
     await tester.enterText(
       find.byKey(const ValueKey('groups-current-name')),
       'Casa',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('groups-self-name')),
+      'Leo',
     );
     final field = find.byKey(const ValueKey('groups-new-name'));
     await tester.enterText(field, 'Primos');
@@ -1539,6 +1641,110 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    /// Two groups, «Casa» open with a gift half written, and a link of the
+    /// other one arriving from outside.
+    Future<_Screen> writing(WidgetTester tester) async {
+      final worker = GroupsWorker();
+      late HostPhone host;
+      final screen = await open(
+        tester,
+        worker: worker,
+        overrides: withLinks(worker),
+        before: (phone) async {
+          host = await HostPhone.start(worker);
+          final casa = phone.openId;
+          await phone.look(await phone.joinFrom(host, name: 'Primos'));
+          phone.join.unwatch();
+          final sync = phone.family.read(syncControllerProvider.notifier);
+          await sync.acceptSurpriseMigrationNotice();
+          await sync.syncNow();
+          await phone.look(casa);
+        },
+      );
+      await tester.tap(find.byType(AddGiftButton));
+      await screen.settle();
+      await tester.enterText(find.byType(EditableText).first, 'Cometa');
+      await screen.settle(5);
+      final invite = await tester.runAsync(host.invite);
+      screen.phone.links.controller.add('https://gifthuddle.app/i#$invite');
+      await screen.until(() => screen.shows(es.inviteUnsavedTitle));
+      expect(find.byType(JoinInviteScreen), findsNothing);
+      return screen;
+    }
+
+    Iterable<String> titles(_Screen screen) => [
+      for (final gift
+          in screen.phone.family
+                  .read(familyControllerProvider)
+                  .value
+                  ?.fullView
+                  .allGifts ??
+              const <Gift>[])
+        gift.title,
+    ];
+
+    /// Accepts the invitation and opens the group it is of.
+    Future<void> openPrimos(_Screen screen) async {
+      await screen.until(() => screen.shows(es.groupJoinInvitedTitle));
+      await screen.tapText(es.joinInviteAsk);
+      await screen.until(() => screen.shows(es.groupJoinKnown));
+      await screen.tapText(es.groupsOpenNamed('Primos'));
+      await screen.until(() => screen.shows('Nora'), reason: 'it opens');
+    }
+
+    testWidgets('over a half written gift asks first; keeping on leaves the '
+        'text and the invitation waits for the editor to close', (
+      tester,
+    ) async {
+      final screen = await writing(tester);
+      expect(screen.shows(es.inviteUnsavedBody), isTrue);
+      await screen.tapText(es.giftKeepEditing);
+      expect(screen.shows(es.inviteUnsavedTitle), isFalse);
+      expect(find.byType(JoinInviteScreen), findsNothing);
+      expect(find.text('Cometa'), findsOneWidget);
+      // Opening something over the editor does not ask again.
+      await screen.tapText(es.giftNoOccasion);
+      expect(screen.shows(es.inviteUnsavedTitle), isFalse);
+      await tester.binding.handlePopRoute();
+      await screen.settle();
+      await screen.tapText(es.actionSave);
+      await screen.until(
+        () => find.byType(JoinInviteScreen).evaluate().isNotEmpty,
+        reason: 'the invitation that waited',
+      );
+      await openPrimos(screen);
+      expect(titles(screen), isNot(contains('Cometa')));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('over a half written gift, saving keeps it in the group it was '
+        'written in', (tester) async {
+      final screen = await writing(tester);
+      await screen.tapText(es.actionSave);
+      await screen.until(
+        () => find.byType(JoinInviteScreen).evaluate().isNotEmpty,
+        reason: 'the invitation',
+      );
+      expect(find.byType(GiftEditorScreen), findsNothing);
+      expect(titles(screen), contains('Cometa'));
+      await openPrimos(screen);
+      expect(titles(screen), isNot(contains('Cometa')));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('over a half written gift, discarding closes it and opens the '
+        'invitation', (tester) async {
+      final screen = await writing(tester);
+      await screen.tapText(es.actionDiscard);
+      await screen.until(
+        () => find.byType(JoinInviteScreen).evaluate().isNotEmpty,
+        reason: 'the invitation',
+      );
+      expect(find.byType(GiftEditorScreen), findsNothing);
+      expect(titles(screen), isNot(contains('Cometa')));
+      expect(tester.takeException(), isNull);
+    });
+
     /// Whether the code of the join is what somebody sees and can touch.
     bool codeOnTop(_Screen screen) {
       final top = screen.phone.family.read(rootNavigationProvider).observer;
@@ -2229,8 +2435,7 @@ void main() {
     }
   });
 
-  // QA 1.1.0 m1: cut short while leaving the groups, it finished on reopening
-  // without a word about the phone still being listed.
+  // 1.1.0 could record a generic warning before checking the browsers.
   for (final several in [false, true]) {
     testWidgets('«Erase everything» cut short says so over the first use, once '
         '(${several ? 'several groups' : 'one group'})', (tester) async {
@@ -2258,7 +2463,7 @@ void main() {
       await screen.until(() => screen.shows(title), reason: 'what is left');
       expect(
         screen.shows(
-          several ? es.eraseAllStillListedGroups : es.eraseAllStillListedBody,
+          several ? es.eraseAllWebStillOpenGroups : es.eraseAllWebStillOpenBody,
         ),
         isTrue,
       );
@@ -2273,6 +2478,58 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('iOS keeps the direct erase warning under the privacy cover', (
+    tester,
+  ) async {
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    final worker = GroupsWorker();
+    final screen = await open(
+      tester,
+      worker: worker,
+      before: (phone) async {
+        await phone.connect();
+        await phone.linkBrowser(worker);
+      },
+    );
+    final phone = screen.phone;
+    await screen.tapText(es.actionUnderstood);
+    await settings(screen);
+    await screen.tapText(es.eraseAllTitle);
+    await screen.tapText(es.eraseAllContinue);
+    await screen.answerPin();
+    await tester.enterText(find.byKey(kEraseAllFieldKey), es.eraseAllWord);
+    await screen.settle(5);
+    worker.offline = true;
+    await tester.tap(find.byKey(kEraseAllConfirmKey));
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+
+    final body = es.eraseAllWebStillOpenBody;
+    await screen.until(
+      () => find.text(body, skipOffstage: false).evaluate().isNotEmpty,
+      reason: 'the notice is mounted',
+    );
+    expect(find.text(body, skipOffstage: false), findsOneWidget);
+    expect(find.text(body), findsNothing);
+    expect(phone.files.files, contains(pendingEraseNoticeFile));
+    await screen.close();
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.runAsync(phone.boot);
+    await tester.pumpWidget(PhoneApp(phone: phone.phone));
+    await tester.runAsync(() async => unawaited(phone.phone.start()));
+    await screen.until(() => screen.shows(body), reason: 'the notice returns');
+    expect(find.text(body), findsOneWidget);
+    await screen.tapText(es.actionUnderstood);
+    expect(find.text(body), findsNothing);
+    expect(phone.files.files, isNot(contains(pendingEraseNoticeFile)));
+  });
 
   testWidgets('«Erase everything» names the groups and leaves nothing, also '
       'from the second one', (tester) async {

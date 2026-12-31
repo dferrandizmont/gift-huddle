@@ -686,6 +686,15 @@ void main() {
       'la tabla personal recorre solo los regalos visibles en el orden de las filas',
       (tester, phone) async {
         await _mountWeb(tester, phone);
+        // «Falta comprar» no enseña ideas: estos dos pasan a decididos para
+        // que queden varias filas que recorrer.
+        for (final id in ['g2', 'g5']) {
+          await driveAsync(
+            tester,
+            () => familyOf(phone).setGiftStatus(id, GiftStatus.decided),
+          );
+        }
+        await settle(tester);
         await tester.tap(
           find.descendant(
             of: find.byType(BoardSidebar),

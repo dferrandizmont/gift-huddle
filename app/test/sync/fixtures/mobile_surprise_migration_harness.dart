@@ -186,9 +186,11 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
   }
 
   Uint8List? common;
+  bool _deleted = false;
   Map<String, Object?> registry = {};
   List<Map<String, Object?>> packages = [];
   final capabilities = <String, int>{};
+  final omittedDevices = <String>{};
   final approvedBy = <String, String>{};
   final retired = <String, int>{};
   final slots = <String, (SealedSlot, int)>{};
@@ -204,10 +206,10 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
     bool requireWorkerError = true,
   }) async {
     onRequest?.call(auth, false);
+    if (common == null) return const V2GetNotFound();
     if (retired.containsKey(auth.deviceId)) {
       throw const V2ForbiddenException('revoked');
     }
-    if (common == null) return const V2GetNotFound();
     if (ifNoneMatch == version) {
       unchangedReads++;
       return const V2GetNotModified();
@@ -232,13 +234,14 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
         ],
         devices: [
           for (final entry in capabilities.entries)
-            V2Device(
-              deviceId: entry.key,
-              commonFormat: entry.value,
-              revoked: retired.containsKey(entry.key),
-              role: entry.key.endsWith('-web') ? 'web' : 'device',
-              approvedBy: approvedBy[entry.key],
-            ),
+            if (!omittedDevices.contains(entry.key))
+              V2Device(
+                deviceId: entry.key,
+                commonFormat: entry.value,
+                revoked: retired.containsKey(entry.key),
+                role: entry.key.endsWith('-web') ? 'web' : 'device',
+                approvedBy: approvedBy[entry.key],
+              ),
         ],
       ),
     );
@@ -248,6 +251,7 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
   Future<V2WriteResult> createList(V2Auth auth, V2SnapshotUpload body) async {
     _write(auth, 'PUT create', 6 + body.slots.length);
     creates++;
+    if (_deleted) return const V2WriteNotFound();
     if (common != null) return V2WriteStale(version);
     capabilities[auth.deviceId] = body.minCommonFormat ?? 1;
     floor = body.minCommonFormat ?? 1;
@@ -282,12 +286,50 @@ class MigrationTestWorker extends Fake implements SyncV2Transport {
 
   @override
   Future<int> revoke(V2Auth auth, String deviceId, {int? ifVersion}) async {
+    if (_deleted) throw const V2ListGoneException();
     await beforeRevoke?.call(deviceId);
     if (ifVersion != null && ifVersion != version) {
       throw const V2RevokeStaleException();
     }
     retired.putIfAbsent(deviceId, () => ++version);
+    if (deviceId.endsWith('-web')) {
+      slots.removeWhere((_, row) => row.$1.header.writer == deviceId);
+    }
+    if (capabilities.keys.every(retired.containsKey)) _deleteContents();
     return version;
+  }
+
+  @override
+  Future<V2WriteResult> deleteList(
+    V2Auth auth, {
+    required int version,
+    bool automaticRetirement = false,
+    bool requireWorkerError = true,
+  }) async {
+    if (common == null) return const V2WriteNotFound();
+    if (version != this.version) return V2WriteStale(this.version);
+    if (capabilities.keys.any(
+      (id) => id != auth.deviceId && !retired.containsKey(id),
+    )) {
+      throw const SyncTransportException(SyncFailure.server, 'devices_active');
+    }
+    _deleteContents();
+    return V2WriteOk(version);
+  }
+
+  void _deleteContents() {
+    _deleted = true;
+    common = null;
+    registry = {};
+    packages = [];
+    capabilities.clear();
+    omittedDevices.clear();
+    approvedBy.clear();
+    slots.clear();
+    inventories.clear();
+    requests.clear();
+    answers.clear();
+    requestAssignments.clear();
   }
 
   @override

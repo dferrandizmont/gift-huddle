@@ -2016,6 +2016,23 @@ String movedGiftId({
   rev: 0,
 );
 
+/// Distinguishes a witnessed RG 4 recipient change from a legacy copy. An
+/// unlinked legacy tombstone cannot erase the legacy successor through a
+/// witnessed branch that happens to have the same destination.
+String relocatedGiftId({
+  required String listId,
+  required String fromPerson,
+  required String giftId,
+  required Object? salt,
+  required String toPerson,
+}) => movedGiftId(
+  listId: listId,
+  fromPerson: fromPerson,
+  giftId: giftId,
+  salt: '${salt ?? ''}\u0000gift-relocation-v1',
+  toPerson: toPerson,
+);
+
 /// La sal de un regalo que entra en el bloque secreto desde el común:
 /// HMAC-SHA256(subclave, "gift-huddle-salt-v1" ‖ 0 ‖ lista ‖ 0 ‖ id ‖ 0 ‖
 /// revisión) en base64url (16 bytes), con
@@ -2712,6 +2729,7 @@ WebInboxBuild buildWebInbox({
   required List<WebInboxEntry> entries,
   String? webPersonId,
   bool plansAllowed = true,
+  bool Function(String id, FamilyDoc before)? allowsEntry,
 }) {
   var work = scope;
   final touched = {for (final c in kScopeCollectionNames) c: <String>{}};
@@ -2754,6 +2772,10 @@ WebInboxBuild buildWebInbox({
       continue;
     }
     if (unknown) {
+      discarded.add(entry.id);
+      continue;
+    }
+    if (allowsEntry?.call(entry.id, work) == false) {
       discarded.add(entry.id);
       continue;
     }

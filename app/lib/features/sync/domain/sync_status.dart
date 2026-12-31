@@ -77,6 +77,7 @@ class SyncStatus {
     this.issue,
     this.retryAt,
     this.uploadEligibleAt,
+    this.waitingForServiceTime = false,
   });
 
   /// Sin servidor.
@@ -98,6 +99,9 @@ class SyncStatus {
   /// Local changes are saved and can be sent from this wall time.
   final DateTime? uploadEligibleAt;
 
+  /// Local edits wait for a fresh time reference from the service.
+  final bool waitingForServiceTime;
+
   /// Si la sincronización está encendida (aunque siga a la espera del segundo
   /// móvil y todavía no hable con el servidor).
   bool get active =>
@@ -111,6 +115,7 @@ class SyncStatus {
     SyncPhase? phase,
     DateTime? lastSyncAt,
     SyncIssue? issue,
+    bool? waitingForServiceTime,
   }) => SyncStatus(
     phase ?? this.phase,
     lastSyncAt: lastSyncAt ?? this.lastSyncAt,
@@ -119,6 +124,7 @@ class SyncStatus {
         : (issue ?? this.issue),
     retryAt: phase == null || phase == SyncPhase.error ? retryAt : null,
     uploadEligibleAt: uploadEligibleAt,
+    waitingForServiceTime: waitingForServiceTime ?? this.waitingForServiceTime,
   );
 
   @override
@@ -128,11 +134,18 @@ class SyncStatus {
       other.lastSyncAt == lastSyncAt &&
       other.issue == issue &&
       other.retryAt == retryAt &&
-      other.uploadEligibleAt == uploadEligibleAt;
+      other.uploadEligibleAt == uploadEligibleAt &&
+      other.waitingForServiceTime == waitingForServiceTime;
 
   @override
-  int get hashCode =>
-      Object.hash(phase, lastSyncAt, issue, retryAt, uploadEligibleAt);
+  int get hashCode => Object.hash(
+    phase,
+    lastSyncAt,
+    issue,
+    retryAt,
+    uploadEligibleAt,
+    waitingForServiceTime,
+  );
 
   @override
   String toString() => 'SyncStatus($phase, $lastSyncAt, $issue)';

@@ -5,9 +5,19 @@ import 'package:clock/clock.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/hlc.dart';
 
+/// A write is held until an uncached service response supplies a recent Date.
+class SyncUploadTimeUnavailable implements Exception {
+  const SyncUploadTimeUnavailable();
+}
+
 /// A saved sync candidate is waiting for the wall clock to catch up.
 class SyncUploadClockException implements Exception {
-  const SyncUploadClockException(this.eligibleAt);
+  const SyncUploadClockException(
+    this.eligibleAt, {
+    this.localClockAhead = false,
+  });
+
+  final bool localClockAhead;
 
   final DateTime eligibleAt;
 

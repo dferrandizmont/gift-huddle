@@ -35,22 +35,25 @@ export async function listObjects(accountId, namespaceId, token, fetcher = fetch
 }
 
 export async function main(args, token = process.env.CLOUDFLARE_API_TOKEN) {
-  const [accountId, listsNamespace, recoveriesNamespace, output] = args;
-  if (args.length !== 4 || !output || listsNamespace === recoveriesNamespace) {
-    throw new Error("Usage: node scripts/list-do-objects.mjs ACCOUNT_ID LISTS_NAMESPACE_ID RECOVERIES_NAMESPACE_ID OUTPUT.json");
+  const [accountId, listsNamespace, recoveriesNamespace, output, limitersNamespace] = args;
+  const namespaces = limitersNamespace === undefined ? [listsNamespace, recoveriesNamespace] : [listsNamespace, recoveriesNamespace, limitersNamespace];
+  if ((args.length !== 4 && args.length !== 5) || !output || new Set(namespaces).size !== namespaces.length) {
+    throw new Error("Usage: node scripts/list-do-objects.mjs ACCOUNT_ID LISTS_NAMESPACE_ID RECOVERIES_NAMESPACE_ID OUTPUT.json [LIMITERS_NAMESPACE_ID]");
   }
-  // Finish both enumerations before writing anything; exclusive creation avoids clobbering a completed inventory.
+  // Finish enumeration before writing anything; exclusive creation avoids clobbering a completed inventory.
   const lists = await listObjects(accountId, listsNamespace, token);
   const recoveries = await listObjects(accountId, recoveriesNamespace, token);
+  const limiters = limitersNamespace === undefined ? undefined : await listObjects(accountId, limitersNamespace, token);
   const inventory = {
     version: 1, scriptName: "gift-huddle-sync", jurisdiction: "eu", accountId,
     namespaces: {
       ListV2Object: { namespaceId: listsNamespace, ids: lists },
       RecoveryLocatorObject: { namespaceId: recoveriesNamespace, ids: recoveries },
+      ...(limiters === undefined ? {} : { LimiterV2Object: { namespaceId: limitersNamespace, ids: limiters } }),
     },
   };
   await writeFile(output, `${JSON.stringify(inventory, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-  console.log(`Inventory written: ${lists.length} lists, ${recoveries.length} recovery locators`);
+  console.log(`Inventory written: ${lists.length} lists, ${recoveries.length} recovery locators${limiters ? `, ${limiters.length} limiters` : ""}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

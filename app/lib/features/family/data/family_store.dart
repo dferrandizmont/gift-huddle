@@ -31,6 +31,8 @@ const _identityKey = 'family.identity';
 const _familyKeyKey = 'family.key';
 const _localKeyKey = 'family.localKey';
 const _docFile = 'family.doc';
+const _syncRevisionKey = 'family.syncRevision';
+const confirmedSyncRevision = 'confirmed';
 const _registryFile = 'family.registry';
 const _slotsFile = 'family.slots';
 const _commonKeysFile = 'family.commonkeys';
@@ -41,6 +43,7 @@ const _scopePeopleKey = 'family.scopePeople';
 const _syncV2Key = 'family.syncV2';
 const _syncV2StateKey = 'family.syncV2State';
 const _pendingAutomaticRetirementKey = 'family.pendingAutomaticRetirement';
+const _removalCoverageKey = 'family.removalCoverage';
 const _departureMark = 'leaving';
 const _confirmedDepartureMark = 'left';
 const _legacyV1Key = 'family.legacyV1';
@@ -385,6 +388,10 @@ class FamilyStore {
     if (_loadedActivation != activation) _slotsCache = null;
     _loadedActivation = activation;
     if (!await isTransferred()) await finishSelfPersonChange();
+    return _readStoredFamily();
+  });
+
+  Future<StoredFamily?> _readStoredFamily() async {
     final rawIdentity = await _readIdentity();
     if (rawIdentity == null) {
       return null;
@@ -409,8 +416,18 @@ class FamilyStore {
       throw const FamilyStoreException('clave de la familia dañada');
     }
     final bytes = await _files.read(_docFile);
-    if (bytes == null && await _generationManaged()) {
-      throw const FamilyStoreException('falta el documento de la generación');
+    if (bytes == null) {
+      if (await _generationManaged()) {
+        throw const FamilyStoreException('falta el documento de la generación');
+      }
+      final files = _files as GenerationFileStore;
+      final root = files.root;
+      if (root is ListableFileStore &&
+          (await root.listNames()).contains(
+            '${await files.secrets.prefix()}$_docFile',
+          )) {
+        throw const FamilyStoreException('no se pudo leer el documento');
+      }
     }
     var doc = FamilyDoc.empty(identity.listId);
     if (bytes != null) {
@@ -421,16 +438,13 @@ class FamilyStore {
         throw const FamilyStoreException('falta la clave local');
       }
       final read = await _runDocumentTask(_readDocTask(bytes, localKey));
-      // Un cambio de familia interrumpido puede dejar un documento de otra
-      // lista: manda la identidad.
-      if (read.listId == identity.listId) {
-        doc = read;
-      } else if (await _generationManaged()) {
-        throw const FamilyStoreException('documento de otra generación');
+      if (read.listId != identity.listId) {
+        throw const FamilyStoreException('documento de otra lista');
       }
+      doc = read;
     }
     return StoredFamily(identity: identity, key: key, doc: doc);
-  });
+  }
 
   /// Guarda el documento (cifrado y atómico) por orden de llamada.
   Future<void> saveDoc(FamilyDoc doc) =>
@@ -458,8 +472,37 @@ class FamilyStore {
     await assertWritable();
     final keyBytes = decodeBase64Url(await _localKey());
     final bytes = await _runDocumentTask(_encodeDocTask(doc, keyBytes));
+    await _markSyncWrite();
     await _files.writeAtomic(_docFile, bytes);
   }
+
+  Future<void> _markSyncWrite() =>
+      _secrets.write(_syncRevisionKey, 'pending:${HlcClock.newNode()}');
+
+  /// This marker is written before the common or an auxiliary scope changes.
+  /// A cut between the two writes leaves a conservative pending revision.
+  Future<String?> readSyncRevision() =>
+      _inGeneration(() => _secrets.read(_syncRevisionKey));
+
+  Future<bool> confirmSyncRevision(
+    String? expected, {
+    FamilyDoc? confirmedDoc,
+  }) => GenerationStorageQueue.on(_secrets, _docFile).run(
+    () => _inGeneration(() async {
+      final current = await _secrets.read(_syncRevisionKey);
+      if (current != expected) return false;
+      if (current != confirmedSyncRevision) {
+        // A common-only edit can use its own queue during an RG 4 round.
+        // Compare the file under the same queue as its pending revision.
+        if (confirmedDoc != null &&
+            (await load())?.doc.sameContents(confirmedDoc) != true) {
+          return false;
+        }
+        await _secrets.write(_syncRevisionKey, confirmedSyncRevision);
+      }
+      return true;
+    }),
+  );
 
   /// Web persists undo intents before acknowledging the action. Native keeps
   /// its existing in-memory undo lifecycle.
@@ -599,12 +642,13 @@ class FamilyStore {
     await assertWritable();
     await _rememberScopePerson(personId);
     final key = decodeBase64Url(await _localKey());
-    await _files.writeAtomic(
-      file,
-      await _runDocumentTask(
-        _encodeDocTask(doc, key, aad: _scopeAad(kind, personId)),
-      ),
+    final bytes = await _runDocumentTask(
+      _encodeDocTask(doc, key, aad: _scopeAad(kind, personId)),
     );
+    await GenerationStorageQueue.on(_secrets, _docFile).run(() async {
+      await _markSyncWrite();
+      await _files.writeAtomic(file, bytes);
+    });
   }
 
   /// Guarda la copia local, cifrada, del ámbito de sorpresas de [personId]
@@ -738,8 +782,40 @@ class FamilyStore {
       utf8.encode('regalos-protection:v1'),
     );
     if (raw == null) return false;
+    // Validate everything that identifies the list before the first write.
+    final installed = await _readStoredFamily();
     final op = Map<String, Object?>.from(raw as Map);
+    final listId = installed?.identity.listId;
+    const wrongList = FamilyStoreException(
+      'operación de protección de otra lista',
+    );
+    if (listId == null || op['list'] != listId) {
+      throw wrongList;
+    }
+    FamilyDoc operationDoc(Object? json) {
+      final doc = FamilyDoc.fromJson(Map<String, Object?>.from(json as Map));
+      if (doc.listId != listId) throw wrongList;
+      return doc;
+    }
+
+    final common = operationDoc(op['common']);
     final person = op['person'] as String;
+    final mainScope = operationDoc(op['scope']);
+    List<SyncRecord> operationOverflow(Object? json) =>
+        operationDoc(json).collections[Collections.gifts]!.values.toList();
+    final mainOverflow = operationOverflow(op['overflow']);
+    final additional = Map<String, Map>.from(
+      op['additionalScopes'] as Map? ?? const {},
+    );
+    final scopes = {
+      for (final entry in additional.entries)
+        entry.key: (
+          doc: operationDoc(entry.value['scope']),
+          overflow: operationOverflow(entry.value['overflow']),
+        ),
+    };
+    final slots = SlotSet.fromLocalStoreJson(op['slots']);
+    if (slots.all.any((slot) => slot.header.listId != listId)) throw wrongList;
     // Outbox before keys; replaying is idempotent even after a partial write.
     if (op['keys'] != null) {
       final state = Map<String, Object?>.from(
@@ -752,7 +828,7 @@ class FamilyStore {
       state['o'] = bundles.values.toList();
       await saveSyncV2State(state);
       final added = SurpriseKeyring.fromJson(op['keys']);
-      await _deviceKeys.updateKeyring(op['list'] as String, (current) {
+      await _deviceKeys.updateKeyring(listId, (current) {
         var merged = current;
         for (final key in added.keys) {
           merged = merged.withKey(
@@ -764,41 +840,19 @@ class FamilyStore {
         return merged;
       });
     }
-    await saveScope(
-      person,
-      FamilyDoc.fromJson(Map<String, Object?>.from(op['scope'] as Map)),
-    );
-    final additional = op['additionalScopes'] as Map? ?? const {};
-    for (final entry in additional.entries) {
-      final extra = Map<String, Object?>.from(entry.value as Map);
-      await saveScope(
-        entry.key as String,
-        FamilyDoc.fromJson(Map<String, Object?>.from(extra['scope'] as Map)),
-      );
-      await replaceOverflow(
-        entry.key as String,
-        FamilyDoc.fromJson(Map<String, Object?>.from(extra['overflow'] as Map))
-            .collections[Collections.gifts]!
-            .values
-            .toList(),
-      );
+    await saveScope(person, mainScope);
+    for (final entry in scopes.entries) {
+      await saveScope(entry.key, entry.value.doc);
+      await replaceOverflow(entry.key, entry.value.overflow);
     }
-    await replaceOverflow(
-      person,
-      FamilyDoc.fromJson(Map<String, Object?>.from(op['overflow'] as Map))
-          .collections[Collections.gifts]!
-          .values
-          .toList(),
-    );
-    await saveSlots(SlotSet.fromLocalStoreJson(op['slots']));
+    await replaceOverflow(person, mainOverflow);
+    await saveSlots(slots);
     final state = Map<String, Object?>.from(
       await readSyncV2State() as Map? ?? {},
     );
-    state['p'] = {...?state['p'] as List?, person, ...additional.keys}.toList();
+    state['p'] = {...?state['p'] as List?, person, ...scopes.keys}.toList();
     await saveSyncV2State(state);
-    await saveDoc(
-      FamilyDoc.fromJson(Map<String, Object?>.from(op['common'] as Map)),
-    );
+    await saveDoc(common);
     await _files.delete('family.protection');
     return true;
   }
@@ -1440,6 +1494,76 @@ class FamilyStore {
     );
   });
 
+  /// The editable contents checked before a removal request reached the wire.
+  Future<String?> removalCoverage(String syncId) async {
+    final saved = await _readRemovalIntent(syncId);
+    return saved == '' ? null : saved;
+  }
+
+  Future<String?> _readRemovalIntent(String syncId) => _inGeneration(() async {
+    final saved =
+        await _secrets.read(_removalCoverageKey) ??
+        await _readListed(_removalCoverageKey, await _listedKeys());
+    final prefix = '$syncId:';
+    return saved != null && saved.startsWith(prefix)
+        ? saved.substring(prefix.length)
+        : null;
+  });
+
+  /// Keep an interrupted removal in its original generation even if the
+  /// server confirms a revocation before we can verify its contents.
+  Future<void> preserveGenerationForRemoval(String syncId) => _inGeneration(
+    () async {
+      if (await _readRemovalIntent(syncId) == null) {
+        if ((await readSyncV2())?.syncId != syncId) {
+          throw const FamilyStoreException('the group changed during removal');
+        }
+        await _secrets.write(_removalCoverageKey, '$syncId:');
+      }
+    },
+  );
+
+  Future<bool> hasRemovalIntent(String syncId) async =>
+      await _readRemovalIntent(syncId) != null;
+
+  Future<String> removalContentDigest() => _inGeneration(() async {
+    final family = await load();
+    if (family == null) throw const FamilyStoreException('no family to remove');
+    final scopes = await readLegacyMigrationScopes();
+    final contents = [
+      family.identity.toJson(),
+      family.doc.toJson(),
+      for (final person in scopes.keys.toList()..sort())
+        [
+          person,
+          scopes[person]!.scope?.toJson(),
+          scopes[person]!.overflow?.toJson(),
+        ],
+    ];
+    return encodeBase64Url(
+      const DartSha256().hashSync(utf8.encode(jsonEncode(contents))).bytes,
+    );
+  });
+
+  /// Both overflow and an incomplete legacy slot can leave gifts on this phone.
+  Future<bool> hasUnpublishedProtectedGifts() async {
+    final sync = await readSyncV2State();
+    return (sync is Map && sync['unpublishedProtected'] == true) ||
+        (await readPendingOverflow()).values.any(
+          (records) => records.isNotEmpty,
+        );
+  }
+
+  Future<void> saveRemovalCoverage(String syncId) => _inGeneration(() async {
+    if ((await readSyncV2())?.syncId != syncId) {
+      throw const FamilyStoreException('the group changed during removal');
+    }
+    await _secrets.write(
+      _removalCoverageKey,
+      '$syncId:${await removalContentDigest()}',
+    );
+  });
+
   /// Whether this generation has a durable revocation from the service.
   Future<bool> syncRevocationConfirmed() async {
     final sync = await readSyncV2State();
@@ -1900,6 +2024,7 @@ class FamilyStore {
   ) async {
     final raw = await _secrets.read(_selfPersonChangeKey);
     if (raw == null) return false;
+    await _readStoredFamily();
     final pending = jsonDecode(raw) as Map;
     final scope = await orphanScope();
     final matches = scope != null
@@ -2027,6 +2152,7 @@ class FamilyStore {
     _commonFormatFloorKey,
     _commonKeyModeKey,
     _pendingAutomaticRetirementKey,
+    _removalCoverageKey,
     'family.recoveryConfigured',
     'family.recoveryActivation',
     'family.recoverySetup',
@@ -2309,8 +2435,8 @@ class FamilyStore {
         );
       });
 
-  /// La clave y la lista de v1 que quedan tras migrar, mientras la copia v1
-  /// del servidor no se haya borrado (JSON opaco), o null.
+  /// La identidad histórica de v1 tras migrar, para enlazar copias locales
+  /// anteriores de la misma lista (JSON opaco), o null.
   Future<Object?> readLegacyV1() => _inGeneration(() async {
     final raw = await _secrets.read(_legacyV1Key);
     if (raw == null) return null;
@@ -2333,8 +2459,8 @@ class FamilyStore {
 
   /// La clave v1 de un móvil que migró sin estar emparejado en v1 (JSON
   /// opaco `{"l": lista, "k": clave}`), o null. Solo sirve para que sus
-  /// invitaciones prueben la clave v1 (hallazgo 6): no hay copia v1 que
-  /// fusionar ni que retirar, así que no va en [readLegacyV1].
+  /// invitaciones prueben la clave v1 (hallazgo 6), sin llevar el registro
+  /// de los móviles que escribieron antes de migrar.
   Future<Object?> readV1ProofKey() => _inGeneration(() async {
     final raw = await _secrets.read(_v1ProofKey);
     if (raw == null) return null;
@@ -2528,6 +2654,7 @@ class FamilyStore {
     for (final key in [
       _pairingPendingGuestKey,
       _pendingAutomaticRetirementKey,
+      _syncRevisionKey,
       'family.remoteSyncEnabled',
       'family.recoveryRemovalPending',
       'family.pendingInviteAcknowledgement',
@@ -2597,6 +2724,7 @@ class FamilyStore {
           _scopePeopleKey,
           _syncV2Key,
           _syncV2StateKey,
+          _syncRevisionKey,
           _legacyV1Key,
           _v1ProofKey,
           _pendingV2Key,

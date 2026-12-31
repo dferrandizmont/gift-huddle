@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -18,11 +19,13 @@ import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/budget_meter.dart';
 import '../../../core/widgets/empty_state.dart';
+import '../../../core/widgets/fit_text.dart';
 import '../../../core/widgets/hidden_gifts_note.dart';
 import '../../../core/widgets/pointer_surface.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
+import '../../family/domain/occasion_edition.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../groups/presentation/group_flows.dart';
 import '../../family/application/family_providers.dart';
@@ -85,7 +88,9 @@ class BudgetScreen extends ConsumerWidget {
                 Flexible(
                   child: ValueSwitcher(
                     dy: 0,
-                    child: Text(
+                    // Con letra grande «Presupuesto» no cabe en su
+                    // tercio: encoge en vez de partirse.
+                    child: FitText(
                       label,
                       key: ValueKey(label),
                       style: t.styles.meta,
@@ -101,10 +106,21 @@ class BudgetScreen extends ConsumerWidget {
                 child: Padding(
                   key: ValueKey(value),
                   padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    value,
-                    style: t.styles.label.copyWith(color: t.textSecondary),
-                  ),
+                  // En Víspera, con letra grande, encoge antes que partir
+                  // «presupuesto».
+                  child: t.vispera
+                      ? FitText(
+                          value,
+                          style: t.styles.label.copyWith(
+                            color: t.textSecondary,
+                          ),
+                        )
+                      : Text(
+                          value,
+                          style: t.styles.label.copyWith(
+                            color: t.textSecondary,
+                          ),
+                        ),
                 ),
               )
             else
@@ -218,16 +234,17 @@ class BudgetScreen extends ConsumerWidget {
         for (final (:occasion, :totals) in occasionRows)
           _OccasionBudgetRow(
             key: ValueKey<String>('budget-occasion-${occasion.id}'),
-            name: labels.of(occasion),
+            name: budgetOccasionName(l10n, labels, occasion, clock.now()),
             archived: occasion.archived,
+            note: inheritedBudgetText(
+              l10n,
+              occasion,
+              currentEditionYear(occasion, clock.now()),
+            ),
             totals: totals,
             money: money,
             onOpen: () => openOccasionGifts(context, ref, occasion.id),
-            onEditBudget: () => editOccasionBudget(
-              context,
-              occasion: occasion,
-              title: labels.of(occasion),
-            ),
+            onEditBudget: () => editOccasionBudget(context, occasion: occasion),
           ),
         if (noOccasion != null)
           // Los regalos sin ocasión no tienen presupuesto ni regalos que abrir
@@ -517,10 +534,14 @@ class _OccasionBudgetRow extends StatelessWidget {
     this.onOpen,
     this.onEditBudget,
     this.archived = false,
+    this.note,
   });
 
   /// Si la ocasión está archivada (no cuenta en el total).
   final bool archived;
+
+  /// De qué año viene el límite, si no es de este.
+  final String? note;
 
   final String name;
   final BudgetTotals totals;
@@ -587,6 +608,12 @@ class _OccasionBudgetRow extends StatelessWidget {
               padding: const EdgeInsets.only(top: 6),
               child: BudgetStatus(text: status, over: over),
             ),
+          // Al final: la frase ya dice que habla del límite, no de un sobrante.
+          if (note != null)
+            Padding(
+              padding: EdgeInsets.only(top: status == null ? 6 : 2),
+              child: Text(note!, style: t.styles.meta),
+            ),
         ],
       );
     }
@@ -600,6 +627,7 @@ class _OccasionBudgetRow extends StatelessWidget {
       ] else ...[
         l10n.budgetBarLabel(money(totals.spentCents), money(budget)),
         ?status,
+        ?note,
       ],
     ].join(', ');
     return Padding(

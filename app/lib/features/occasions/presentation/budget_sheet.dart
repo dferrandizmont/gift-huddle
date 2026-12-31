@@ -50,7 +50,6 @@ Future<BudgetChoice?> showBudgetSheet(
 Future<void> editOccasionBudget(
   BuildContext context, {
   Occasion? occasion,
-  String? title,
 }) async {
   // El botón que abre la hoja puede desaparecer al sincronizar un presupuesto.
   final container = ProviderScope.containerOf(context, listen: false);
@@ -84,13 +83,25 @@ Future<void> editOccasionBudget(
     choices: occasion == null
         ? [for (final o in _occasionsToChoose(view)) withLimit(o)]
         : const [],
-    nameOf: (o) =>
-        o.id == occasion?.id ? (title ?? labels.of(o)) : labels.of(o),
+    nameOf: (o) => budgetOccasionName(l10n, labels, o, now),
     budgetOf: centsOf,
   );
   if (choice != null) {
     await service.setBudget(editionFor(choice.occasionId), choice.cents);
   }
+}
+
+/// El nombre de una ocasión en Presupuesto, con el año de la celebración cuyo
+/// límite se enseña y se cambia: «Navidad 2026». Una antigua sin año va sola.
+String budgetOccasionName(
+  AppLocalizations l10n,
+  OccasionLabels labels,
+  Occasion occasion,
+  DateTime today,
+) {
+  final year = currentEditionYear(occasion, today);
+  final name = labels.of(occasion);
+  return year == null ? name : l10n.occasionOfYear(name, year);
 }
 
 /// Las ocasiones entre las que se elige desde el acceso de arriba: las que
@@ -138,7 +149,11 @@ class _BudgetSheetState extends State<_BudgetSheet> {
   void _loadAmount(int? cents) {
     _originalCents = cents;
     _amount.text = cents == null ? '' : centsInputText(cents, _language);
+    _loaded = _amount.text;
   }
+
+  /// El importe tal como se cargó.
+  String _loaded = '';
 
   void _selectOccasion(String id) {
     if (id == _occasionId) return;
@@ -187,6 +202,7 @@ class _BudgetSheetState extends State<_BudgetSheet> {
     final occasion = widget.occasion;
     return SheetFrame(
       reveal: _errorReveal,
+      hasChanges: () => _amount.text.trim() != _loaded,
       title: occasion == null
           ? l10n.budgetSetAction
           : l10n.budgetSheetTitle(widget.nameOf(occasion)),

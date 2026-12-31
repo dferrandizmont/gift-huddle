@@ -253,7 +253,7 @@ class SettingsScreen extends ConsumerWidget {
       icon: SettingsIcons.palette,
       title: l10n.settingsAppearance,
       value: l10n.settingsAppearanceValue(
-        appearance.accent.label(l10n),
+        appearance.colorName(l10n),
         themeName,
       ),
     );
@@ -404,11 +404,6 @@ class SettingsScreen extends ConsumerWidget {
                           value: devicesValue,
                         ),
                         section(
-                          'backup',
-                          icon: SettingsIcons.shield,
-                          title: l10n.settingsBackup,
-                        ),
-                        section(
                           'recovery',
                           icon: SettingsIcons.key,
                           title: l10n.settingsRecovery,
@@ -421,6 +416,11 @@ class SettingsScreen extends ConsumerWidget {
                                     .value !=
                                 null,
                           ),
+                        ),
+                        section(
+                          'backup',
+                          icon: SettingsIcons.upload,
+                          title: l10n.settingsBackup,
                         ),
                       ]),
                     ],

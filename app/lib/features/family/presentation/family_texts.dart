@@ -6,6 +6,7 @@ import '../../../l10n/app_localizations.dart';
 import '../../../l10n/app_localizations_ca.dart';
 import '../../../l10n/app_localizations_en.dart';
 import '../../../l10n/app_localizations_es.dart';
+import '../application/gift_logic.dart';
 import '../domain/family_errors.dart';
 
 /// El texto del importe de un regalo: «49,99 € (previsto 55 €)», «180 €», o
@@ -78,6 +79,45 @@ String giverNameFor(AppLocalizations l10n, Giver? giver) {
 bool isDefaultUsGiver(Giver giver) =>
     giver.recipientId == null &&
     _everyLanguage.any((l) => giver.name.trim() == l.giverUs);
+
+/// Cómo van las compras de [total] regalos, de los que [pending] no están
+/// comprados e [ideas] de esos son solo una idea. Las ideas se dicen aparte:
+/// todavía no son una compra pendiente.
+String purchaseSummaryText(
+  AppLocalizations l10n, {
+  required int total,
+  required int pending,
+  required int ideas,
+}) {
+  final toBuy = pending - ideas;
+  if (toBuy > 0) {
+    return ideas > 0
+        ? l10n.purchaseToBuyIdeas(toBuy, ideas)
+        : l10n.personPendingBuy(toBuy);
+  }
+  if (ideas == 0) return l10n.personAllBought;
+  return ideas == total
+      ? l10n.purchaseOnlyIdeas(ideas)
+      : l10n.personAllBoughtIdeas(ideas);
+}
+
+/// Lo comprado de unos regalos: «1 de 3 comprados · 2 ideas» y, con solo
+/// ideas, «2 ideas». Con [long], «regalos comprados». Sin regalos, quien llama
+/// dice lo suyo.
+String boughtSummaryText(
+  AppLocalizations l10n,
+  GiftCount count, {
+  bool long = false,
+}) {
+  final ideas = count.ideas == 0
+      ? null
+      : l10n.purchaseOnlyIdeas(count.ideas);
+  if (count.purchases == 0) return ideas ?? '';
+  final bought = long
+      ? l10n.occasionGiftsBought(count.bought, count.purchases)
+      : l10n.occasionGiftsBoughtShort(count.bought, count.purchases);
+  return ideas == null ? bought : '$bought\u00a0· $ideas';
+}
 
 /// La edad de una persona escrita, o `null` si no se sabe su año.
 String? ageText(AppLocalizations l10n, Recipient person, DateTime now) {

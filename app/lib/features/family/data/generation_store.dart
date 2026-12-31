@@ -507,6 +507,62 @@ class GenerationStore {
         directory?.storagePrefixes[syncId] == 'generation.$operationId.';
   }
 
+  Future<Set<String>> pendingReplacementDepartures({
+    bool includeUnconfirmed = false,
+  }) async {
+    final directory = await GenerationDirectory.read(_secrets);
+    return {
+      ...?directory?.replacementDepartures,
+      if (includeUnconfirmed) ...?directory?.unconfirmedReplacementDepartures,
+    };
+  }
+
+  Future<({GenerationContext context, SyncIdentityV2 identity})?>
+  openReplacementDeparture(String id, {bool includeUnconfirmed = false}) =>
+      _queue.run(() async {
+        final directory = await GenerationDirectory.read(_secrets);
+        if (directory == null ||
+            (!directory.replacementDepartures.contains(id) &&
+                !(includeUnconfirmed &&
+                    directory.unconfirmedReplacementDepartures.contains(id)))) {
+          return null;
+        }
+        final context = _context(id, prefix: directory.prefixFor(id));
+        final identity = await context.family.readSyncV2();
+        if (identity == null ||
+            identity.syncId != (directory.recoveryArchives[id] ?? id) ||
+            identity.listId != directory.entries[id]!.listId) {
+          throw const FamilyStoreException('invalid departure generation');
+        }
+        return (context: context, identity: identity);
+      });
+
+  Future<void> completeReplacementDeparture(
+    GenerationContext source, {
+    bool unconfirmed = false,
+  }) => _queue.run(() async {
+    final id = source.syncId;
+    final directory = await GenerationDirectory.read(_secrets);
+    if (directory == null ||
+        !directory.replacementDepartures.contains(id) ||
+        !identical(source, _context(id, prefix: directory.prefixFor(id)))) {
+      return;
+    }
+    await GenerationDirectory(
+      active: directory.active,
+      activation: directory.activation,
+      entries: directory.entries,
+      storagePrefixes: directory.storagePrefixes,
+      recoveryArchives: directory.recoveryArchives,
+      recoveryRetained: directory.recoveryRetained,
+      replacementDepartures: {...directory.replacementDepartures}..remove(id),
+      unconfirmedReplacementDepartures: {
+        ...directory.unconfirmedReplacementDepartures,
+        if (unconfirmed) id,
+      },
+    ).save(_secrets);
+  });
+
   /// All bytes, keys and remoteSyncEnabled must already be durable. The single
   /// pointer write is the activation transaction; no copying into active files.
   /// An old copy of this same sid is retained under the operation's archive id.
@@ -514,6 +570,7 @@ class GenerationStore {
     required String operationId,
     required String syncId,
     required Map<String, Object?> source,
+    bool departSource = false,
   }) => _queue.run(() async {
     checkGenerationId(syncId);
     final prefix = 'generation.$operationId.';
@@ -541,11 +598,12 @@ class GenerationStore {
     final staged = recoveryStaging(operationId);
     final family = await staged.family.load();
     final identity = await staged.family.readSyncV2();
+    final keys = await staged.deviceKeys.read();
     if (family == null ||
         identity?.syncId != syncId ||
         family.identity.listId != identity!.listId ||
         family.identity.node != identity.deviceId ||
-        await staged.deviceKeys.read() == null ||
+        keys == null ||
         await staged.family.readRegistry() == null ||
         !await staged.family.remoteSyncEnabled()) {
       throw const RecoverySourceException('incomplete_installation');
@@ -554,8 +612,11 @@ class GenerationStore {
     final prefixes = {...?directory?.storagePrefixes};
     final archives = {...?directory?.recoveryArchives};
     final retained = {...?directory?.recoveryRetained}..remove(syncId);
+    final departures = {...?directory?.replacementDepartures};
+    final unconfirmed = {...?directory?.unconfirmedReplacementDepartures};
     if (directory != null && directory.active != syncId) {
       retained.add(directory.active);
+      if (departSource) departures.add(directory.active);
     }
     if (entries.containsKey(syncId)) {
       if (entries.containsKey(operationId) || operationId == syncId) {
@@ -567,6 +628,33 @@ class GenerationStore {
       archives[operationId] = syncId;
       prefixes[operationId] =
           prefixes[syncId] ?? (previous.legacy ? '' : 'generation.$syncId.');
+      final departurePending = departures.remove(syncId);
+      var replacingActiveIdentity = false;
+      if (departSource && directory?.active == syncId) {
+        final installed = _context(
+          syncId,
+          prefix: directory!.prefixFor(syncId),
+        );
+        final oldIdentity = await installed.family.readSyncV2();
+        final oldKeys = await installed.deviceKeys.read();
+        if (oldIdentity == null || oldKeys == null) {
+          throw const FamilyStoreUnavailable();
+        }
+        replacingActiveIdentity =
+            oldIdentity.deviceId != identity.deviceId ||
+            !constantTimeEquals(
+              oldKeys.serviceCredential,
+              keys.serviceCredential,
+            );
+      }
+      if (departurePending || replacingActiveIdentity) {
+        departures.add(operationId);
+        retained.add(operationId);
+      }
+      if (unconfirmed.remove(syncId)) {
+        unconfirmed.add(operationId);
+        retained.add(operationId);
+      }
     }
     final previousActive = directory?.active;
     final previousList =
@@ -580,6 +668,8 @@ class GenerationStore {
       storagePrefixes: prefixes,
       recoveryArchives: archives,
       recoveryRetained: retained,
+      replacementDepartures: departures,
+      unconfirmedReplacementDepartures: unconfirmed,
       activation: (directory?.activation ?? 0) + 1,
     ).save(_secrets);
     await _keepWorkspace(prefix);
@@ -1045,6 +1135,9 @@ class GenerationStore {
         storagePrefixes: directory.storagePrefixes,
         recoveryArchives: directory.recoveryArchives,
         recoveryRetained: directory.recoveryRetained,
+        replacementDepartures: directory.replacementDepartures,
+        unconfirmedReplacementDepartures:
+            directory.unconfirmedReplacementDepartures,
         entries: {
           ...directory.entries,
           destination: (listId: prepared.identity.listId, legacy: false),
@@ -1185,6 +1278,9 @@ class GenerationStore {
       activation: directory.activation + 1,
       storagePrefixes: directory.storagePrefixes,
       recoveryArchives: directory.recoveryArchives,
+      replacementDepartures: directory.replacementDepartures,
+      unconfirmedReplacementDepartures:
+          directory.unconfirmedReplacementDepartures,
       recoveryRetained: {
         ...directory.recoveryRetained,
         // The retired source and any abandoned renewal preparations remain

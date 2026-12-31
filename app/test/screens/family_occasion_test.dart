@@ -87,7 +87,7 @@ void main() {
     );
     expect(
       find.bySemanticsLabel(
-        eur('Tía Marta y Jordi para Aritz: 1 regalo, 18 €, algo pendiente'),
+        eur('Tía Marta y Jordi para Aritz: 1 regalo, 18 €, 1\u00a0idea'),
       ),
       findsOneWidget,
     );

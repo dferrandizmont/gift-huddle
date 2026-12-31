@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { b64u, call, json, newList, rand } from "./helpers";
 import { decodeB64Url, sha256 } from "../src/encoding";
-import { V2_MAX_MIGRATION_INVENTORY_BYTES } from "../src/limits";
+import { V2_GLOBAL_STORAGE_CEILING_BYTES, V2_MAX_MIGRATION_INVENTORY_BYTES, V2_STORAGE_BLOCK_BYTES } from "../src/limits";
 import { canonicalJson, localMigrationDescriptor, migrationDigest, migrationSourceId,
   type MigrationInventory, type MigrationRequest, type MigrationRow } from "../src/v2-contract";
 
@@ -285,6 +285,47 @@ describe("legacy migration", () => {
     await fails(await h.request("PUT", inventoryPath, h.host, inventory), 409, "migration_inventory_revision");
     await h.ok(await h.request("PUT", inventoryPath, h.host, recovered));
     expect(await currentHostInventory()).toEqual({ ...recovered, stale: false });
+    await h.ok(await h.cut(true, undefined, h.version, leo));
+  });
+
+  it("stales a superseded inventory when storage refuses the next block", async () => {
+    const leo = await actor("leo", "leo"), h = await setup(leo);
+    const path = "/migration/inventory";
+    await h.announce();
+    await h.announce(leo);
+    await h.ok(await h.request("PUT", path, leo, await h.inventory(leo)));
+    const first = { id: "local", kind: "edit", personId: "leo", revision: 1, sha256: hash };
+    const prior = await h.inventory(h.host, 1, [first]);
+    await h.ok(await h.request("PUT", path, h.host, prior));
+    const descriptor = localMigrationDescriptor(prior.inventory, first);
+    await h.ok(await h.assign({ descriptor, sourceId: await migrationSourceId(descriptor) }, h.host));
+    const ns = env.LISTS_V2, stub = ns.get(ns.idFromName(h.id.syncId));
+    const lns = env.STORAGE_LEDGER, ledger = lns.get(lns.idFromName("v2:storage"));
+    // Keep a valid small inventory while placing the persisted list immediately
+    // below a block boundary. Storage is unavailable for any growth to block 2.
+    await runInDurableObject(stub, (_o, ctx) => {
+      const m = JSON.parse(ctx.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data);
+      m.storedBytes = V2_STORAGE_BLOCK_BYTES - 64;
+      ctx.storage.sql.exec("UPDATE state SET data = ?", JSON.stringify(m));
+    });
+    await evictDurableObject(stub);
+    const occupied = await ledger.occupancy(), filler = b64u(rand(32));
+    expect(await ledger.set(filler, V2_GLOBAL_STORAGE_CEILING_BYTES / V2_STORAGE_BLOCK_BYTES - occupied.reservedBytes / V2_STORAGE_BLOCK_BYTES)).toBe(true);
+    const revised = await h.inventory(h.host, 2, Array.from({ length: 20 }, (_, n) => ({
+      ...first, id: n === 0 ? first.id : `local${n}`, revision: 2,
+    })));
+    try {
+      const result = await h.request("PUT", path, h.host, revised);
+      const { headers } = result;
+      await fails(result, 503, "storage_unavailable");
+      await evictDurableObject(stub);
+      await h.ok(await h.request("GET", ""));
+      expect((await h.read()).inventories).toContainEqual({ ...prior, stale: true });
+      expect(headers.get("ETag")).toBe(`"${h.version}"`);
+      expect((await h.read()).requests).toEqual([]);
+      await fails(await h.cut(true, undefined, h.version, leo), 409, "migration_coverage_pending");
+    } finally { await ledger.set(filler, 0); }
+    await h.ok(await h.request("PUT", path, h.host, revised));
     await h.ok(await h.cut(true, undefined, h.version, leo));
   });
 

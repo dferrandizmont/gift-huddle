@@ -61,8 +61,11 @@ const list = 'recovery-list';
 
 /// One fake service: claims replace exactly the same ordinary-sync principal.
 class RecoveryWorker implements RecoveryTransport {
-  final worker = FakeWorkerV2();
-  final recoveries = MemoryRecoveryTransport();
+  RecoveryWorker({DateTime Function()? recoveryNow})
+    : worker = FakeWorkerV2(recoveryNow: recoveryNow);
+
+  final FakeWorkerV2 worker;
+  MemoryRecoveryTransport get recoveries => worker.recoveries;
   bool offline = false;
   bool recoveryUnavailable = false;
   bool loseUpdate = false;
@@ -112,27 +115,10 @@ class RecoveryWorker implements RecoveryTransport {
       }
     }
     final result = await worker.send(method, uri, body: body, headers: headers);
-    if (uri.pathSegments.last == 'revoke' && result.status == 200) {
-      final syncId = uri.pathSegments[2];
-      recoveries.revoke(syncId, (body as Map)['deviceId'] as String);
-      if (!worker.hasList(syncId)) recoveries.retireList(syncId);
-    } else if (method == 'DELETE' &&
-        result.status == 204 &&
-        uri.pathSegments.length == 3 &&
-        uri.pathSegments[1] == 'lists') {
-      recoveries.retireList(uri.pathSegments[2]);
-    }
     if (creating && result.status == 201) {
       final id = (body as Map)['deviceId'] as String;
       final syncId = uri.path.split('/')[3];
       deviceSids[id] = syncId;
-      await recoveries.register(
-        V2Auth(
-          syncId: syncId,
-          deviceId: id,
-          credential: decodeBase64Url(headers['Authorization']!.substring(7)),
-        ),
-      );
       if (loseCreation) {
         loseCreation = false;
         throw const SyncTransportException(
@@ -153,13 +139,6 @@ class RecoveryWorker implements RecoveryTransport {
       return RecoveryResponse(503, body: {'error': 'unavailable'});
     }
     final r = await recoveries.send(request);
-    if (request.path.endsWith('/claim') && r.status == 200) {
-      worker.replaceRecoveryCredential(
-        deviceSids[(r.body as Map)['deviceId']] ?? sid,
-        (r.body as Map)['deviceId'] as String,
-        request.body!['newCredentialVerifier'] as String,
-      );
-    }
     if (loseUpdate && request.method == 'PUT' && r.status == 200) {
       loseUpdate = false;
       throw const SyncTransportException(SyncFailure.network, 'lost response');
@@ -419,7 +398,6 @@ Future<List<StoredPhone>> family(
     if (i != 0) {
       w.worker.addCredentialForTesting(sid, auth.deviceId, auth.credential);
     }
-    await w.recoveries.register(auth);
   }
   for (final p in phones.take(solo ? 1 : 3)) {
     await p.sync(w);
@@ -2579,10 +2557,10 @@ void main() {
   );
 
   test('revoked recovery rejected before installing any family', () async {
-    final owner = (await family(w, solo: true)).single;
+    final [owner, partner, ...] = await family(w);
     final code = RecoveryCode.generate();
     await (await owner.maintenance(w)).create(code);
-    w.recoveries.revoke(sid, 'aritz-phone');
+    await w.client.revoke(await partner.auth(), (await owner.auth()).deviceId);
     final empty = StoredPhone();
     final journal = await empty.restorer(w).start(code);
     expect(journal.phase, RecoveryPhase.needsAttention);

@@ -1,12 +1,18 @@
 // ADR 0012, phase C: the start of the phone. The index decides, and whatever
 // does not agree ends in the repair, never in a deletion.
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show SizedBox;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/fresh_install.dart';
+import 'package:regalos/app/phone_app.dart';
 import 'package:regalos/app/phone_state.dart';
 import 'package:regalos/core/sync/envelope.dart' show kShareHost;
+import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/hlc.dart';
+import 'package:regalos/core/sync/model.dart' show Collections, GiftStatus;
+import 'package:regalos/core/sync/protected_doc.dart' show SlotSet;
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_index.dart';
 import 'package:regalos/features/family/data/family_index_migration.dart';
@@ -16,8 +22,14 @@ import 'package:regalos/features/family/data/generation_storage.dart'
     show confirmedEraseFile;
 import 'package:regalos/features/family/data/recovery_store.dart';
 import 'package:regalos/features/lock/application/lock_gate_state.dart';
+import 'package:regalos/features/lock/application/lock_controller.dart';
+import 'package:regalos/features/lock/data/pin_vault.dart';
+import 'package:regalos/features/lock/presentation/lock_gate.dart';
+import 'package:regalos/features/lock/presentation/lock_screen.dart';
 import 'package:regalos/features/settings/application/erase_all.dart';
+import 'package:regalos/l10n/app_localizations.dart';
 
+import '../helpers/groups_harness.dart';
 import '../helpers/inherited_phone.dart';
 import '../helpers/phone_harness.dart';
 
@@ -52,12 +64,163 @@ void main() {
   }
 
   group('updating from a version with a single family', () {
+    for (final (layout, prefix) in [
+      (InheritedLayout.managedRoot, ''),
+      (InheritedLayout.managedGeneration, 'generation.$kInheritedSync.'),
+    ]) {
+      for (final (label, documentList, journalList, commonList) in [
+        ('foreign document', _other, kInheritedList, kInheritedList),
+        ('foreign journal', null, _other, kInheritedList),
+        ('foreign common', null, kInheritedList, _other),
+        ('matching journal', null, kInheritedList, kInheritedList),
+      ]) {
+        test('protection replay with $label (${layout.name})', () async {
+          final stores = await inheritedPhone(
+            layout,
+            documentList: documentList,
+          );
+          final docPath = '${prefix}family.doc';
+          final journalPath = '${prefix}family.protection';
+          final empty = FamilyDoc.empty(kInheritedList);
+          final recovered = FamilyDoc.empty(commonList).set(
+            HlcClock(node: kInheritedNode),
+            Collections.recipients,
+            'nora',
+            {'name': 'Nora', 'colorIndex': 4, 'archived': false},
+          );
+          await stores.store.saveProtectionOperation({
+            'list': journalList,
+            'person': 'nora',
+            'common': recovered.toJson(),
+            'scope': empty.toJson(),
+            'overflow': FamilyDoc(
+              listId: kInheritedList,
+              collections: {Collections.gifts: {}},
+            ).toJson(),
+            'slots': SlotSet.empty.toJson(),
+          });
+          final original = Uint8List.fromList(stores.files.files[docPath]!);
+          final journal = Uint8List.fromList(stores.files.files[journalPath]!);
+          final writes = <String>[];
+          stores.files.fault = (operation, name) {
+            if (operation == 'before' || operation == 'delete') {
+              writes.add(name);
+            }
+          };
+          final phone = await harness(stores);
+          await phone.start();
+          for (var start = 0; start < 3; start++) {
+            if (start > 0) await phone.restart();
+            if (label == 'matching journal') {
+              expectOpen(phone);
+              expect(
+                phone.family
+                    .read(familyControllerProvider)
+                    .value!
+                    .doc
+                    .record(Collections.recipients, 'nora')?['name'],
+                'Nora',
+              );
+              expect(stores.files.files, isNot(contains(journalPath)));
+            } else {
+              expectRepair(phone, PhoneRepair.family);
+              expect(stores.files.files[docPath], original);
+              expect(stores.files.files[journalPath], journal);
+              expect(writes, isEmpty);
+            }
+          }
+        });
+      }
+    }
+
+    for (final (layout, path) in [
+      (InheritedLayout.root, 'family.doc'),
+      (InheritedLayout.namespace, 'generation.$kWorkspaceId.family.doc'),
+    ]) {
+      test(
+        'a foreign inherited document stays intact in repair (${layout.name})',
+        () async {
+          final stores = await inheritedPhone(
+            layout,
+            documentList: 'another-list',
+          );
+          final original = Uint8List.fromList(stores.files.files[path]!);
+          final writes = <String>[];
+          stores.files.fault = (operation, name) {
+            if (operation == 'before' || operation == 'delete') {
+              writes.add(name);
+            }
+          };
+          final phone = await harness(stores);
+          await phone.start();
+          expectRepair(phone, PhoneRepair.family);
+          for (var restart = 0; restart < 2; restart++) {
+            await phone.restart();
+            expectRepair(phone, PhoneRepair.family);
+          }
+          expect(stores.files.files[path], original);
+          expect(writes, isNot(contains(path)));
+        },
+      );
+
+      test('a valid inherited empty list opens (${layout.name})', () async {
+        final phone = await harness(
+          await inheritedPhone(layout, document: false),
+        );
+        await phone.start();
+        expectOpen(phone);
+        await phone.restart();
+        expectOpen(phone);
+      });
+    }
+
+    test(
+      'a cut during the old in-place join can exit through Repair',
+      () async {
+        final stores = await inheritedPhone(InheritedLayout.root);
+        // Older v1 joins wrote the empty destination document in place before
+        // changing the family key and identity. Cut after that first write.
+        await stores.store.saveDoc(FamilyDoc.empty(_other));
+        final original = Uint8List.fromList(stores.files.files['family.doc']!);
+        final phone = await harness(stores);
+        await phone.start();
+        expectRepair(phone, PhoneRepair.family);
+        await phone.phone.retry();
+        await phone.settled();
+        expectRepair(phone, PhoneRepair.family);
+        expect(stores.files.files['family.doc'], original);
+        // The destructive exit is available only after the user confirms it.
+        expect(await phone.phone.eraseAll(), isNotNull);
+        await phone.settled();
+        expect(phone.state.stage, PhoneStage.open);
+        expect(stores.files.files, isNot(contains('family.doc')));
+        await phone.restart();
+        expect(phone.state.stage, PhoneStage.open);
+        expect(
+          phone.family.read(familyControllerProvider).value?.hasFamily,
+          isFalse,
+        );
+      },
+    );
+
     for (final v1016 in [false, true]) {
       for (final layout in InheritedLayout.values) {
         for (final shadow in [false, true]) {
           test('1.0.${v1016 ? 16 : 15}, ${layout.name}'
               '${shadow ? ', with what A and B left' : ''}', () async {
-            final stores = await inheritedPhone(layout, v1016: v1016);
+            debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+            addTearDown(() => debugDefaultTargetPlatformOverride = null);
+            final stores = await inheritedPhone(
+              layout,
+              v1016: v1016,
+              populated: true,
+            );
+            stores.files.files.remove(kInstallMarkerFileName);
+            await PinVault(
+              secrets: stores.secrets,
+              iterations: 1000,
+              useIsolate: false,
+            ).setPin('1234');
             if (shadow) {
               final manifest = FamilyManifest(kInheritedList);
               await (await FamilyMetadataCipher.prepare(
@@ -69,23 +232,215 @@ void main() {
               stores.files.files[familyShadowIndexFile] = Uint8List(40);
               stores.secrets.values[familyShadowIndexKey] = 'shadow';
             }
+            final before = Map.of(stores.secrets.values);
             final phone = await harness(stores);
             await phone.start();
             expectOpen(phone);
+            void expectContents(GiftStatus puzzleStatus) {
+              expect(phone.people, {'Aritz', 'Nora'});
+              final view = phone.opened.fullView;
+              expect(
+                view.allGifts.map((gift) => gift.id),
+                unorderedEquals(['puzzle', 'book', 'kite']),
+              );
+              final puzzle = view.allGifts.singleWhere(
+                (gift) => gift.id == 'puzzle',
+              );
+              expect(puzzle.title, 'Puzle');
+              expect(puzzle.status, puzzleStatus);
+              expect(puzzle.actualCents, 1950);
+              expect(puzzle.plannedCents, 2300);
+              expect(puzzle.recipientId, 'nora');
+              expect(puzzle.giverId, 'giver');
+              expect(puzzle.occasionId, 'celebration');
+              expect(view.occasions.single.budgetCents, 8000);
+              expect(
+                phone.opened.doc
+                    .record(Collections.gifts, 'discarded')
+                    ?.isDeleted,
+                isTrue,
+              );
+            }
+
+            expectContents(GiftStatus.bought);
+            expect(
+              phone.secrets.values,
+              containsPair('lock.pin', before['lock.pin']),
+            );
+            for (final entry in before.entries.where(
+              (e) => e.key.endsWith('family.localKey'),
+            )) {
+              expect(
+                phone.secrets.values,
+                containsPair(entry.key, entry.value),
+              );
+            }
+            expect(
+              (await phone.installation.read(lockControllerProvider.future))
+                  .pinSet,
+              isTrue,
+            );
             final entry = (await stores.readIndex()).entries.single;
             expect(entry.root, inheritedFamilyRoot);
             expect(entry.listId, kInheritedList);
             expect(entry.node, kInheritedNode);
-            // From here on every start leaves everything as it was.
+            await phone.controller.setGiftStatus('puzzle', GiftStatus.arrived);
             await phone.restart();
+            expectContents(GiftStatus.arrived);
             final after = phone.bytes();
             await phone.restart();
             expectOpen(phone);
+            expectContents(GiftStatus.arrived);
             expect(phone.bytes(), after);
           });
         }
       }
     }
+
+    test('iOS preserves the PIN and both groups of a 1.1.0 layout without its marker', () async {
+      final phone = await harness();
+      await phone.firstGroup();
+      final first = phone.openId;
+      final second = await phone.addGroup('Nora', currentName: 'Aritz');
+      await phone.addPerson('Leo');
+      await phone.setPin();
+      await phone.phone.published;
+      final before = phone.bytes();
+      phone.files.files.remove(kInstallMarkerFileName);
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await phone.restart();
+      expect(phone.told.groups.map((group) => group.id), [first, second]);
+      expect(phone.gate, LockGateContent.locked);
+      expect(phone.bytes(), before);
+      await phone.restart();
+      expect(phone.bytes(), before);
+    });
+
+    test(
+      'iOS preserves an unmarked root when its first document read misses',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final stores = await inheritedPhone(InheritedLayout.root);
+        stores.files.files.remove(kInstallMarkerFileName);
+        stores.files.silentOnce.add(kFamilyDocFileName);
+        await PinVault(
+          secrets: stores.secrets,
+          iterations: 1000,
+          useIsolate: false,
+        ).setPin('1234');
+        final before = Map.of(stores.secrets.values);
+        final phone = await harness(stores);
+        for (var boot = 0; boot < 2; boot++) {
+          await (boot == 0 ? phone.start() : phone.restart());
+          expectOpen(phone);
+          expect(phone.gate, LockGateContent.locked);
+          expect(phone.people, contains('Aritz'));
+          for (final entry in before.entries) {
+            expect(stores.secrets.values, containsPair(entry.key, entry.value));
+          }
+        }
+      },
+    );
+
+    test('a listed legacy document that still reads as missing keeps the phone in repair', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final stores = await inheritedPhone(InheritedLayout.root);
+      stores.files.files.remove(kInstallMarkerFileName);
+      stores.files.silent.add(kFamilyDocFileName);
+      final before = Map.of(stores.secrets.values);
+      final phone = await harness(stores);
+      expect((await phone.start()).stage, PhoneStage.repair);
+      expect(stores.secrets.values, before);
+      stores.files.silent.clear();
+      await phone.phone.retry();
+      await phone.settled();
+      expectOpen(phone);
+      expect(phone.people, contains('Aritz'));
+    });
+
+    test(
+      'iOS opens both indexed groups with an unreadable installation marker',
+      () async {
+        final phone = await harness();
+        await phone.firstGroup();
+        final first = phone.openId;
+        final second = await phone.addGroup('Nora', currentName: 'Aritz');
+        await phone.addPerson('Leo');
+        await phone.setPin();
+        await phone.phone.published;
+        final selectedList = phone.opened.listId!;
+        phone.files.files.remove(kInstallMarkerFileName);
+        phone.files.fault = (operation, name) {
+          if (operation == 'read' && name == kInstallMarkerFileName) {
+            throw StateError('unreadable installation marker');
+          }
+        };
+        final keys = Map.of(phone.secrets.values);
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        for (var boot = 0; boot < 2; boot++) {
+          await phone.restart();
+          expectOpen(phone, listId: selectedList);
+          expect(phone.gate, LockGateContent.locked);
+          expect(phone.told.groups.map((group) => group.id), [first, second]);
+          expect(phone.secrets.values, keys);
+        }
+      },
+    );
+
+    testWidgets('Retry opens both groups once the inventory can be read', (
+      tester,
+    ) async {
+      late PhoneHarness phone;
+      late List<String> groups;
+      late Map<String, String> keys;
+      var inventoryUnavailable = true;
+      await tester.runAsync(() async {
+        phone = await harness();
+        await phone.firstGroup();
+        final first = phone.openId;
+        final second = await phone.addGroup('Nora', currentName: 'Aritz');
+        groups = [first, second];
+        await phone.setPin();
+        await phone.phone.published;
+        keys = Map.of(phone.secrets.values);
+        phone.files.files.remove(kInstallMarkerFileName);
+        phone.files.silentOnce.add(kFamilyDocFileName);
+        phone.files.fault = (operation, name) {
+          if ((operation == 'read' && name == kInstallMarkerFileName) ||
+              (inventoryUnavailable && operation == 'list')) {
+            throw StateError('unreadable installation evidence');
+          }
+        };
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        await phone.restart();
+      });
+      expect(phone.state.stage, PhoneStage.installationPending);
+      expect(phone.secrets.values, keys);
+      await tester.pumpWidget(PhoneApp(phone: phone.phone));
+      final l10n = AppLocalizations.of(tester.element(find.byType(LockGate)));
+      expect(find.text(l10n.lockRetry), findsOneWidget);
+
+      inventoryUnavailable = false;
+      phone.files.silentOnce.add(kFamilyDocFileName);
+      await tester.tap(find.text(l10n.lockRetry));
+      for (var i = 0; i < 80 && phone.gate != LockGateContent.locked; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(LockScreen), findsOneWidget);
+      expect(phone.told.groups.map((group) => group.id), groups);
+      expect(phone.secrets.values, keys);
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(phone.kill);
+    });
 
     test(
       'every write of the first start can be cut, before and after',

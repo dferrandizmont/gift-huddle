@@ -85,6 +85,11 @@ void main() {
             find.textContaining(l10n.eraseAllConfirmRecovery),
             warns ? findsOneWidget : findsNothing,
           );
+          // Cada aviso en su párrafo: seguidos eran un muro de texto.
+          expect(
+            find.textContaining('\n\n${l10n.eraseAllConfirmServer}'),
+            findsOneWidget,
+          );
           await tapVisible(tester, find.text(l10n.actionCancel));
           expect(tester.takeException(), isNull);
         },

@@ -483,6 +483,14 @@ void main() {
       await _pumpHost(tester, host);
       expect(find.text('Vas a conectar el móvil de Nora.'), findsOneWidget);
       expect(find.text('¿El otro móvil es de Nora?'), findsNothing);
+      // Qué va a poder hacer, antes del botón.
+      expect(
+        find.text(
+          'Podrá ver y cambiar los regalos para las demás personas, con sus '
+          'precios. Los regalos para Nora no se verán en su móvil.',
+        ),
+        findsOneWidget,
+      );
       host.set(
         const PairingV2HostState(
           PairingV2HostPhase.approving,
@@ -644,6 +652,10 @@ void main() {
       );
       await _pumpHost(tester, host);
       expect(find.text('¿El otro móvil es de Nora?'), findsOneWidget);
+      expect(
+        find.textContaining('Podrá ver y cambiar los regalos para las demás'),
+        findsOneWidget,
+      );
       expect(find.text('Coinciden'), findsNothing);
       await tester.tap(find.text('Sí, es de Nora'));
       await tester.pump();
@@ -662,6 +674,26 @@ void main() {
       await tester.pump(const Duration(milliseconds: 600));
       expect(find.text('¿El otro móvil es de Nora?'), findsOneWidget);
       expect(find.text('Sí, es de Nora'), findsNothing);
+    });
+
+    testWidgets('sin persona (reglas antiguas), avisa de que verá todo', (
+      tester,
+    ) async {
+      final host = _FakeHost(
+        const PairingV2HostState(
+          PairingV2HostPhase.compare,
+          code: '123456',
+          hostPicked: true,
+        ),
+      );
+      await _pumpHost(tester, host);
+      expect(
+        find.text(
+          'Podrá ver y cambiar toda la lista, con los regalos para cada '
+          'persona y sus precios.',
+        ),
+        findsOneWidget,
+      );
     });
 
     testWidgets('hallazgo 8: pasar a la sincronización nueva se confirma en '

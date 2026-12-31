@@ -12,6 +12,8 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/person_view_provider.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/sync/data/sync_config.dart';
+import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/memory_stores.dart';
 import 'protected_harness.dart';
@@ -74,9 +76,15 @@ Future<V4Phone> installV4Phone(
   Phone member,
   FamilyDoc doc,
   FamilyKey familyKey,
-  void Function(void Function()) addTearDown,
-) async {
-  final fake = FakePhone();
+  void Function(void Function()) addTearDown, {
+  SyncV2Transport? transport,
+}) async {
+  final fake = FakePhone(
+    extraOverrides: [
+      if (transport != null)
+        syncV2TransportProvider.overrideWithValue(transport),
+    ],
+  );
   addTearDown(fake.dispose);
   final p = V4Phone(fake, member, family);
   await fake.container.read(deviceKeysStoreProvider).restore(member.keys);

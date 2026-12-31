@@ -67,6 +67,11 @@ abstract interface class DocumentExchange {
   Future<void> clearRecoveryShares();
 }
 
+/// Native reception can report copies that need to be opened again.
+abstract interface class IncomingFileFailureSource {
+  set onIncomingFileRejected(void Function(int count)? report);
+}
+
 /// Por qué falló el selector de ficheros del sistema.
 enum DocumentPickerFailure {
   /// El fichero pasa del tope: no se leyó.

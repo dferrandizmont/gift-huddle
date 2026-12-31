@@ -4,6 +4,8 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -14,6 +16,9 @@ import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/family_providers.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/presentation/secret_blocks.dart';
+import 'package:regalos/features/gifts/presentation/person_list_screen.dart';
+import 'package:regalos/features/groups/application/phone_groups.dart';
+import 'package:regalos/features/lock/application/lock_controller.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
@@ -30,10 +35,13 @@ import 'package:regalos/features/web_device/data/vault_store.dart';
 
 import '../helpers/fake_sync_server.dart';
 import '../helpers/fake_worker_v2.dart';
+import '../helpers/groups_harness.dart';
 import '../helpers/host_person.dart';
+import '../helpers/inherited_phone.dart';
 import '../helpers/legacy_family_fixture.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/migration_worker_client.dart';
+import '../helpers/phone_harness.dart';
 import '../helpers/pump_app.dart';
 import '../web_device/test_support.dart' show FastTestCrypto;
 import 'sync_harness.dart' show eventually;
@@ -204,6 +212,11 @@ void main() {
       p.container.read(familyStoreProvider).readCommonFormatFloor();
   Future<void> wait(int millis) =>
       Future<void>.delayed(Duration(milliseconds: millis));
+  Future<void> oneRound(FakePhone p) async {
+    await sync(p).syncNow();
+    await sync(p).waitForCurrentSync();
+    await p.container.pump();
+  }
 
   /// Rounds until a client reads a stale manifest: the proof that it asked
   /// the service to migrate. Null when [limit] passes without any attempt.
@@ -312,7 +325,7 @@ void main() {
     migration.offline.add('a');
     await gift(b, 'h1', to: 'aritz');
     await eventually(() => painted(b).contains('h1'));
-    await wait(800);
+    await oneRound(b);
     await a.container.read(_accept.future);
     await b.container.read(_accept.future);
     await shown();
@@ -390,6 +403,219 @@ void main() {
     screens[0].expectSteady({'g0', 'g1', 'g2'});
     screens[1].expectSteady({'h0'});
   });
+
+  testWidgets(
+    'animated gift rows stay visible during stalled migration rounds',
+    (tester) async {
+      final (web, phone, first, other) = (await tester.runAsync(() async {
+        final web = await linkBrowser();
+        await pendingSlotAndCut();
+        await web.acceptRg4PrivacyNotice();
+        migration.stuck = true;
+        await shown();
+        await sync(a).suspendForRecovery();
+        final stores = InheritedPhone();
+        stores.secrets.values.addAll(a.secrets.values);
+        stores.files.files.addAll(a.files.files);
+        final phone = PhoneHarness(
+          stores: stores,
+          familyOverrides: a.extraOverrides,
+        );
+        addTearDown(phone.kill);
+        await phone.start();
+        await phone.installation
+            .read(lockControllerProvider.notifier)
+            .skipSetup();
+        final first = phone.openId;
+        final other = await phone.addGroup('Primos', currentName: 'Casa');
+        await phone.addPerson('Leo', id: 'leo');
+        expect(await phone.actions.switchTo(first), GroupResult.done);
+        await eventually(
+          () => phone.family
+              .read(familyViewProvider)
+              .allGifts
+              .any((gift) => gift.id == 'g0'),
+          reason: 'the reopened original group can show its protected gift',
+        );
+        return (web, phone, first, other);
+      }))!;
+      Future<void> openPage(String person) => pumpThemed(
+        tester,
+        UncontrolledProviderScope(
+          key: ValueKey(phone.openId),
+          container: phone.family,
+          child: PersonListScreen(key: ValueKey(person), recipientId: person),
+        ),
+        disableAnimations: false,
+      );
+
+      void expectPainted(String title) {
+        final text = find.text(title);
+        expect(text, findsOneWidget);
+        final bounds = tester.getRect(text);
+        expect(bounds.overlaps(Rect.fromLTWH(0, 0, 390, 844)), isTrue);
+        RenderObject? box = tester.renderObject(text);
+        while (box != null) {
+          expect(
+            box,
+            isNot(
+              isA<RenderOffstage>().having(
+                (render) => render.offstage,
+                'offstage',
+                isTrue,
+              ),
+            ),
+          );
+          if (box is RenderOpacity) expect(box.opacity, greaterThan(0));
+          if (box is RenderAnimatedOpacity) {
+            expect(box.opacity.value, greaterThan(0));
+          }
+          box = box.parent;
+        }
+        expect(find.bySemanticsLabel(RegExp(title)), findsWidgets);
+      }
+
+      void expectOwnGiftsHidden() {
+        expect(find.text('Regalo h0'), findsNothing);
+        expect(find.text('Regalo h1'), findsNothing);
+        expect(find.bySemanticsLabel(RegExp('Regalo h[01]')), findsNothing);
+      }
+
+      Future<void> frames({required bool nora}) async {
+        for (var frame = 0; frame < 24; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          if (nora) expectPainted('Regalo g0');
+          expectOwnGiftsHidden();
+        }
+      }
+
+      Future<void> finishEntrance() async {
+        for (var frame = 0; frame < 24; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expectPainted('Regalo g0');
+      }
+
+      await openPage('nora');
+      await finishEntrance();
+      final requested = Completer<void>();
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      Future<void>? sending;
+      SyncController openedSync() =>
+          phone.family.read(syncControllerProvider.notifier);
+      Future<int> openedFloor() =>
+          phone.family.read(familyStoreProvider).readCommonFormatFloor();
+      await tester.runAsync(() async {
+        await browserGift(web, 'w0', 'nora');
+        await oneRound(b);
+        final id =
+            (await phone.family.read(familyStoreProvider).readSyncV2())!.syncId;
+        migration.beforeRequest = (name, method, uri) async {
+          if (name == 'a' &&
+              method == 'GET' &&
+              uri.path == '/v2/lists/$id' &&
+              !requested.isCompleted) {
+            requested.complete();
+            await release.future;
+          }
+        };
+        worker.dropSockets(id);
+        migration.offline.clear();
+        sending = openedSync().syncNow();
+      });
+      final budget = Stopwatch()..start();
+      while (!requested.isCompleted) {
+        if (budget.elapsed > const Duration(seconds: 15)) {
+          fail('The open group did not ask for its list');
+        }
+        await tester.runAsync(() => Future<void>(() {}));
+        await tester.pump(const Duration(milliseconds: 16));
+        expectPainted('Regalo g0');
+      }
+      await tester.runAsync(() async {
+        await phone.controller.setGiftStatus('g1', GiftStatus.delivered);
+      });
+      await frames(nora: true);
+      await openPage('aritz');
+      await frames(nora: false);
+      await tester.runAsync(() async {
+        migration.beforeRequest = null;
+        release.complete();
+        await sending;
+        expect(await openedFloor(), lessThan(kCommonEnvelopeV4Version));
+        expect(await phone.actions.switchTo(other), GroupResult.done);
+      });
+      await openPage('leo');
+      await frames(nora: false);
+      await tester.runAsync(() async {
+        expect(await phone.actions.switchTo(first), GroupResult.done);
+        await eventually(
+          () => phone.family
+              .read(familyViewProvider)
+              .allGifts
+              .any((gift) => gift.id == 'g0'),
+          reason: 'the original group has its authorized view again',
+        );
+      });
+      await openPage('nora');
+      await finishEntrance();
+      await frames(nora: true);
+      Future<void> finishMigration() async {
+        migration.stuck = false;
+        await eventually(() async {
+          await openedSync().syncNow();
+          await oneRound(b);
+          await web.requestSync();
+          return await openedFloor() == kCommonEnvelopeV4Version &&
+              await floor(b) == kCommonEnvelopeV4Version &&
+              phone.family
+                  .read(familyFullViewProvider)
+                  .allGifts
+                  .any(
+                    (gift) =>
+                        gift.id == 'g1' && gift.status == GiftStatus.delivered,
+                  );
+        }, timeout: const Duration(seconds: 40));
+        final identity = (await phone.family
+            .read(familyStoreProvider)
+            .readSyncV2())!;
+        await openedSync().syncNow();
+        await oneRound(b);
+        await web.requestSync();
+        final version = worker.versionOf(identity.syncId);
+        for (var round = 0; round < 3; round++) {
+          await openedSync().syncNow();
+          await oneRound(b);
+          await web.requestSync();
+          expect(worker.versionOf(identity.syncId), version);
+        }
+      }
+
+      late Future<void> finishing;
+      var completed = false;
+      await tester.runAsync(() async {
+        finishing = finishMigration();
+        unawaited(
+          finishing.then<void>(
+            (_) => completed = true,
+            onError: (Object _, StackTrace _) => completed = true,
+          ),
+        );
+      });
+      while (!completed) {
+        await tester.runAsync(() => Future<void>(() {}));
+        await tester.pump(const Duration(milliseconds: 16));
+        expectPainted('Regalo g0');
+        expectOwnGiftsHidden();
+      }
+      await tester.runAsync(() => finishing);
+      await frames(nora: true);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   for (final stuck in [false, true]) {
     test('the cut with changes of a linked browser never empties the lists '
@@ -665,14 +891,20 @@ void main() {
     await sync(a).syncNow();
     await eventually(() => painted(b).contains('l0'));
     await family(a).activateProtection('leo');
-    await wait(1200);
+    await oneRound(a);
+    await oneRound(b);
     await gift(b, 'l1', to: 'leo');
-    await eventually(() => painted(a).contains('l1'));
-    await wait(1200);
+    final me = (await a.container.read(familyStoreProvider).readSyncV2())!;
+    final partner = (await b.container.read(familyStoreProvider).readSyncV2())!;
+    await eventually(() async {
+      await oneRound(b);
+      await oneRound(a);
+      return painted(a).contains('l1') &&
+          worker.hasSlotForTesting(me.syncId, 'leo', partner.deviceId);
+    });
     await family(b).changeSelfPerson('leo');
-    await sync(b).syncNow();
-    await sync(a).syncNow();
-    await wait(1200);
+    await oneRound(b);
+    await oneRound(a);
   }
 
   for (final format in [
@@ -713,7 +945,6 @@ void main() {
       );
       if (format == 'RG 4') {
         await finishCut();
-        await wait(1500);
         await eventually(() => a.container.read(isCommonV4ViewProvider));
       }
       await eventually(
@@ -746,9 +977,6 @@ void main() {
         return family(a).upsertGift(change(original), original: original);
       }
 
-      // Alternately with the round of the write before still running, and once
-      // everything is quiet.
-      Future<void> step(int i) => wait(i.isEven ? 60 : 900);
       final writes = <Future<Object?> Function()>[
         () => family(a).setGiftStatus('g0', GiftStatus.arrived),
         () => family(a).setGiftStatus('g0', GiftStatus.delivered),
@@ -759,14 +987,39 @@ void main() {
         () => family(a).deleteGift('g2'),
         () => family(a).deleteGiftWithUndo('g1'),
       ];
-      for (final (i, write) in writes.indexed) {
-        await write();
-        await step(i);
+      for (var i = 0; i < writes.length; i += 2) {
+        await oneRound(a);
+        final requested = Completer<void>();
+        final release = Completer<void>();
+        migration.beforeRequest = (name, method, uri) async {
+          if (name == 'a' &&
+              method == 'GET' &&
+              uri.pathSegments.length == 3 &&
+              uri.pathSegments[1] == 'lists' &&
+              !requested.isCompleted) {
+            requested.complete();
+            await release.future;
+          }
+        };
+        Future<void>? sending;
+        try {
+          await writes[i]();
+          sending = oneRound(a);
+          await requested.future.timeout(const Duration(seconds: 10));
+          await writes[i + 1]();
+        } finally {
+          migration.beforeRequest = null;
+          release.complete();
+          await sending;
+        }
       }
       expect(await family(a).undoDeleteGift('g1'), isTrue);
-      await wait(900);
       if (format == 'the cut') await finishCut();
-      await wait(1500);
+      await oneRound(a);
+      await oneRound(b);
+      await eventually(
+        () => page.frames.last.gifts['g1'] == 'Regalo g1/bought/null',
+      );
       expect(
         await floor(a) == kCommonEnvelopeV4Version,
         format == 'the cut' || format == 'RG 4',

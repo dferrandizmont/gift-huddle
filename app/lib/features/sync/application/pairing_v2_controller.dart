@@ -37,7 +37,6 @@ import '../../web_device/data/vault_crypto.dart';
 import '../invites/invite_link.dart';
 import 'app_sync_v2_local.dart';
 import 'common_v2_cutover.dart' show kCommonFormatLatest;
-import 'family_devices.dart' show leaveFamily, othersHaveAccess;
 import 'family_snapshot.dart';
 import 'generation_v2.dart';
 import 'identity_rules_provider.dart' show identityRulesProvider;
@@ -51,7 +50,6 @@ import 'recovery_providers.dart'
         RecoveryApplicationException,
         recoveryMaintenanceWithinLock,
         requireNoPendingRestore;
-import 'replace_join_hold.dart';
 import '../../groups/application/phone_groups.dart' show groupActionsProvider;
 import 'sync_controller.dart';
 import 'sync_v2_engine.dart';
@@ -140,7 +138,14 @@ Future<AppSyncV2Local> ensureV2FamilyWithinLock(Ref ref) async {
         await store.readCommonFormatFloor() == kCommonEnvelopeV4Version;
     final migration = await migrateToV2(
       v1Doc: fam.doc,
-      clock: HlcClock(node: identity.node, last: fam.doc.maxStamp),
+      // This marks the format change, not the date of a user edit. A phone
+      // whose clock needs correcting can retry its first creation immediately.
+      clock: HlcClock(
+        node: identity.node,
+        last: fam.doc.maxStamp,
+        physicalNow: () =>
+            DateTime.fromMillisecondsSinceEpoch(fam.doc.maxStamp?.millis ?? 0),
+      ),
       keys: keys,
       deviceId: identity.node,
       personId: identity.selfRecipientId,
@@ -698,6 +703,22 @@ class PairingV2HostController extends Notifier<PairingV2HostState> {
       // un móvil. Si es la de este móvil, no hay nada que ocultar.
       final protectFirst = picked ? person : _webPerson;
       if (protectFirst != null) {
+        if (transport.hasServiceClock && !(await local.readState()).created) {
+          // The protection policy is saved before the invite. Check the
+          // service time before writing it with an uncorrected local clock.
+          phase = 'create';
+          if (transport.serverNow == null) {
+            await transport.getList(
+              V2Auth(
+                syncId: local.identity.syncId,
+                deviceId: local.identity.deviceId,
+                credential: local.keys.serviceCredential,
+              ),
+            );
+          }
+          if (run != _run || !ref.mounted) return;
+          transport.checkPhoneUploadStamp(null);
+        }
         // Primer intento (1.0.6): los regalos para esa persona, en secreto
         // antes de enseñar nada. Si este móvil aún no puede (por ejemplo,
         // espera a que aprueben su persona), vale el intento de antes de
@@ -1308,7 +1329,6 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
   /// Claves de este móvil para la familia nueva. Al sustituir son nuevas y
   /// viven solo en memoria hasta [_install]: si se cancela, nada ha cambiado.
   DeviceKeys? _keys;
-  String? _replaced;
   String? _joinOperationId;
   bool _retriedGenerationSwitch = false;
   String _confirmedDeviceName = '';
@@ -1628,19 +1648,12 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     final guest = _guest;
     if (guest == null || run != _run || !ref.mounted) return;
     final person = _assigned;
-    try {
-      // 1.0.6: ningún móvil entra sin persona.
-      if (person == null) throw const PairingV2VersionMismatchException();
-      await guest.answer(personId: person);
-      _set(run, _assignedState(PairingV2GuestPhase.waitingCode));
-      _schedule(run);
-    } on InviteTakenException catch (e) {
-      _guestFailure(run, 'answer', e, gone: true);
-    } on InviteGoneException catch (e) {
-      _guestFailure(run, 'answer', e, gone: true);
-    } on Object catch (e) {
-      _guestFailure(run, 'answer', e);
+    // 1.0.6: ningún móvil entra sin persona.
+    if (person == null) {
+      _guestFailure(run, 'answer', const PairingV2VersionMismatchException());
+      return;
     }
+    await _sendAnswer(run, guest, person);
   }
 
   /// Sí, sustituir la familia de este móvil por la de la invitación. La
@@ -1664,15 +1677,35 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     if (guest == null || state.phase != PairingV2GuestPhase.choosePerson) {
       return;
     }
-    final run = _run;
+    await _sendAnswer(_run, guest, personId);
+  }
+
+  static bool _canRetryAnswer(SyncTransportException error) =>
+      error.failure == SyncFailure.network ||
+      error.failure == SyncFailure.server ||
+      error.failure == SyncFailure.rateLimited;
+
+  Future<void> _sendAnswer(
+    int run,
+    PairingV2Guest guest,
+    String? personId,
+  ) async {
     try {
       await guest.answer(personId: personId, withoutPerson: personId == null);
-      _set(run, const PairingV2GuestState(PairingV2GuestPhase.waitingCode));
+      _set(run, _assignedState(PairingV2GuestPhase.waitingCode));
       _schedule(run);
     } on InviteTakenException catch (e) {
       _guestFailure(run, 'answer', e, gone: true);
     } on InviteGoneException catch (e) {
       _guestFailure(run, 'answer', e, gone: true);
+    } on SyncTransportException catch (e) {
+      if (!_canRetryAnswer(e)) {
+        _guestFailure(run, 'answer', e);
+        return;
+      }
+      if (run != _run || !ref.mounted) return;
+      _set(run, _assignedState(PairingV2GuestPhase.waitingCode));
+      _schedule(run, pollWait: e.retryAfter);
     } on Object catch (e) {
       _guestFailure(run, 'answer', e);
     }
@@ -1731,6 +1764,12 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     try {
       switch (guestPhase) {
         case PairingV2GuestPhase.waitingCode:
+          if (!guest.answered) {
+            phase = 'answer';
+            await guest.retryPreparedAnswer();
+            if (run != _run || !ref.mounted) return;
+            phase = 'reveal';
+          }
           final code = await guest.code();
           if (run != _run || !ref.mounted) return;
           _pacer?.succeeded();
@@ -1753,7 +1792,22 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
             final installed = Completer<void>();
             _installed = installed.future;
             try {
+              if (_replacing) {
+                final family = ref.read(familyControllerProvider.notifier);
+                if (family.hasPendingGiftDeleteWork) {
+                  await family.flushPendingDeletes(expiredOnly: true);
+                }
+              }
               await ref.read(v2FamilyLockProvider).run(() => _install(joined));
+              if (_replacing && ref.mounted) {
+                // The old copy is already pinned in the directory. A failed
+                // attempt leaves it there for the next sync or restart.
+                ref.invalidate(replacementDeparturePendingProvider);
+                await ref
+                    .read(syncControllerProvider.notifier)
+                    .retryReplacementDepartures()
+                    .timeout(const Duration(seconds: 15), onTimeout: () {});
+              }
             } finally {
               _installing = false;
               installed.complete();
@@ -1763,10 +1817,10 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
             if (ref.mounted) {
               ref.invalidate(localRegistryReadProvider);
               ref.invalidate(identityRulesProvider);
+              await ref
+                  .read(syncControllerProvider.notifier)
+                  .resumeAfterGuestPairing();
             }
-            unawaited(
-              ref.read(syncControllerProvider.notifier).resumeAfterPairing(),
-            );
             if (run == _run && ref.mounted) _doneClaimed = false;
             _set(
               run,
@@ -1780,10 +1834,16 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       // Lo de un intento viejo no toca el actual (ni sus claves).
       if (run != _run || !ref.mounted) return;
       _guestFailure(run, phase, e, gone: true, leftover: guest.approved);
+    } on InviteTakenException catch (e) {
+      _guestFailure(run, phase, e, gone: true);
     } on PairingV2VersionMismatchException catch (e) {
       if (run != _run || !ref.mounted) return;
       _guestFailure(run, phase, e, leftover: guest.approved);
     } on SyncTransportException catch (e) {
+      if (phase == 'answer' && !_canRetryAnswer(e)) {
+        _guestFailure(run, phase, e);
+        return;
+      }
       final limited =
           phase != 'install' && e.failure == SyncFailure.rateLimited;
       if (limited && pacer != null) {
@@ -1869,57 +1929,13 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     state = const PairingV2GuestState(PairingV2GuestPhase.idle);
   }
 
-  Future<void> _leaveOldFamily() async {
-    final transport = ref.read(syncV2TransportProvider);
-    if (transport == null) return;
-    try {
-      final old = await AppSyncV2Local.load(ref);
-      if (old == null) return;
-      // Con otros dentro, sale (revoca su credencial y retira sus slots);
-      // solo, borra su lista: no queda nadie que la use.
-      Future<void> leave() async {
-        if (await othersHaveAccess(transport: transport, local: old)) {
-          await leaveFamily(
-            transport: transport,
-            local: old,
-            handoffWebCommon: false,
-          );
-          return;
-        }
-        final auth = V2Auth(
-          syncId: old.identity.syncId,
-          deviceId: old.identity.deviceId,
-          credential: old.keys.serviceCredential,
-        );
-        final got = await transport.getList(auth);
-        if (got is V2GetOk) {
-          await transport.deleteList(auth, version: got.snapshot.version);
-        }
-      }
-
-      await leave().timeout(const Duration(seconds: 15));
-    } on Object catch (e) {
-      _failureCode('leave', e);
-    }
-  }
-
   Future<void> _install(PairingV2Joined joined) async {
     await requireNoPendingRestore(ref);
     if (!_replacing) return _installInto(joined);
-    if (joined.commonFormat == kCommonEnvelopeV4Version) {
-      return _installCommon4Replacement(joined);
-    }
-    // Entre borrar la lista de este móvil e instalar la nueva la app no tiene
-    // familia: el router no lo toma por un primer uso (M1).
-    final hold = ref.read(replaceJoinHoldProvider)..acquire();
-    try {
-      await _installInto(joined);
-    } finally {
-      hold.release();
-    }
+    return _installReplacement(joined);
   }
 
-  Future<void> _installCommon4Replacement(PairingV2Joined joined) async {
+  Future<void> _installReplacement(PairingV2Joined joined) async {
     final generations = ref.read(generationStoreProvider);
     final family = ref.read(familyControllerProvider.notifier);
     final currentStore = ref.read(familyStoreProvider);
@@ -1931,9 +1947,14 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
       operationId,
       syncId,
     );
-    if (!alreadyActive) await _leaveOldFamily();
     await family.switchStoredGenerationWithinLock(() async {
       if (alreadyActive) return;
+      if (family.hasPendingGiftDeleteWork) {
+        throw const SyncTransportException(
+          SyncFailure.protocol,
+          'a gift deletion is still pending',
+        );
+      }
       final source = await generations.recoverySource(replaceExisting: true);
       final previous = (await currentStore.load())?.identity;
       final history = <String>{};
@@ -1958,6 +1979,7 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
 
       final staged = generations.recoveryStaging(operationId);
       final store = staged.family;
+      await store.touchRecoveryWorkspace();
       await staged.deviceKeys.restore(_keys!);
       await store.saveRegistry(joined.registry);
       if (joined.commonKeys case final keys?) {
@@ -1990,8 +2012,12 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
           commonFormatV2: joined.commonKeys != null,
         ).toJson(),
       );
-      await store.saveCommonKeyMode(joined.commonMode!);
-      await store.raiseCommonFormatFloor(joined.commonFormat);
+      if (joined.commonMode case final mode?) {
+        await store.saveCommonKeyMode(mode);
+      }
+      if (joined.commonFormat >= kCommonFormatLatest) {
+        await store.raiseCommonFormatFloor(joined.commonFormat);
+      }
       await store.savePendingInviteAcknowledgement({
         'syncId': syncId,
         'inviteId': _inviteId!,
@@ -2002,24 +2028,13 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
         operationId: operationId,
         syncId: syncId,
         source: source,
+        departSource: true,
       );
     });
   }
 
   Future<void> _installInto(PairingV2Joined joined) async {
     final family = ref.read(familyControllerProvider.notifier);
-    if (_replacing) {
-      // Si este móvil estaba en otra familia v2, sale de ella antes (de mejor
-      // esfuerzo: sin red se sustituye igual) para no quedar allí como un
-      // móvil activo que ya no existe.
-      await _leaveOldFamily();
-      // Ahora sí: dentro de la familia nueva, lo de este móvil se sustituye.
-      // Se conserva el nombre del móvil y se guardan las claves nuevas.
-      final name = (await familySnapshot(ref)).identity?.deviceName ?? '';
-      await family.resetLocalData();
-      await ref.read(deviceKeysStoreProvider).restore(_keys!);
-      _replaced = name;
-    }
     final fam = await familySnapshot(ref);
     final identity = fam.identity;
     final v1Key = family.familyKey;
@@ -2030,7 +2045,7 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
     }
     var deviceName = _confirmedDeviceName.isNotEmpty
         ? _confirmedDeviceName
-        : identity?.deviceName ?? _replaced ?? '';
+        : identity?.deviceName ?? '';
     if (isLegacyDeviceName(deviceName)) deviceName = '';
     await _writeJoined(
       ref,
@@ -2047,7 +2062,6 @@ class PairingV2GuestController extends Notifier<PairingV2GuestState> {
             )
           : null,
     );
-    _replaced = null;
   }
 }
 

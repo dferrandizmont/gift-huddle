@@ -26,6 +26,7 @@ import '../../../core/sync/key_bundle.dart';
 import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/wish_boundary.dart';
 import '../data/sync_transport.dart';
+import '../data/sync_transport_common.dart' show UnconfirmedWorkerError;
 import '../data/sync_transport_v2.dart';
 import '../domain/sync_clock.dart';
 import 'common_v2.dart' show CommonKeyState, commonWriterResolver, kCommonRef;
@@ -357,41 +358,64 @@ class PairingV2Host {
       withPairingFormatError(_transport.getInvite(_authOf(_local), inviteId));
 
   PairingV2Answered? _answered;
+  ({String answer, PairingReveal reveal, PairingV2Answered result})? _revealing;
+  Future<PairingV2Answered?>? _polling;
 
   /// Mira si el invitado ha respondido. Si sí, comprueba la respuesta, revela
   /// el nonce y devuelve el código; si no, null.
   ///
   /// Una respuesta que no vale gasta la única respuesta del servidor: se
   /// borra la invitación y se lanza [PairingException] (hay que empezar otra).
-  Future<PairingV2Answered?> poll() async {
+  Future<PairingV2Answered?> poll() =>
+      _polling ??= _pollAnswer().whenComplete(() => _polling = null);
+
+  Future<PairingV2Answered?> _pollAnswer() async {
     final done = _answered;
     if (done != null) return done;
     final state = await _inviteState();
-    if (state.answer == null) return null;
-    final PairingReveal reveal;
-    final PairingAnswer answer;
-    try {
-      answer = PairingAnswer.fromJson(state.answer);
-      reveal = await _session.receive(answer);
-      // Una persona que no existe aquí (desconocida o borrada) no se puede
-      // avalar: ni se revela el código (hallazgo 3).
-      final claimed = answer.guest.personId;
-      if (claimed != null &&
-          !livePeopleOf(await _local.common()).contains(claimed)) {
-        throw const PairingException('esa persona no existe en la familia');
+    var pending = _revealing;
+    if (pending != null) {
+      if (state.answer == null ||
+          canonicalJsonText(state.answer) != pending.answer) {
+        throw UnconfirmedWorkerError(200);
       }
-    } on PairingException {
-      await cancel();
-      rethrow;
+      if (state.revealed) {
+        _revealing = null;
+        return _answered = pending.result;
+      }
+    } else {
+      if (state.answer == null) return null;
+      try {
+        final answer = PairingAnswer.fromJson(state.answer);
+        final claimed = answer.guest.personId;
+        if (claimed != null &&
+            !livePeopleOf(await _local.common()).contains(claimed)) {
+          throw const PairingException('esa persona no existe en la familia');
+        }
+        final reveal = await _session.receive(answer);
+        pending = _revealing = (
+          answer: canonicalJsonText(state.answer),
+          reveal: reveal,
+          result: PairingV2Answered(
+            code: _session.code,
+            guestDeviceId: answer.guest.deviceId,
+            guestPersonId: claimed,
+          ),
+        );
+      } on PairingException {
+        await cancel();
+        rethrow;
+      }
     }
     await withPairingFormatError(
-      _transport.revealInvite(_authOf(_local), inviteId, reveal.toJson()),
+      _transport.revealInvite(
+        _authOf(_local),
+        inviteId,
+        pending.reveal.toJson(),
+      ),
     );
-    return _answered = PairingV2Answered(
-      code: _session.code,
-      guestDeviceId: answer.guest.deviceId,
-      guestPersonId: answer.guest.personId,
-    );
+    _revealing = null;
+    return _answered = pending.result;
   }
 
   /// Una persona ha confirmado que los dos códigos coinciden y de quién es el
@@ -1189,6 +1213,10 @@ class PairingV2Guest {
       personId: personId,
       withoutPerson: withoutPerson,
     );
+    if (_withdrawRequested) {
+      throw const PairingException('emparejamiento cancelado');
+    }
+    if (_answerSent && await answerArrived()) return;
     final verifier = await _keys.serviceCredentialVerifier();
     if (_withdrawRequested) {
       throw const PairingException('emparejamiento cancelado');
@@ -1204,10 +1232,22 @@ class PairingV2Guest {
         ),
       );
       _join = join;
+    } on SyncTransportException catch (error) {
+      // The reply can be lost after the Worker has stored this exact answer.
+      // Only a result for our own credential can acknowledge it.
+      if (_withdrawRequested ||
+          (error.failure != SyncFailure.network &&
+              error.failure != SyncFailure.server) ||
+          !await answerArrived()) {
+        rethrow;
+      }
     } finally {
       if (_withdrawRequested) unawaited(_withdrawAfterAnswer());
     }
   }
+
+  Future<void> retryPreparedAnswer() =>
+      answer(personId: _preparedPerson, withoutPerson: _preparedWithoutPerson);
 
   /// The answer that [answer] will send, without sending it: whoever has to
   /// survive a cut keeps it before.

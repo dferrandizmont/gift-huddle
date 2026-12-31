@@ -67,15 +67,6 @@ class MainActivity : FlutterFragmentActivity() {
     /** Pantalla sensible a la vista (las palabras del código de recuperación). */
     private var secureTemporary = false
 
-    /** Fichero recibido al arrancar, hasta que Flutter lo pide. */
-    private var initialFile: ByteArray? = null
-
-    /** Si el fichero de arranque todavia se esta leyendo. */
-    private var initialLoading = false
-
-    /** Peticion de Flutter que espera al fichero de arranque. */
-    private var initialRequest: MethodChannel.Result? = null
-
     /**
      * Peticiones de Flutter que esperan la respuesta del permiso de camara.
      * Todas reciben la respuesta real del dialogo en curso (antes, la segunda
@@ -117,8 +108,9 @@ class MainActivity : FlutterFragmentActivity() {
         1, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(2), ThreadPoolExecutor.AbortPolicy()
     )
 
-    /** Una lectura entrante a la vez; la que llega mientras, null. */
+    /** Una lectura entrante a la vez, con entrega única incluso tras un timeout. */
     private val incomingGate = IncomingReadGate()
+    private val incoming = IncomingDelivery<Uri>(::readAsync)
 
     /**
      * El selector del fichero de recuperación tiene su propio hilo: un
@@ -222,6 +214,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.onSaveInstanceState(outState)
         val kind = pickerRequest?.kind ?: orphanPickerKind
         if (kind != null) outState.putString(PICKER_KIND, kind)
+        outState.putInt(INCOMING_REJECTIONS, incoming.pauseForSave())
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -235,17 +228,9 @@ class MainActivity : FlutterFragmentActivity() {
         orphanPickerKind = savedInstanceState?.getString(PICKER_KIND)
         // Al recrear la actividad el intent es el mismo: no se vuelve a importar.
         if (savedInstanceState == null) {
-            val uri = sharedUri(intent)
-            if (uri != null) {
-                initialLoading = true
-                readAsync(uri) { bytes ->
-                    initialFile = bytes
-                    initialLoading = false
-                    initialRequest?.success(initialFile)
-                    if (initialRequest != null) initialFile = null
-                    initialRequest = null
-                }
-            }
+            sharedUri(intent)?.let(incoming::offer)
+        } else {
+            incoming.restoreRejections(savedInstanceState.getInt(INCOMING_REJECTIONS))
         }
     }
 
@@ -279,6 +264,7 @@ class MainActivity : FlutterFragmentActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         super.onResume()
+        incoming.resume()
         // Antes de que la ventana pinte y reparta el foco (si el foco llega
         // antes, el resalte ya queda calculado), y otra vez por si la vista de
         // Flutter aún no estaba.
@@ -311,6 +297,7 @@ class MainActivity : FlutterFragmentActivity() {
         // cancelada (una sola vez) y el resultado tardío no escribe nada.
         pickerRequest?.reply { it.success(null) }
         pickerRequest = null
+        incoming.close()
         reader.shutdown()
         pickerIo.shutdown()
         // Nadie va a contestar ya: que Flutter no espere para siempre.
@@ -333,12 +320,13 @@ class MainActivity : FlutterFragmentActivity() {
         ch.setMethodCallHandler { call, result ->
             when (call.method) {
                 "takeInitialFile" -> {
-                    if (initialLoading) {
-                        initialRequest = result
-                    } else {
-                        result.success(initialFile)
-                        initialFile = null
-                    }
+                    // Dart has installed its handler. Both launch and later
+                    // files now go through the same ordered delivery channel.
+                    result.success(null)
+                    incoming.connect(
+                        onFile = { ch.invokeMethod("onFile", it) },
+                        onFailures = { ch.invokeMethod("onFileRejected", it) },
+                    )
                 }
                 "deviceModel" -> result.success(deviceModelName())
                 "openUrl" -> result.success(openInBrowser(call.arguments as? String))
@@ -386,6 +374,9 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        incoming.disconnect()
+        channel?.setMethodCallHandler(null)
+        channel = null
         connectivityChannel?.setStreamHandler(null)
         connectivityChannel = null
         connectivityEvents?.onCancel(null)
@@ -659,17 +650,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val uri = sharedUri(intent) ?: return
-        readAsync(uri) { bytes ->
-            if (bytes != null) {
-                val ch = channel
-                if (ch != null) {
-                    ch.invokeMethod("onFile", bytes)
-                } else {
-                    initialFile = bytes
-                }
-            }
-        }
+        sharedUri(intent)?.let(incoming::offer)
     }
 
     /** El content:// de un intent VIEW o SEND, o null. Nunca file://. */
@@ -766,6 +747,7 @@ class MainActivity : FlutterFragmentActivity() {
         private const val CAMERA_LOST_MS = 1_000L
         private const val MAX_BYTES = BoundedRead.MAX_ENVELOPE_BYTES
         private const val PICKER_KIND = "recoveryPickerKind"
+        private const val INCOMING_REJECTIONS = "incomingRejections"
         private const val INCOMING_READ_TIMEOUT_MS = 30_000L
     }
 }

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/motion/sheet_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
@@ -8,6 +9,9 @@ import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../core/widgets/close_route.dart';
+import '../../sync/application/family_device_rows.dart';
+import '../../sync/application/recovery_providers.dart';
+import 'sync_stop_text.dart';
 
 /// Lo que se decide en la hoja «Más opciones» y hace la pantalla al cerrarla.
 enum MoreChoice {
@@ -51,7 +55,7 @@ Future<MoreChoice?> showMoreOptionsSheet(
 
 enum _Step { menu, reconnect, stop, privacy }
 
-class _MoreSheet extends StatefulWidget {
+class _MoreSheet extends ConsumerStatefulWidget {
   const _MoreSheet({
     required this.canStopSync,
     required this.showPrivacy,
@@ -63,10 +67,10 @@ class _MoreSheet extends StatefulWidget {
   final bool showPrivacy;
 
   @override
-  State<_MoreSheet> createState() => _MoreSheetState();
+  ConsumerState<_MoreSheet> createState() => _MoreSheetState();
 }
 
-class _MoreSheetState extends State<_MoreSheet> {
+class _MoreSheetState extends ConsumerState<_MoreSheet> {
   _Step _step = _Step.menu;
   bool _back = false;
 
@@ -82,6 +86,13 @@ class _MoreSheetState extends State<_MoreSheet> {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     void toMenu() => _go(_Step.menu, back: true);
+    // Se miran desde que se abre la hoja: al confirmar ya se saben.
+    final devices = widget.canStopSync
+        ? ref.watch(familyDeviceRowsProvider)
+        : null;
+    final recovery = widget.canStopSync
+        ? ref.watch(recoveryStatusProvider)
+        : null;
     final backLabel = l10n.backTo(l10n.devicesMore);
     const buttonShape = RoundedRectangleBorder(
       borderRadius: RegalosShape.button,
@@ -168,7 +179,12 @@ class _MoreSheetState extends State<_MoreSheet> {
           ),
           padded([
             Text(
-              l10n.syncStopConfirmBody,
+              syncStopBody(
+                l10n,
+                recovery: recovery!,
+                rows: devices!.value,
+                rowsKnown: devices.hasValue,
+              ),
               style: t.styles.body.copyWith(color: t.textSecondary),
             ),
             const SizedBox(height: 16),

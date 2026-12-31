@@ -453,9 +453,12 @@ Future<OpenedCommonEnvelopeV4> _open(
       (expectedRevision != null && header.revision != expectedRevision)) {
     throw const EnvelopeAuthException('escritor o revisión inesperados');
   }
-  final doc = decodeFamilyDocBody(
-    body,
-    expectedListId: header.listId,
-  ).commonBoundary(format: kCommonEnvelopeV4Version, purpose: purpose);
+  final doc = decodeFamilyDocBody(body, expectedListId: header.listId)
+      .commonBoundary(
+        format: kCommonEnvelopeV4Version,
+        purpose: purpose,
+        // Sync compares the received version with its repair before publishing.
+        repairDerivedRecords: purpose != FamilyDocPurpose.sync,
+      );
   return OpenedCommonEnvelopeV4._(header, doc, candidate);
 }

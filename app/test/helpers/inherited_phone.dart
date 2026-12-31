@@ -15,6 +15,7 @@ import 'package:regalos/features/family/data/generation_storage.dart';
 import 'package:regalos/features/family/data/storage.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
 
+import 'historical_family_data.dart';
 import 'memory_stores.dart';
 
 const kInheritedList = 'AAAAAAAAAAAAAAAAAAAAAg';
@@ -83,6 +84,8 @@ class FaultySecrets extends MemorySecretStore implements ListableSecretStore {
 class FaultyFiles extends MemoryFileStore {
   StorageFault? fault;
   Duration readDelay = Duration.zero;
+  final Set<String> silentOnce = {};
+  final Set<String> silent = {};
 
   @override
   Future<List<String>> listNames() async {
@@ -94,7 +97,9 @@ class FaultyFiles extends MemoryFileStore {
   Future<Uint8List?> read(String name) async {
     fault?.call('read', name);
     if (readDelay > Duration.zero) await Future<void>.delayed(readDelay);
-    return super.read(name);
+    return silent.contains(name) || silentOnce.remove(name)
+        ? null
+        : super.read(name);
   }
 
   @override
@@ -195,11 +200,12 @@ class InheritedPhone {
   };
 }
 
-/// The real layout of 1.0.15 (or of 1.0.16, with [v1016]), byte for byte.
+/// The legacy storage layouts used by the index publication tests.
 Future<InheritedPhone> inheritedPhone(
   InheritedLayout layout, {
   bool v1016 = false,
   bool document = true,
+  bool populated = false,
   String listId = kInheritedList,
   String? documentList,
 }) async {
@@ -249,6 +255,30 @@ Future<InheritedPhone> inheritedPhone(
   phone.files.files[kInstallMarkerFileName] = Uint8List(0);
   phone.files.files['review.json'] = Uint8List.fromList([42, 0, 6]);
   if (document) {
+    final stamp = populated
+        ? '001798113600000-0000-$kInheritedNode'
+        : '000000000000001-0000-$kInheritedNode';
+    final collections = <String, Map<String, Object?>>{};
+    void put(String collection, String id, Map<String, Object?> fields) {
+      (collections[collection] ??= {})[id] = {
+        for (final entry in fields.entries) entry.key: [entry.value, stamp],
+      };
+    }
+
+    put('recipients', 'aritz', {
+      'name': 'Aritz',
+      'colorIndex': 0,
+      'archived': false,
+    });
+    if (populated) {
+      for (final (collection, id, fields) in historicalRecords) {
+        put(collection, id, fields);
+      }
+      put('gifts', 'kite', historicalSurprise);
+      put('gifts', 'discarded', {'deleted': true});
+      put('wishes', 'skates', historicalWish);
+      put('wishes', 'discarded-wish', {'deleted': true});
+    }
     // RGD1 from both release commits: header, 12-byte nonce, JSON ciphertext
     // and 16-byte tag, with regalos-doc:v1 as associated data.
     final box = await AesGcm.with256bits().encrypt(
@@ -256,13 +286,7 @@ Future<InheritedPhone> inheritedPhone(
         jsonEncode({
           'v': 1,
           'listId': documentList ?? listId,
-          'c': {
-            'people': {
-              'aritz': {
-                'name': ['Aritz', '000000000000001-0000-$kInheritedNode'],
-              },
-            },
-          },
+          'c': collections,
         }),
       ),
       nonce: Uint8List(12),

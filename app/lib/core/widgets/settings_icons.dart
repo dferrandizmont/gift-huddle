@@ -5,7 +5,7 @@ import 'stroke_icon.dart';
 import 'svg_path.dart';
 
 /// Los iconos de las filas de Ajustes, de «Móviles de la familia» y de
-/// «Copia de seguridad». Todos sobre la rejilla de 24.
+/// «Copia para otro móvil». Todos sobre la rejilla de 24.
 abstract final class SettingsIcons {
   static final StrokeIconBuilder people = svgIcon(const [
     'M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0',

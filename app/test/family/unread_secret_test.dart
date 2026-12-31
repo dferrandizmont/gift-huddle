@@ -368,7 +368,7 @@ void main() {
 
       final p = await phone();
       expect(
-        await clearKeychainOnFreshInstall(
+        await recognizeInstallation(
           prefs: await mockPrefs(),
           files: files,
           wipeSecureStorage: () async {
@@ -376,7 +376,9 @@ void main() {
             await secrets.eraseAllSecrets();
           },
         ),
-        wiped,
+        wiped
+            ? InstallationRecognition.cleaned
+            : InstallationRecognition.pending,
       );
       if (wiped) {
         expect(secrets.values, isEmpty);

@@ -1361,7 +1361,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get syncStopConfirmBody =>
-      'This phone will stop sending and receiving changes. The other phones will keep syncing with each other. If no other phone or web app has access to the group, the app will delete the encrypted sync copy. Each phone will keep its data. To sync again, reconnect this phone to another phone in the group.';
+      'This phone will stop sending and receiving changes. The other phones will keep syncing with each other. If no other phone, and no browser linked from another phone, has access to the group, the app will delete the encrypted sync copy. Each phone will keep its data. To sync again, reconnect this phone to another phone in the group.';
+
+  @override
+  String get syncStopRecoveryNote =>
+      'This phone\'s recovery code will stop working.';
+
+  @override
+  String get syncStopWebsNote =>
+      'The browsers you linked with this phone will be disconnected.';
 
   @override
   String get syncStopDone => 'Sync turned off.';
@@ -1900,8 +1908,8 @@ class AppLocalizationsEn extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count ideas from last year',
-      one: '$count idea from last year',
+      other: '$count ideas from previous years',
+      one: '$count idea from a previous year',
     );
     return '$_temp0';
   }
@@ -2108,7 +2116,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String giftDeletedNotice(String name) {
-    return '\"$name\" deleted';
+    return 'Gift “$name” deleted';
   }
 
   @override
@@ -2151,7 +2159,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsArchive => 'Archive';
 
   @override
-  String get settingsBackup => 'Backup';
+  String get settingsBackup => 'Copy for another phone';
 
   @override
   String get settingsAboutApp => 'About Gift Huddle';
@@ -2176,11 +2184,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllConfirmRecovery =>
-      'The recovery code created on this phone will stop working and will no longer recover the list.';
+      'The recovery code created on this phone stops working once the server confirms this phone has left. Until then it may still give access to the list.';
 
   @override
   String get eraseAllConfirmServer =>
-      'First, this phone disconnects the web browsers you connected with it and leaves the group\'s sync. If nobody else is connected, the encrypted copy is deleted too.';
+      'First, this phone will try to disconnect the browsers you connected with it and leave the group. If nobody else is connected, the encrypted copy is deleted too. If that cannot be confirmed, the data on this phone is deleted anyway.';
 
   @override
   String get eraseAllContinue => 'Continue';
@@ -2208,15 +2216,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllStillListedGroups =>
-      'This phone may still appear under “Group phones” in one of your groups. You can remove it from another phone in that group.';
+      'This phone may still appear under “Group phones” in some of your groups, and its recovery codes, if you created any, may still work. You can remove it from another phone in that group.';
 
   @override
   String get eraseAllWebStillOpenGroups =>
-      'A web browser you connected with this phone may still be able to see the list of one of your groups.\n\nOn another phone in that group, remove this phone under “Group phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
+      'A web browser you connected with this phone may still be able to see the list of one of your groups, and its recovery codes, if you created any, may still work.\n\nOn another phone in that group, remove this phone under “Group phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
 
   @override
   String get eraseAllConfirmRecoveryGroups =>
-      'The recovery codes created on this phone will stop working and can no longer be used to recover the lists.';
+      'The recovery codes created on this phone stop working once the server confirms this phone has left. Until then they may still give access to the lists.';
 
   @override
   String get eraseAllFailed => 'Not everything could be deleted. Try again.';
@@ -2405,12 +2413,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String connectionHelpInviteBody(
-    String paste,
     String share,
     String more,
+    String other,
+    String paste,
+    String first,
     String join,
   ) {
-    return 'Copy it and, in the app, use \"$paste\" (under $share, $more). On a freshly installed phone: \"$join\".';
+    return 'Copy the link. If you already have a group, go to $share › $more › $other › $paste. If you just installed the app, choose $first › $join.';
   }
 
   @override
@@ -2493,24 +2503,24 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get backupSubtitle =>
-      'An encrypted .gifthuddle file that leaves out secret gifts and purchase plans.';
+      'Moves the list to a phone already in the group. It cannot recover it if you lose this phone.';
 
   @override
   String get backupSaveTitle => 'Save a copy';
 
   @override
   String get backupSaveHint =>
-      'An encrypted .gifthuddle file, wherever you like.';
+      'An encrypted .gifthuddle file that leaves out secret gifts and purchase plans.';
 
   @override
-  String get backupRestoreTitle => 'Restore a copy';
+  String get backupRestoreTitle => 'Open a copy';
 
   @override
   String get backupRestoreHint => 'From a file or from the clipboard.';
 
   @override
   String get backupRestoreSubtitle =>
-      'The copy is merged with the list on this phone. Nothing is lost.';
+      'The copy is merged with your list. The most recent change is kept, and deletions apply too.';
 
   @override
   String get backupPasteTitle => 'Paste from the clipboard';
@@ -2525,6 +2535,43 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get backupNote =>
       'The copy is encrypted with the group key. You can only open it on a phone that is already part of the group.';
+
+  @override
+  String incomingRejectedTitle(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Open the copies again',
+      one: 'Open the copy again',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String incomingRejectedBody(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count copies could not be received. Open them again from where you got them.',
+      one: 'A copy could not be received. Open it again from where you got it.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get backupRecoveryHint =>
+      'To get the list back if you lose your phone.';
+
+  @override
+  String get copyMergeTitle => 'Merge the copy into your list?';
+
+  @override
+  String get copyMergeBody =>
+      'The most recent change to each item is kept. Its deletions apply too, so gifts or people may be removed from your list.';
+
+  @override
+  String get copyMergeConfirm => 'Merge';
 
   @override
   String get pairingV2Preparing => 'Getting the connection ready…';
@@ -2636,13 +2683,19 @@ class AppLocalizationsEn extends AppLocalizations {
       'Each phone connects again with \"Connect another phone\" by comparing a code.';
 
   @override
+  String get replacedAccessTitle => 'The previous access may still be active';
+
+  @override
+  String get replacedAccessBody =>
+      'It is not confirmed as disconnected yet. Its browsers and recovery code may still work.';
+
+  @override
   String pairingV2ClaimTitle(String name) {
     return 'Is the other phone $name\'s?';
   }
 
   @override
-  String get pairingV2ClaimBody =>
-      'Only confirm if this is their phone. The app will show them surprises for others and hide their own.';
+  String get pairingV2ClaimBody => 'Confirm only if it is their phone.';
 
   @override
   String pairingV2ClaimYes(String name) {
@@ -2955,6 +3008,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get webGateUnlockConnectionError => 'Can\'t connect to Gift Huddle.';
+
+  @override
+  String get webGateUnlockServerDown =>
+      'Gift Huddle is not responding right now. Try again in a moment.';
 
   @override
   String webGateAttemptsLeft(int count) {
@@ -4712,6 +4769,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Choose the file you saved when you created the code. It ends in .gifthuddle.';
 
   @override
+  String get recoveryFileProblemCopyTitle => 'This is a copy for another phone';
+
+  @override
+  String get recoveryFileProblemCopyBody =>
+      'It cannot recover the list: it only opens on a phone already in the group. Here you need the recovery file or the 24-word code.';
+
+  @override
   String get recoveryFileProblemNewerTitle => 'File from a newer version';
 
   @override
@@ -4849,7 +4913,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'If the other phone is far away, paste the link you received.';
 
   @override
-  String get obRestoreBackup => 'Restore a copy';
+  String get obRestoreBackup => 'Recover a list';
 
   @override
   String get obRestoreBackupHint => 'Choose how to restore your list.';
@@ -5057,6 +5121,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String pairingV2HostCompareFor(String name) {
     return 'You are connecting $name\'s phone.';
   }
+
+  @override
+  String pairingV2Access(String name) {
+    return 'They will be able to see and change everyone else\'s gifts, including prices. Gifts for $name will not show on their phone.';
+  }
+
+  @override
+  String get pairingV2AccessAll =>
+      'They will be able to see and change the whole list, with everyone\'s gifts and prices.';
 
   @override
   String get pairingV2HostUpdateHint =>
@@ -5780,7 +5853,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllStillListedBody =>
-      'This phone may still appear under “Group phones”. You can remove it from another phone in the group.';
+      'This phone may still appear under “Group phones”, and its recovery code, if you created one, may still work. You can remove it from another phone in the group.';
 
   @override
   String get giftsReconnectTitle => 'Connect this phone again';
@@ -5842,7 +5915,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllWebStillOpenBody =>
-      'A web browser you connected with this phone may still be able to see the list.\n\nOn another phone in the group, remove this phone under “Group phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
+      'A web browser you connected with this phone may still be able to see the list, and the recovery code, if you created one, may still work.\n\nOn another phone in the group, remove this phone under “Group phones”. Then, in that browser, open Settings and choose “Forget this computer”.';
 
   @override
   String get recoveryProblemRotationCancelledTitle =>
@@ -5972,7 +6045,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pendingBefore => 'Left over from before';
 
   @override
-  String get oldIdeasTitle => 'Last year\'s ideas';
+  String get oldIdeasTitle => 'Ideas from previous years';
 
   @override
   String oldIdeasMoveAll(int year) {
@@ -6303,7 +6376,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get groupsRemoveNoCodeOthers =>
-      'This group has no recovery code. To have it here again, someone will need to invite you from another phone.';
+      'This phone has no recovery code for this group. To rejoin, you will need an invitation from another phone that is still connected.';
+
+  @override
+  String get groupsRemoveLastPhone =>
+      'This is the last phone in the group. Any browsers you connected with it will also be disconnected. Removing the group permanently deletes the list.';
+
+  @override
+  String get groupsRemoveMaybeLast =>
+      'If no other phone has this group, its people and gifts are lost forever.';
 
   @override
   String get groupsRemoveNoCodeUnknown =>
@@ -6364,7 +6445,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get groupsImportHint =>
-      'Check which group it goes to. Groups aren\'t mixed.';
+      'Check which group it goes to. The copy may change or delete things on its list.';
 
   @override
   String get groupsImportWrongGroup => 'This copy isn\'t from this group';
@@ -6478,7 +6559,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get eraseAllConfirmGroupsServer =>
-      'First, this phone disconnects the web browsers you connected with it and leaves the sync of each group. If nobody else is connected to one of them, its encrypted copy is deleted too.';
+      'First, this phone will try to disconnect the browsers you connected with it and leave each group. If nobody else is connected to one of them, its encrypted copy is deleted too. If that cannot be confirmed, the data on this phone is deleted anyway.';
 
   @override
   String get groupsSeeProblem => 'See what\'s wrong';
@@ -6610,6 +6691,23 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String groupsAccessWithBrowsers(int phones, int browsers) {
+    String _temp0 = intl.Intl.pluralLogic(
+      phones,
+      locale: localeName,
+      other: '$phones phones',
+      one: '1 phone',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      browsers,
+      locale: localeName,
+      other: '$browsers browsers',
+      one: '1 browser',
+    );
+    return '$_temp0 and $_temp1 have access';
+  }
+
+  @override
   String get groupsNotThisGroup => 'Not this group';
 
   @override
@@ -6732,4 +6830,85 @@ class AppLocalizationsEn extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get inviteUnsavedTitle => 'You have unsaved changes';
+
+  @override
+  String get inviteUnsavedBody =>
+      'Save or discard it to open the invitation. If you keep editing, it opens when you finish.';
+
+  @override
+  String get groupUnsavedBody =>
+      'Save or discard it before going to another group.';
+
+  @override
+  String get budgetFromLastYear => 'Limit from the previous celebration';
+
+  @override
+  String budgetFromYear(String year) {
+    return 'Limit from $year';
+  }
+
+  @override
+  String get editorSuggested => 'Suggestion';
+
+  @override
+  String get giftAmountNotCounted =>
+      'This amount doesn\'t count towards household spending yet.';
+
+  @override
+  String purchaseOnlyIdeas(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count ideas',
+      one: '$count idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String repartoCellIdeas(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'ideas',
+      one: 'idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String purchaseToBuyIdeas(int toBuy, int ideas) {
+    String _temp0 = intl.Intl.pluralLogic(
+      ideas,
+      locale: localeName,
+      other: '$toBuy to buy · $ideas ideas',
+      one: '$toBuy to buy · $ideas idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String personCompletionDoneIdeas(String occasion, int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Everything bought for $occasion · $count ideas',
+      one: 'Everything bought for $occasion · $count idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get groupsSelfNameHint =>
+      'Gifts for you stay hidden on this phone. To change who you are, you\'ll need to leave the group and join again.';
+
+  @override
+  String get accentVispera => 'Víspera';
+
+  @override
+  String get visperaUnlocked =>
+      'Víspera theme on. You can change it in Appearance.';
 }

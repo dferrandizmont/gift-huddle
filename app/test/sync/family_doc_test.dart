@@ -20,6 +20,68 @@ void main() {
   HlcClock clockAt(String node) => HlcClock(node: node);
 
   group('documento', () {
+    test('late plans are emptied for a deleted person, in either order', () {
+      final seed = FamilyDoc.empty('list-1')
+          .set(clockAt('aaaa'), 'recipients', 'nora', {'name': 'Nora'})
+          .set(clockAt('aaaa'), 'wishes', 'wish', {'recipientId': 'nora'});
+      final removed = seed.delete(clockAt('aaaa'), 'recipients', 'nora');
+      final reserved = seed.set(clockAt('bbbb'), 'wishPlans', 'plan', {
+        'recipientId': 'nora',
+        'wishId': 'wish',
+        'title': 'Libro',
+        'url': 'https://example.test/libro',
+        'size': 'M',
+      });
+      final merged = removed.merge(reserved);
+      final plan = merged.record('wishPlans', 'plan')!;
+      expect(plan.isDeleted, isTrue);
+      expect(plan.hasTombstoneContent, isFalse);
+      expect(reserved.merge(removed).sameContents(merged), isTrue);
+      expect(merged.merge(reserved).sameContents(merged), isTrue);
+      final wishRemoved = seed.delete(clockAt('aaaa'), 'wishes', 'wish');
+      expect(
+        wishRemoved.merge(reserved).record('wishPlans', 'plan')!['title'],
+        'Libro',
+      );
+    });
+
+    test('late plan deletion is associative across independent removals', () {
+      final seed = FamilyDoc.empty('list-1')
+          .set(clockAt('seed'), 'recipients', 'nora', {'name': 'Nora'});
+      final a = seed.delete(clockAt('aaaa'), 'recipients', 'nora');
+      final b = seed.delete(
+        HlcClock(node: 'bbbb', last: a.maxStamp),
+        'recipients',
+        'nora',
+      );
+      final c = seed.set(clockAt('cccc'), 'wishPlans', 'plan', {
+        'recipientId': 'nora',
+        'title': 'Libro',
+      });
+      final merged = c.merge(a).merge(b);
+      expect(merged.sameContents(c.merge(a.merge(b))), isTrue);
+      expect(merged.sameContents(c.merge(b).merge(a)), isTrue);
+      final plan = merged.record('wishPlans', 'plan')!;
+      expect(plan.isDeleted, isTrue);
+      expect(plan.hasTombstoneContent, isFalse);
+
+      final explicit = c.delete(
+        HlcClock(node: 'cccc', last: c.maxStamp),
+        'wishPlans',
+        'plan',
+      );
+      final deletion = explicit
+          .record('wishPlans', 'plan')!
+          .field(kDeletedField);
+      expect(
+        merged
+            .merge(explicit)
+            .record('wishPlans', 'plan')!
+            .field(kDeletedField),
+        deletion,
+      );
+    });
+
     test('escribe campos y los vuelve a leer', () {
       final clock = clockAt('aaaa');
       var doc = FamilyDoc.empty('list-1');

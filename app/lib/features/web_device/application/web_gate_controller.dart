@@ -46,6 +46,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
     this.cancelTransport,
     this.withdrawInvite,
     this.candidateChanged,
+    this.engineStateChanged,
     SessionClock? clock,
     this.pairingOrigin = kWebPairingOrigin,
     this.pairingWatchdog = const Duration(seconds: 30),
@@ -108,7 +109,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
   final SyncV2Transport Function() transport;
   final void Function(WebSyncEngine) createContainer;
   final void Function() disposeContainer;
-  final void Function()? cancelTransport, candidateChanged;
+  final void Function()? cancelTransport, candidateChanged, engineStateChanged;
   final String pairingOrigin;
   final V2WithdrawInvite? withdrawInvite;
 
@@ -337,7 +338,9 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
 
   Future<void> _prepareEngine() async {
     final captured = session.generation;
-    final next = WebSyncEngine(
+    var lastCandidateRevision = 0;
+    late final WebSyncEngine next;
+    next = WebSyncEngine(
       transport: transport(),
       isVisible: () => session.visible,
       vault: vault,
@@ -350,7 +353,13 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
         session.secretsChanged();
         if (!session.accept(captured)) return;
         if (session.state == WebSessionState.abierta) _showFamilyAccess();
-        if (_hasFamilyContainer) candidateChanged?.call();
+        final revision = next.candidateRevision;
+        final changed = revision != lastCandidateRevision;
+        lastCandidateRevision = revision;
+        if (_hasFamilyContainer) {
+          engineStateChanged?.call();
+          if (changed) candidateChanged?.call();
+        }
       },
       onDisconnected: () {
         if (_disposed || captured != session.generation) return;
@@ -434,6 +443,7 @@ class WebGateController extends ChangeNotifier implements WebGateActions {
         WebGateUnlock(
           takeover: _useHere,
           wrongPin: e.failure == GuardFailure.wrongPin,
+          serverUnavailable: e.failure == GuardFailure.serverUnavailable,
           attemptsLeft: e.left,
           retryAfter: e.retryAfter,
         ),

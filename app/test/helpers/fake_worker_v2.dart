@@ -18,6 +18,7 @@ import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../web_device/fake_guard_server.dart';
+import 'memory_recovery_transport.dart';
 
 /// El Worker v2 falso, en memoria y al nivel de HTTP: imita las rutas, los
 /// códigos y el orden total de `server/src/list-v2-object.ts` (credencial por
@@ -28,7 +29,15 @@ import '../web_device/fake_guard_server.dart';
 /// y los cupos de 24 h de fichas y altas). Así las pruebas pasan por el
 /// cliente de verdad ([SyncV2Client]) y su lectura de cabeceras y códigos.
 class FakeWorkerV2 {
+  FakeWorkerV2({DateTime Function()? recoveryNow})
+    : _recoveryNow = recoveryNow ?? clock.now;
+
+  final DateTime Function() _recoveryNow;
   final guard = FakeGuardServer(now: clock.now);
+  late final recoveries = MemoryRecoveryTransport(
+    now: _recoveryNow,
+    onClaim: replaceRecoveryCredential,
+  );
   final Map<String, _List> _lists = {};
 
   /// As the Workers before the header, that never say who asked.
@@ -176,7 +185,7 @@ class FakeWorkerV2 {
     bool advanceVersion = false,
   }) {
     final list = _lists[syncId]!;
-    list.credentials.add(
+    list.addCredential(
       _Credential(
         deviceId,
         _verifier(credential),
@@ -531,7 +540,7 @@ class FakeWorkerV2 {
       list = _lists[syncId] = _List(this, syncId);
       list.minCommonFormat = min;
       list.commonMode = mode;
-      list.credentials.add(_Credential(deviceId, verifier)..commonFormat = min);
+      list.addCredential(_Credential(deviceId, verifier)..commonFormat = min);
       list.version = 1;
       list.knownRecords.addAll(_List.recordHashes(body));
       list.write(body, 1);
@@ -891,6 +900,16 @@ class _List {
       if (!c.revoked && c.verifier == verifier) return c;
     }
     return null;
+  }
+
+  void addCredential(_Credential credential) {
+    server.recoveries.registerVerifier(
+      syncId,
+      credential.deviceId,
+      credential.verifier!,
+      mobile: credential.role == 'device',
+    );
+    credentials.add(credential);
   }
 
   void write(Map<String, Object?> s, int ver) {
@@ -1290,6 +1309,7 @@ class _List {
   }
 
   void _retireList() {
+    server.recoveries.retireList(syncId);
     deleted = true;
     common = '';
     registry = null;
@@ -1368,6 +1388,7 @@ class _List {
     final target = credentials.where((c) => c.deviceId == deviceId).firstOrNull;
     if (target == null) return FakeWorkerV2._err(404, 'not_found');
     if (!target.revoked) {
+      server.recoveries.revoke(syncId, target.deviceId);
       server.guard.guards.remove('$syncId/$deviceId');
       for (final c in server.guard.credentials.values) {
         if (c.syncId == syncId && c.deviceId == deviceId) c.revoked = true;
@@ -1580,7 +1601,7 @@ class _List {
       });
     }
     approvals = [...recentApprovals, clock.now()];
-    credentials.add(
+    addCredential(
       _Credential(
         i.guest!,
         i.verifier,

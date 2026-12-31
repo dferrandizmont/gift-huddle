@@ -24,8 +24,8 @@ test("maintenance config keeps all published entry points closed and binds only 
   assert.match(config, /^routes = \[\]$/m);
   assert.match(config, /^ip = "127\.0\.0\.1"$/m);
   assert.doesNotMatch(config, /^\[{1,2}(?:triggers|migrations)|^crons\s*=/m);
-  assert.equal([...config.matchAll(/^script_name = "gift-huddle-sync"$/gm)].length, 3);
-  assert.deepEqual([...config.matchAll(/^class_name = "([^"]+)"$/gm)].map((m) => m[1]), ["ListV2Object", "RecoveryLocatorObject", "StorageLedgerObject"]);
+  assert.equal([...config.matchAll(/^script_name = "gift-huddle-sync"$/gm)].length, 4);
+  assert.deepEqual([...config.matchAll(/^class_name = "([^"]+)"$/gm)].map((m) => m[1]), ["ListV2Object", "RecoveryLocatorObject", "StorageLedgerObject", "LimiterV2Object"]);
 });
 
 test("API listing follows cursors.after, deduplicates and includes objects without stored data", async () => {
@@ -105,6 +105,41 @@ test("empty and already completed inventories report completion without RPC", as
   const messages = [];
   await run([], 0, async () => assert.fail("no objects to wake"), undefined, (message) => messages.push(message));
   assert.deepEqual(messages, ["Completed 0/0"]);
+});
+
+test("retention dry run counts the validated inventory without contacting any object", async () => {
+  const messages = [];
+  await run(inventoryObjects(inventory()), 0, async () => assert.fail("dry run must not contact the listener"),
+    async () => assert.fail("dry run must not wait"), (message) => messages.push(message), { dryRun: true });
+  assert.deepEqual(messages, ["Dry run: 2 objects (ListV2Object=1, RecoveryLocatorObject=1, LimiterV2Object=0)"]);
+});
+
+test("retention inspection only contacts the read-only list route and totals unreadable states", async () => {
+  const objects = inventoryObjects(inventory(Array.from({ length: 22 }, (_, n) => id(n + 10))));
+  const targets = [], messages = [];
+  await run(objects, 0, async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:8791/inspect-retention");
+    const batch = JSON.parse(options.body).objects;
+    targets.push(...batch);
+    return Response.json({ checked: batch.length, unreadable: 1 });
+  }, async () => {}, (message) => messages.push(message), { inspect: true });
+  assert.deepEqual(targets, objects.filter(({ className }) => className === "ListV2Object"));
+  assert.equal(messages.at(-1), "Retention inspection: 2 unreadable states in 22 list objects");
+});
+
+test("a bounded run stops at its completed offset so the next run can resume", async () => {
+  const objects = inventoryObjects(inventory(Array.from({ length: 42 }, (_, n) => id(n + 10))));
+  const targets = [], messages = [];
+  const fetcher = async (_url, options) => {
+    const batch = JSON.parse(options.body).objects;
+    targets.push(...batch);
+    return Response.json({ applied: batch.length });
+  };
+  await run(objects, 0, fetcher, async () => {}, (m) => messages.push(m), { limit: 21 });
+  assert.deepEqual(messages, ["Completed 20/43", "Completed 21/43"]);
+  await run(objects, 21, fetcher, async () => {}, (m) => messages.push(m));
+  assert.equal(messages.at(-1), "Completed 43/43");
+  assert.deepEqual(targets, objects);
 });
 
 test("storage usage checks loopback and warns at exactly 50 percent", async () => {

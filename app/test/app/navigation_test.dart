@@ -103,7 +103,7 @@ void main() {
         'Bloqueo',
         'Apariencia',
         'Móviles del grupo',
-        'Copia de seguridad',
+        'Copia para otro móvil',
       ]) {
         await tester.ensureVisible(find.text(row).first);
         await tester.pump();

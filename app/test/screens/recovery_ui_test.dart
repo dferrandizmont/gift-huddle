@@ -689,7 +689,7 @@ void main() {
       phone,
     ) async {
       await pumpRegalos(tester, phone);
-      expect(find.text('Recuperar una copia'), findsOneWidget);
+      expect(find.text('Recuperar una lista'), findsOneWidget);
       await openRecover(tester);
       expect(find.text('Recuperar la lista'), findsNWidgets(2));
       expect(find.byType(TextField), findsNWidgets(24));
@@ -698,7 +698,7 @@ void main() {
       expect(tester.widget<FilledButton>(submit).onPressed, isNull);
       // Atrás vuelve a la bienvenida.
       await tapLabel(tester, 'Atrás');
-      expect(find.text('Recuperar una copia'), findsOneWidget);
+      expect(find.text('Recuperar una lista'), findsOneWidget);
     });
 
     recoveryTest('cada casilla de palabra es un único campo con su etiqueta', (
@@ -1173,7 +1173,7 @@ void main() {
           find.widgetWithText(OutlinedButton, 'Unirme a un grupo'),
         );
         final restore = tester.widget<OutlinedButton>(
-          find.widgetWithText(OutlinedButton, 'Recuperar una copia'),
+          find.widgetWithText(OutlinedButton, 'Recuperar una lista'),
         );
         expect(join.onPressed, isNull);
         expect(restore.onPressed, isNotNull);

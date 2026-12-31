@@ -5,6 +5,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,6 +19,7 @@ import 'package:regalos/features/groups/application/phone_groups.dart';
 import 'package:regalos/features/lock/application/lock_gate_state.dart';
 import 'package:regalos/features/sync/application/recovery_providers.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 
 import '../helpers/groups_harness.dart';
@@ -260,6 +262,9 @@ void main() {
       KnownGroupWay way = KnownGroupWay.open,
     }) async {
       final invite = await host.invite();
+      await phone.family
+          .read(syncControllerProvider.notifier)
+          .waitForCurrentSync();
       final before = phone.bytes(
         where: (name) =>
             !name.contains('family.operations') &&
@@ -481,6 +486,42 @@ void main() {
       await phone.nothingHalfway();
     });
 
+    test(
+      'an impossible pending reveal keeps the same invitation across restart',
+      () async {
+        final host = await HostPhone.start(worker);
+        final phone = await one();
+        final invite = await host.invite();
+        worker.replaceResponse = (method, uri) =>
+            method == 'GET' && uri.path == '/v2/invites/$invite/result'
+            ? SyncResponse(
+                202,
+                {},
+                utf8.encode('{"status":"pending","reveal":{}}'),
+              )
+            : null;
+        await phone.ask(invite);
+        await eventually(
+          () => phone.joining.notReady || phone.told.reserved == 0,
+        );
+        expect(phone.told.reserved, 1);
+        expect(phone.joining.notReady, isTrue);
+        final before = phone.bytes(where: (name) => name.contains('join'));
+        expect(before, isNotEmpty);
+        await phone.kill();
+        expect(phone.bytes(where: (name) => name.contains('join')), before);
+        worker.replaceResponse = null;
+        await phone.start();
+        phone.join.watch();
+        await phone.joinReaches(GroupJoinPhase.compare);
+        phone.join.confirmCode();
+        await host.approve();
+        await phone.joinReaches(GroupJoinPhase.done);
+        await phone.nothingHalfway();
+        expect(phone.told.groups, hasLength(2));
+      },
+    );
+
     test('without network it waits, and says so', () async {
       final host = await HostPhone.start(worker);
       final phone = await one();
@@ -495,6 +536,57 @@ void main() {
       await phone.joinReaches(GroupJoinPhase.done);
       expect(phone.joining.notReady, isFalse);
     });
+
+    test(
+      'edge errors after approval keep the same journal across restarts',
+      () async {
+        final host = await HostPhone.start(worker);
+        final phone = await one();
+        final invite = await host.invite();
+        await phone.ask(invite);
+        await phone.joinReaches(GroupJoinPhase.compare);
+        phone.join.confirmCode();
+        await phone.phone.published;
+        await phone.kill();
+        await host.approve();
+        final before = phone.bytes(where: (name) => name.contains('join'));
+        expect(before, isNotEmpty);
+
+        for (final route in ['checkpoint', 'result']) {
+          for (final (status, body) in [
+            (401, '<html>'),
+            (403, '<html>'),
+            (404, '<html>'),
+            (401, '{"error":'),
+            (200, '{"truncated":'),
+          ]) {
+            worker.replaceResponse = (method, uri) =>
+                method == 'GET' && uri.path == '/v2/invites/$invite/$route'
+                ? SyncResponse(status, {}, utf8.encode(body))
+                : null;
+            await phone.start();
+            await eventually(
+              () =>
+                  phone.joining.notReady ||
+                  phone.told.notice is GroupJoinLostNotice,
+              reason: '$status on $route',
+            );
+            expect(phone.joining.notReady, isTrue, reason: '$status on $route');
+            expect(phone.told.reserved, 1);
+            await phone.kill();
+            expect(phone.bytes(where: (name) => name.contains('join')), before);
+          }
+        }
+        worker.replaceResponse = null;
+        await phone.start();
+        await eventually(
+          () => phone.told.groups.length == 2,
+          reason: 'joined once',
+        );
+        await phone.nothingHalfway();
+        expect(phone.people, {'Leo'});
+      },
+    );
 
     test(
       'the invitation is gone while the app was closed: its place is free',

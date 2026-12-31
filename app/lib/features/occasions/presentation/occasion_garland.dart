@@ -5,47 +5,89 @@ import 'package:flutter/material.dart';
 import '../../../core/theme/occasion_theme.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/theme/vispera.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
+import '../../../core/widgets/vispera_icons.dart';
 
-/// Los tres motivos de la guirnalda de una ocasión.
-enum GarlandMotif {
-  /// Cumpleaños: regalo, pastel y globo.
-  birthday,
+/// Los tres motivos de la guirnalda de una ocasión ([values]) y, con
+/// Víspera, los de las demás.
+@immutable
+class GarlandMotif {
+  const GarlandMotif._(this.name, this.icons, this.cardIcon);
 
-  /// Navidad (Papá Noel y Tió): copo, abeto y reno.
-  christmas,
+  final String name;
 
-  /// Reyes: corona, estrella y pieza de rey.
-  kings;
-
-  /// Los tres iconos de Tabler, de izquierda a derecha.
-  List<StrokeIconBuilder> get icons => switch (this) {
-    GarlandMotif.birthday => [tablerGift, tablerCake, tablerBalloon],
-    GarlandMotif.christmas => [
-      tablerSnowflake,
-      tablerChristmasTree,
-      tablerDeer,
-    ],
-    GarlandMotif.kings => [tablerCrown, tablerStar, tablerChessKing],
-  };
+  /// Los tres iconos, de izquierda a derecha.
+  final List<StrokeIconBuilder> icons;
 
   /// El icono de la tarjeta de cuenta atrás: el abeto de Navidad, la corona de
   /// Reyes y el pastel de los cumpleaños.
-  StrokeIconBuilder get cardIcon => switch (this) {
-    GarlandMotif.birthday => tablerCake,
-    GarlandMotif.christmas => tablerChristmasTree,
-    GarlandMotif.kings => tablerCrown,
+  final StrokeIconBuilder cardIcon;
+
+  /// Cumpleaños: regalo, pastel y globo.
+  static final GarlandMotif birthday = GarlandMotif._('birthday', [
+    tablerGift,
+    tablerCake,
+    tablerBalloon,
+  ], tablerCake);
+
+  /// Navidad (Papá Noel y Tió): copo, abeto y reno.
+  static final GarlandMotif christmas = GarlandMotif._('christmas', [
+    tablerSnowflake,
+    tablerChristmasTree,
+    tablerDeer,
+  ], tablerChristmasTree);
+
+  /// Reyes: corona, estrella y pieza de rey.
+  static final GarlandMotif kings = GarlandMotif._('kings', [
+    tablerCrown,
+    tablerStar,
+    tablerChessKing,
+  ], tablerCrown);
+
+  /// El icono suelto de una ocasión ya resuelta para Víspera (el central de su
+  /// guirnalda), o `null` si no tiene. Lo usa el tablero de la web.
+  static StrokeIconBuilder? iconOf(OccasionTheme look) =>
+      forTheme(look)?.cardIcon;
+
+  /// Los del diseño normal.
+  static final List<GarlandMotif> values = [birthday, christmas, kings];
+
+  static final Map<String, GarlandMotif> _vispera = {
+    for (final entry in kVisperaGarlands.entries)
+      entry.key: GarlandMotif._(entry.key, entry.value, entry.value[1]),
+    for (final entry in kVisperaCustomIcons.entries)
+      'custom-${entry.key}': GarlandMotif._('custom-${entry.key}', [
+        tablerGift,
+        entry.value,
+        tablerBalloon,
+      ], entry.value),
   };
 
   /// El motivo de un tema de ocasión, o `null` si no tiene guirnalda (el
-  /// resto de celebraciones siguen con su filete).
-  static GarlandMotif? forTheme(OccasionTheme? theme) => switch (theme?.id) {
-    'birthday' => GarlandMotif.birthday,
-    'christmas' || 'tio' => GarlandMotif.christmas,
-    'kings' => GarlandMotif.kings,
-    _ => null,
-  };
+  /// resto de celebraciones siguen con su filete). Con el tema ya resuelto de
+  /// Víspera la tienen todas, cada una con sus iconos; el Tió deja de
+  /// compartir la de Navidad y «Otra» lleva el suyo.
+  static GarlandMotif? forTheme(OccasionTheme? theme) {
+    if (theme != null && theme.palette is VisperaTone) {
+      if (theme.id.startsWith('custom-')) {
+        final icon = kOccasionIcons.entries
+            .where((e) => e.value == theme.icon)
+            .firstOrNull
+            ?.key;
+        return _vispera['custom-${icon ?? kDefaultOccasionIcon}'];
+      }
+      final own = _vispera[theme.id];
+      if (own != null) return own;
+    }
+    return switch (theme?.id) {
+      'birthday' => birthday,
+      'christmas' || 'tio' => christmas,
+      'kings' => kings,
+      _ => null,
+    };
+  }
 }
 
 /// Guirnalda espaciada de una ocasión: una línea que se desvanece por los

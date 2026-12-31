@@ -74,7 +74,10 @@ class GroupPlate extends ConsumerWidget {
       for (final r in ref.watch(recipientsProvider))
         if (!r.archived) r,
     ];
-    final others = watchGroups(context, ref)?.open.otherDevices;
+    final open = watchGroups(context, ref)?.open;
+    final phones = open?.otherPhones;
+    // Los navegadores se cuentan aparte: no son otro móvil.
+    final browsers = (open?.otherDevices ?? 0) - (phones ?? 0);
     final small = t.styles.meta.copyWith(color: t.textOnSoft);
     return Padding(
       padding: padding,
@@ -145,9 +148,17 @@ class GroupPlate extends ConsumerWidget {
                         ),
                       ],
                     ),
-                    if (others != null) ...[
+                    if (phones != null) ...[
                       const SizedBox(height: 4),
-                      Text(l10n.groupsAccessPhones(others + 1), style: small),
+                      Text(
+                        browsers > 0
+                            ? l10n.groupsAccessWithBrowsers(
+                                phones + 1,
+                                browsers,
+                              )
+                            : l10n.groupsAccessPhones(phones + 1),
+                        style: small,
+                      ),
                     ],
                   ],
                 ],

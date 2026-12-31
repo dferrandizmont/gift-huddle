@@ -1,8 +1,9 @@
 import type { RpcStub } from "cloudflare:workers";
 import type { AuthenticatedBody } from "./authenticated-body";
 import { ListStorageBudget, ListTooLarge, StorageBlocksNeeded } from "./list-storage-budget";
+import { isSealedRowReference, RowReportAddresses } from "./row-report-address";
 import { clientKey48 } from "./ip";
-import { rowRetryAfter, type RowReports, type RowStatus } from "./daily-row-budget";
+import { ROW_DAY_MS, rowDay, rowRetryAfter, unpackRowReports, type RowMigrationCharge, type RowReport, type RowReports, type RowStatus, type StoredRowReports } from "./daily-row-budget";
 import { euNamespace, localhostRequest } from "./eu-namespace";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
@@ -76,6 +77,11 @@ import {
 
 type Counter = { start: number; count: number };
 class RowsLimited extends Error {}
+class RowsUnavailable extends Error {}
+class InvalidRowReference extends Error {}
+class StorageUnavailable extends Error {}
+const rowsUnavailable = (retryAfter = "5") => err(503, "row_counter_unavailable", { "Retry-After": retryAfter });
+const creationRetryAfter = () => String(30 + Math.floor(Math.random() * 31));
 /** `verifier` is SHA-256 of the service credential; null once revoked. */
 type Credential = {
   createdAt?: number;
@@ -126,7 +132,7 @@ type Meta = {
   incomingRenewal?: IncomingRenewal;
   storedBytes?: number;
   rowBudget?: { day: number; written: number };
-  rowReports?: RowReports;
+  rowReports?: StoredRowReports;
   syncId: string;
   version: number;
   /** The creator's first verified record, which bootstraps signed registry approval. */
@@ -182,6 +188,13 @@ export type PurgeCandidate = {
 const isRetired = (s: Stored): s is typeof RETIRED => s !== null && "retired" in s;
 const MARKER_TEXT = JSON.stringify(RETIRED);
 const RETIRED_UNTIL = "retiredUntil";
+/** What a retirement leaves on purpose, in any format: never a list. */
+const retirementMarker = (raw: string): boolean => {
+  try {
+    const v: unknown = JSON.parse(raw);
+    return object(v) && (v.retired === true || v.retiring === true || v.deleted === true);
+  } catch { return false; }
+};
 // An upper bound on activity: renewal must never exclude someone before 72 h.
 const activityHour = (time: number): number => Math.ceil(time / TOUCH_INTERVAL_MS) * TOUCH_INTERVAL_MS;
 const strings = (v: unknown): boolean => Array.isArray(v) && v.every((x) => typeof x === "string");
@@ -502,13 +515,29 @@ export class ListV2Object extends DurableObject<Env> {
       await this.ctx.storage.put("storageLedger", { blocks: saved?.blocks ?? 0, pending: true });
       await this.armLedgerRetry();
       await this.ledger().set(this.ctx.id.toString(), blocks, true);
-      if (blocks) await this.ctx.storage.put("storageLedger", { blocks });
-      else await this.ctx.storage.delete("storageLedger");
       const m = this.stored();
+      if (blocks) await this.ctx.storage.put("storageLedger", { blocks });
+      else if (m !== null || !await this.cleanEmptyCreation()) await this.ctx.storage.delete("storageLedger");
       const next = m && !isRetired(m) ? this.nextAlarm(m) : await this.ctx.storage.get<number>(RETIRED_UNTIL);
       if (next !== undefined) await this.scheduleAlarm(saved?.pending ? next : Math.min(previousAlarm ?? next, next));
     }
     this.ledgerBlocks = blocks;
+  }
+
+  /** Called under the list lock. The ledger key can be erased only after release. */
+  private async cleanEmptyCreation(): Promise<boolean> {
+    const storage = this.ctx.storage;
+    if (this.rawState() !== null) return false;
+    const keys = await storage.list({ limit: 2 });
+    keys.delete("storageLedger");
+    // Keep historical accounting and any outstanding release queues.
+    if (keys.size || this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 4) <> '_cf_' AND substr(name, 1, 7) <> 'sqlite_' LIMIT 1").toArray().length) return false;
+    // Touching the alarm last would recreate the metadata table.
+    await storage.deleteAlarm();
+    await storage.deleteAll();
+    this.budget = new ListStorageBudget(storage);
+    this.rowRetryAt = undefined;
+    return true;
   }
   private async withLedger<T>(run: () => Promise<T>): Promise<T> {
     const saved = await this.ctx.storage.get<{ blocks: number; pending?: boolean }>("storageLedger");
@@ -541,15 +570,15 @@ export class ListV2Object extends DurableObject<Env> {
   private async reserveBlocks(blocks: number): Promise<void> {
     await this.ctx.storage.put("storageLedger", { blocks: this.ledgerBlocks ?? 0, pending: true });
     await this.armLedgerRetry();
-    if (!await this.ledger().set(this.ctx.id.toString(), blocks)) throw new ListTooLarge();
+    const reserved = await this.ledger().set(this.ctx.id.toString(), blocks).catch(() => false);
+    if (!reserved) throw new StorageUnavailable();
     this.ledgerBlocks = blocks;
   }
 
   // ---- storage ----------------------------------------------------------------
 
   /** Read-only: probing an unknown syncId never creates a schema. */
-  private stored(): Stored {
-    const raw = this.rawState();
+  private stored(raw = this.rawState()): Stored {
     if (raw === null) return null;
     let parsed: unknown;
     try {
@@ -756,7 +785,7 @@ export class ListV2Object extends DurableObject<Env> {
       if (eligible && check) {
         m.incomingRenewal = check.reservation;
         try { await this.commit(() => this.saveMeta(m)); }
-        catch (e) { if (e instanceof ListTooLarge) return false; throw e; }
+        catch (e) { if (e instanceof ListTooLarge || e instanceof StorageUnavailable) return false; throw e; }
       }
       return eligible;
     })));
@@ -946,7 +975,16 @@ export class ListV2Object extends DurableObject<Env> {
     const recoveryPending = this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_release'").toArray().length > 0 &&
       this.sql.exec("SELECT 1 FROM recovery_release WHERE action != 'pending' LIMIT 1").toArray().length > 0;
     const slotExpiry = m.credentials.reduce((next, c) => Math.min(next, c.revoked ? c.slotsExpireAt ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
-    return Math.min(m.lastAccess + LIST_TTL_MS, m.inviteCopyExpiresAt ?? Number.MAX_SAFE_INTEGER, row.next ?? Number.MAX_SAFE_INTEGER, recoveryExpiry, slotExpiry, this.hasReleases() || recoveryPending ? Date.now() + WINDOW_MS : Number.MAX_SAFE_INTEGER);
+    return Math.min(this.lastListAccess(m) + LIST_TTL_MS, m.inviteCopyExpiresAt ?? Number.MAX_SAFE_INTEGER, row.next ?? Number.MAX_SAFE_INTEGER, recoveryExpiry, slotExpiry, this.hasReleases() || recoveryPending ? Date.now() + WINDOW_MS : Number.MAX_SAFE_INTEGER);
+  }
+
+  /** Previous Workers rounded lastAccess down and credential activity up. */
+  private lastListAccess(m: Meta): number {
+    const upperHour = activityHour(Date.now());
+    return m.credentials.reduce((last, credential) => {
+      const request = credential.lastRequest;
+      return request !== undefined && Number.isSafeInteger(request) && request <= upperHour ? Math.max(last, request) : last;
+    }, m.lastAccess);
   }
 
   /** Any authenticated activity before confirm cancels an exclusion. */
@@ -973,9 +1011,9 @@ export class ListV2Object extends DurableObject<Env> {
 
   /** Refreshes `lastAccess` at most hourly and moves the alarm. */
   private async touch(m: Meta): Promise<void> {
-    const now = Date.now();
-    if (now - m.lastAccess < TOUCH_INTERVAL_MS && m.lastAccess === activityHour(m.lastAccess)) return;
-    m.lastAccess = activityHour(now);
+    const hour = activityHour(Math.max(Date.now(), m.lastAccess));
+    if (m.lastAccess === hour) return;
+    m.lastAccess = hour;
     this.saveMeta(m, true);
     await this.scheduleAlarm(this.nextAlarm(m));
   }
@@ -1068,10 +1106,11 @@ export class ListV2Object extends DurableObject<Env> {
 
   async handle(c: V2Call): Promise<V2Result> {
     return this.ctx.blockConcurrencyWhile(() => this.withLocalRequest(c.localRequest === true, async () => {
+      const creating = c.route.resource === "list" && c.method === "PUT" && c.match === etag(0);
       try {
         // The Worker has already buffered version-zero PUTs. Keep the same
         // authorization and rate accounting if the destination already exists.
-        if (c.route.resource === "list" && c.method === "PUT" && c.match === etag(0) && !c.bodyAuthorized) {
+        if (creating && !c.bodyAuthorized) {
           const rejected = await this.authorize(c);
           if (rejected) return rejected;
           c = { ...c, bodyAuthorized: true };
@@ -1080,6 +1119,8 @@ export class ListV2Object extends DurableObject<Env> {
       }
       catch (e) {
         if (e instanceof RowsLimited) return limited(rowRetryAfter());
+        if (e instanceof RowsUnavailable) return rowsUnavailable();
+        if (e instanceof StorageUnavailable) return err(503, "storage_unavailable", { "Retry-After": "30" });
         if (e instanceof ListTooLarge) return err(413, "too_large");
         throw e;
       } finally {
@@ -1121,6 +1162,9 @@ export class ListV2Object extends DurableObject<Env> {
         await this.reconcileIncomingRenewal(c.localRequest === true);
       }
       return await this.handle({ ...c, body: parsed.value, bodyAuthorized: true });
+    } catch (e) {
+      if (e instanceof RowsUnavailable) return rowsUnavailable();
+      throw e;
     } finally {
       if (reading) {
         const left = this.bodyReads.get(credential)! - 1;
@@ -1135,7 +1179,7 @@ export class ListV2Object extends DurableObject<Env> {
     if (this.rowsExempt(c) || m.rowBudget?.day !== day || m.rowBudget.written < V2_LIST_ROWS_PER_DAY) return null;
     // Admission remains closed, but a capped list must still pay its old debt.
     const previous = this.budget.rowContext;
-    this.restoreRowContext(m.rowReports);
+    this.restoreRowContext();
     try { await this.settleRows(); }
     finally { this.budget.rowContext = previous; }
     return limited(rowRetryAfter());
@@ -1145,10 +1189,97 @@ export class ListV2Object extends DurableObject<Env> {
     return c.method === "GET" || c.method === "DELETE" || c.route.resource === "revoke" || c.route.resource === "withdraw" ||
       (c.route.resource === "renewal" && c.body.action === "revoke");
   }
-  private rowCounter(key: string, amount = 0): Promise<RowStatus> {
+  private readonly rowAddresses = new RowReportAddresses(this.ctx.id.toString());
+
+  private rowNamespace() { return euNamespace(this.env.LIMITER_V2, this.env, this.localRequest); }
+
+  private async counterIdentity(key: string): Promise<string> {
+    if (key === "global") return key;
+    const ns = this.rowNamespace();
+    if (key.startsWith("v2:rows:") || key.startsWith("v2:rows48:")) return ns.idFromName(key).toString();
+    const address = await this.rowAddresses.address(ns, key);
+    if (address === null) throw new InvalidRowReference();
+    return address;
+  }
+
+  private async rowCounter(key: string, amount = 0, migration?: RowMigrationCharge): Promise<RowStatus> {
     if (key === "global") return this.ledger().rows(amount);
-    const ns = euNamespace(this.env.LIMITER_V2, this.env, this.localRequest);
-    return ns.get(ns.idFromName(key)).rows(key.startsWith("v2:rows48:") ? V2_CLIENT_ROWS_PER_DAY_48 : V2_CLIENT_ROWS_PER_DAY, amount);
+    const ns = this.rowNamespace();
+    const wide = key.startsWith("w:") || key.startsWith("v2:rows48:");
+    return ns.get(ns.idFromString(await this.counterIdentity(key))).rows(wide ? V2_CLIENT_ROWS_PER_DAY_48 : V2_CLIENT_ROWS_PER_DAY, amount, migration);
+  }
+
+  private rowReportsCheckedDay?: number;
+
+  /** Move network addresses out of the legacy queue and prune unreadable debt. */
+  private async migrateRowReports(m: Meta | null): Promise<boolean> {
+    const stored = m ? m.rowReports : this.budget.pendingStoredReports();
+    const saved = unpackRowReports(stored), day = rowDay();
+    const entries = Object.entries(saved?.keys ?? {});
+    const legacy = entries.filter(([key]) => key !== "global" && !isSealedRowReference(key));
+    const firstCheck = this.rowReportsCheckedDay !== day;
+    let dirty = Object.keys(stored?.keys ?? {}).some(isSealedRowReference);
+    let changed = false;
+    if (saved && (firstCheck || dirty || legacy.length || entries.length > V2_ROW_REPORT_KEYS)) {
+      const reports = structuredClone(saved), ns = this.rowNamespace();
+      const checkpoint = () => {
+        this.budget.rowContext = { keys: [], reports };
+        try { this.budget.acknowledgeReports(); }
+        finally { this.budget.rowContext = undefined; }
+        dirty = false;
+        changed = true;
+      };
+      const settleExcess = async (key: string, entry: RowReport) => {
+        if (entry.pending) {
+          if (!entry.migrationCharge) {
+            const retryAt = Date.now() + V2_ROW_STATUS_MS, alarm = await this.ctx.storage.getAlarm();
+            if (alarm === null || alarm > retryAt) await this.scheduleAlarm(retryAt);
+            entry.migrationCharge = { id: crypto.randomUUID(), day: rowDay() };
+            checkpoint();
+          }
+          await this.rowCounter(key, entry.pending, entry.migrationCharge);
+        }
+        delete reports.keys[key];
+        checkpoint();
+      };
+      for (const [key, entry] of entries) {
+        if (!isSealedRowReference(key)) continue;
+        const oldUndatedReference = !key.includes(".") && entry.day < day - 1;
+        if (oldUndatedReference || await this.rowAddresses.address(ns, key) === null) {
+          delete reports.keys[key];
+          dirty = true;
+        }
+      }
+      // Finish a debit interrupted before its acknowledgement before merging
+      // any new reports written by main while the sealed references were parked.
+      for (const [key, entry] of Object.entries(reports.keys)) {
+        if (entry.migrationCharge) await settleExcess(key, entry);
+      }
+      for (const [key, entry] of legacy) {
+        if ((key.startsWith("v2:rows:") || key.startsWith("v2:rows48:")) && (entry.pending || entry.day === day)) {
+          const reference = await this.rowAddresses.reference(ns, key, Object.keys(reports.keys));
+          const other = reports.keys[reference];
+          const latest = other && other.checkedAt >= entry.checkedAt ? other : entry;
+          reports.keys[reference] = { ...latest, pending: (other?.pending ?? 0) + entry.pending };
+        }
+        delete reports.keys[key];
+        dirty = true;
+      }
+      // main can fill its own cache while the sealed reports are parked.
+      // Persist each excess debit and acknowledgement as the combined cache shrinks.
+      const excess = Object.keys(reports.keys).length - V2_ROW_REPORT_KEYS;
+      if (excess > 0) {
+        const oldest = Object.entries(reports.keys).filter(([key]) => key !== "global")
+          .sort(([, a], [, b]) => a.usedAt - b.usedAt).slice(0, excess);
+        for (const [key, entry] of oldest) await settleExcess(key, entry);
+      }
+      if (dirty) checkpoint();
+    }
+    // The creation transaction copied these attempts into the authoritative
+    // state. Older versions could leave the original copy beside it.
+    if (m && this.budget.attemptsExpireAt() !== undefined) this.sql.exec("DROP TABLE row_attempts");
+    this.rowReportsCheckedDay = day;
+    return changed;
   }
   private restoreRowContext(reports = this.budget.pendingReports()): void {
     // Maintenance and exempt writes are charged only to the list itself; reportRows()
@@ -1164,7 +1295,7 @@ export class ListV2Object extends DurableObject<Env> {
     const expiry = this.budget.attemptsExpireAt();
     if (this.stored() === null && expiry !== undefined) {
       const current = await this.ctx.storage.getAlarm();
-      if (current === null || current > expiry) await this.scheduleAlarm(expiry);
+      if (current === null || current > expiry) await this.scheduleAlarm(Math.max(expiry, Date.now() + WINDOW_MS));
     }
     try {
       if (this.rowRetryAt !== undefined && this.rowRetryAt > Date.now()) {
@@ -1185,7 +1316,7 @@ export class ListV2Object extends DurableObject<Env> {
       catch { /* Durable pending rows remain available on the next wake. */ }
     }
   }
-  private async reportRows(force?: string, evict = false): Promise<void> {
+  private async reportRows(force?: string, evict = false, keepStale = false): Promise<void> {
     const context = this.budget.rowContext;
     if (!context) return;
     const now = Date.now(), day = Math.floor(now / 86400000);
@@ -1193,14 +1324,26 @@ export class ListV2Object extends DurableObject<Env> {
     try {
       const entries = Object.entries(context.reports.keys).sort(([a], [b]) => Number(b === force) - Number(a === force));
       for (const [key, entry] of entries) {
+        if (entry.migrationCharge) continue; // Only the migration may acknowledge this debit.
+        const stale = key !== "global" && entry.usedAt < day * ROW_DAY_MS && !keepStale && !context.keys.includes(key);
         const due = force === "*" || key === force || entry.pending >= V2_ROW_REPORT_BLOCK || (!entry.exhausted && entry.pending >= entry.remaining) || entry.day !== day || now - entry.reportedAt >= V2_ROW_REPORT_MS;
         if (entry.pending && due) {
-          const status = await this.rowCounter(key, entry.pending);
-          Object.assign(entry, status, { pending: 0, checkedAt: now, reportedAt: now });
-          if (status.exhausted) this.exhaustedUntil.set(key, (day + 1) * 86400000);
+          try {
+            const status = await this.rowCounter(key, entry.pending);
+            Object.assign(entry, status, { pending: 0, checkedAt: now, reportedAt: now });
+            if (status.exhausted) this.exhaustedUntil.set(await this.counterIdentity(key), (day + 1) * ROW_DAY_MS);
+            changed = true;
+          } catch (e) {
+            if (!(e instanceof InvalidRowReference)) throw e;
+            delete context.reports.keys[key];
+            changed = true;
+            continue;
+          }
+        }
+        if ((stale && !entry.pending) || (evict && key === force)) {
+          delete context.reports.keys[key];
           changed = true;
         }
-        if (evict && key === force) delete context.reports.keys[key];
       }
     } finally {
       context.reports.day = day;
@@ -1226,25 +1369,33 @@ export class ListV2Object extends DurableObject<Env> {
     catch (e) {
       if (e instanceof RowsLimited) throw e;
       // Counter availability is required before admitting any new mutation.
-      throw new RowsLimited();
+      throw new RowsUnavailable();
     }
   }
   private async checkRowAdmission(c: V2Call): Promise<void> {
     if (this.rowsExempt(c)) return;
     if (this.rowCall === c) return;
-    const day = Math.floor(Date.now() / 86400000), wide = c.client48 ?? clientKey48(c.client);
+    const m = this.stored();
+    if (!isRetired(m) && this.rowReportsCheckedDay !== rowDay()) await this.migrateRowReports(m);
+    const day = rowDay(), wide = c.client48 ?? clientKey48(c.client), ns = this.rowNamespace();
     for (const [key, until] of this.exhaustedUntil) if (until <= Date.now()) this.exhaustedUntil.delete(key);
     // Check wider ceilings first so an exhausted account or /48 cannot cause
     // fresh narrow-counter writes on every rejected request.
-    const keys = ["global", ...(wide === c.client ? [] : [`v2:rows48:${wide}`]), `v2:rows:${c.client}`];
+    const names = ["global", ...(wide === c.client ? [] : [`v2:rows48:${wide}`]), `v2:rows:${c.client}`];
     const saved = this.budget.pendingReports();
     // Pending rows survive midnight and are charged to each counter's current day.
     const reports: RowReports = saved ? structuredClone(saved) : { day, keys: {} };
+    const keys: string[] = [];
     this.budget.rowContext = { keys, reports };
-    if (Object.values(reports.keys).some((entry) => entry.day !== day)) await this.reportRows();
-    for (const key of keys) {
+    if (Object.values(reports.keys).some((entry) => entry.day !== day)) await this.reportRows(undefined, false, true);
+    for (const name of names) {
+      const identity = name === "global" ? name : ns.idFromName(name).toString();
+      const knownExhausted = (this.exhaustedUntil.get(identity) ?? 0) > Date.now();
+      const key = name === "global" ? name : await this.rowAddresses.reference(ns, name, Object.keys(this.budget.rowContext.reports.keys), !knownExhausted);
+      if (key === null) throw new RowsLimited();
+      keys.push(key);
       let entry = this.budget.rowContext.reports.keys[key];
-      if ((this.exhaustedUntil.get(key) ?? 0) > Date.now() || (entry?.day === day && entry.exhausted)) {
+      if (knownExhausted || (entry?.day === day && entry.exhausted)) {
         if (entry?.pending) await this.reportRows();
         throw new RowsLimited();
       }
@@ -1253,7 +1404,7 @@ export class ListV2Object extends DurableObject<Env> {
         entry = { ...status, pending: 0, checkedAt: Date.now(), reportedAt: Date.now(), usedAt: Date.now() };
         this.budget.rowContext.reports.keys[key] = entry;
         if (status.exhausted) {
-          this.exhaustedUntil.set(key, (day + 1) * 86400000);
+          this.exhaustedUntil.set(identity, (day + 1) * ROW_DAY_MS);
           throw new RowsLimited();
         }
         if (Object.keys(this.budget.rowContext.reports.keys).length > V2_ROW_REPORT_KEYS) {
@@ -1269,8 +1420,14 @@ export class ListV2Object extends DurableObject<Env> {
         else Object.assign(entry, await this.rowCounter(key), { checkedAt: Date.now() });
       }
       if (entry.exhausted) {
-        this.exhaustedUntil.set(key, (day + 1) * 86400000);
+        this.exhaustedUntil.set(identity, (day + 1) * ROW_DAY_MS);
         throw new RowsLimited();
+      }
+      if (name !== "global" && !this.rowAddresses.current(key)) {
+        const next = await this.rowAddresses.reference(ns, name);
+        this.budget.rowContext.reports.keys[next] = entry;
+        delete this.budget.rowContext.reports.keys[key];
+        keys[keys.length - 1] = next;
       }
     }
     this.rowCall = c;
@@ -1317,7 +1474,10 @@ export class ListV2Object extends DurableObject<Env> {
       return err(409, "renewal_disabled");
     }
     const s = await this.live();
-    if (!isRetired(s)) { this.restoreRowContext(); await this.settleRows(); }
+    if (!isRetired(s)) {
+      this.restoreRowContext();
+      if (this.rowsExempt(c)) await this.settleRows();
+    }
     if (c.route.resource === "guard" && c.route.action === "open") {
       if (s && !isRetired(s)) {
         const rows = await this.rowsError(s, c);
@@ -1403,14 +1563,24 @@ export class ListV2Object extends DurableObject<Env> {
 
   /** One-off operator RPC. No activity, authorization, version bump or notification. */
   async applyRetention(): Promise<void> {
-    await this.ctx.blockConcurrencyWhile(() => this.withLedger(async () => {
-      const m = await this.retained();
+    const failure = await this.ctx.blockConcurrencyWhile(() => this.withLedger(async () => {
+      const previous = this.stored();
+      const m = await this.retained(true);
       if (m === null || isRetired(m)) return;
       const next = this.nextAlarm(m);
       const current = await this.ctx.storage.getAlarm();
       // An already earlier alarm may be retrying a release. Never postpone it.
-      if (current === null || current > next) await this.scheduleAlarm(next);
-    }));
+      const repaired = previous && !isRetired(previous) && previous.lastAccess < m.lastAccess &&
+        current === previous.lastAccess + LIST_TTL_MS;
+      if (current === null || current > next || repaired) await this.scheduleAlarm(next);
+    }).then(() => null, (error: unknown) => ({ error })));
+    if (failure) throw failure.error;
+  }
+
+  /** Count the rows that follow the unreadable-state retirement path. */
+  hasUnreadableState(): boolean {
+    const raw = this.rawState();
+    return raw !== null && isRetired(this.stored(raw)) && !retirementMarker(raw);
   }
 
   /** Read-only operator preview, without retention, activity or ledger mutations. */
@@ -1420,9 +1590,9 @@ export class ListV2Object extends DurableObject<Env> {
     if (!m || isRetired(m) || !credential || credential.revoked || credential.verifier === null) return null;
     if (this.readRenewal() !== null || this.hasReleases()) return null;
     const now = Date.now();
-    const lastActivity = Math.max(m.lastAccess, credential.lastRequest ?? 0);
+    const lastActivity = this.lastListAccess(m);
     if (!Number.isSafeInteger(lastActivity) || lastActivity < 0 || lastActivity > criteria.inactiveBefore ||
-        now - m.lastAccess >= LIST_TTL_MS || now >= (m.inviteCopyExpiresAt ?? Infinity) ||
+        now - lastActivity >= LIST_TTL_MS || now >= (m.inviteCopyExpiresAt ?? Infinity) ||
         this.bodyReads.size > 0 || this.openSockets().length > 0) return null;
 
     // Old credential timestamps may have been synthesized for capacity
@@ -1458,9 +1628,11 @@ export class ListV2Object extends DurableObject<Env> {
   }
 
   /** What is stored, after retiring a list that has gone 400 days without access. */
-  private async retained(): Promise<Stored> {
-    const s = this.stored();
-    if (s === null && (this.budget.attemptsExpireAt() ?? Infinity) <= Date.now()) {
+  private async retained(maintenance = false): Promise<Stored> {
+    let s = this.stored();
+    this.repairRecoveryQueue();
+    if (s === null && (this.budget.attemptsExpireAt() ?? Infinity) <= Date.now() &&
+        this.ctx.storage.kv.get("storageLedger") === undefined) {
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
       this.budget = new ListStorageBudget(this.ctx.storage);
@@ -1488,12 +1660,31 @@ export class ListV2Object extends DurableObject<Env> {
     }
     // A legacy or malformed row is retired for good, wiping whatever it left.
     if (isRetired(s) && this.rawState() !== MARKER_TEXT) {
+      // The sweep reports a row it cannot read; it never erases its content.
+      if (maintenance && !retirementMarker(this.rawState()!)) return RETIRED;
       await this.retire();
       return RETIRED;
     }
-    if (s !== null && !isRetired(s) && (Date.now() - s.lastAccess >= LIST_TTL_MS || Date.now() >= (s.inviteCopyExpiresAt ?? Infinity))) {
-      await this.retire();
-      return RETIRED;
+    if (s !== null && !isRetired(s)) {
+      const now = Date.now(), activity = this.lastListAccess(s);
+      if (!maintenance && (now - activity >= LIST_TTL_MS || now >= (s.inviteCopyExpiresAt ?? Infinity))) {
+        await this.retire();
+        return RETIRED;
+      }
+      if (s.lastAccess !== activity) {
+        s.lastAccess = activity;
+        this.saveMeta(s, true);
+      }
+    }
+    try { if (!isRetired(s) && await this.migrateRowReports(s)) s = this.stored(); }
+    catch (e) {
+      // Reads and removal remain available. Mutations check admission before
+      // writing. Reload any debits acknowledged before the failure.
+      s = this.stored();
+      this.budget.rowContext = undefined;
+      this.rowRetryAt = Date.now() + V2_ROW_STATUS_MS;
+      await this.scheduleAlarm(this.rowRetryAt);
+      if (maintenance) throw e;
     }
     if (s !== null && !isRetired(s)) {
       const historicalGuests = s.credentials.filter((c) => !c.revoked && c.approvedBy && c.checkpointPending === undefined);
@@ -1544,26 +1735,64 @@ export class ListV2Object extends DurableObject<Env> {
    * when a locator RPC fails. A delayed confirm can never supersede retirement. */
   private queueRecoveryLocator(sid: string, row: RecoveryRow, pending = false): void {
     this.sql.exec("CREATE TABLE IF NOT EXISTS recovery_release (rid TEXT PRIMARY KEY, sid TEXT NOT NULL, token TEXT NOT NULL, action TEXT NOT NULL) WITHOUT ROWID");
-    this.sql.exec("INSERT INTO recovery_release VALUES (?, ?, ?, ?) ON CONFLICT(rid) DO UPDATE SET action = CASE WHEN action = 'retire' THEN action ELSE excluded.action END", row.rid, sid, row.reservationId, pending ? "pending" : row.state === "retired" ? "retire" : "confirm");
+    this.repairRecoveryQueue();
+    const action = pending ? "pending" : row.state === "retired" ? "retire" : "confirm";
+    const changed = this.sql.exec(`INSERT INTO recovery_release VALUES (?, ?, ?, ?)
+      ON CONFLICT(rid) DO UPDATE SET action = excluded.action WHERE recovery_release.action != 'retire'`,
+    row.rid, sid, row.reservationId, action).rowsWritten;
+    if (action === "retire" && changed) this.recoveryReleaseDeadline(row.rid, Date.now() + LIST_TTL_MS);
+  }
+
+  private recoveryReleaseDeadline(rid: string, deadline: number): void {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS recovery_release_deadline (rid TEXT PRIMARY KEY REFERENCES recovery_release(rid) ON DELETE CASCADE, retired_until INTEGER NOT NULL) WITHOUT ROWID");
+    this.sql.exec("INSERT OR IGNORE INTO recovery_release_deadline VALUES (?, ?)", rid, deadline);
+  }
+
+  /** Restore main's positional schema if an intermediate build opened this queue. */
+  private recoveryQueueRepaired = false;
+
+  private repairRecoveryQueue(): void {
+    if (this.recoveryQueueRepaired) return;
+    if (!this.sql.exec<{ name: string }>("PRAGMA table_info(recovery_release)").toArray().some((column) => column.name === "retired_until")) {
+      this.recoveryQueueRepaired = true;
+      return;
+    }
+    this.budget.transaction(() => {
+      const rows = this.sql.exec<{ rid: string; sid: string; token: string; action: string; retired_until: number | null }>("SELECT * FROM recovery_release").toArray();
+      this.sql.exec("DELETE FROM recovery_release");
+      this.sql.exec("ALTER TABLE recovery_release DROP COLUMN retired_until");
+      for (const row of rows) {
+        this.sql.exec("INSERT INTO recovery_release VALUES (?, ?, ?, ?)", row.rid, row.sid, row.token, row.action);
+        if (row.retired_until !== null) this.recoveryReleaseDeadline(row.rid, row.retired_until);
+      }
+    }, true);
+    this.recoveryQueueRepaired = true;
   }
 
   private async drainRecoveryReleases(): Promise<boolean> {
     if (!this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_release'").toArray().length) return true;
+    this.repairRecoveryQueue();
+    const deadlines = this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_release_deadline'").toArray().length;
     let failed = false;
-    for (const row of this.sql.exec<{ rid: string; sid: string; token: string; action: string }>("SELECT * FROM recovery_release").toArray()) {
+    for (const row of this.sql.exec<{ rid: string; sid: string; token: string; action: string; retired_until?: number | null }>(
+      deadlines ? "SELECT q.*, d.retired_until FROM recovery_release q LEFT JOIN recovery_release_deadline d ON q.rid = d.rid" : "SELECT * FROM recovery_release",
+    ).toArray()) {
       // An intention owns this space until reserve completes or expiry retires
       // it. Never confirm discovery before the authoritative blob is active.
       if (row.action === "pending") continue;
       try {
         const ns = euNamespace(this.env.RECOVERIES_V2, this.env, this.localRequest);
         const locator = ns.get(ns.idFromName(row.rid));
-        if (row.action === "retire") await locator.retire(row.sid, row.token);
+        if (row.action === "retire") await locator.retire(row.sid, row.token, row.retired_until ?? null);
         else if (!await locator.confirm(row.sid, row.token)) { failed = true; continue; }
         await this.commit(() => { this.sql.exec("DELETE FROM recovery_release WHERE rid = ?", row.rid); }, true);
       } catch { failed = true; }
     }
     if (failed) await this.scheduleAlarm(Date.now() + WINDOW_MS);
-    else if (!this.sql.exec("SELECT 1 FROM recovery_release LIMIT 1").toArray().length) await this.commit(() => { this.sql.exec("DROP TABLE recovery_release"); }, true);
+    else if (!this.sql.exec("SELECT 1 FROM recovery_release LIMIT 1").toArray().length) await this.commit(() => {
+      if (deadlines) this.sql.exec("DROP TABLE recovery_release_deadline");
+      this.sql.exec("DROP TABLE recovery_release");
+    }, true);
     return !failed;
   }
 
@@ -1894,39 +2123,45 @@ export class ListV2Object extends DurableObject<Env> {
     const quotas: [string, number, number][] = wide === c.client
       ? [[`v2:new:${c.client}`, V2_NEW_LISTS_PER_HOUR, V2_NEW_LISTS_PER_DAY]]
       : [[`v2:new48:${wide}`, V2_NEW_LISTS_PER_HOUR_48, V2_NEW_LISTS_PER_DAY_48], [`v2:new:${c.client}`, V2_NEW_LISTS_PER_HOUR, V2_NEW_LISTS_PER_DAY]];
-    for (const [key, hourly, daily] of quotas) {
-      const quota = await ns.get(ns.idFromName(key)).creation(hourly, daily);
-      if (!quota.ok) return limited(quota.retryAfter);
-    }
+    const networkAdmission = async (queryOnly = false) => {
+      for (const [key, hourly, daily] of quotas) {
+        const quota = await ns.get(ns.idFromName(key)).creation(hourly, daily, queryOnly);
+        if (!quota.ok) return limited(quota.retryAfter);
+      }
+    };
+    const invalidCreation = async (result: ApiResult) => await networkAdmission(true) ?? await networkAdmission() ?? result;
     const b = c.body;
-    if (!identifier(b.deviceId)) return err(400, "bad_request");
-    if (b.inviteCopy !== undefined && typeof b.inviteCopy !== "boolean") return err(400, "bad_request");
+    if (!identifier(b.deviceId)) return invalidCreation(err(400, "bad_request"));
+    if (b.inviteCopy !== undefined && typeof b.inviteCopy !== "boolean") return invalidCreation(err(400, "bad_request"));
     const invalid = validateSnapshot(b);
-    if (invalid) return snapshotError(invalid);
+    if (invalid) return invalidCreation(snapshotError(invalid));
     const s = b as unknown as Snapshot;
     // A generation may be born in the new format (renewal, lote 4): its creator
     // writes it, so its credential counts as having announced it.
-    if (b.minCommonFormat !== undefined && !commonFormatValue(b.minCommonFormat)) return err(400, "bad_request");
+    if (b.minCommonFormat !== undefined && !commonFormatValue(b.minCommonFormat)) return invalidCreation(err(400, "bad_request"));
     const minCommonFormat = (b.minCommonFormat as number | undefined) ?? 1;
     const formatError = commonFormatError(s.common, minCommonFormat);
-    if (formatError) return formatError;
+    if (formatError) return invalidCreation(formatError);
     if (minCommonFormat === COMMON_FORMAT_FULL) {
-      if (c.rg4EntryDisabled) return err(409, "common_format_entry_disabled");
+      if (c.rg4EntryDisabled) return invalidCreation(err(409, "common_format_entry_disabled"));
       const mode = fullCommonMode(s.common, r.syncId);
-      if (mode === null) return err(400, "common_header_invalid");
-      if (mode !== 0) return err(409, "common_mode_mismatch");
-      if (s.slots.length !== 0) return legacySlotError(COMMON_FORMAT_FULL);
+      if (mode === null) return invalidCreation(err(400, "common_header_invalid"));
+      if (mode !== 0) return invalidCreation(err(409, "common_mode_mismatch"));
+      if (s.slots.length !== 0) return invalidCreation(legacySlotError(COMMON_FORMAT_FULL));
     }
     const foreign = slotOwnership(s.slots, b.deviceId, "device");
-    if (foreign) return foreign;
+    if (foreign) return invalidCreation(foreign);
     const planted = packageOwnership(s.keyPackages, [], b.deviceId, "device");
-    if (planted) return planted;
-    if (s.slots.filter((x) => x.data !== null).length > V2_MAX_SLOTS_PER_WRITER) return err(413, "too_many_writer_slots");
+    if (planted) return invalidCreation(planted);
+    const slots = s.slots.filter((x) => x.data !== null);
+    if (slots.length > V2_MAX_SLOTS_PER_WRITER) return invalidCreation(err(413, "too_many_writer_slots"));
     const signingKey = registrySigningKey(s.registry.records as unknown[], b.deviceId);
-    if (!signingKey) return err(400, "renewal_key_binding_required");
+    if (!signingKey) return invalidCreation(err(400, "renewal_key_binding_required"));
     // A new list stays small; it can grow with later versions.
-    if (bytes(b) > MAX_FIRST_UPLOAD_BYTES) return err(413, "too_large");
+    if (bytes(b) > MAX_FIRST_UPLOAD_BYTES) return invalidCreation(err(413, "too_large"));
 
+    const unavailable = await networkAdmission(true);
+    if (unavailable) return unavailable;
     const now = Date.now();
     const knownRecords = [...new Set(await Promise.all((s.registry.records as unknown[]).map(recordHash)))];
     const m: Meta = {
@@ -1946,28 +2181,44 @@ export class ListV2Object extends DurableObject<Env> {
       ...(minCommonFormat > 1 ? { minCommonFormat } : {}),
       ...(minCommonFormat === COMMON_FORMAT_FULL ? { commonMode: 0 } : {}),
     };
-    const global = euNamespace(this.env.CREATION_BUDGET, this.env, this.localRequest);
-    const reservation = await global.get(global.idFromName("v2:new-lists")).reserve();
-    if (!reservation.ok) return limited(reservation.retryAfter);
-    await this.admitRows(c);
-    // Arm before committing the first copy, including a crash before the reply.
-    await this.scheduleAlarm(m.inviteCopyExpiresAt ?? now + LIST_TTL_MS);
-    const slots = s.slots.filter((x) => x.data !== null);
+    try { await this.admitRows(c); }
+    catch (e) {
+      if (e instanceof RowsUnavailable) return rowsUnavailable(creationRetryAfter());
+      throw e;
+    }
     const creator = m.credentials[0]!;
     const foundingRecord = await this.slotWriterRecord(creator, s.common, s.registry, true);
     if (foundingRecord !== undefined) m.foundingRecord = foundingRecord;
     const writerRecord = slots.length ? await this.slotWriterRecord(creator, s.common, s.registry) : undefined;
+    const pins = writerRecord === undefined ? [] : slots.map((slot) => ({
+      person: slot.personId, device: slot.deviceId, record: writerRecord ?? "",
+    }));
     // Schema rows (13), snapshot/state rows (6), and slot index entries.
     const blocks = this.budget.initialBlocks(m, [
       { idx: 0, data: s.common },
       { name: "registry", data: JSON.stringify(s.registry) },
       { name: "packages", data: JSON.stringify(s.keyPackages) },
       ...slots.map((slot) => ({ person: slot.personId, device: slot.deviceId, ver: 1, data: slot.data })),
-    ], 19 + 2 * slots.length);
-    await this.reserveBlocks(blocks);
+      ...pins,
+    ], 19 + 2 * slots.length + (pins.length ? 2 + 2 * pins.length : 0));
+    // Reserve actual capacity before spending any creation admission. The
+    // ledger intent already reconciles an uncommitted reservation after a crash.
+    try { await this.reserveBlocks(blocks); }
+    catch (e) {
+      if (e instanceof StorageUnavailable) return err(503, "storage_unavailable", { "Retry-After": creationRetryAfter() });
+      throw e;
+    }
+    const denied = await networkAdmission();
+    if (denied) return denied;
+    const global = euNamespace(this.env.CREATION_BUDGET, this.env, this.localRequest);
+    const reservation = await global.get(global.idFromName("v2:new-lists")).reserve();
+    if (!reservation.ok) return limited(reservation.retryAfter);
+    // Arm before committing the first copy, including a crash before the reply.
+    await this.scheduleAlarm(m.inviteCopyExpiresAt ?? m.lastAccess + LIST_TTL_MS);
     await this.commit(() => {
       this.createSchema();
       this.writeSnapshot({ ...s, slots }, 1, writerRecord);
+      this.sql.exec("DROP TABLE IF EXISTS row_attempts");
       this.saveMeta(m);
     });
     return this.versioned(m, 201);
@@ -2365,16 +2616,18 @@ export class ListV2Object extends DurableObject<Env> {
 
     if (resource === "migrationInventory") {
       const previous = this.migrationRows<StoredMigrationInventory>("migration_inventory").find((r) => r.inventory.owner === auth.deviceId);
-      const tooLarge = async () => {
+      const invalidatePrior = async () => {
         if (previous && !previous.stale) {
           await update(() => {
             this.writeMigrationRow("migration_inventory", auth.deviceId, { ...previous, stale: true });
             this.invalidateMigration(m, { records });
           }, true);
         }
-        return err(413, "too_large", { ETag: etag(m.version) });
       };
-      if (c.inventoryTooLarge || bytes(c.body) > V2_MAX_MIGRATION_INVENTORY_BYTES) return tooLarge();
+      if (c.inventoryTooLarge || bytes(c.body) > V2_MAX_MIGRATION_INVENTORY_BYTES) {
+        await invalidatePrior();
+        return err(413, "too_large", { ETag: etag(m.version) });
+      }
       const { inventory: value, sig } = c.body;
       const inventory = migrationInventory(value);
       const signature = typeof sig === "string" ? decodeB64Url(sig, 64) : null;
@@ -2400,8 +2653,12 @@ export class ListV2Object extends DurableObject<Env> {
         });
       } catch (e) {
         if (priorKey === undefined) delete auth.signingKey;
-        if (!(e instanceof ListTooLarge)) throw e;
-        return tooLarge();
+        if (!(e instanceof ListTooLarge || e instanceof StorageUnavailable)) throw e;
+        await invalidatePrior();
+        const ETag = etag(m.version);
+        return e instanceof StorageUnavailable
+          ? err(503, "storage_unavailable", { ETag, "Retry-After": "30" })
+          : err(413, "too_large", { ETag });
       }
       return response({});
     }
@@ -3214,7 +3471,7 @@ export class ListV2Object extends DurableObject<Env> {
     await this.ctx.blockConcurrencyWhile(() => this.withLedger(async () => {
       const m = this.stored();
       if (!m || isRetired(m)) { ws.close(CLOSE_GONE, "gone"); return; }
-      if (Date.now() - m.lastAccess >= LIST_TTL_MS) { ws.close(CLOSE_GONE, "gone"); return; }
+      if (Date.now() - this.lastListAccess(m) >= LIST_TTL_MS || Date.now() >= (m.inviteCopyExpiresAt ?? Infinity)) { ws.close(CLOSE_GONE, "gone"); return; }
       if (!this.socketAuthorized(ws, m)) return;
       const a = ws.deserializeAttachment() as { deviceId: string };
       if (!await this.hit(`p:${a.deviceId}`, 12)) { ws.close(CLOSE_POLICY, "rate limited"); return; }
@@ -3259,7 +3516,9 @@ export class ListV2Object extends DurableObject<Env> {
     await this.ctx.storage.put(RETIRED_UNTIL, until);
     await this.commit(() => {
       if (m && !isRetired(m)) for (const i of invitations) this.queueRelease(m.syncId, i);
-      if (m && !isRetired(m)) for (const row of this.recoveryStore().rows()) this.queueRecoveryLocator(m.syncId, { ...row, state: "retired" });
+      if (m && !isRetired(m)) for (const row of this.recoveryStore().rows()) {
+        if (row.state !== "retired") this.queueRecoveryLocator(m.syncId, { ...row, state: "retired" });
+      }
       for (const table of ["common", "resource", "slot", "invite", "checkpoint", "guard", "rate", "renewal_command", "renewal_usage", "recovery", "recovery_blob", "recovery_retired", "recovery_quota", "row_attempts", ...migrationTables]) this.sql.exec(`DROP TABLE IF EXISTS ${table}`);
       this.sql.exec("INSERT INTO state (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data", JSON.stringify({ retiring: true }));
     });

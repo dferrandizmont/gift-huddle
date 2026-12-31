@@ -353,6 +353,7 @@ extension _Groups on PhoneController {
                       : GroupSyncState.pendingChanges.name,
                   recovery: seen.recovery,
                   otherDevices: seen.otherDevices,
+                  otherPhones: seen.otherPhones,
                 ),
               ),
             );
@@ -478,6 +479,7 @@ extension _Groups on PhoneController {
     sync: entry.seen?.sync,
     recovery: entry.seen?.recovery,
     otherDevices: entry.seen?.otherDevices,
+    otherPhones: entry.seen?.otherPhones,
     broken: broken,
   );
 
@@ -691,11 +693,7 @@ extension _Groups on PhoneController {
         if (onlyHere) {
           await _remover.leave(entry, exit: null, onlyHere: true);
         } else {
-          await _exitOther(
-            entry,
-            (exit) => _remover.leave(entry, exit: exit),
-            beforeRemoval: true,
-          );
+          await _removeOtherFromServer(entry);
         }
       } finally {
         await _retell();
@@ -705,20 +703,16 @@ extension _Groups on PhoneController {
     await _endRemoval(entry.root);
   }
 
-  /// Runs [task] with the way out of a group that is not on screen, null if
-  /// there is nothing to leave.
-  Future<void> _exitOther(
-    FamilyIndexEntry entry,
-    Future<void> Function(Future<FamilyRemoteExit> Function()? exit) task, {
-    bool beforeRemoval = false,
-  }) async {
+  /// Confirms departure for a group that is not on screen.
+  Future<void> _removeOtherFromServer(FamilyIndexEntry entry) async {
     if (await _load(entry) == null) {
       throw const FamilyExitUnconfirmed('the group does not open');
     }
     final family = families.prepared!;
     try {
-      if (await family.read(familyStoreProvider).isTransferred()) {
-        await task(null);
+      final store = family.read(familyStoreProvider);
+      if (await store.isTransferred()) {
+        await _remover.leave(entry, exit: null);
         return;
       }
       final sync = family.listen(syncControllerProvider, (_, _) {});
@@ -726,10 +720,10 @@ extension _Groups on PhoneController {
       await Future<void>.delayed(Duration.zero);
       try {
         final controller = family.read(syncControllerProvider.notifier);
-        await task(
-          beforeRemoval
-              ? controller.stopSyncingForRemoval
-              : controller.stopSyncing,
+        await _remover.leave(
+          entry,
+          activeSyncId: () async => (await store.readSyncV2())?.syncId,
+          exit: controller.stopSyncingForRemoval,
         );
       } finally {
         sync.close();
@@ -752,7 +746,7 @@ extension _Groups on PhoneController {
     try {
       await _finishLeaving();
       final read = await _index.read();
-      if (read is! FamilyIndexValid) return EraseRemoteDeparture.unconfirmed;
+      if (read is! FamilyIndexValid) return EraseRemoteDeparture.webUnconfirmed;
       final departures = await Future.wait([
         for (final entry in read.index.entries)
           if (includeCurrent || entry.root != _root.name)
@@ -767,7 +761,7 @@ extension _Groups on PhoneController {
       return EraseRemoteDeparture.complete;
     } on Object catch (error) {
       PhoneController._deferred(error);
-      return EraseRemoteDeparture.unconfirmed;
+      return EraseRemoteDeparture.webUnconfirmed;
     }
   }
 
@@ -779,7 +773,7 @@ extension _Groups on PhoneController {
       if (await _remover.isDecided(entry)) return EraseRemoteDeparture.complete;
       final time = _eraseLeavePatience - spent.elapsed;
       if (time <= Duration.zero || _disposed) {
-        return EraseRemoteDeparture.unconfirmed;
+        return EraseRemoteDeparture.webUnconfirmed;
       }
       final root = _Root(entry);
       return await families.withDeparture(
@@ -792,7 +786,7 @@ extension _Groups on PhoneController {
           if (listId == null ||
               (listId != entry.listId &&
                   !(await _index.operations()).changes.contains(entry.root))) {
-            return EraseRemoteDeparture.unconfirmed;
+            return EraseRemoteDeparture.webUnconfirmed;
           }
           final sync = family.read(syncControllerProvider.notifier);
           final rest = _eraseLeavePatience - spent.elapsed;
@@ -803,7 +797,7 @@ extension _Groups on PhoneController {
       );
     } on Object catch (error) {
       PhoneController._deferred(error);
-      return EraseRemoteDeparture.unconfirmed;
+      return EraseRemoteDeparture.webUnconfirmed;
     }
   }
 
@@ -852,15 +846,17 @@ class _PhoneGroupActions implements GroupActions {
     required String name,
     String? currentName,
     required String deviceName,
+    String? selfName,
   }) => _switching(
     normalizeGroupName(name),
-    () => _create(name, currentName, deviceName),
+    () => _create(name, currentName, deviceName, selfName),
   );
 
   Future<GroupResult> _create(
     String name,
     String? currentName,
     String deviceName,
+    String? selfName,
   ) async {
     final phone = _phone;
     final index = phone._index;
@@ -906,7 +902,7 @@ class _PhoneGroupActions implements GroupActions {
     // First its reservation: from here a cut leaves nothing but its note.
     await index.beginAddition(root);
     phone._unfinished = {...phone._unfinished, root};
-    final next = await _build(id, root, alias, deviceName);
+    final next = await _build(id, root, alias, deviceName, selfName);
     if (next == null) return GroupResult.failed;
     FamilyIndex published;
     try {
@@ -961,6 +957,7 @@ class _PhoneGroupActions implements GroupActions {
     String root,
     String alias,
     String deviceName,
+    String? selfName,
   ) async {
     final phone = _phone;
     final holder = _Root(
@@ -982,6 +979,15 @@ class _PhoneGroupActions implements GroupActions {
         throw StateError('the new root is not empty');
       }
       await controller.createFamily(deviceName: deviceName);
+      if (selfName != null && selfName.trim().isNotEmpty) {
+        try {
+          await controller.createSelfPerson(selfName);
+        } on Object catch (error) {
+          // The group exists without a person: it is asked, as before, when
+          // it opens.
+          PhoneController._deferred(error);
+        }
+      }
       final identity = family.read(familyControllerProvider).value!.identity!;
       holder.entry = FamilyIndexEntry(
         localFamilyId: id,

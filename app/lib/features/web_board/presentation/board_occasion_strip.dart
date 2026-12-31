@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/format/dates.dart';
+import '../../../core/layout/large_text.dart';
 import '../../../core/motion/rolling_number.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/theme/accent_palette.dart';
@@ -14,12 +15,15 @@ import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/pointer_surface.dart';
+import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../family/application/deliveries.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/gift_logic.dart';
 import '../../family/domain/next_occasion.dart';
 import '../../family/presentation/family_texts.dart';
+import '../../occasions/presentation/occasion_garland.dart';
+import '../../people/presentation/vispera_gift_art.dart';
 import '../../settings/application/appearance_provider.dart';
 import '../application/board_lanes.dart';
 
@@ -49,6 +53,7 @@ class BoardOccasionStrip extends ConsumerStatefulWidget {
     this.selectedId,
     this.trailing,
     this.endAction,
+    this.cover = false,
   });
 
   /// Las ocasiones, por orden.
@@ -67,6 +72,10 @@ class BoardOccasionStrip extends ConsumerStatefulWidget {
   /// la zona que se desplaza, centrado en vertical con las tarjetas, así que el
   /// desvanecido del borde nunca lo toca y se ve siempre.
   final Widget? endAction;
+
+  /// Si la primera (la próxima) lleva el dibujo de su fiesta, como la portada
+  /// del móvil. Solo con Víspera, en «Hoy».
+  final bool cover;
 
   /// El ancho cómodo de una tarjeta.
   static const double minCardWidth = 220;
@@ -180,32 +189,60 @@ class _BoardOccasionStripState extends ConsumerState<BoardOccasionStrip> {
     // desplaza, pero ningún nombre ni dato se corta. Se mide aquí, igual que se
     // crean aquí las tarjetas, y no al repartir el ancho: mientras el editor
     // empuja el tablero solo cambia el reparto.
-    final need = _cardNeed(context, t: t, scaler: scaler, texts: texts);
+    // Con Víspera, cada tarjeta lleva su icono junto a los días y la primera
+    // de «Hoy», su dibujo a la derecha.
+    final icons =
+        t.vispera &&
+        ref.watch(appearanceProvider.select((a) => a.occasionThemes));
+    final cover =
+        w.cover && t.vispera && texts.isNotEmpty && !isLargeText(context);
+    final need = _cardNeed(
+      context,
+      t: t,
+      scaler: scaler,
+      texts: texts,
+      iconSlot: icons ? BoardOccasionCard.iconSlot : 0,
+    );
+    final coverNeed = cover
+        ? _cardNeed(context, t: t, scaler: scaler, texts: [texts.first]) +
+              BoardOccasionCard.artSlot
+        : 0.0;
     final cards = [
-      for (final o in w.occasions)
+      for (final (i, o) in w.occasions.indexed)
         BoardOccasionCard(
           key: ValueKey<String>('board-occasion-${o.id}'),
           occasion: o,
           selected: o.id == w.selectedId,
+          cover: cover && i == 0,
           onTap: () => widget.onOpen(o),
         ),
     ];
     return LayoutBuilder(
       builder: (context, box) {
         const gap = BoardOccasionStrip.gap;
-        final width = math.min(
+        var width = math.min(
           math.max(BoardOccasionStrip.cardWidthFor(box.maxWidth, count), need),
           BoardOccasionStrip.maxSharedCardWidth,
         );
+        // La de la portada pide sitio para su dibujo; si las demás pueden
+        // cedérselo sin cortar nada, no hace falta desplazar la tira.
+        final first = math.max(width, coverNeed);
+        if (first > width && count > 1) {
+          final others =
+              (box.maxWidth - first - (count - 1) * gap) / (count - 1);
+          if (others >= math.max(need, BoardOccasionStrip.hardMinCardWidth)) {
+            width = math.min(others, width);
+          }
+        }
         final height = BoardOccasionStrip.cardHeightFor(scaler);
-        final total = count * width + (count - 1) * gap;
+        final total = first + (count - 1) * (width + gap);
         final scrolls = total > box.maxWidth + 0.5;
         final row = Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             for (var i = 0; i < cards.length; i++) ...[
               if (i > 0) SizedBox(width: gap),
-              SizedBox(width: width, child: cards[i]),
+              SizedBox(width: i == 0 ? first : width, child: cards[i]),
             ],
             if (w.trailing != null) ...[
               if (w.occasions.isNotEmpty) SizedBox(width: gap),
@@ -270,6 +307,7 @@ double _cardNeed(
   required RegalosTokens t,
   required TextScaler scaler,
   required List<_CardTexts> texts,
+  double iconSlot = 0,
 }) {
   final direction = Directionality.of(context);
   double widthOf(String text, TextStyle style) {
@@ -290,9 +328,11 @@ double _cardNeed(
   var need = BoardOccasionStrip.hardMinCardWidth;
   for (final x in texts) {
     final count = x.days;
-    final days = count == null
-        ? widthOf(x.headline, _passedStyle(t))
-        : widthOf('$count', number) + 8 + widthOf(x.unit, data);
+    final days =
+        iconSlot +
+        (count == null
+            ? widthOf(x.headline, _passedStyle(t))
+            : widthOf('$count', number) + 8 + widthOf(x.unit, data));
     final body = math.max(
       days,
       math.max(
@@ -368,9 +408,7 @@ _CardTexts _cardTexts(WidgetRef ref, AppLocalizations l10n, Occasion occasion) {
     l10n.localeName,
   );
   final empty = count.total == 0;
-  final detail = empty
-      ? l10n.boardNoGiftsYet
-      : l10n.occasionGiftsBoughtShort(count.bought, count.total);
+  final detail = empty ? l10n.boardNoGiftsYet : boughtSummaryText(l10n, count);
   final name = OccasionLabels(l10n, people).of(occasion);
   final year = date?.year ?? occasion.year;
   // El año, solo cuando no es este.
@@ -403,10 +441,18 @@ class BoardOccasionCard extends ConsumerWidget {
     required this.occasion,
     required this.onTap,
     this.selected = false,
+    this.cover = false,
   });
 
   /// La ocasión.
   final Occasion occasion;
+
+  /// Con Víspera, si lleva el dibujo de la fiesta a la derecha.
+  final bool cover;
+
+  /// El sitio que se guarda al dibujo y al icono.
+  static const double artSlot = 72;
+  static const double iconSlot = 26;
 
   /// Al tocarla.
   final VoidCallback onTap;
@@ -422,14 +468,17 @@ class BoardOccasionCard extends ConsumerWidget {
     final themed = ref.watch(
       appearanceProvider.select((a) => a.occasionThemes),
     );
-    final palette = themed
-        ? OccasionTheme.forOccasion(occasion).palette
-        : t.accent;
-    final colors = boardColorsOf(t, palette);
+    final look = themed
+        ? t.occasionLook(OccasionTheme.forOccasion(occasion))
+        : null;
+    final colors = boardColorsOf(t, look?.palette ?? t.accent);
+    final icon = t.vispera && !cover && look != null
+        ? GarlandMotif.iconOf(look)
+        : null;
     final count = _nextCount(ref, occasion, clock.now());
     final texts = _cardTexts(ref, l10n, occasion);
-    final empty = count.total == 0;
-    final fraction = empty ? 0.0 : count.bought / count.total;
+    // Sin nada que comprar (sin regalos o solo ideas), sin barra.
+    final fraction = count.progress;
     final dataStyle = _dataStyle(t).copyWith(color: colors.ink);
     final numberStyle = _numberStyle(t).copyWith(color: colors.ink);
     return Semantics(
@@ -469,10 +518,35 @@ class BoardOccasionCard extends ConsumerWidget {
                 children: [
                   // El texto, centrado en lo que deja la barra de abajo, que va
                   // pegada al borde.
+                  if (icon != null)
+                    PositionedDirectional(
+                      top: 10,
+                      end: 10,
+                      child: StrokeIcon(
+                        icon,
+                        size: 18,
+                        color: colors.ink,
+                        strokeWidth: 1.6,
+                      ),
+                    ),
+                  if (cover)
+                    PositionedDirectional(
+                      top: 3,
+                      end: 8,
+                      bottom: BoardOccasionStrip._barHeight + 1,
+                      child: VisperaGiftArt(
+                        key: ValueKey<String>('board-cover-art-${look?.id}'),
+                        look: look,
+                        minStroke: 0.9,
+                      ),
+                    ),
                   Positioned.fill(
                     bottom: BoardOccasionStrip._barHeight,
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      padding: EdgeInsetsDirectional.only(
+                        start: 12,
+                        end: cover ? artSlot + 8 : 12,
+                      ),
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -516,7 +590,7 @@ class BoardOccasionCard extends ConsumerWidget {
                       ),
                     ),
                   ),
-                  if (!empty)
+                  if (fraction != null)
                     Positioned(
                       left: 0,
                       right: 0,

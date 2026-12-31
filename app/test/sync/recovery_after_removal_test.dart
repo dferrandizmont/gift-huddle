@@ -36,7 +36,6 @@ import 'package:regalos/features/sync/data/sync_transport_v2.dart';
 import '../helpers/fake_sync_server.dart';
 import '../helpers/host_person.dart';
 import '../helpers/legacy_family_fixture.dart';
-import '../helpers/memory_recovery_transport.dart';
 import '../helpers/memory_stores.dart';
 import '../helpers/pump_app.dart';
 import 'recovery_engine_test.dart' show RecoveryWorker;
@@ -46,12 +45,12 @@ import 'sync_harness.dart' show eventually, kFastTiming;
 /// six copies a day from each phone.
 class _Worker extends RecoveryWorker {
   /// Its limits per minute are not what is tested.
-  int _minutes = 0;
-  late final _recoveries = MemoryRecoveryTransport(
-    now: () => clock.now().add(Duration(minutes: _minutes++)),
-  );
-  @override
-  MemoryRecoveryTransport get recoveries => _recoveries;
+  factory _Worker() {
+    var minutes = 0;
+    return _Worker._(() => clock.now().add(Duration(minutes: minutes++)));
+  }
+
+  _Worker._(DateTime Function() now) : super(recoveryNow: now);
 
   /// The copies it has taken, by phone. Emptied by a new day.
   final copies = <String, int>{};
@@ -213,17 +212,6 @@ void main() {
     );
     offer.dismiss();
     await acceptRg4PrivacyNotice(guest);
-    // The two halves of the test server.
-    final identity = (await store(guest).readSyncV2())!;
-    final keys = (await guest.container.read(deviceKeysStoreProvider).read())!;
-    w.deviceSids[identity.deviceId] = identity.syncId;
-    await w.recoveries.register(
-      V2Auth(
-        syncId: identity.syncId,
-        deviceId: identity.deviceId,
-        credential: keys.serviceCredential,
-      ),
-    );
     await sync(host).syncNow();
     await sync(guest).syncNow();
   }

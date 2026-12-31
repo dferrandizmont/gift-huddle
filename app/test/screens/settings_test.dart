@@ -179,7 +179,7 @@ void main() {
     row('Idioma. Sistema');
     row('Apariencia. Lavanda · Sistema');
     row('Móviles del grupo. Solo este');
-    row('Copia de seguridad');
+    row('Copia para otro móvil');
     row('Acerca de Gift Huddle. $kAppVersion');
 
     // Cada fila va en su grupo.
@@ -190,7 +190,7 @@ void main() {
     expect(y('Idioma'), inExclusiveRange(tops[1], tops[2]));
     expect(y('Apariencia'), inExclusiveRange(tops[1], tops[2]));
     expect(y('Móviles del grupo'), inExclusiveRange(tops[2], tops[3]));
-    expect(y('Copia de seguridad'), inExclusiveRange(tops[2], tops[3]));
+    expect(y('Copia para otro móvil'), inExclusiveRange(tops[2], tops[3]));
     expect(find.textContaining('Ko-fi'), findsNothing);
 
     // Lo del ADR 0004 que aún no funciona no se enseña, ni como «Pronto».

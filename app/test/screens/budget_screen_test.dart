@@ -160,7 +160,7 @@ void main() {
       await settle(tester);
       // Una sola hoja: la ocasión (la más próxima, elegida) y el importe.
       expect(find.text('Ocasión'), findsOneWidget);
-      expect(find.text('Tió'), findsWidgets);
+      expect(find.text('Tió 2026'), findsWidgets);
       await tester.enterText(_field('budget-sheet-field'), '120,50');
       await tester.tap(find.text('Guardar'));
       await settle(tester);
@@ -448,10 +448,10 @@ void main() {
 
       // Cambiar: la hoja trae el importe puesto.
       await tester.tap(
-        find.bySemanticsLabel('Cambiar el presupuesto de Reyes'),
+        find.bySemanticsLabel('Cambiar el presupuesto de Reyes 2027'),
       );
       await settle(tester);
-      expect(find.text('Presupuesto de Reyes'), findsOneWidget);
+      expect(find.text('Presupuesto de Reyes 2027'), findsOneWidget);
       expect(_fieldText(tester, _field('budget-sheet-field')), '300');
       await tester.enterText(_field('budget-sheet-field'), '250');
       await tester.tap(find.text('Guardar'));
@@ -466,7 +466,7 @@ void main() {
       );
 
       // Poner: la ocasión sin presupuesto.
-      await tester.tap(find.bySemanticsLabel('Poner presupuesto a Navidad'));
+      await tester.tap(find.bySemanticsLabel('Poner presupuesto a Navidad 2026'));
       await settle(tester);
       expect(_fieldText(tester, _field('budget-sheet-field')), isEmpty);
       await tester.enterText(_field('budget-sheet-field'), '1,2,3');
@@ -484,7 +484,7 @@ void main() {
 
       // Quitar: vaciar el campo.
       await tester.tap(
-        find.bySemanticsLabel('Cambiar el presupuesto de Reyes'),
+        find.bySemanticsLabel('Cambiar el presupuesto de Reyes 2027'),
       );
       await settle(tester);
       await tester.enterText(_field('budget-sheet-field'), '');
@@ -501,7 +501,7 @@ void main() {
 
       // Cancelar no cambia nada.
       await tester.tap(
-        find.bySemanticsLabel('Cambiar el presupuesto de Navidad'),
+        find.bySemanticsLabel('Cambiar el presupuesto de Navidad 2026'),
       );
       await settle(tester);
       await tester.enterText(_field('budget-sheet-field'), '5');
@@ -511,7 +511,7 @@ void main() {
 
       // Pulsar la ocasión abre sus regalos.
       await tester.tap(
-        find.descendant(of: _card('seed-kings'), matching: find.text('Reyes')),
+        find.descendant(of: _card('seed-kings'), matching: find.text('Reyes 2027')),
       );
       await settle(tester);
       expect(_path(phone), '/occasions/seed-kings');
@@ -878,7 +878,7 @@ void main() {
         await _openBudget(tester, phone);
         expect(
           find.bySemanticsLabel(
-            RegExp('^Reyes, Sin presupuesto, Gastado .*80,99'),
+            RegExp('^Reyes 2027, Sin presupuesto, Gastado .*80,99'),
           ),
           findsOneWidget,
         );
@@ -911,7 +911,7 @@ void main() {
         await tester.tap(
           find.descendant(
             of: _card('vieja'),
-            matching: find.text('Fiesta de Leo'),
+            matching: find.text('Fiesta de Leo 2027'),
           ),
         );
         await settle(tester);
@@ -988,7 +988,7 @@ void main() {
         ),
       );
       // Poner presupuesto a Tió lo mete en las cifras y baja lo de aparte.
-      await tester.tap(find.bySemanticsLabel('Poner presupuesto a Tió'));
+      await tester.tap(find.bySemanticsLabel('Poner presupuesto a Tió 2026'));
       await settle(tester);
       await tester.enterText(_field('budget-sheet-field'), '50');
       await tester.tap(find.text('Guardar'));
@@ -1045,7 +1045,7 @@ void main() {
         );
         expect(find.textContaining(eur('de 0 €')), findsNothing);
         await tester.tap(
-          find.bySemanticsLabel('Poner presupuesto a Boda de Leo'),
+          find.bySemanticsLabel('Poner presupuesto a Boda de Leo 2027'),
         );
         await settle(tester);
         await tester.enterText(_field('budget-sheet-field'), '60');

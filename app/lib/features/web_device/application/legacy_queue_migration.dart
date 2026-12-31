@@ -404,6 +404,57 @@ final class LegacyWebQueueReconciliation {
 /// A field-only edit keeps the recipient from the original gift. Supply its
 /// stamped field when the current record matches the queued recipient.
 FamilyDoc rg4DeltaOn(PendingEntry entry, FamilyDoc base) {
+  final delta = _bindSurpriseRecipients(entry, base);
+  final collections = {
+    for (final c in delta.collections.entries) c.key: {...c.value},
+  };
+  for (final MapEntry(key: id, value: move) in entry.moves.entries) {
+    final from = move.sourceIn(delta);
+    if (from == null) continue;
+    for (final target in [Collections.gifts, Collections.surprises]) {
+      final gift = delta.record(target, id);
+      if (gift == null ||
+          gift.isDeleted ||
+          gift['recipientId'] != move.toPerson) {
+        continue;
+      }
+      final links = giftRelocationDelta(
+        listId: delta.listId,
+        from: from,
+        to: (target, id),
+        gift: gift,
+      ).collections[Collections.giftRelocations]!;
+      (collections[Collections.giftRelocations] ??= {}).addAll(links);
+      collections[from.$1]?.remove(from.$2);
+    }
+  }
+  // The pending entry keeps the original recipient and stamp. The witness
+  // uses the physical ID after rebasing and can be rebuilt after a restart.
+  var witnessedDeletion = false;
+  for (final collection in [Collections.gifts, Collections.surprises]) {
+    for (final record
+        in collections[collection]?.values ?? const <SyncRecord>[]) {
+      final people = entry.giftPeople[record.id];
+      final stamp = record.field(kDeletedField)?.stamp;
+      if (!record.isDeleted || stamp == null || people?.length != 1) continue;
+      final person = people!.single;
+      final witness = giftDeletionWitness(
+        (collection, record.id),
+        stamp,
+        person: delta.record(Collections.recipients, person)?.isDeleted == true
+            ? person
+            : null,
+      );
+      (collections[Collections.giftRelocations] ??= {})[witness.id] = witness;
+      witnessedDeletion = true;
+    }
+  }
+  if (entry.moves.isEmpty && !witnessedDeletion) return delta;
+  collections.removeWhere((_, records) => records.isEmpty);
+  return FamilyDoc(listId: delta.listId, collections: collections);
+}
+
+FamilyDoc _bindSurpriseRecipients(PendingEntry entry, FamilyDoc base) {
   final surprises = entry.delta.collections[Collections.surprises];
   if (surprises == null) return entry.delta;
   final bound = Map<String, SyncRecord>.of(surprises);
@@ -414,8 +465,7 @@ FamilyDoc rg4DeltaOn(PendingEntry entry, FamilyDoc base) {
         .record(Collections.surprises, record.id)
         ?.fields['recipientId'];
     final expected =
-        entry.giftPeople[record.id]?.toSet() ??
-        {?entry.legacyInboxPerson};
+        entry.giftPeople[record.id]?.toSet() ?? {?entry.legacyInboxPerson};
     if (recipient?.value is String &&
         expected.length == 1 &&
         expected.contains(recipient!.value)) {
@@ -429,7 +479,10 @@ FamilyDoc rg4DeltaOn(PendingEntry entry, FamilyDoc base) {
   return changed
       ? FamilyDoc(
           listId: entry.delta.listId,
-          collections: {...entry.delta.collections, Collections.surprises: bound},
+          collections: {
+            ...entry.delta.collections,
+            Collections.surprises: bound,
+          },
         )
       : entry.delta;
 }
@@ -445,6 +498,9 @@ bool isEntryCoveredByConfirmedRg4(
   if (entry.setAside || entry.publishAfter != null) return false;
   if (entry.delta.collections.values.every((m) => m.isEmpty)) return false;
   final delta = rg4DeltaOn(entry, confirmedRg4);
+  if (delta.collections.containsKey(Collections.giftRelocations)) {
+    return confirmedRg4.covers(delta);
+  }
   // A gift tombstone may be the source half of a move.
   for (final collection in [Collections.gifts, Collections.surprises]) {
     for (final record in delta.recordsIn(collection)) {
@@ -453,9 +509,8 @@ bool isEntryCoveredByConfirmedRg4(
       final deleted = saved.field(kDeletedField)!.stamp;
       if (!entry.newGifts.contains(record.id) ||
           !confirmedGiftTombstones.contains((collection, record.id)) ||
-          record.fields.values.any(
-            (field) => field.stamp.compareTo(deleted) >= 0,
-          )) {
+          (confirmedRg4.relocatedGiftAt(record.id) == null &&
+              record.fields.values.any((field) => field.stamp >= deleted))) {
         return false;
       }
     }
@@ -497,10 +552,16 @@ Set<(String, String)> confirmedLocalGiftTombstones(
       for (final record in entry.delta.recordsIn(collection)) {
         if (!record.isDeleted) continue;
         final saved = confirmed.record(collection, record.id);
+        final linked =
+            confirmed.relocatedGiftAt(record.id) != null &&
+            entry.moves.values.any(
+              (move) => move.sourceIn(entry.delta) == (collection, record.id),
+            );
         if (saved != null &&
             saved.isDeleted &&
-            saved.field(kDeletedField)!.stamp ==
-                record.field(kDeletedField)!.stamp) {
+            (linked ||
+                saved.field(kDeletedField)!.stamp ==
+                    record.field(kDeletedField)!.stamp)) {
           ends.add((collection, record.id));
         }
       }

@@ -75,6 +75,7 @@ extension WishBoundary on FamilyDoc {
     required int format,
     required FamilyDocPurpose purpose,
     Set<String>? pendingGiftTransfers,
+    bool repairDerivedRecords = true,
   }) {
     final isPublic = purpose.isPublic;
     final full = format == kCommonEnvelopeV4Version && !isPublic;
@@ -89,7 +90,10 @@ extension WishBoundary on FamilyDoc {
         'formato incompatible con la finalidad',
       );
     }
-    final normalized = (full || isPublic ? scrubbed() : this)
+    final canonical = (full && repairDerivedRecords) || isPublic
+        ? reconcileGiftRelocations()
+        : this;
+    final normalized = (full || isPublic ? canonical.scrubbed() : canonical)
         .normalizedWishes();
     var changed = !identical(normalized, this);
     final out = <String, Map<String, SyncRecord>>{};
@@ -98,6 +102,7 @@ extension WishBoundary on FamilyDoc {
       if ((!full &&
               (name == Collections.wishPlans ||
                   name == Collections.surpriseConflicts ||
+                  name == Collections.giftRelocations ||
                   name == Collections.surprises)) ||
           (isPublic && !Collections.publicNames.contains(name))) {
         changed = true;
@@ -121,8 +126,8 @@ extension WishBoundary on FamilyDoc {
                 name == Collections.gifts &&
                 !record.isDeleted &&
                 (pendingGiftTransfers!.contains(e.key) ||
-                    hasGiftRecipientConflict(e.key) ||
-                    this.record(Collections.surprises, e.key) != null))) {
+                    normalized.hasGiftRecipientConflict(e.key) ||
+                    normalized.record(Collections.surprises, e.key) != null))) {
           kept ??= {...records};
           kept.remove(e.key);
         }
@@ -130,8 +135,12 @@ extension WishBoundary on FamilyDoc {
       if (kept != null) changed = true;
       out[name] = kept ?? records;
     }
-    if (!changed) return this;
-    return FamilyDoc(listId: listId, collections: out);
+    final checked = changed
+        ? FamilyDoc(listId: listId, collections: out)
+        : this;
+    return full && repairDerivedRecords
+        ? checked.tombstonePlansForDeletedRecipients()
+        : checked;
   }
 }
 

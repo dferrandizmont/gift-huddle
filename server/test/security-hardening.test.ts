@@ -27,6 +27,69 @@ const total = () => runInDurableObject(ledger(), (_o, s) => s.storage.sql.exec<{
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("daily client creation admission", () => {
+  it("checks creation quota without making a table, pruning timestamps or arming an alarm", async () => {
+    const stub = env.LIMITER_V2.get(env.LIMITER_V2.newUniqueId()), start = Date.now(), day = 86_400_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    expect(await stub.creation(1, 1, true)).toEqual({ ok: true, retryAfter: 0 });
+    await runInDurableObject(stub, async (_o, { storage }) => {
+      expect(storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'creation'").toArray()).toEqual([]);
+      expect(await storage.getAlarm()).toBeNull();
+    });
+    expect((await stub.creation(1, 1)).ok).toBe(true);
+    expect(await stub.creation(1, 1, true)).toEqual({ ok: false, retryAfter: 3600 });
+    // Leave the stored admission intact while consulting it past its expiry.
+    await runInDurableObject(stub, (_o, { storage }) => storage.setAlarm(start + 2 * day));
+    vi.setSystemTime(start + day);
+    expect(await stub.creation(1, 1, true)).toEqual({ ok: true, retryAfter: 0 });
+    await runInDurableObject(stub, async (_o, { storage }) => {
+      expect(storage.sql.exec("SELECT time FROM creation").toArray()).toEqual([{ time: start }]);
+      expect(await storage.getAlarm()).toBe(start + 2 * day);
+    });
+  });
+
+  it("purges every expired timestamp during creation before the alarm runs", async () => {
+    const stub = env.LIMITER_V2.get(env.LIMITER_V2.newUniqueId()), start = Date.now(), day = 86_400_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    for (let n = 0; n < 3; n++) expect((await stub.creation(12, 12)).ok).toBe(true);
+    vi.setSystemTime(start + 60_000);
+    expect((await stub.creation(12, 12)).ok).toBe(true);
+    vi.setSystemTime(start + day);
+    expect((await stub.creation(12, 12)).ok).toBe(true);
+    const rows = await runInDurableObject(stub, (_o, { storage }) =>
+      storage.sql.exec("SELECT id, time FROM creation ORDER BY id").toArray());
+    expect(rows).toEqual([{ id: 1, time: start + 60_000 }, { id: 2, time: start + day }]);
+  });
+
+  it("expires each IP creation timestamp after 24 hours while retaining later admissions", async () => {
+    const stub = env.LIMITER_V2.get(env.LIMITER_V2.newUniqueId()), start = Date.now(), day = 86_400_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    expect((await stub.creation(12, 12)).ok).toBe(true);
+    vi.setSystemTime(start + 60_000);
+    expect((await stub.creation(12, 12)).ok).toBe(true);
+    await evictDurableObject(stub);
+    vi.setSystemTime(start + day);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, async (_o, s) => {
+      expect(s.storage.sql.exec("SELECT time FROM creation").toArray()).toEqual([{ time: start + 60_000 }]);
+      expect(await s.storage.getAlarm()).toBe(start + day + 60_000);
+    });
+    expect((await stub.creation(12, 12)).ok).toBe(true);
+    vi.setSystemTime(start + day + 60_000);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, (_o, s) => {
+      expect(s.storage.sql.exec("SELECT time FROM creation").toArray()).toEqual([{ time: start + day }]);
+    });
+    vi.setSystemTime(start + 2 * day);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, async (_o, s) => {
+      expect(s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'creation'").toArray()).toHaveLength(0);
+      expect(await s.storage.getAlarm()).toBeNull();
+    });
+  });
+
   it.each([[12, 12], [24, 24]])("keeps %i/hour and %i/day sliding across an hour boundary without rejected writes", async (hourly, daily) => {
     const stub = env.LIMITER_V2.get(env.LIMITER_V2.newUniqueId()), start = Date.now();
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -85,11 +148,16 @@ describe("block storage ledger", () => {
     const id = await create(); expect(await total()).toBe(ceiling);
     const put = (text: string, version: number) => call("PUT", `${id.path}/common`, { key: id.key, headers: { "If-Match": `"${version}"` }, body: { common: text } });
     expect((await put("BBBB", 1)).status).toBe(200);
-    const denied = await put("A".repeat(V2_STORAGE_BLOCK_BYTES), 2);
-    expect(denied.status).toBe(413); expect(await denied.json()).toEqual({ error: "too_large" });
+    const growth = "A".repeat(V2_STORAGE_BLOCK_BYTES);
+    const denied = await put(growth, 2);
+    expect(denied.status).toBe(503); expect(await denied.json()).toEqual({ error: "storage_unavailable" });
+    expect(Number(denied.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect((await call("GET", id.path, { key: id.key })).headers.get("ETag")).toBe('"2"');
-    expect((await call("DELETE", id.path, { key: id.key, headers: { "If-Match": '"2"' } })).status).toBe(204);
-    expect(await total()).toBe(ceiling - 1); await create(); expect(await total()).toBe(ceiling);
+    expect((await put("A".repeat(v2ListByteLimit([]) * 2), 2)).status).toBe(413);
+    await ledger().set("fixture", ceiling - 2);
+    expect((await put(growth, 2)).status).toBe(200);
+    expect((await call("DELETE", id.path, { key: id.key, headers: { "If-Match": '"3"' } })).status).toBe(204);
+    expect(await total()).toBe(ceiling - 2);
   });
   it("enrols a legacy list above the global ceiling on its first read", async () => {
     const id = await create();
@@ -102,7 +170,7 @@ describe("block storage ledger", () => {
     await evictDurableObject(list(id.syncId));
     expect((await call("GET", id.path, { key: id.key })).status).toBe(200);
     expect(await total()).toBe(ceiling + 1);
-    expect((await call("PUT", `${id.path}/common`, { key: id.key, headers: { "If-Match": '"1"' }, body: { common: "A".repeat(V2_STORAGE_BLOCK_BYTES) } })).status).toBe(413);
+    expect((await call("PUT", `${id.path}/common`, { key: id.key, headers: { "If-Match": '"1"' }, body: { common: "A".repeat(V2_STORAGE_BLOCK_BYTES) } })).status).toBe(503);
     expect((await call("DELETE", id.path, { key: id.key, headers: { "If-Match": '"1"' } })).status).toBe(204);
     expect(await total()).toBe(ceiling);
   });
@@ -135,7 +203,10 @@ describe("block storage ledger", () => {
     expect(await total()).toBe(2);
     expect((await call("PUT", `${id.path}/common`, { key: id.key, headers: { "If-Match": '"3"' }, body: { common: "AAAA" } })).status).toBe(200);
     expect(await total()).toBe(1);
-    await edit(id, (m) => { m.lastAccess = Date.now() - LIST_TTL_MS; });
+    await edit(id, (m) => {
+      m.lastAccess = Date.now() - LIST_TTL_MS;
+      for (const credential of m.credentials) credential.lastRequest = m.lastAccess;
+    });
     await runDurableObjectAlarm(list(id.syncId)); expect(await total()).toBe(0);
   });
   it.each(["response", "commit"])("repairs a reservation durably after a lost %s", async (failure) => {
@@ -153,7 +224,7 @@ describe("block storage ledger", () => {
       vi.spyOn(o as unknown as { saveMeta: () => void }, "saveMeta").mockImplementation(() => { throw new Error("Local commit failed"); });
     });
     try {
-      expect((await call("PUT", path, { key: id.key, headers: { "If-Match": '"0"' }, body: snapshot() })).status).toBe(500);
+      expect((await call("PUT", path, { key: id.key, headers: { "If-Match": '"0"' }, body: snapshot() })).status).toBe(failure === "response" ? 503 : 500);
       expect(await total()).toBe(1);
       await runInDurableObject(list(id.syncId), async (_o, s) => {
         expect(await s.storage.get("storageLedger")).toMatchObject({ pending: true }); expect(await s.storage.getAlarm()).not.toBeNull();

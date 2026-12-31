@@ -27,6 +27,7 @@ import 'package:regalos/features/family/data/family_index_migration.dart'
     show FamilyIndexPublication;
 import 'package:regalos/features/family/data/family_store.dart'
     show FamilyIdentity;
+import 'package:regalos/core/widgets/unsaved_forms.dart';
 import 'package:regalos/features/groups/application/group_join.dart';
 import 'package:regalos/features/groups/application/groups_view_provider.dart';
 import 'package:regalos/features/groups/application/phone_groups.dart';
@@ -1424,6 +1425,68 @@ void main() {
         expect(actions.switched, ['primos']);
       }
     }
+  });
+
+  testWidgets('con algo a medias, el aviso pregunta antes de ir a otro grupo', (
+    tester,
+  ) async {
+    final actions = _Actions();
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ..._phone(),
+          groupActionsProvider.overrideWithValue(actions),
+          lockGateContentProvider.overrideWithValue(LockGateContent.none),
+        ],
+        child: MaterialApp(
+          navigatorKey: navigator,
+          locale: const Locale('es'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          theme: buildTheme(AccentId.lavender.palette, Brightness.light),
+          builder: (context, child) =>
+              GroupNoticeListener(navigatorKey: navigator, child: child!),
+          home: const Scaffold(body: SizedBox.expand()),
+        ),
+      ),
+    );
+    final container = ProviderScope.containerOf(navigator.currentContext!);
+    var written = true;
+    container
+        .read(unsavedFormsProvider)
+        .add(
+          UnsavedForm(
+            hasChanges: () => written,
+            busy: () => false,
+            save: () async => true,
+            discard: () => written = false,
+          ),
+        );
+    container
+        .read(phoneGroupsProvider.notifier)
+        .set(
+          const PhoneGroups(
+            openId: 'casa',
+            groups: [PhoneGroup(id: 'primos', name: 'Los primos')],
+          ).withNotice(
+            const GroupJoinedNotice('Los primos', id: 'primos', again: true),
+          ),
+        );
+    await _frames(tester);
+
+    await tester.tap(find.text(es.groupJoinNoticeOpen));
+    await _frames(tester);
+    expect(find.text(es.groupUnsavedBody), findsOneWidget);
+    await tester.tap(find.text(es.giftKeepEditing));
+    await _frames(tester);
+    expect(actions.switched, isEmpty);
+
+    await tester.tap(find.text(es.groupJoinNoticeOpen));
+    await _frames(tester);
+    await tester.tap(find.text(es.actionDiscard));
+    await _frames(tester);
+    expect(actions.switched, ['primos']);
   });
 
   testWidgets('lo que falta por hacer se queda encima de la app, entero y sin '

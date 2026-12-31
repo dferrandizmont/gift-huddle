@@ -13,6 +13,7 @@ import '../../../core/widgets/sheet_parts.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../core/widgets/close_route.dart';
+import '../../groups/presentation/group_flows.dart' show openGroupJoin;
 
 /// La ayuda «Si no se puede conectar» (ADR 0014, opción D): qué pasa con los
 /// cambios y qué probar. Todo son textos de la app, así que se lee sin
@@ -27,13 +28,18 @@ Future<void> showConnectionHelp(
   BuildContext context, {
   bool web = false,
   bool joining = false,
-}) => showRegalosSheet<void>(
-  context,
-  flat: true,
-  isScrollControlled: true,
-  useSafeArea: true,
-  builder: (_) => _ConnectionHelpSheet(web: web, joining: joining),
-);
+}) async {
+  final paste = await showRegalosSheet<bool>(
+    context,
+    flat: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => _ConnectionHelpSheet(web: web, joining: joining),
+  );
+  if (paste == true && context.mounted) {
+    await openGroupJoin(context);
+  }
+}
 
 /// «Qué puedo hacer», bajo el botón de reintentar de las pantallas de unirse
 /// cuando no se llega al servidor.
@@ -78,7 +84,11 @@ class _ConnectionHelpSheet extends StatelessWidget {
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: ConnectionHelp(web: web, joining: joining),
+                child: ConnectionHelp(
+                  web: web,
+                  joining: joining,
+                  onPaste: () => closeOwnRoute(context, true),
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
@@ -110,7 +120,15 @@ class _ConnectionHelpSheet extends StatelessWidget {
 /// puede probar, de más a menos útil.
 class ConnectionHelp extends StatelessWidget {
   /// Crea el contenido.
-  const ConnectionHelp({super.key, required this.web, this.joining = false});
+  const ConnectionHelp({
+    super.key,
+    required this.web,
+    this.joining = false,
+    this.onPaste,
+  });
+
+  /// Pegar el enlace sin buscar el camino, donde sale el paso del enlace.
+  final VoidCallback? onPaste;
 
   /// Si es la versión web.
   final bool web;
@@ -148,9 +166,11 @@ class ConnectionHelp extends StatelessWidget {
           SettingsIcons.link,
           l10n.connectionHelpInviteTitle,
           l10n.connectionHelpInviteBody(
-            l10n.devicesPasteLinkTitle,
             l10n.settingsShare,
             l10n.devicesMore,
+            l10n.devicesJoinOther,
+            l10n.devicesPasteLinkTitle,
+            l10n.obJoinFamily,
             l10n.joinInviteRowTitle,
           ),
         ),
@@ -212,6 +232,19 @@ class ConnectionHelp extends StatelessWidget {
                               color: t.textSecondary,
                             ),
                           ),
+                          if (icon == SettingsIcons.link && onPaste != null)
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                padding: EdgeInsets.zero,
+                                minimumSize: const Size(44, 48),
+                                alignment: AlignmentDirectional.centerStart,
+                                shape: const RoundedRectangleBorder(
+                                  borderRadius: RegalosShape.button,
+                                ),
+                              ),
+                              onPressed: onPaste,
+                              child: Text(l10n.devicesPasteLinkTitle),
+                            ),
                         ],
                       ),
                     ),

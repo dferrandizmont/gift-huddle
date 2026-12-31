@@ -6,6 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/sync/model.dart';
 import '../../../core/sync/wish.dart' show VisibleWishPatch;
 
+/// Lo que un editor lleva sin guardar al cambiar de sitio.
+abstract interface class GiftEditorDraft {
+  /// Nadie va a recogerlo: deja de retener la sesión.
+  void discard();
+}
+
 /// Lo que se pide al panel del editor: qué regalo abrir o con qué empezar uno
 /// nuevo. Es lo mismo que recibe `openGiftEditor`.
 class GiftEditorRequest {
@@ -136,9 +142,12 @@ class GiftEditorPanelController extends ChangeNotifier {
   }
 
   /// El editor de [request] se desmonta: [draft] es lo que tiene sin guardar, o
-  /// `null` si no tiene nada. Solo cuenta si sigue siendo lo abierto.
-  void stash(GiftEditorRequest request, Object? draft) {
-    if (identical(_request, request)) request.draft = draft;
+  /// `null` si no tiene nada. Solo cuenta si sigue siendo lo abierto; devuelve
+  /// si [draft] se ha quedado aquí.
+  bool stash(GiftEditorRequest request, Object? draft) {
+    if (!identical(_request, request)) return false;
+    request.draft = draft;
+    return draft != null;
   }
 
   /// Vuelve a abrir en el panel un editor que había salido de él, con su
@@ -153,7 +162,9 @@ class GiftEditorPanelController extends ChangeNotifier {
 
   /// Termina [request] (fuera del panel) y suelta su borrador.
   void finish(GiftEditorRequest request, [String? result]) {
+    final draft = request.draft;
     request.draft = null;
+    if (draft is GiftEditorDraft) draft.discard();
     if (!request._done.isCompleted) request._done.complete(result);
   }
 

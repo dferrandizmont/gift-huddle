@@ -25,7 +25,9 @@ class OccasionSwatch extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     final o = occasion;
-    final palette = o == null ? null : OccasionTheme.forOccasion(o).palette;
+    final palette = o == null
+        ? null
+        : t.occasionLook(OccasionTheme.forOccasion(o)).palette;
     final size = MediaQuery.textScalerOf(context).scale(10).clamp(10.0, 18.0);
     return ExcludeSemantics(
       child: Container(

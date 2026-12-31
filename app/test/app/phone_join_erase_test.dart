@@ -7,6 +7,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/phone_state.dart';
 import 'package:regalos/core/sync/pairing_v2.dart' show kWishProtocolField;
@@ -377,12 +378,29 @@ void main() {
       expect(phone.joining.leftoverDevice, isTrue);
     });
 
-    test('gone a moment after it was still waiting: it does not', () async {
-      final phone = await one();
-      await halfway(phone);
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect((await gone(phone)).leftoverDevice, isFalse);
-    });
+    for (final (offset, leftover) in [
+      (const Duration(minutes: 2, milliseconds: -1), false),
+      (const Duration(minutes: 2), false),
+      (const Duration(minutes: 2, milliseconds: 1), true),
+    ]) {
+      test(
+        'gone $offset after it was still waiting: leftover $leftover',
+        () async {
+          var now = DateTime.now();
+          await withClock(Clock(() => now), () async {
+            final phone = await one();
+            await halfway(phone);
+            await eventually(
+              () =>
+                  asked().where((r) => r.path.endsWith('/result')).length >= 2,
+              reason: 'a confirmed guest has had a pending response',
+            );
+            now = now.add(offset);
+            expect((await gone(phone)).leftoverDevice, leftover);
+          });
+        },
+      );
+    }
 
     test('nobody confirmed here: only if the server said so', () async {
       for (final approved in [false, true]) {

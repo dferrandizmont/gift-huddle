@@ -42,9 +42,11 @@ void main() {
   const welcome = 'Te damos la bienvenida a Gift Huddle';
   const hint = 'El grupo, el PIN y los ajustes de este móvil.';
   const serverNote =
-      'Antes, este móvil desconecta las webs que conectaste con él y sale de '
-      'la sincronización del grupo. Si no queda nadie más conectado, también '
-      'se borra la copia cifrada.';
+      'Antes, este móvil intentará desconectar los navegadores que conectaste '
+      'con él '
+      'y salir del grupo. Si no queda nadie más conectado, también se borra la '
+      'copia cifrada. Si no se puede confirmar, los datos de este móvil se '
+      'borran igualmente.';
   const stillListed = 'Se han borrado los datos de Gift Huddle de este móvil';
   const leaving =
       'Saliendo del grupo antes de borrar. Puede tardar unos segundos.';
@@ -182,7 +184,8 @@ void main() {
   }
 
   const webOpen =
-      'La web que conectaste con este móvil podría seguir viendo la lista.'
+      'La web que conectaste con este móvil podría seguir viendo la lista, y '
+      'el código de recuperación, si creaste uno, podría seguir funcionando.'
       '\n\nEn otro móvil del grupo, quita este móvil en «Móviles del '
       'grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar '
       'este ordenador».';

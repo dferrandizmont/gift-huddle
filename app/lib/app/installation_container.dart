@@ -28,6 +28,7 @@ import '../features/settings/application/locale_provider.dart';
 import '../features/sync/application/invite_paces.dart';
 import '../features/sync/application/invite_paces_provider.dart';
 import '../features/sync/data/sync_connectivity.dart';
+import '../features/sync/data/sync_request_limits.dart';
 import '../features/tour/application/tour_state.dart';
 import 'external_inbox.dart';
 import 'phone_state.dart';
@@ -95,6 +96,18 @@ class InstallationContainer {
           (ref) => throw NotAnInstallationProviderError(familySessionProvider),
         ),
         lockGateContentProvider.overrideWith(phoneGateContent),
+        lockSecretsReadyProvider.overrideWith(
+          (ref) => ref.watch(
+            phoneStateProvider.select(
+              (state) => switch (state.stage) {
+                PhoneStage.recognizing ||
+                PhoneStage.installationPending ||
+                PhoneStage.eraseIncomplete => false,
+                _ => true,
+              },
+            ),
+          ),
+        ),
         lockGateRetryProvider.overrideWith(
           (ref) =>
               () => ref.read(phoneStateProvider.notifier).retry(),
@@ -120,6 +133,7 @@ class InstallationContainer {
     _Service<TourSeen>(tourSeenProvider),
     _Service<InstallationErase>(installationEraseProvider),
     _Service<InvitePaces>(invitePacesProvider),
+    _Service<SyncRequestLimits>(syncRequestLimitsProvider),
     _Service<Stream<bool>>(syncConnectivityProvider),
   ];
 
@@ -148,6 +162,7 @@ class InstallationContainer {
     lockControllerProvider,
     lockControllerProvider.notifier,
     lockControllerProvider.future,
+    lockSecretsReadyProvider,
     lockGateContentProvider,
     lockGateRetryProvider,
     biometricKindProvider,

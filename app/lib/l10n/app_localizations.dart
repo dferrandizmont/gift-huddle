@@ -1537,7 +1537,7 @@ abstract class AppLocalizations {
   /// Línea de la cabecera de una persona: lo comprado de su próxima ocasión.
   ///
   /// In es, this message translates to:
-  /// **'{occasion} · {done} de {total} comprados'**
+  /// **'{occasion} · {done} de {total} {total, plural, one{comprado} other{comprados}}'**
   String personCompletionProgress(String occasion, int done, int total);
 
   /// Línea de la cabecera de una persona cuando ya tiene todo comprado.
@@ -2323,8 +2323,20 @@ abstract class AppLocalizations {
   /// Texto del aviso de confirmación de Dejar de sincronizar.
   ///
   /// In es, this message translates to:
-  /// **'Este móvil dejará de enviar y recibir cambios. Los demás seguirán sincronizándose entre sí. Si ningún otro móvil ni la web tienen acceso al grupo, se borrará la copia cifrada para sincronizar. Cada móvil conservará sus datos. Para volver a sincronizar, conecta de nuevo este móvil con otro del grupo.'**
+  /// **'Este móvil dejará de enviar y recibir cambios. Los demás seguirán sincronizándose entre sí. Si ningún otro móvil, ni un navegador vinculado desde otro móvil, tiene acceso al grupo, se borrará la copia cifrada para sincronizar. Cada móvil conservará sus datos. Para volver a sincronizar, conecta de nuevo este móvil con otro del grupo.'**
   String get syncStopConfirmBody;
+
+  /// Antes de dejar de sincronizar, si este móvil tiene un código.
+  ///
+  /// In es, this message translates to:
+  /// **'El código de recuperación de este móvil dejará de funcionar.'**
+  String get syncStopRecoveryNote;
+
+  /// Antes de dejar de sincronizar, si hay alguna web conectada.
+  ///
+  /// In es, this message translates to:
+  /// **'Se desconectarán los navegadores que vinculaste con este móvil.'**
+  String get syncStopWebsNote;
 
   /// Aviso tras dejar de sincronizar.
   ///
@@ -3181,13 +3193,13 @@ abstract class AppLocalizations {
   /// En vez de «Sin regalos», cuando a una persona solo le quedan ideas de otro año.
   ///
   /// In es, this message translates to:
-  /// **'{count, plural, one{{count} idea del año pasado} other{{count} ideas del año pasado}}'**
+  /// **'{count, plural, one{{count} idea anterior} other{{count} ideas de años anteriores}}'**
   String personOldIdeasCount(int count);
 
   /// Fila de Personas: lo que no es idea está comprado y quedan ideas.
   ///
   /// In es, this message translates to:
-  /// **'{count, plural, one{todo comprado · {count} idea} other{todo comprado · {count} ideas}}'**
+  /// **'{count, plural, one{todo comprado · {count} idea} other{todo comprado · {count} ideas}}'**
   String personAllBoughtIdeas(int count);
 
   /// En la franja de una ocasión: cuántos regalos faltan por comprar.
@@ -3427,7 +3439,7 @@ abstract class AppLocalizations {
   /// Aviso tras eliminar un regalo, con la acción Deshacer.
   ///
   /// In es, this message translates to:
-  /// **'«{name}» eliminado'**
+  /// **'Se ha eliminado el regalo «{name}»'**
   String giftDeletedNotice(String name);
 
   /// Aviso con Deshacer mientras el regalo sigue visible antes de confirmar el borrado en móvil.
@@ -3505,7 +3517,7 @@ abstract class AppLocalizations {
   /// Fila de Ajustes y título de la pantalla del fichero .gifthuddle.
   ///
   /// In es, this message translates to:
-  /// **'Copia de seguridad'**
+  /// **'Copia para otro móvil'**
   String get settingsBackup;
 
   /// Fila de Ajustes que abre Acerca de; a su derecha va el número de versión.
@@ -3547,13 +3559,13 @@ abstract class AppLocalizations {
   /// Frase del primer diálogo de «Borrar todo», solo si este móvil tiene un código de recuperación activo.
   ///
   /// In es, this message translates to:
-  /// **'El código de recuperación creado en este móvil dejará de valer y ya no servirá para recuperar la lista.'**
+  /// **'El código de recuperación creado en este móvil dejará de valer cuando el servidor confirme la baja. Hasta entonces podría seguir dando acceso a la lista.'**
   String get eraseAllConfirmRecovery;
 
   /// Frase que se añade al primer diálogo de Borrar todo cuando la app puede sincronizar: este móvil desconecta antes las webs que conectó (ADR 0012; las de otros móviles siguen) y sale de la familia; si no queda nadie más conectado, se borra la copia cifrada.
   ///
   /// In es, this message translates to:
-  /// **'Antes, este móvil desconecta las webs que conectaste con él y sale de la sincronización del grupo. Si no queda nadie más conectado, también se borra la copia cifrada.'**
+  /// **'Antes, este móvil intentará desconectar los navegadores que conectaste con él y salir del grupo. Si no queda nadie más conectado, también se borra la copia cifrada. Si no se puede confirmar, los datos de este móvil se borran igualmente.'**
   String get eraseAllConfirmServer;
 
   /// Botón del primer diálogo de Borrar todo: lleva al último paso.
@@ -3601,19 +3613,19 @@ abstract class AppLocalizations {
   /// Tras «Borrar todo» con varios grupos, si el servidor no confirmó alguna salida.
   ///
   /// In es, this message translates to:
-  /// **'Este móvil podría seguir apareciendo en «Móviles del grupo» de alguno de tus grupos. Puedes quitarlo desde otro móvil de ese grupo.'**
+  /// **'Este móvil podría seguir apareciendo en «Móviles del grupo» de alguno de tus grupos, y sus códigos de recuperación, si los creaste, podrían seguir funcionando. Puedes quitarlo desde otro móvil de ese grupo.'**
   String get eraseAllStillListedGroups;
 
   /// Como eraseAllWebStillOpenBody, con varios grupos.
   ///
   /// In es, this message translates to:
-  /// **'Una web que conectaste con este móvil podría seguir viendo la lista de alguno de tus grupos.\n\nEn otro móvil de ese grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».'**
+  /// **'Una web que conectaste con este móvil podría seguir viendo la lista de alguno de tus grupos, y sus códigos de recuperación, si los creaste, podrían seguir funcionando.\n\nEn otro móvil de ese grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».'**
   String get eraseAllWebStillOpenGroups;
 
   /// Como eraseAllConfirmRecovery, con varios grupos.
   ///
   /// In es, this message translates to:
-  /// **'Los códigos de recuperación creados en este móvil dejarán de valer y ya no servirán para recuperar las listas.'**
+  /// **'Los códigos de recuperación creados en este móvil dejarán de valer cuando el servidor confirme la baja. Hasta entonces podrían seguir dando acceso a las listas.'**
   String get eraseAllConfirmRecoveryGroups;
 
   /// Aviso cuando falla el borrado de los datos de este móvil.
@@ -3943,11 +3955,13 @@ abstract class AppLocalizations {
   /// Ayuda de conexión. Los huecos son los nombres exactos de los botones de la app.
   ///
   /// In es, this message translates to:
-  /// **'Cópialo y, en la app, usa «{paste}» (en {share}, {more}). En un móvil recién instalado: «{join}».'**
+  /// **'Copia el enlace. Si ya tienes un grupo, ve a {share} › {more} › {other} › {paste}. Si acabas de instalar la app, elige {first} › {join}.'**
   String connectionHelpInviteBody(
-    String paste,
     String share,
     String more,
+    String other,
+    String paste,
+    String first,
     String join,
   );
 
@@ -4104,7 +4118,7 @@ abstract class AppLocalizations {
   /// Subtítulo de la pantalla Copia de seguridad.
   ///
   /// In es, this message translates to:
-  /// **'Un fichero .gifthuddle cifrado, sin regalos en secreto ni planes de compra.'**
+  /// **'Pasa la lista a un móvil que ya está en el grupo. No sirve para recuperarla si pierdes este móvil.'**
   String get backupSubtitle;
 
   /// Fila de Copia de seguridad: abre la hoja de compartir con el fichero.
@@ -4116,13 +4130,13 @@ abstract class AppLocalizations {
   /// Frase de la fila Guardar una copia.
   ///
   /// In es, this message translates to:
-  /// **'Un fichero .gifthuddle cifrado, donde tú quieras.'**
+  /// **'Un fichero .gifthuddle cifrado, sin regalos en secreto ni planes de compra.'**
   String get backupSaveHint;
 
   /// Fila de Copia de seguridad y título de su hoja.
   ///
   /// In es, this message translates to:
-  /// **'Recuperar una copia'**
+  /// **'Abrir una copia'**
   String get backupRestoreTitle;
 
   /// Frase de la fila Recuperar una copia.
@@ -4134,7 +4148,7 @@ abstract class AppLocalizations {
   /// Subtítulo de la hoja Recuperar una copia.
   ///
   /// In es, this message translates to:
-  /// **'La copia se combina con la lista de este móvil. No se pierde nada.'**
+  /// **'La copia se combina con tu lista: queda el cambio más reciente y también se aplican los borrados.'**
   String get backupRestoreSubtitle;
 
   /// Opción de la hoja Recuperar una copia.
@@ -4160,6 +4174,42 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'La copia está cifrada con la clave del grupo. Solo puedes abrirla en un móvil que ya forme parte de ese grupo.'**
   String get backupNote;
+
+  /// Aviso: copias que llegaron y no se pudieron recibir.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Vuelve a abrir la copia} other{Vuelve a abrir las copias}}'**
+  String incomingRejectedTitle(int count);
+
+  /// Qué hacer con las copias que no se recibieron.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{No se ha podido recibir una copia. Ábrela otra vez desde donde te llegó.} other{No se han podido recibir {count} copias. Ábrelas otra vez desde donde te llegaron.}}'**
+  String incomingRejectedBody(int count);
+
+  /// Frase de la fila Código de recuperación en la pantalla de la copia.
+  ///
+  /// In es, this message translates to:
+  /// **'Para recuperar la lista si pierdes el móvil.'**
+  String get backupRecoveryHint;
+
+  /// Antes de aplicar una copia recibida o pegada.
+  ///
+  /// In es, this message translates to:
+  /// **'¿Combinar la copia con tu lista?'**
+  String get copyMergeTitle;
+
+  /// Aviso antes de combinar una copia: puede borrar.
+  ///
+  /// In es, this message translates to:
+  /// **'Queda el cambio más reciente de cada cosa. También se aplican sus borrados: puede quitar regalos o personas de tu lista.'**
+  String get copyMergeBody;
+
+  /// Botón que aplica la copia.
+  ///
+  /// In es, this message translates to:
+  /// **'Combinar'**
+  String get copyMergeConfirm;
 
   /// Texto mientras se prepara la conexión de otro móvil.
   ///
@@ -4329,6 +4379,18 @@ abstract class AppLocalizations {
   /// **'Cada móvil se conecta otra vez con «Conectar otro móvil» y comparando un código.'**
   String get pairingV2ReconnectBody;
 
+  /// Móviles del grupo: la retirada de la copia que se dejó no está confirmada.
+  ///
+  /// In es, this message translates to:
+  /// **'El acceso anterior puede seguir activo'**
+  String get replacedAccessTitle;
+
+  /// Explica qué puede seguir funcionando de la copia anterior.
+  ///
+  /// In es, this message translates to:
+  /// **'Todavía no consta que se haya desconectado. Sus navegadores y su código de recuperación podrían seguir funcionando.'**
+  String get replacedAccessBody;
+
   /// Título del paso del móvil que invita donde se confirma aparte de quién dice ser el móvil nuevo; name es la persona que eligió.
   ///
   /// In es, this message translates to:
@@ -4338,7 +4400,7 @@ abstract class AppLocalizations {
   /// Texto bajo el título del paso que confirma de quién es el móvil nuevo.
   ///
   /// In es, this message translates to:
-  /// **'Confírmalo solo si es su móvil. La app le mostrará las sorpresas para los demás y ocultará las suyas.'**
+  /// **'Confírmalo solo si es su móvil.'**
   String get pairingV2ClaimBody;
 
   /// Botón que confirma que el móvil nuevo es de esa persona.
@@ -4868,6 +4930,12 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'No se puede conectar con Gift Huddle.'**
   String get webGateUnlockConnectionError;
+
+  /// Web: el servicio no responde al desbloquear; el PIN no se ha comprobado.
+  ///
+  /// In es, this message translates to:
+  /// **'Gift Huddle no responde ahora. Vuelve a probar en un momento.'**
+  String get webGateUnlockServerDown;
 
   /// Intentos que quedan antes de que la guarda suspenda la web.
   ///
@@ -7707,6 +7775,18 @@ abstract class AppLocalizations {
   /// **'Elige el fichero que guardaste al crear el código. Termina en .gifthuddle.'**
   String get recoveryFileProblemNotFileBody;
 
+  /// Se ha elegido una copia donde se pedía el fichero de recuperación.
+  ///
+  /// In es, this message translates to:
+  /// **'Es una copia para otro móvil'**
+  String get recoveryFileProblemCopyTitle;
+
+  /// Explica para qué sirve cada cosa.
+  ///
+  /// In es, this message translates to:
+  /// **'No sirve para recuperar la lista: solo se abre en un móvil que ya está en el grupo. Aquí hace falta el fichero de recuperación o el código de 24 palabras.'**
+  String get recoveryFileProblemCopyBody;
+
   /// Error: el fichero es de una versión más nueva.
   ///
   /// In es, this message translates to:
@@ -7944,7 +8024,7 @@ abstract class AppLocalizations {
   /// Botón de la bienvenida y título de su hoja: recuperar la lista desde una copia.
   ///
   /// In es, this message translates to:
-  /// **'Recuperar una copia'**
+  /// **'Recuperar una lista'**
   String get obRestoreBackup;
 
   /// Frase bajo el título de la hoja «Restaurar una copia».
@@ -8234,6 +8314,18 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'Vas a conectar el móvil de {name}.'**
   String pairingV2HostCompareFor(String name);
+
+  /// Antes de dar acceso: qué verá y podrá cambiar el otro móvil.
+  ///
+  /// In es, this message translates to:
+  /// **'Podrá ver y cambiar los regalos para las demás personas, con sus precios. Los regalos para {name} no se verán en su móvil.'**
+  String pairingV2Access(String name);
+
+  /// Antes de dar acceso a un móvil que no es de nadie de la lista.
+  ///
+  /// In es, this message translates to:
+  /// **'Podrá ver y cambiar toda la lista, con los regalos para cada persona y sus precios.'**
+  String get pairingV2AccessAll;
 
   /// Pista en la espera del anfitrión.
   ///
@@ -9324,7 +9416,7 @@ abstract class AppLocalizations {
   /// Body after erasing when the server did not confirm the departure.
   ///
   /// In es, this message translates to:
-  /// **'Este móvil podría seguir apareciendo en «Móviles del grupo». Puedes quitarlo desde otro móvil del grupo.'**
+  /// **'Este móvil podría seguir apareciendo en «Móviles del grupo», y su código de recuperación, si creaste uno, podría seguir funcionando. Puedes quitarlo desde otro móvil del grupo.'**
   String get eraseAllStillListedBody;
 
   /// Where the gifts would be, when the inherited list needs this phone to reconnect.
@@ -9396,7 +9488,7 @@ abstract class AppLocalizations {
   /// Aviso tras «Borrar todo»: el navegador conectado desde este móvil quizá conserve el acceso. Nombra la pantalla Móviles de la familia y la fila Olvidar este ordenador de la web.
   ///
   /// In es, this message translates to:
-  /// **'La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil del grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».'**
+  /// **'La web que conectaste con este móvil podría seguir viendo la lista, y el código de recuperación, si creaste uno, podría seguir funcionando.\n\nEn otro móvil del grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».'**
   String get eraseAllWebStillOpenBody;
 
   /// Título: el cambio de código se canceló antes de confirmar las palabras nuevas.
@@ -9558,7 +9650,7 @@ abstract class AppLocalizations {
   /// Ideas de una celebración anterior.
   ///
   /// In es, this message translates to:
-  /// **'Ideas del año pasado'**
+  /// **'Ideas de años anteriores'**
   String get oldIdeasTitle;
 
   /// Lleva todas las ideas a la siguiente celebración.
@@ -10056,8 +10148,20 @@ abstract class AppLocalizations {
   /// Sin código y con otros móviles.
   ///
   /// In es, this message translates to:
-  /// **'Este grupo no tiene código de recuperación. Para volver a tenerlo aquí, tendrán que invitarte desde otro móvil.'**
+  /// **'Este móvil no tiene un código de recuperación para este grupo. Para volver a entrar, necesitarás una invitación de otro móvil que siga conectado.'**
   String get groupsRemoveNoCodeOthers;
+
+  /// Aviso al quitar un grupo que no está en ningún otro móvil pero sí en algún navegador.
+  ///
+  /// In es, this message translates to:
+  /// **'Este es el último móvil del grupo. También se desconectarán los navegadores que vinculaste con él. Si lo quitas, perderás la lista y no podrás recuperarla.'**
+  String get groupsRemoveLastPhone;
+
+  /// Aviso al quitar un grupo con código cuando no se sabe si hay más móviles.
+  ///
+  /// In es, this message translates to:
+  /// **'Si no está en ningún otro móvil, sus personas y regalos se pierden para siempre.'**
+  String get groupsRemoveMaybeLast;
 
   /// Sin código y sin saber si hay otros móviles.
   ///
@@ -10152,7 +10256,7 @@ abstract class AppLocalizations {
   /// Frase de la hoja de destino.
   ///
   /// In es, this message translates to:
-  /// **'Comprueba a qué grupo va. Los grupos no se mezclan.'**
+  /// **'Comprueba a qué grupo va. La copia puede cambiar y borrar cosas de su lista.'**
   String get groupsImportHint;
 
   /// Grupo que no admite la copia.
@@ -10320,7 +10424,7 @@ abstract class AppLocalizations {
   /// «Borrar todo» con varios grupos que sincronizan.
   ///
   /// In es, this message translates to:
-  /// **'Antes, este móvil desconecta las webs que conectaste con él y sale de la sincronización de cada grupo. Si en alguno no queda nadie más conectado, también se borra su copia cifrada.'**
+  /// **'Antes, este móvil intentará desconectar los navegadores que conectaste con él y salir de cada grupo. Si en alguno no queda nadie más conectado, también se borra su copia cifrada. Si no se puede confirmar, los datos de este móvil se borran igualmente.'**
   String get eraseAllConfirmGroupsServer;
 
   /// Fila de la ficha de un grupo que no se abre.
@@ -10521,6 +10625,12 @@ abstract class AppLocalizations {
   /// **'{count, plural, one{Ahora solo la ve este móvil} other{Ya tienen acceso {count} móviles}}'**
   String groupsAccessPhones(int count);
 
+  /// En la placa, móviles y navegadores con acceso, cada cosa por su nombre.
+  ///
+  /// In es, this message translates to:
+  /// **'{phones, plural, one{1 móvil} other{{phones} móviles}} y {browsers, plural, one{1 navegador} other{{browsers} navegadores}} con acceso'**
+  String groupsAccessWithBrowsers(int phones, int browsers);
+
   /// En la placa, abre el selector de grupos.
   ///
   /// In es, this message translates to:
@@ -10706,6 +10816,90 @@ abstract class AppLocalizations {
   /// In es, this message translates to:
   /// **'{count, plural, one{El grupo que ya tienes no ha cambiado.} other{Los grupos que ya tienes no han cambiado.}}'**
   String groupJoinUntouched(int count);
+
+  /// Título: llega una invitación o un aviso de otro grupo con un formulario a medias.
+  ///
+  /// In es, this message translates to:
+  /// **'Tienes algo sin guardar'**
+  String get inviteUnsavedTitle;
+
+  /// Con un formulario a medias, al llegar una invitación.
+  ///
+  /// In es, this message translates to:
+  /// **'Guárdalo o descártalo para abrir la invitación. Si sigues editando, se abrirá cuando termines.'**
+  String get inviteUnsavedBody;
+
+  /// Con un formulario a medias, al tocar un aviso que lleva a otro grupo.
+  ///
+  /// In es, this message translates to:
+  /// **'Guárdalo o descártalo antes de ir a otro grupo.'**
+  String get groupUnsavedBody;
+
+  /// Al final de una ocasión con presupuesto, tras «Disponible» o «Te pasas»: el límite se puso para la celebración anterior.
+  ///
+  /// In es, this message translates to:
+  /// **'El límite es el de la celebración anterior'**
+  String get budgetFromLastYear;
+
+  /// Como budgetFromLastYear, cuando se puso hace más de un año.
+  ///
+  /// In es, this message translates to:
+  /// **'El límite es el de {year}'**
+  String budgetFromYear(String year);
+
+  /// Delante del chip con la ocasión o con quién regala que se propone en el primer regalo de una persona.
+  ///
+  /// In es, this message translates to:
+  /// **'Sugerencia'**
+  String get editorSuggested;
+
+  /// Bajo el precio de un regalo sin nadie asignado en «Quién regala».
+  ///
+  /// In es, this message translates to:
+  /// **'Este importe todavía no cuenta en el gasto de casa.'**
+  String get giftAmountNotCounted;
+
+  /// Personas y Reparto: solo hay ideas, nada que comprar todavía.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{{count} idea} other{{count} ideas}}'**
+  String purchaseOnlyIdeas(int count);
+
+  /// Reparto: bajo la cifra de una celda que solo tiene ideas, qué son esas cosas. Una palabra.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{idea} other{ideas}}'**
+  String repartoCellIdeas(int count);
+
+  /// Personas y Reparto: lo que falta por comprar y, aparte, las ideas.
+  ///
+  /// In es, this message translates to:
+  /// **'{ideas, plural, one{{toBuy} por comprar · {ideas} idea} other{{toBuy} por comprar · {ideas} ideas}}'**
+  String purchaseToBuyIdeas(int toBuy, int ideas);
+
+  /// Como personCompletionDone, cuando además quedan ideas para esa ocasión.
+  ///
+  /// In es, this message translates to:
+  /// **'{count, plural, one{Todo comprado para {occasion} · {count} idea} other{Todo comprado para {occasion} · {count} ideas}}'**
+  String personCompletionDoneIdeas(String occasion, int count);
+
+  /// Bajo «Tu nombre» al crear un grupo.
+  ///
+  /// In es, this message translates to:
+  /// **'Los regalos para ti quedan ocultos en este móvil. Para cambiar quién eres, tendrás que salir del grupo y volver a unirte.'**
+  String get groupsSelfNameHint;
+
+  /// Nombre del tema escondido en Apariencia; es un nombre propio.
+  ///
+  /// In es, this message translates to:
+  /// **'Víspera'**
+  String get accentVispera;
+
+  /// Aviso al desbloquear el tema escondido.
+  ///
+  /// In es, this message translates to:
+  /// **'Tema Víspera activado. Puedes cambiarlo en Apariencia.'**
+  String get visperaUnlocked;
 }
 
 class _AppLocalizationsDelegate

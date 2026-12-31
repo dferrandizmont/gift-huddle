@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/intl.dart';
 import 'package:regalos/core/sync/access_policy.dart';
 import 'package:regalos/core/sync/device_registry.dart';
 import 'package:regalos/core/sync/envelope.dart';
@@ -19,9 +20,11 @@ import 'package:regalos/features/sync/application/surprise_migration.dart';
 import 'package:regalos/features/sync/application/sync_v2_engine.dart';
 import 'package:regalos/features/sync/application/v2_family_lock.dart';
 import 'package:regalos/features/sync/application/v2_health.dart';
+import 'package:regalos/features/sync/data/http_sync_clock.dart';
 import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/sync/domain/sync_clock.dart';
 
 import '../helpers/fake_worker_v2.dart';
 import 'fixtures/family_1010_migration.dart';
@@ -78,6 +81,44 @@ void main() {
   });
 
   group('instantánea y fusión', () {
+    for (final responseHeaders in <Map<String, String>>[
+      {},
+      {'date': 'invalid'},
+      {'date': 'Wed, 30 Dec 2026 12:00:00 GMT', 'age': '1'},
+    ]) {
+      test('publishes without a service date ($responseHeaders)', () async {
+        final wire = SyncV2Client(
+          base: client.base,
+          serverClock: HttpSyncClock(),
+          sendRequest: (method, uri, {body, headers = const {}}) async {
+            final response = await worker.send(
+              method,
+              uri,
+              body: body,
+              headers: headers,
+            );
+            return SyncResponse(response.status, {
+              ...response.headers,
+              ...responseHeaders,
+            }, response.body);
+          },
+        );
+        aritz.addGift('book', 'leo', 'Libro');
+        expect((await aritz.engine(wire).sync()).uploaded, isTrue);
+      });
+    }
+
+    test('a 304 without Date preserves the service clock sample', () {
+      final now = DateTime.utc(2026, 12, 30, 12);
+      final service = HttpSyncClock(
+        wallNow: () => now,
+        elapsed: () => Duration.zero,
+      );
+      service.observe(200, {'date': 'Wed, 30 Dec 2026 12:00:00 GMT'});
+      service.observe(304, {});
+      expect(service.serverNow, now);
+    });
+
     test('el común grande en formato 1 conserva documento y bytes', () async {
       aritz.addGift('large', 'nora', 'Muñeca');
       aritz.doc = aritz.doc.set(aritz.clock, Collections.gifts, 'large', {
@@ -1415,6 +1456,8 @@ void main() {
         final resume = Completer<void>();
         final checks = <String>[];
         final lock = V2FamilyLock();
+        final checking = Completer<void>();
+        final checked = Completer<void>();
         final delayed = SyncV2Client(
           base: Uri.parse('https://sync.example'),
           sendRequest: (method, uri, {body, headers = const {}}) async {
@@ -1432,6 +1475,10 @@ void main() {
             }
             if (headers['If-None-Match'] case final String version) {
               checks.add(version);
+              if (!checking.isCompleted) {
+                checking.complete();
+                await checked.future;
+              }
             }
             return response;
           },
@@ -1458,6 +1505,17 @@ void main() {
           await aritz.engine(client).sync();
         } finally {
           resume.complete();
+        }
+        try {
+          await checking.future.timeout(const Duration(seconds: 5));
+          await lock
+              .run(() async {
+                leo.addGift('local-during-check', 'aritz', 'Cometa');
+              })
+              .timeout(const Duration(milliseconds: 1500));
+        } finally {
+          checked.complete();
+          await running;
         }
         final result = await running;
         expect(result.version, greaterThan(before.version));
@@ -1570,6 +1628,85 @@ void main() {
         await aritz.engine(client).sync();
         expect(worker.slotVersions(kV2Sync), contains('nora/leo-phone'));
         expect(aritz.slotSet.slotOf('nora', 'leo-phone'), isNull);
+      },
+    );
+
+    test(
+      'a journaled legacy slot cannot send a future revision after a clock correction',
+      () async {
+        final service = DateTime.now().toUtc();
+        final futureRevision = service
+            .add(const Duration(days: 3))
+            .millisecondsSinceEpoch;
+        final format = DateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", 'en_US');
+        final scope = FamilyDoc.empty(kV2List).set(
+          HlcClock(node: aritz.node),
+          Collections.gifts,
+          'book',
+          {
+            'recipientId': 'nora',
+            'title': 'Libro',
+            'status': 'idea',
+            'year': 2026,
+          },
+        );
+        final slot = await SealedSlot.seal(
+          writerKeys: aritz.keys,
+          writer: aritz.node,
+          revision: futureRevision,
+          key: noraKey(),
+          policy: const PolicyState(hideOwnGifts: true, rev: 1),
+          doc: scope,
+        );
+        aritz.slotSet = SlotSet.fromLocalStoreJson([encodeBase64Url(slot.bytes)]);
+        aritz.scopes['nora'] = scope;
+        aritz.state = aritz.state.copyWith(deferred: {'nora'});
+        final sampled = SyncV2Client(
+          base: client.base,
+          serverClock: HttpSyncClock(),
+          sendRequest: (method, uri, {body, headers = const {}}) async {
+            final response = await worker.send(
+              method,
+              uri,
+              body: body,
+              headers: headers,
+            );
+            return SyncResponse(
+              response.status,
+              {...response.headers, 'date': format.format(service)},
+              response.body,
+            );
+          },
+        );
+        await withClock(Clock.fixed(service), () async {
+          try {
+            await aritz.engine(sampled).sync();
+          } on SyncUploadClockException {
+            // A candidate whose floor is still ahead stays on the phone.
+          }
+          final snapshot =
+              (await client.getList(aritz.auth) as V2GetOk).snapshot;
+          for (final ref in snapshot.slots.where(
+            (ref) => ref.deviceId == aritz.node,
+          )) {
+            final stored = await client.getSlot(
+              aritz.auth,
+              version: ref.version,
+              personId: ref.personId,
+              deviceId: ref.deviceId,
+            ) as V2SlotOk;
+            expect(
+              SealedSlot.parse(stored.data).header.revision,
+              lessThanOrEqualTo(
+                service.add(kMaxSlotClockSkew).millisecondsSinceEpoch,
+              ),
+            );
+          }
+          expect(
+            aritz.scopes['nora']?.record(Collections.gifts, 'book')?['title'],
+            'Libro',
+          );
+        });
       },
     );
 
@@ -1695,10 +1832,12 @@ void main() {
               ),
           ]);
           final sizes = <int>[];
-          final realSend = worker.send;
+          var service = DateTime.now().toUtc();
+          final date = DateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", 'en_US');
           final counting = SyncV2Client(
             base: Uri.parse('https://sync.test'),
-            sendRequest: (method, uri, {body, headers = const {}}) {
+            serverClock: HttpSyncClock(),
+            sendRequest: (method, uri, {body, headers = const {}}) async {
               if (method == 'PUT' && body is Map) {
                 final count = ((body['slots'] as List?) ?? const [])
                     .where((s) => (s as Map)['data'] != null)
@@ -1716,25 +1855,41 @@ void main() {
                   );
                 }
               }
-              return realSend(method, uri, body: body, headers: headers);
+              final response = await worker.send(
+                method,
+                uri,
+                body: body,
+                headers: headers,
+              );
+              return SyncResponse(response.status, {
+                ...response.headers,
+                'date': date.format(service),
+              }, response.body);
             },
             openSocket: worker.socket,
           );
           final engine = aritz.engine(counting);
-          final first = await engine.sync();
+          Future<V2SyncOutcome> round() => withClock(
+            Clock.fixed(service.add(const Duration(hours: 2))),
+            engine.sync,
+          );
+          final first = await round();
           final limit = bodyTimedOut
               ? kV2MaxSlotsPerPut ~/ 2
               : kV2MaxSlotsPerPut;
           expect(first.publishedPeople, hasLength(limit));
           expect(first.morePending, isTrue);
-          var outcome = await engine.sync();
+          var outcome = await round();
           if (bodyTimedOut) {
             expect(outcome.publishedPeople, hasLength(limit));
             expect(outcome.morePending, isTrue);
-            outcome = await engine.sync();
+            outcome = await round();
           }
           expect(outcome.publishedPeople, hasLength(3));
           expect(outcome.morePending, isFalse);
+          expect((await round()).publishedPeople, isEmpty);
+          service = service.add(const Duration(minutes: 59));
+          expect((await round()).publishedPeople, isEmpty);
           expect(sizes, bodyTimedOut ? [10, 5, 5, 3] : [10, 3]);
           final written = worker
               .slotVersions(kV2Sync)
@@ -1745,6 +1900,54 @@ void main() {
         },
       );
     }
+
+    test('an authenticated legacy slot leaves omitted gifts pending', () async {
+      aritz.scopes['nora'] = FamilyDoc.empty(kV2List);
+      for (var i = 0; i < 65; i++) {
+        aritz.scopes['nora'] = aritz.scopes['nora']!.set(
+          aritz.clock,
+          Collections.gifts,
+          'gift-${i.toString().padLeft(2, '0')}',
+          {
+            'recipientId': 'nora',
+            'title': 'Libro',
+            'status': 'idea',
+            'year': 2026,
+          },
+        );
+      }
+      final uploaded = await aritz.engine(client).sync();
+      expect(uploaded.morePending, isFalse);
+      expect(uploaded.legacySlotFull, isTrue);
+      for (var restart = 0; restart < 2; restart++) {
+        aritz.state = V2SyncState.fromJson(jsonDecode(jsonEncode(aritz.state.toJson())));
+        expect(aritz.state.unpublishedProtected, isTrue);
+        expect((await aritz.engine(client).sync()).unpublishedProtected, isTrue);
+      }
+      expect(liveSurpriseGifts(aritz.scopes['nora']!), 65);
+      final blocked = await departFamily(
+        transport: client,
+        local: aritz,
+        publishLocal: true,
+      );
+      expect(blocked.confirmed, isFalse);
+      expect(worker.devicesOf(kV2Sync)[aritz.identity.deviceId], isFalse);
+
+      // Leo can read the legacy slot and now publishes a capacity-aware slot.
+      await leo.engine(client).sync();
+      expect(liveSurpriseGifts(leo.scopes['nora']!), 64);
+      final due = clock.now().add(const Duration(hours: 1, seconds: 1));
+      final confirmed = await withClock(Clock.fixed(due), aritz.engine(client).sync);
+      expect(confirmed.unpublishedProtected, isFalse);
+      await leo.engine(client).sync();
+      expect(liveSurpriseGifts(leo.scopes['nora']!), 65);
+      final allowed = await departFamily(
+        transport: client,
+        local: aritz,
+        publishLocal: true,
+      );
+      expect(allowed.confirmed, isTrue);
+    });
 
     test('solo se bajan los slots que cambian', () async {
       await aritz.engine(client).sync();

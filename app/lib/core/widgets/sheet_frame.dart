@@ -6,6 +6,7 @@ import '../theme/regalos_tokens.dart';
 import 'error_reveal.dart';
 import 'regalos_switch.dart';
 import 'close_route.dart';
+import 'unsaved_forms.dart';
 
 /// Marco de las hojas inferiores de edición: título, contenido que se
 /// desplaza con el teclado y los botones Cancelar y Guardar.
@@ -17,7 +18,12 @@ class SheetFrame extends StatelessWidget {
     required this.onSave,
     this.saveLabel,
     this.reveal,
+    this.hasChanges,
   });
+
+  /// Si lo escrito se perdería al irse: entonces lo que llega de fuera pregunta
+  /// antes ([UnsavedSheet]).
+  final bool Function()? hasChanges;
 
   final String title;
   final List<Widget> children;
@@ -34,6 +40,13 @@ class SheetFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final sheet = _sheet(context);
+    final changes = hasChanges;
+    if (changes == null) return sheet;
+    return UnsavedSheet(hasChanges: changes, onSave: onSave, child: sheet);
+  }
+
+  Widget _sheet(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     return Padding(

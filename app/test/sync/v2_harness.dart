@@ -25,7 +25,7 @@ const kV2List = 'list-v2';
 const kV2Sync = 'QUJDREVGR0hJSktMTU5PUA';
 
 /// Un móvil v2 en memoria.
-class MemoryV2Phone implements SyncV2Local {
+class MemoryV2Phone implements SyncV2Local, ProtectedScopeRevisionLocal {
   MemoryV2Phone._(
     this.identity,
     this.keys,
@@ -126,6 +126,10 @@ class MemoryV2Phone implements SyncV2Local {
 
   /// Ámbitos secretos.
   final Map<String, FamilyDoc> scopes = {};
+
+  @override
+  Future<String?> protectedScopeRevision() async =>
+      '${Object.hash(doc.canonicalJson(), Object.hashAllUnordered(scopes.entries.map((entry) => Object.hash(entry.key, entry.value.canonicalJson()))))}';
 
   int scopeWrites = 0;
   int scopeReads = 0;

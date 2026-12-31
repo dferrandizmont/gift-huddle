@@ -15,6 +15,17 @@ class _Write {
   bool ended = false;
 }
 
+/// Identity of one draft, independent of the IDs or fields it saves and of the
+/// widget that holds it: an editor that moves keeps it ([WebPendingWork.resume]).
+class WebEditorWork {
+  WebEditorWork._(this._saving);
+  bool Function()? _saving;
+  bool _claimed = false;
+
+  bool get isRegistered => _saving != null;
+  bool get saving => _saving?.call() ?? false;
+}
+
 class WebPendingWork {
   /// El registro de la sesión web.
   WebPendingWork() : _enabled = true;
@@ -24,19 +35,57 @@ class WebPendingWork {
 
   final bool _enabled;
   static final Object _none = Object();
-  final Map<Object, bool Function()> _probes = {};
+  static final Object _savingEditorKey = Object();
+  final Set<WebEditorWork> _editors = {};
   int _writes = 0;
+
+  static WebEditorWork? get savingEditor =>
+      Zone.current[_savingEditorKey] as WebEditorWork?;
 
   /// Registra un editor; devuelve la ficha para [unregister].
   Object register(bool Function() saving) {
     if (!_enabled) return _none;
-    final token = Object();
-    _probes[token] = saving;
-    return token;
+    final editor = WebEditorWork._(saving);
+    _editors.add(editor);
+    return editor;
+  }
+
+  /// El mismo borrador en otra instancia del formulario (el editor cambia de
+  /// sitio): [token] sigue valiendo y desde ahora responde [saving]. Si ya se
+  /// dio de baja, es un editor nuevo.
+  Object resume(Object? token, bool Function() saving) {
+    if (token is WebEditorWork && _editors.contains(token)) {
+      token._saving = saving;
+      return token;
+    }
+    return register(saving);
   }
 
   /// Da de baja un editor.
-  void unregister(Object token) => _probes.remove(token);
+  void unregister(Object token) {
+    if (token is WebEditorWork && _editors.remove(token)) {
+      token._saving = null;
+    }
+  }
+
+  /// Called at the form's save entry point, before it joins the write queue.
+  /// With several unclaimed operations, leave their attribution unresolved.
+  Future<T> saveEditor<T>(Future<T> Function() save) async {
+    final editors = _editors.where(
+      (editor) => !editor._claimed && editor.saving,
+    );
+    final available = editors.iterator;
+    if (!available.moveNext()) return save();
+    final editor = available.current;
+    if (available.moveNext()) return save();
+
+    editor._claimed = true;
+    try {
+      return await runZoned(save, zoneValues: {_savingEditorKey: editor});
+    } finally {
+      editor._claimed = false;
+    }
+  }
 
   /// Anota que empieza una escritura local (desde que se pide hasta que
   /// termina o falla); devuelve la ficha para [endWrite].
@@ -57,11 +106,11 @@ class WebPendingWork {
   int get writesInFlight => _writes;
 
   /// Si hay algún editor abierto.
-  bool get hasEditors => _probes.isNotEmpty;
+  bool get hasEditors => _editors.isNotEmpty;
 
   /// Si hay una escritura local en curso o algún editor está guardando o
   /// borrando.
-  bool get saving => _writes > 0 || _probes.values.any((probe) => probe());
+  bool get saving => _writes > 0 || _editors.any((editor) => editor.saving);
 
   /// Espera a que ningún editor esté guardando. `false` si sigue guardando al
   /// pasar [timeout].

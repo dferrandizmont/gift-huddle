@@ -190,7 +190,7 @@ class SuccessMark extends StatelessWidget {
             borderRadius: RegalosShape.chip,
           ),
           child: DrawnCheck(
-            color: t.ink,
+            color: t.vispera ? t.onFill : t.ink,
             size: size * 0.55,
             delay: checkDelay,
             duration: checkDuration,

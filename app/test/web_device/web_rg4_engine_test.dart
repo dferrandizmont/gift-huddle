@@ -5,10 +5,12 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:cryptography/cryptography.dart' show SecretKey;
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/foundation.dart' show debugPrintSynchronously;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/domain/occasion_edition.dart';
 import 'package:regalos/core/sync/access_policy.dart' show SurpriseKey;
 import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/device_keys.dart';
@@ -234,12 +236,16 @@ class _Rg4FakeTransport extends SyncV2Client {
     return version;
   }
 
+  /// Code of the 403 that answers the migration manifest, if any.
+  String? migrationDenied;
+
   @override
   Future<V2MigrationResult<V2MigrationManifest>> getMigration(
     V2Auth auth, {
     required int version,
   }) async {
     migrationReads++;
+    if (migrationDenied case final code?) throw V2ForbiddenException(code);
     if (version != this.version) return V2MigrationStale(this.version);
     return V2MigrationOk(
       version,
@@ -468,6 +474,19 @@ class _RewriteQueue extends PendingQueue {
 
 class _CountingVaultCrypto extends FastTestCrypto {
   int opens = 0;
+  int queueOpens = 0;
+
+  @override
+  Future<Object?> open(
+    VaultJson box,
+    SecretKey key,
+    VaultHeader header,
+    String kind, [
+    String id = '',
+  ]) {
+    if (kind == 'queue') queueOpens++;
+    return super.open(box, key, header, kind, id);
+  }
 
   @override
   Future<({VaultJson data, int counter})> openSet(
@@ -932,6 +951,246 @@ void main() {
     String id = 'clock-order',
   ]) async => (await f.openRemoteRg4Simple()).record(Collections.wishes, id);
 
+  test(
+    'an unseen newer stamp still orders the next edit on a slow computer',
+    () async {
+      final truth = DateTime.now();
+      final f = await openAt(truth, truth);
+      f.engine.stop();
+      f.vault.lock();
+      ProviderContainer? container;
+      Future<void>? lastReload;
+      final gate = WebGateController(
+        vault: f.vault,
+        platform: FakeSessionPlatform(FakeLockHub()),
+        transport: () => f.transport,
+        createContainer: (engine) => container = ProviderContainer(
+          retry: familyRetry,
+          overrides: [
+            familyStoreProvider.overrideWithValue(
+              WebFamilyStore(f.vault, engine),
+            ),
+          ],
+        ),
+        disposeContainer: () {
+          container?.dispose();
+          container = null;
+        },
+        candidateChanged: () => lastReload = container
+            ?.read(familyControllerProvider.notifier)
+            .reloadStoredCandidate(),
+      );
+      addTearDown(gate.close);
+      final slow = Clock(
+        () => DateTime.now().subtract(const Duration(minutes: 2)),
+      );
+      await withClock(slow, () async {
+        await gate.initialize();
+        await gate.submitPin('123456');
+        final family = container!.read(familyControllerProvider.notifier);
+        await container!.read(familyControllerProvider.future);
+        await gate.engine!.requestSync();
+        await lastReload;
+
+        // The phone, on time, renames Leo and puts the name back.
+        var remote = await f.openRemoteRg4Simple();
+        final phone = HlcClock(node: 'aritz-phone', last: remote.maxStamp);
+        withClock(const Clock(), () {
+          for (final name in ['Leon', 'Leo']) {
+            remote = remote.set(phone, Collections.recipients, 'leo', {
+              'name': name,
+            });
+          }
+        });
+        await f.publishRemoteRg4Simple(remote);
+        await gate.engine!.requestSync();
+        await lastReload;
+
+        final leo = container!
+            .read(familyControllerProvider)
+            .requireValue
+            .fullView
+            .recipientsById['leo']!;
+        await family.upsertRecipient(
+          Recipient(
+            id: 'leo',
+            name: 'Leo dos',
+            colorIndex: leo.colorIndex,
+            archived: false,
+          ),
+        );
+        expect(
+          gate.engine!.candidate!.record(
+            Collections.recipients,
+            'leo',
+          )?['name'],
+          'Leo dos',
+        );
+      });
+    },
+  );
+
+  test(
+    'offline saves project 10, 20 and 40 edits without reopening the queue',
+    () async {
+      final f = await openAt(DateTime.now(), DateTime.now());
+      var history = await f.openRemoteRg4Simple();
+      final clock = HlcClock(node: 'nora-phone', last: history.maxStamp);
+      for (var year = 2018; year <= 2025; year++) {
+        for (var item = 0; item < 15; item++) {
+          history = history.set(clock, Collections.wishes, 'wish-$year-$item', {
+            'recipientId': 'nora',
+            'authorPersonId': 'nora',
+            'title': 'Libro $item',
+            'suggested': false,
+            'year': year,
+          });
+        }
+      }
+      await f.publishRemoteRg4Simple(history);
+      f.engine.stop();
+      f.vault.lock();
+      ProviderContainer? container;
+      Future<void>? lastReload;
+      var reloads = 0;
+      final gate = WebGateController(
+        vault: f.vault,
+        platform: FakeSessionPlatform(FakeLockHub()),
+        transport: () => f.transport,
+        createContainer: (engine) {
+          container = ProviderContainer(
+            retry: familyRetry,
+            overrides: [
+              familyStoreProvider.overrideWithValue(
+                WebFamilyStore(
+                  f.vault,
+                  engine,
+                  onSaved: () => unawaited(engine.requestSync()),
+                ),
+              ),
+            ],
+          );
+        },
+        disposeContainer: () {
+          container?.dispose();
+          container = null;
+        },
+        candidateChanged: () {
+          reloads++;
+          lastReload = container!
+              .read(familyControllerProvider.notifier)
+              .reloadStoredCandidate();
+        },
+      );
+      var closed = false;
+      addTearDown(() async {
+        if (!closed) await gate.close();
+      });
+      await gate.initialize();
+      await gate.submitPin('123456');
+      expect(gate.view, isA<WebGateOpen>());
+      await container!.read(familyControllerProvider.future);
+      final family = container!.read(familyControllerProvider.notifier);
+      f.transport.beforeGetListReturns = (_) async {
+        throw const SyncTransportException(
+          SyncFailure.network,
+          'cut',
+          retryAfter: Duration(hours: 1),
+        );
+      };
+      await gate.engine!.requestSync();
+      await lastReload;
+      final previousReloads = reloads;
+      f.crypto.queueOpens = 0;
+      final counts = <int>[];
+      final times = <int>[];
+      final watch = Stopwatch()..start();
+      for (var i = 1; i <= 40; i++) {
+        expect(
+          await family.upsertGift(
+            Gift(
+              id: 'offline-$i',
+              title: 'Libro $i',
+              recipientId: 'leo',
+              status: GiftStatus.idea,
+              rawStatus: 'idea',
+              surprise: false,
+              year: 2026,
+            ),
+          ),
+          isTrue,
+        );
+        await lastReload;
+        expect(
+          gate.engine!.personView!.giftRecord('offline-$i')?['title'],
+          'Libro $i',
+        );
+        if (i == 10 || i == 20 || i == 40) {
+          counts.add(f.crypto.queueOpens);
+          times.add(watch.elapsedMilliseconds);
+        }
+      }
+      debugPrintSynchronously(
+        'Queue entry opens after 10, 20, 40 offline edits: $counts',
+      );
+      debugPrintSynchronously(
+        'Elapsed milliseconds for 10, 20, 40 offline edits: $times',
+      );
+      expect(counts, everyElement(lessThanOrEqualTo(1)));
+      expect(reloads - previousReloads, 40);
+      f.store.beforeWrite = () => throw StateError('Storage unavailable');
+      try {
+        await expectLater(
+          withClock(
+            Clock.fixed(f.time),
+            () => gate.engine!.createOwnWish(
+              const VisibleWishPatch(title: 'Tren', year: 2026),
+              id: 'failed',
+            ),
+          ),
+          throwsA(isA<WebOperationException>()),
+        );
+        expect(
+          gate.engine!.publicDoc?.record(Collections.wishes, 'failed'),
+          isNull,
+        );
+        expect(gate.engine!.hasFailedLocalSave, isTrue);
+      } finally {
+        f.store.beforeWrite = null;
+      }
+      final latest = gate.engine!.publicStamp;
+      closed = true;
+      await gate.close();
+      f.advance(const Duration(seconds: 6));
+      await f.vault.unlock('123456');
+      expect(await PendingQueue(f.vault).entries(), hasLength(40));
+      f.openEngine(uploadNow: () => f.time);
+      f.transport.beforeGetListReturns = null;
+      f.transport.failNextPutCommon = true;
+      await f.engine.requestSync();
+      expect((await f.familyStore.load())!.doc, isNotNull);
+      expect(f.familyStore.latestStoredStamp(f.engine.candidate!), latest);
+      expect(await f.queue.entries(), hasLength(40));
+      f.engine.stop();
+      f.vault.lock();
+      f.advance(const Duration(seconds: 6));
+      await f.vault.unlock('123456');
+      f.openEngine(uploadNow: () => f.time);
+      addTearDown(f.engine.stop);
+      await f.engine.sync();
+      final remote = await f.openRemoteRg4Simple();
+      for (var i = 1; i <= 40; i++) {
+        expect(
+          remote.record(Collections.surprises, 'offline-$i')?['title'],
+          'Libro $i',
+        );
+      }
+      expect(remote.record(Collections.wishes, 'failed'), isNull);
+      expect(remote.record(Collections.wishes, 'wish-2018-0')?['year'], 2018);
+      expect(await f.queue.entries(), isEmpty);
+    },
+  );
+
   for (final dated in [false, true]) {
     test(
       'a later phone edit beats a held edit after a fast phone (dated: $dated)',
@@ -957,7 +1216,8 @@ void main() {
         await f.publishRemoteRg4Simple(fast);
         await f.engine.sync();
         expect(f.engine.activity, WebSyncActivity.clockAhead);
-        if (!dated) f.transport.serverClock!.observe(200, {});
+        // A jump of this computer's clock leaves no usable reference.
+        if (!dated) f.time = f.time.add(const Duration(seconds: 3));
         await writeWish(f, 'Muñeca');
         expect(
           (await f.queue.entries()).single.clockEditMillis,
@@ -1095,7 +1355,8 @@ void main() {
       f.time = truth.add(const Duration(days: 3));
       await f.engine.sync();
       expect(f.engine.activity, WebSyncActivity.clockAhead);
-      f.transport.serverClock!.observe(200, {});
+      // A jump of this computer's clock leaves no usable reference.
+      f.time = f.time.add(const Duration(seconds: 3));
       final before = f.engine.candidate!;
       await withClock(
         Clock.fixed(f.time),
@@ -1692,6 +1953,70 @@ void main() {
       expect((await remoteWish(f))?['title'], 'Libro');
     },
   );
+
+  test('clock hold spaces out repeated forbidden reads and recovers', () async {
+    final truth = DateTime.now();
+    final held = truth.add(const Duration(days: 3));
+    final f = await openAt(held, truth);
+    await f.engine.sync();
+    expect(f.engine.activity, WebSyncActivity.clockAhead);
+    await writeWish(f, 'Libro', create: true);
+
+    final events = StreamController<SyncEvent>();
+    f.transport.events = events.stream;
+    addTearDown(() => unawaited(events.close()));
+    final outer = Zone.current;
+    final timers = FakeAsync();
+    const interval = Duration(seconds: 15);
+    final delays = <Duration>[];
+    Completer<void>? nextPoll;
+    Future<void> run(Future<void> Function() body) => runZoned(
+      body,
+      zoneSpecification: ZoneSpecification(
+        createTimer: (_, parent, zone, delay, callback) {
+          if (delay > interval) {
+            return parent.createTimer(zone, delay, callback);
+          }
+          delays.add(delay);
+          nextPoll?.complete();
+          nextPoll = null;
+          return timers.run((_) => Timer(delay, zone.bindCallback(callback)));
+        },
+      ),
+    );
+
+    await run(() => f.engine.start(afterUnlock: true));
+    events.add(const SyncOpenEvent());
+    events.add(SyncHelloEvent(f.engine.version));
+    await outer.run(() => Future<void>.delayed(Duration.zero));
+    f.transport.getListValidators.clear();
+    f.transport.beforeGetListReturns = (_) async {
+      throw const V2ForbiddenException('forbidden_role');
+    };
+
+    f.advance(interval + const Duration(seconds: 1));
+    await run(f.engine.requestSync);
+    expect(f.transport.getListValidators, hasLength(1));
+    expect(delays.last, interval);
+    f.advance(interval);
+    final rescheduled = nextPoll = Completer<void>();
+    timers.elapse(interval);
+    await outer.run(
+      () => rescheduled.future.timeout(const Duration(seconds: 5)),
+    );
+    expect(f.transport.getListValidators, hasLength(2));
+    expect(delays.last, interval);
+    f.transport.beforeGetListReturns = null;
+    f.time = truth.add(interval * 3);
+    f.transport.serverTime = f.time;
+    f.elapsed += interval;
+    timers.elapse(interval);
+    // Join the automatic read and let its publish and receipt finish.
+    await f.engine.requestSync();
+    expect(f.engine.activity, WebSyncActivity.idle);
+    expect((await remoteWish(f))?['title'], 'Libro');
+    expect(await f.queue.entries(), isEmpty);
+  });
 
   test('a slow wall clock preserves an existing gift edited through FamilyController', () async {
     final truth = DateTime.now();
@@ -3017,6 +3342,30 @@ void main() {
     expect(opened.records['delta'], isA<Map>());
   });
 
+  test('before cutover: a browser the service does not count in yet still opens after a reload', () async {
+    final f = _Rg4Fixture();
+    await f.setUp(startInRg4: false);
+    await f.familyStore.acceptRg4PrivacyNotice();
+    f.transport.migrationDenied = 'migration_not_authorized';
+    await f.engine.sync();
+    expect(f.transport.migrationReads, greaterThan(0));
+
+    // Reload: a new engine over the same vault, with the PIN.
+    f.engine.stop();
+    f.vault.lock();
+    await f.vault.unlock('123456');
+    f.openEngine();
+    await f.engine.sync();
+    expect(f.engine.status, WebSyncStatus.confirmed);
+    expect(f.transport.inventories, isEmpty);
+
+    // Once the service counts it in, the inventory goes out.
+    f.transport.migrationDenied = null;
+    f.transport.version++;
+    await f.engine.sync();
+    expect(f.transport.inventories['web-nora'], isNotNull);
+  });
+
   test(
     'legacy web reuses its confirmed inventory only in the same session',
     () async {
@@ -4253,9 +4602,10 @@ void main() {
     final f = _Rg4Fixture();
     await f.setUp(startInRg4: true);
     await f.engine.sync();
+    final visibleStamp = f.engine.publicStamp;
     await f.queue.add(
       FamilyDoc.empty(_kListId).set(
-        HlcClock(node: 'nora-phone'),
+        HlcClock(node: 'nora-phone', last: visibleStamp),
         Collections.gifts,
         'hidden-for-nora',
         {'recipientId': 'nora', 'title': 'Bufanda'},
@@ -4268,6 +4618,8 @@ void main() {
     expect(f.engine.ownChangesUnconfirmed, isFalse);
     expect(f.engine.activity, WebSyncActivity.idle);
     expect(f.engine.setAsideCount, 0);
+    final stored = await f.familyStore.load();
+    expect(f.familyStore.latestStoredStamp(stored!.doc), visibleStamp);
   });
 
   test('RG 4 network loss during publish keeps entry until reopened confirmed RG 4 covers it; Undo delete on surprise survives and publishes on expiry', () async {

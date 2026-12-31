@@ -199,6 +199,37 @@ describe("isolated maintenance Worker", () => {
     method: "POST", headers: { Host: host, "Content-Type": "application/json" }, body: JSON.stringify({ objects }),
   });
 
+  it("counts unreadable list states across the maintenance binding without writing", async () => {
+    const live = list(), retired = list(), legacy = list(), empty = list(), unreadable = list();
+    await seedLive(live);
+    await seedList(retired, { retired: true });
+    await seedList(legacy, { retiring: true });
+    await runInDurableObject(unreadable, async (_o, { storage }) => {
+      storage.sql.exec("CREATE TABLE state (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
+      storage.sql.exec("INSERT INTO state VALUES (1, 'invalid JSON')");
+      storage.sql.exec("CREATE TABLE common (idx INTEGER PRIMARY KEY, data TEXT NOT NULL)");
+      storage.sql.exec("INSERT INTO common VALUES (0, 'AAAA')");
+    });
+    const capture = () => runInDurableObject(unreadable, async (_o, { storage }) => ({
+      state: storage.sql.exec("SELECT * FROM state").toArray(), common: storage.sql.exec("SELECT * FROM common").toArray(),
+      keys: [...await storage.list()], alarm: await storage.getAlarm(),
+    }));
+    const before = await Promise.all([listState(live), listState(retired), listState(empty), capture()]);
+    const objects = [live, retired, legacy, empty, unreadable].map((stub) => ({ className: "ListV2Object", id: stub.id.toString() }));
+    const response = await (env as unknown as { MAINTENANCE: Fetcher }).MAINTENANCE.fetch(new Request(origin + "/inspect-retention", {
+      method: "POST", headers: { Host: host, "Content-Type": "application/json" }, body: JSON.stringify({ objects }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ checked: 5, unreadable: 1 });
+    expect(await Promise.all([listState(live), listState(retired), listState(empty), capture()])).toEqual(before);
+    // The sweep keeps what it cannot read and still finishes old markers.
+    const { state, common } = await capture();
+    await unreadable.applyRetention();
+    expect(await capture()).toMatchObject({ state, common });
+    await legacy.applyRetention();
+    expect((await listState(legacy)).tables).toEqual([{ name: "state", rows: [{ id: 1, data: '{"retired":true}' }] }]);
+  });
+
   it("invokes both actual RPC bindings by enumerated IDs in the EU namespace", async () => {
     const a = list(), b = locator();
     await seedList(a, { retired: true });
@@ -210,6 +241,27 @@ describe("isolated maintenance Worker", () => {
     expect(await response.json()).toEqual({ applied: 2 });
     expect((await listState(a)).alarm).not.toBeNull();
     expect((await locatorState(b)).alarm).not.toBeNull();
+  });
+
+  it("cleans expired historical daily counters and arms current ones by enumerated ID", async () => {
+    const ns = env.LIMITER_V2.jurisdiction("eu"), day = Math.floor(Date.now() / 86_400_000);
+    const current = ns.get(ns.newUniqueId()), expired = ns.get(ns.newUniqueId());
+    for (const [stub, date] of [[current, day], [expired, day - 1]] as const) {
+      await runInDurableObject(stub, (_o, s) => {
+        s.storage.sql.exec("CREATE TABLE row_quota (id INTEGER PRIMARY KEY, day INTEGER NOT NULL, written INTEGER NOT NULL)");
+        s.storage.sql.exec("INSERT INTO row_quota VALUES (1, ?, 19)", date);
+      });
+    }
+    const response = await (env as unknown as { MAINTENANCE: Fetcher }).MAINTENANCE.fetch(request(
+      [current, expired].map((stub) => ({ className: "LimiterV2Object", id: stub.id.toString() })),
+    ));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ applied: 2 });
+    expect(await runInDurableObject(current, (_o, s) => s.storage.getAlarm())).toBe((day + 1) * 86_400_000);
+    await runInDurableObject(expired, async (_o, s) => {
+      expect(s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'row_quota'").toArray()).toHaveLength(0);
+      expect(await s.storage.getAlarm()).toBeNull();
+    });
   });
 
   it.each([[], Array(21).fill({}), [{ className: "Other", id: "a".repeat(64) }], [{ className: "ListV2Object", id: "invalid" }]])("rejects invalid or oversized batches before any mutation (%j)", async (objects) => {
@@ -232,7 +284,7 @@ describe("isolated maintenance Worker", () => {
   });
 
   it.each([
-    ["GET", "/storage-occupancy"], ["POST", "/apply-retention"], ["POST", "/purge-inactive"], ["OPTIONS", "/"],
+    ["GET", "/storage-occupancy"], ["POST", "/apply-retention"], ["POST", "/inspect-retention"], ["POST", "/purge-inactive"], ["OPTIONS", "/"],
   ])("rejects a missing or wrong Host and any Origin on %s %s before reading the body", async (method, path) => {
     const rejectedHeaders: Record<string, string>[] = [
       {}, { Host: "localhost:8791" }, { Host: "127.0.0.1" }, { Host: "127.0.0.1:8792" },

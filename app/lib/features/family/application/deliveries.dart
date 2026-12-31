@@ -10,9 +10,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/sync/model.dart';
 import '../domain/occasion_edition.dart';
+import 'delivery_batch.dart' show DeliverySelection;
 import 'delivery_service.dart';
 
 export '../domain/occasion_edition.dart';
+export 'delivery_batch.dart' show DeliverySelection, deliverySelectionOf;
 export 'edition_providers.dart'
     show
         deliveryReviewProvider,
@@ -92,10 +94,13 @@ typedef HistoryEntry = ({
 
 /// How many gifts were written, and how to take that back.
 class DeliveryResult {
-  const DeliveryResult({required this.count, this.undo});
+  const DeliveryResult({required this.count, this.skipped = 0, this.undo});
 
   /// The gifts that did change.
   final int count;
+
+  /// Selected gifts that could not be marked and may need a new review.
+  final int skipped;
 
   /// Null when nothing was written.
   final DeliveryUndo? undo;
@@ -113,7 +118,10 @@ abstract interface class DeliveryUndo {
 abstract interface class DeliveryService {
   /// Marks as given the [giftIds] that are still pending, visible and
   /// editable. Skips the rest.
-  Future<DeliveryResult> deliver(Set<String> giftIds);
+  Future<DeliveryResult> deliver(
+    Set<String> giftIds, {
+    Map<String, DeliverySelection>? reviewed,
+  });
 
   /// Moves ideas of earlier celebrations to the next one. They keep their id.
   Future<DeliveryResult> carryIdeas(Set<String> giftIds);

@@ -32,6 +32,7 @@ import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/sheet_parts.dart' show WarningBox;
 import '../../../core/widgets/tag_label.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/unsaved_forms.dart';
 import '../../family/application/family_providers.dart';
 import '../../family/application/wish_service.dart';
 import '../../family/presentation/family_texts.dart';
@@ -449,9 +450,35 @@ class _WishEditorState extends ConsumerState<WishEditor> {
     if (mounted) Navigator.of(context, rootNavigator: true).maybePop();
   }
 
+  late final UnsavedForms _forms;
+  ModalRoute<Object?>? _route;
+
+  bool get _onScreen => mounted && (_route?.isActive ?? false);
+
+  late final UnsavedForm _unsaved = UnsavedForm(
+    hasChanges: () => _onScreen && !_closing && _signature() != _initial,
+    busy: () => _onScreen && !_closing && _busy,
+    save: () async {
+      closeAboveOwnRoute(context);
+      await _save();
+      return !_onScreen;
+    },
+    discard: () {
+      closeAboveOwnRoute(context);
+      closeRoute(_route);
+    },
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
   @override
   void initState() {
     super.initState();
+    _forms = ref.read(unsavedFormsProvider)..add(_unsaved);
     _pendingWork = ref.read(webPendingWorkProvider);
     _workToken = _pendingWork!.register(() => _busy);
     // Un borrador cuenta como cambios sin guardar: nada se guarda hasta
@@ -489,6 +516,7 @@ class _WishEditorState extends ConsumerState<WishEditor> {
 
   @override
   void dispose() {
+    _forms.remove(_unsaved);
     _backGuard?.release(_onBrowserBack);
     final token = _workToken;
     if (token != null) _pendingWork?.unregister(token);
@@ -1083,9 +1111,30 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
   Object? _workToken;
   WebPendingWork? _pendingWork;
 
+  late final UnsavedForms _forms;
+  ModalRoute<Object?>? _route;
+
+  bool get _onScreen => mounted && (_route?.isActive ?? false);
+
+  late final UnsavedForm _unsaved = UnsavedForm(
+    hasChanges: () =>
+        _onScreen && _seeded && !_revoked && _signature() != _initial,
+    busy: () => _onScreen && _busy,
+    save: () async {
+      closeAboveOwnRoute(context);
+      await _save();
+      return !_onScreen;
+    },
+    discard: () {
+      closeAboveOwnRoute(context);
+      closeRoute(_route);
+    },
+  );
+
   @override
   void initState() {
     super.initState();
+    _forms = ref.read(unsavedFormsProvider)..add(_unsaved);
     _pendingWork = ref.read(webPendingWorkProvider);
     _workToken = _pendingWork!.register(() => _busy);
     _planned = TextEditingController();
@@ -1100,6 +1149,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _route = ModalRoute.of(context);
     if (_seeded) return;
     _seeded = true;
     final lang = _lang(context);
@@ -1115,6 +1165,7 @@ class _WishPlanEditorState extends ConsumerState<WishPlanEditor> {
 
   @override
   void dispose() {
+    _forms.remove(_unsaved);
     final token = _workToken;
     if (token != null) _pendingWork?.unregister(token);
     _plannedFocus.dispose();

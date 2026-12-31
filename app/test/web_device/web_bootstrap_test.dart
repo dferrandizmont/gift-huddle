@@ -10,6 +10,9 @@ import 'package:regalos/core/sync/protected_doc.dart' show ownHiddenPeople;
 import 'package:regalos/features/family/application/protection_providers.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/data/device_keys_store.dart';
+import 'package:regalos/features/settings/application/appearance_provider.dart';
+import 'package:regalos/core/theme/theme.dart';
+import 'package:regalos/features/web_device/presentation/web_gate.dart';
 import 'package:regalos/core/widgets/header_button.dart';
 import 'package:regalos/features/sharing/presentation/share_dialogs.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
@@ -21,6 +24,7 @@ import 'package:regalos/features/web_device/data/vault_store.dart';
 import 'package:regalos/features/web_device/data/web_device_keys_store.dart';
 import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
 
+import '../sync/v2_harness.dart';
 import 'test_support.dart';
 import 'web_engine_support.dart';
 
@@ -272,6 +276,72 @@ void main() {
     expect(store.closed, isTrue);
     expect(find.text('Try again'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('con el tema oculto de este navegador, la puerta lo respeta y '
+      'olvidar el ordenador lo vuelve a esconder', (tester) async {
+    debugVisperaOnWeb = true;
+    addTearDown(() => debugVisperaOnWeb = false);
+    SharedPreferences.setMockInitialValues({
+      'appearance.visperaUnlocked': true,
+      'appearance.accent': 'vispera',
+      'appearance.themeMode': 'dark',
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await tester.pumpWidget(
+      WebBootstrap(
+        preferences: prefs,
+        vaultStoreOpener: () async => MemoryVaultStore(),
+        sessionPlatformFactory: () => FakeSessionPlatform(FakeLockHub()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.themeMode, ThemeMode.dark);
+    final context = tester.element(find.byType(Navigator).first);
+    expect(RegalosTokens.of(context).vispera, isTrue);
+    expect(Theme.of(context).scaffoldBackgroundColor, const Color(0xFF101D19));
+
+    final gate = tester.widget<WebGate>(find.byType(WebGate));
+    await tester.runAsync(() async {
+      // Después de borrar vuelve a pedir el emparejamiento y eso habla con el
+      // servidor, que aquí no contesta: solo se espera al borrado.
+      unawaited(gate.actions.eraseComputer().catchError((Object _) {}));
+      for (
+        var i = 0;
+        i < 100 && prefs.getBool('appearance.visperaUnlocked') != null;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await tester.pump();
+    expect(prefs.getBool('appearance.visperaUnlocked'), isNull);
+    expect(prefs.getString('appearance.accent'), isNull);
+    expect(prefs.getString('appearance.themeMode'), 'dark');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 30));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('el tema de la web no viaja con la familia', (tester) async {
+    debugVisperaOnWeb = true;
+    addTearDown(() => debugVisperaOnWeb = false);
+    final web = await _openWeb(tester);
+    final published = web.h.worker.calls['PUT list'];
+    final version = web.h.worker.versionOf(kV2Sync);
+    expect(
+      web.container.read(appearanceProvider.notifier).unlockVispera(),
+      isTrue,
+    );
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await web.gate.engine!.sync();
+      expect('${(await web.h.remote()).toJson()}', isNot(contains('vispera')));
+    });
+    expect(web.h.worker.calls['PUT list'], published);
+    expect(web.h.worker.versionOf(kV2Sync), version);
+    await _closeWeb(tester, web.h);
   });
 
   testWidgets('the gate carries the app title and follows the system theme', (

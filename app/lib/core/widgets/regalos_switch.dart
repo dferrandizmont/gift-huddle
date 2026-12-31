@@ -92,7 +92,7 @@ class _RegalosSwitchState extends State<RegalosSwitch>
     // Encendido: pista del pastel (velado en oscuro) con borde y pieza de
     // tinta (el pastel en oscuro).
     final onThumb = t.ink;
-    final onTrack = t.isDark ? t.fill : t.soft;
+    final onTrack = t.isDark && !t.vispera ? t.fill : t.soft;
     final onEdge = t.ink;
 
     return Semantics(

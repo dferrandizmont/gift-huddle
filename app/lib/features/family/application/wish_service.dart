@@ -4,6 +4,7 @@ import '../../../core/sync/protected_doc.dart' show ProtectedPersonReason;
 import '../../../core/sync/wish.dart';
 import '../../../core/sync/wish_author.dart';
 import '../../../core/sync/wish_plan.dart';
+import '../../web_device/application/web_pending_work.dart';
 import '../../web_device/application/web_sync_engine.dart';
 import '../../web_device/data/web_family_store.dart';
 import '../data/family_store.dart' show familyStoreProvider;
@@ -276,9 +277,10 @@ final class MobileWishService implements WishService {
 /// acciones.
 final class WebWishService implements WishService {
   /// Crea el servicio.
-  const WebWishService(this._engine);
+  const WebWishService(this._engine, [this._work]);
 
   final WebSyncEngine _engine;
+  final WebPendingWork? _work;
 
   @override
   bool get canSuggest => false;
@@ -298,9 +300,12 @@ final class WebWishService implements WishService {
     }
   }
 
+  Future<WishResult> _saveEditor(Future<WishResult> Function() action) =>
+      _guard(() => _work?.saveEditor(action) ?? action());
+
   @override
   Future<WishResult> createOwn(VisibleWishPatch patch) =>
-      _guard(() async => _fromWrite(await _engine.createOwnWish(patch)));
+      _saveEditor(() async => _fromWrite(await _engine.createOwnWish(patch)));
 
   @override
   Future<WishResult> suggest(
@@ -309,8 +314,9 @@ final class WebWishService implements WishService {
   ) async => const WishResult.failed(WishProblem.notAllowed);
 
   @override
-  Future<WishResult> edit(String wishId, VisibleWishPatch patch) =>
-      _guard(() async => _fromWrite(await _engine.editOwnWish(wishId, patch)));
+  Future<WishResult> edit(String wishId, VisibleWishPatch patch) => _saveEditor(
+    () async => _fromWrite(await _engine.editOwnWish(wishId, patch)),
+  );
 
   @override
   Future<WishResult> remove(String wishId) =>
@@ -328,7 +334,7 @@ final class WebWishService implements WishService {
     String person,
     String planId,
     PrivatePlanPatch patch,
-  ) => _guard(
+  ) => _saveEditor(
     () async =>
         wishResultFromPlanWrite(await _engine.editPlan(person, planId, patch)),
   );
@@ -356,7 +362,9 @@ final class WebWishService implements WishService {
 /// controlador en el móvil. Las pruebas lo sustituyen.
 final wishServiceProvider = Provider<WishService>((ref) {
   final store = ref.watch(familyStoreProvider);
-  if (store is WebFamilyStore) return WebWishService(store.engine);
+  if (store is WebFamilyStore) {
+    return WebWishService(store.engine, ref.watch(webPendingWorkProvider));
+  }
   return MobileWishService(ref.watch(familyControllerProvider.notifier));
 });
 

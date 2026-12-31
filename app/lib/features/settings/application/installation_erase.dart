@@ -21,6 +21,8 @@ class ConfirmedEraseIncomplete implements Exception {
 /// words it for more than one group. No names, no keys, no identifiers.
 typedef EraseNotice = ({bool web, bool several});
 
+const pendingEraseNoticeFile = 'install.eraseNotice';
+
 /// Physical sweep for a confirmed installation-wide reset. The on-disk marker
 /// survives both a keychain wipe and an interruption during local cleanup.
 class InstallationErase {
@@ -38,15 +40,28 @@ class InstallationErase {
 
   Future<void> _tail = Future<void>.value();
 
-  EraseNotice? _owed;
+  /// A completed sweep can leave a warning on disk until it has been shown.
+  Future<EraseNotice?> readNotice() => _serial(_readNotice);
 
-  /// Left by the last finished sweep, to be said by whoever does not already
-  /// know how the departure went. Given once.
-  EraseNotice? takeNotice() {
-    final notice = _owed;
-    _owed = null;
-    return notice;
+  Future<EraseNotice?> _readNotice() async {
+    final bytes = await files.read(pendingEraseNoticeFile);
+    if (bytes == null) return null;
+    try {
+      final json = jsonDecode(utf8.decode(bytes));
+      if (json is Map && json['web'] is bool && json['several'] is bool) {
+        return (web: json['web'] as bool, several: json['several'] as bool);
+      }
+    } on FormatException {
+      // The warning is independent of consent to erase.
+    }
+    return null;
   }
+
+  Future<void> acknowledgeNotice(EraseNotice notice) => _serial(() async {
+    if (await _readNotice() == notice && !await isPending) {
+      await files.delete(pendingEraseNoticeFile);
+    }
+  });
 
   /// The current process needs the existing keys to leave its groups.
   bool get departing => _departing;
@@ -167,11 +182,7 @@ class InstallationErase {
         );
       }
     });
-    var wiped = false;
-    await step(() async {
-      await wipeSecrets();
-      wiped = true;
-    });
+    await step(wipeSecrets);
     for (final name in inventory) {
       await step(() => files.delete(name));
     }
@@ -181,22 +192,21 @@ class InstallationErase {
       if ((await store.listNames()).any(_isFamilyFile)) {
         throw StateError('confirmed erase left family files');
       }
-      final physicalSecrets = secrets;
-      if (physicalSecrets is ListableSecretStore) {
-        // After a complete wipe, the lock may already have written its state.
-        if ((await physicalSecrets.listKeys()).any(
-          (key) => !wiped || !key.startsWith('lock.'),
-        )) {
-          throw StateError('confirmed erase left installation secrets');
-        }
-      } else if (!wiped) {
-        throw StateError('confirmed erase could not wipe the secrets');
-      }
+      await requireEmptySecretStore(secrets);
       gone = true;
     });
     if (!gone) Error.throwWithStackTrace(failure!, stackTrace!);
+    if (_noticeIn(marker) case final notice?) {
+      final earlier = await _readNotice();
+      await files.writeAtomic(
+        pendingEraseNoticeFile,
+        _encode({
+          'web': notice.web || (earlier?.web ?? false),
+          'several': notice.several || (earlier?.several ?? false),
+        }),
+      );
+    }
     await files.delete(confirmedEraseFile);
-    _owed = _noticeIn(marker);
     return failure == null ? null : (failure!, stackTrace!);
   }
 }
@@ -229,7 +239,7 @@ List<String> _savedFiles(Uint8List? marker) {
 }
 
 Uint8List _consent(EraseNotice? notice) => _encode({
-  'v': 2,
+  'v': 3,
   if (notice != null) 'left': notice.web ? 'web' : 'server',
   if (notice != null && notice.several) 'several': true,
 });
@@ -243,7 +253,11 @@ EraseNotice? _noticeIn(Uint8List? marker) {
     if (json is! Map) return null;
     final left = json['left'];
     if (left != 'server' && left != 'web') return null;
-    return (web: left == 'web', several: json['several'] == true);
+    // In 1.1.0, a generic warning could mean only the open group was checked.
+    return (
+      web: left == 'web' || json['v'] == 2,
+      several: json['several'] == true,
+    );
   } on FormatException {
     return null;
   }

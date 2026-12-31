@@ -17,17 +17,15 @@ import 'package:regalos/app/router.dart';
 import 'package:regalos/app/web_bootstrap.dart';
 import 'package:regalos/core/widgets/regalos_nav_rail.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/data/family_store.dart'
+    show familyStoreProvider;
 import 'package:regalos/features/settings/application/locale_provider.dart';
 import 'package:regalos/features/web_board/application/web_board.dart';
 import 'package:regalos/features/web_device/application/web_app_provider.dart';
 import 'package:regalos/features/web_device/application/web_device_providers.dart';
 import 'package:regalos/features/web_device/application/web_gate_controller.dart';
 import 'package:regalos/features/web_device/application/web_sync_engine.dart'
-    show
-        WebFamilyAccess,
-        WebOperationException,
-        WebSyncActivity,
-        WebSyncStatus;
+    show WebFamilyAccess, WebOperationException, WebSyncActivity, WebSyncStatus;
 import 'package:regalos/features/web_device/data/vault_store.dart';
 import 'package:regalos/features/web_device/presentation/web_desktop_frame.dart';
 import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
@@ -95,9 +93,9 @@ class _DelayedVaultRead extends MemoryVaultStore {
 void main() {
   setUpAll(loadInter);
 
-  testWidgets(
-    'la web descarta una lectura de familia que termina tras bloquear',
-    (tester) async {
+  for (final direct in [false, true]) {
+    testWidgets('la web descarta una lectura de familia que termina tras bloquear '
+        '(${direct ? 'almacén' : 'recarga'})', (tester) async {
       late final _DelayedVaultRead store;
       late final WebHarness harness;
       late final SharedPreferences preferences;
@@ -138,11 +136,23 @@ void main() {
       );
       final before = container.read(familyControllerProvider).requireValue;
       expect(before.doc.record(Collections.gifts, 'gift'), isNotNull);
+      // As after every confirmed read: the box was rewritten, so the next load
+      // has to open it again.
+      await tester.runAsync(
+        () => harness.vault.saveData(harness.vault.opened.data),
+      );
       store.delayNextRead = true;
-      final reload = container
-          .read(familyControllerProvider.notifier)
-          .reloadStoredCandidate();
-      final completed = expectLater(reload, completes);
+      final completed = direct
+          ? expectLater(
+              container.read(familyStoreProvider).load(),
+              completion(isNull),
+            )
+          : expectLater(
+              container
+                  .read(familyControllerProvider.notifier)
+                  .reloadStoredCandidate(),
+              completes,
+            );
       await settle(tester);
       expect(store.started.isCompleted, isTrue);
       try {
@@ -161,8 +171,8 @@ void main() {
       expect(find.byType(ErrorWidget), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+    });
+  }
 
   for (final size in _sizes) {
     final label = '${size.width.toInt()}';
@@ -179,10 +189,7 @@ void main() {
         final l10n = AppLocalizations.of(
           tester.element(find.byType(Scaffold).first),
         );
-        expect(
-          find.text(l10n.webRecipientDeleteRejected),
-          findsOneWidget,
-        );
+        expect(find.text(l10n.webRecipientDeleteRejected), findsOneWidget);
         expect(
           find.text(l10n.devicePersonBlockedOtherBody('Nora')),
           findsOneWidget,
@@ -284,7 +291,7 @@ void main() {
         expect(find.textContaining('Ko-fi'), findsNothing);
         // Lo que no aplica.
         expect(find.text('Móviles del grupo'), findsNothing);
-        expect(find.text('Copia de seguridad'), findsNothing);
+        expect(find.text('Copia para otro móvil'), findsNothing);
         expect(find.text('Bloqueo'), findsNothing);
         expect(find.text('Este móvil es de'), findsNothing);
         expect(find.text('Borrar todo'), findsNothing);
@@ -309,7 +316,7 @@ void main() {
       await settle(tester);
       await tapText(tester, 'Ajustes');
       expect(find.text('Móviles del grupo'), findsOneWidget);
-      expect(find.text('Copia de seguridad'), findsOneWidget);
+      expect(find.text('Copia para otro móvil'), findsOneWidget);
       expect(find.text('Este móvil es de'), findsOneWidget);
       expect(find.text('Este ordenador'), findsNothing);
       expect(find.text('Guardado'), findsNothing);
@@ -366,7 +373,7 @@ void main() {
         router.go(path);
         await settle(tester);
         expect(find.text('Este ordenador'), findsOneWidget, reason: path);
-        expect(find.text('Copia de seguridad'), findsNothing, reason: path);
+        expect(find.text('Copia para otro móvil'), findsNothing, reason: path);
         expect(find.text('Móviles del grupo'), findsNothing, reason: path);
       }
     },

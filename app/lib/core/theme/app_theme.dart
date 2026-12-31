@@ -20,14 +20,18 @@ ThemeData buildTheme(
   AccentPalette accent,
   Brightness brightness, {
   OccasionTheme? occasion,
+  bool occasionColors = true,
 }) {
   final t = RegalosTokens.resolve(
     accent: accent,
     brightness: brightness,
     occasion: occasion,
+    occasionColors: occasionColors,
   );
   final dark = t.isDark;
-  final p = occasion?.palette ?? accent;
+  // En Víspera los botones y los controles siguen en el verde del tema: el
+  // tono de la ocasión solo tiñe lo que es de ella.
+  final p = t.vispera ? accent : occasion?.palette ?? accent;
 
   final scheme =
       ColorScheme.fromSeed(seedColor: p.tinta, brightness: brightness).copyWith(
@@ -118,9 +122,11 @@ ThemeData buildTheme(
         ),
       ),
     ),
+    // En Víspera los botones siguen en el verde del tema también dentro de la
+    // pantalla de una ocasión.
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        foregroundColor: t.ink,
+        foregroundColor: t.vispera ? accent.inkOf(dark) : t.ink,
         minimumSize: const Size(44, 44),
         // Sin esto, Material 3 le da forma de píldora (se ve al pulsar).
         shape: const RoundedRectangleBorder(borderRadius: RegalosShape.button),

@@ -1958,7 +1958,7 @@ class SurpriseMigration {
     }
     await _checkContributionVersion();
     Future<V2MigrationResult<V2MigrationReceipt>> publish() {
-      SyncUploadClockException.check(stamp, seen: seen);
+      transport.checkPhoneUploadStamp(stamp, seen: seen);
       return transport.putMigrationSource(
         auth,
         version: snapshot.version,
@@ -2856,7 +2856,7 @@ class SurpriseMigration {
         );
       });
     }
-    SyncUploadClockException.checkDoc(reopened.doc, local.node);
+    _checkServiceStamp(reopened.doc);
     final result = await transport.putList(
       auth,
       version: snapshot.version,
@@ -2871,6 +2871,11 @@ class SurpriseMigration {
     if (result is V2WriteNotFound) throw const V2ListGoneException();
     throw const SurpriseMigrationRetry();
   }
+
+  void _checkServiceStamp(FamilyDoc doc) => transport.checkPhoneUploadStamp(
+    doc.maxStamp,
+    seen: SyncUploadClockException.seenStamp(doc, local.node),
+  );
 
   static V2SnapshotUpload _readUpload(List<int> bytes) {
     final json = _jsonMap(_bytesToJson.convert(bytes));
@@ -3032,20 +3037,22 @@ class SurpriseMigration {
               canonicalJsonOf(remoteRegistry.toJson())) {
         // The request and its approval must travel even if this phone
         // cannot publish or open the common.
-        final result = await transport.putList(
-          auth,
-          version: snapshot.version,
-          body: V2SnapshotUpload(
-            common: snapshot.common,
-            registry: declarations,
-            keyPackages: snapshot.keyPackages,
-          ),
-        );
-        if (result is V2WriteOk) {
-          throw const SurpriseMigrationRetry(progress: true);
-        }
-        if (result is V2WriteNotFound) throw const V2ListGoneException();
-        throw const SurpriseMigrationRetry();
+        return () async {
+          final result = await transport.putList(
+            auth,
+            version: snapshot.version,
+            body: V2SnapshotUpload(
+              common: snapshot.common,
+              registry: declarations,
+              keyPackages: snapshot.keyPackages,
+            ),
+          );
+          if (result is V2WriteOk) {
+            throw const SurpriseMigrationRetry(progress: true);
+          }
+          if (result is V2WriteNotFound) throw const V2ListGoneException();
+          throw const SurpriseMigrationRetry();
+        };
       }
     }
     if (!approved) {
@@ -3147,7 +3154,10 @@ class SurpriseMigration {
     required Future<T> Function<T>(Future<T> Function()) withinLock,
     bool handoffWebCommon = false,
   }) async {
-    HlcClock.checkDrift(remote.doc.maxStamp, nowMillis: _now);
+    HlcClock.checkDrift(
+      remote.doc.maxStamp,
+      nowMillis: transport.serverNow?.millisecondsSinceEpoch ?? _now,
+    );
     var journal = await local.readMigrationJournal();
     final legacy =
         !journal.fullInstalled &&
@@ -3446,6 +3456,16 @@ class SurpriseMigration {
         version: snapshot.version,
         clearRetiredWebCommon: activeWriter,
         clearWebRecoveriesAwaitingUpload: activeWriter,
+        unpublishedProtected:
+            state.unpublishedProtected &&
+            latestScopes.keys.any(
+              (key) =>
+                  !confirmedSources.containsKey(key) &&
+                  !journal.hasAcknowledgement(key) &&
+                  !confirmedCuts.any(
+                    (attempt) => attempt.sources.containsKey(key),
+                  ),
+            ),
         knownMembers: {...state.knownMembers, ...view.everMembers},
         health: _fullHealth(
           sharedOwnStamp:
@@ -3479,11 +3499,21 @@ class SurpriseMigration {
     ), (input) => input.$1.covers(input.$2));
     final confirmed =
         !changed || await _visibleEditsConfirmed(installed, remote.doc);
+    final forceReseal =
+        handoffWebCommon &&
+        view.member(writer)?.kind != DeviceKind.mobile &&
+        needsWebCommonHandoff(snapshot, view: view, writer: writer);
+    final needsRotation =
+        forceReseal ||
+        !activeWriter ||
+        (remote.candidate != null &&
+            !remote.candidate!.sealableIn(view, syncId: auth.syncId));
     if (readOnly || !acceptedNotice) {
       return _settled(
         _fullOutcome(
           syncedDoc: installed,
           confirmed: confirmed,
+          commonCovered: !changed && !needsRotation,
           migration: acceptedNotice
               ? SurpriseMigrationStatus.idle
               : SurpriseMigrationStatus.noticeRequired,
@@ -3495,25 +3525,22 @@ class SurpriseMigration {
       await _planMetadata('capability', {
         'commonFormat': kCommonEnvelopeV4Version,
       });
-      try {
-        await transport.announceCommonFormat(auth, kCommonEnvelopeV4Version);
-      } on V2MigrationResponseLost {
-        throw const SurpriseMigrationRetry();
-      }
-      throw const SurpriseMigrationRetry(progress: true);
+      return () async {
+        try {
+          await transport.announceCommonFormat(auth, kCommonEnvelopeV4Version);
+        } on V2MigrationResponseLost {
+          throw const SurpriseMigrationRetry();
+        }
+        throw const SurpriseMigrationRetry(progress: true);
+      };
     }
-    final forceReseal =
-        handoffWebCommon &&
-        view.member(writer)?.kind != DeviceKind.mobile &&
-        needsWebCommonHandoff(snapshot, view: view, writer: writer);
-    final needsRotation =
-        forceReseal ||
-        !activeWriter ||
-        (remote.candidate != null &&
-            !remote.candidate!.sealableIn(view, syncId: auth.syncId));
     if (!changed && !needsRotation) {
       return _settled(
-        _fullOutcome(syncedDoc: installed, uploaded: confirmedCuts.isNotEmpty),
+        _fullOutcome(
+          syncedDoc: installed,
+          uploaded: confirmedCuts.isNotEmpty,
+          commonCovered: true,
+        ),
       );
     }
     // Wait for a signed retirement before distributing a replacement to the
@@ -3616,7 +3643,7 @@ class SurpriseMigration {
     return () async {
       final V2WriteResult result;
       try {
-        SyncUploadClockException.checkDoc(uploaded, local.node);
+        _checkServiceStamp(uploaded);
         result = await transport.putList(
           auth,
           version: snapshot.version,
@@ -3678,6 +3705,7 @@ class SurpriseMigration {
     FamilyDoc? syncedDoc,
     bool? confirmed = true,
     bool uploaded = false,
+    bool commonCovered = false,
     SurpriseMigrationStatus migration = SurpriseMigrationStatus.idle,
     RemoteCommonStatus status = RemoteCommonStatus.opened,
   }) {
@@ -3695,6 +3723,7 @@ class SurpriseMigration {
       migrationStatus: migration,
       remoteConfirmed: confirmed,
       syncedDoc: syncedDoc,
+      commonCovered: commonCovered,
       commonStatus: status,
       published: status == RemoteCommonStatus.opened
           ? V2Published(

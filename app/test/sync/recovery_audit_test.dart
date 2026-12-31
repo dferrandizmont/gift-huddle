@@ -7,6 +7,7 @@ import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/widgets.dart';
+import 'package:regalos/core/platform/monotonic.dart';
 import 'package:regalos/core/sync/access_policy.dart' show livePeopleOf;
 import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/model.dart';
@@ -161,9 +162,11 @@ void main() {
     SyncTransport? v1,
     bool Function()? recoveryAvailable,
     V2FamilyLock? lock,
+    MonotonicNow? monotonic,
   }) async {
     final p = FakePhone(
       temp: temp,
+      monotonic: monotonic,
       files: files,
       secrets: secrets,
       prefs: await mockPrefs(),
@@ -442,11 +445,25 @@ void main() {
     expect((await app.createCode()).words, hasLength(24));
   });
 
-  for (final status in [401, 403, 404, 429, 0]) {
+  // Without the service's own error code the answer comes from the network in
+  // between: it settles nothing, so the acknowledgement waits for the next round.
+  for (final (status, error) in [
+    (401, 'unauthorized'),
+    (403, 'forbidden'),
+    (403, 'forbidden_role'),
+    (403, null),
+    (404, null),
+    (404, 'not_found'),
+    (429, 'rate_limited'),
+    (0, null),
+    (401, null),
+  ]) {
     test(
-      'B1 checkpoint acknowledgement $status never blocks normal sync',
+      'B1 checkpoint acknowledgement $status (${error ?? 'no Worker error'}) '
+      'never blocks normal sync',
       () async {
-        final p = await phone();
+        var elapsed = Duration.zero;
+        final p = await phone(monotonic: () => elapsed);
         await create(p);
         await p.container
             .read(recoveryApplicationProvider.notifier)
@@ -469,7 +486,10 @@ void main() {
                 'offline',
               );
             }
-            return SyncResponse(status, const {}, Uint8List(0));
+            final body = error == null
+                ? '<html>'
+                : jsonEncode({'error': error});
+            return SyncResponse(status, const {}, utf8.encode(body));
           }
           if (method == 'GET' && uri.path == '/v2/lists/$sid') normalGets++;
           return null;
@@ -483,9 +503,11 @@ void main() {
         );
         expect(
           await store.pendingInviteAcknowledgement(),
-          status == 0 || status == 429 ? ack : isNull,
+          error == null || status == 429 ? ack : isNull,
         );
         w.interceptSync = null;
+        // Past the pause the service's 429 asks for.
+        elapsed += const Duration(seconds: 6);
         await sync.syncNow();
         expect(await store.pendingInviteAcknowledgement(), isNull);
       },

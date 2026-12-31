@@ -35,11 +35,13 @@ class ActivationCutGenerations extends GenerationStore {
     required String operationId,
     required String syncId,
     required Map<String, Object?> source,
+    bool departSource = false,
   }) async {
     await super.activateRecovery(
       operationId: operationId,
       syncId: syncId,
       source: source,
+      departSource: departSource,
     );
     throw Cut();
   }
@@ -52,6 +54,7 @@ class RejectedActivation extends GenerationStore {
     required String operationId,
     required String syncId,
     required Map<String, Object?> source,
+    bool departSource = false,
   }) async {
     throw const RecoverySourceException('different_family');
   }

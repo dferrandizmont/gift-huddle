@@ -107,8 +107,12 @@ class EditionBudgetCard extends StatelessWidget {
     super.key,
     required this.totals,
     required this.onEdit,
+    this.note,
     this.padding = const EdgeInsets.fromLTRB(16, 12, 16, 0),
   });
+
+  /// De qué año viene el límite, si no es de este.
+  final String? note;
 
   final BudgetTotals totals;
   final VoidCallback onEdit;
@@ -183,6 +187,12 @@ class EditionBudgetCard extends StatelessWidget {
                     money(budget),
                   ),
                 ),
+              ),
+            // De dónde viene el límite, al final: tras lo que queda.
+            if (note != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6, right: 6),
+                child: Text(note!, style: t.styles.meta),
               ),
           ],
         ),

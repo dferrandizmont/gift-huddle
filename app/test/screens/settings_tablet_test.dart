@@ -30,7 +30,7 @@ const _sections = <(String, String)>[
   ('Bloqueo', 'Bloqueo'),
   ('Apariencia', 'Apariencia'),
   ('Móviles del grupo', 'Móviles del grupo'),
-  ('Copia de seguridad', 'Copia de seguridad'),
+  ('Copia para otro móvil', 'Copia para otro móvil'),
   ('Código de recuperación', 'Código de recuperación'),
   ('Acerca de Gift Huddle', 'Acerca de'),
 ];
@@ -253,8 +253,8 @@ void main() {
                 find.widgetWithText(FilledButton, 'Conectar otro móvil'),
                 inset: 16,
               );
-            case 'Copia de seguridad':
-              expect(find.byType(SettingsRow), findsNWidgets(2));
+            case 'Copia para otro móvil':
+              expect(find.byType(SettingsRow), findsNWidgets(3));
               expectFillsColumn(tester, find.byType(SettingsRow));
             case 'Acerca de':
               expectFillsColumn(tester, find.byType(SettingsRow));

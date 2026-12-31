@@ -7,14 +7,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/phone_state.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
+import 'package:regalos/features/family/application/self_person_gate.dart';
 import 'package:regalos/features/family/data/family_store.dart';
 import 'package:regalos/features/family/data/recovery_store.dart';
 import 'package:regalos/features/groups/application/phone_groups.dart';
 import 'package:regalos/features/sync/application/app_sync_v2_local.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart'
     show ensureV2FamilyWithinLock;
+import 'package:regalos/features/sync/application/pairing_v2_flow.dart';
 import 'package:regalos/features/sync/application/recovery_providers.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
+import 'package:regalos/features/sync/data/http_sync_clock.dart';
 import 'package:regalos/features/sync/data/recovery_transport.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/data/sync_endpoint.dart';
@@ -22,11 +25,11 @@ import 'package:regalos/features/sync/data/sync_transport.dart';
 import 'package:regalos/features/sync/data/sync_transport_common.dart'
     show BaseSyncTransport, SyncResponse;
 import 'package:regalos/features/sync/data/sync_transport_v2.dart';
+import 'package:regalos/features/web_device/application/web_pairing_guest.dart';
 
 import '../sync/sync_harness.dart' show eventually, kFastTiming, kTestHost;
 import 'fake_sync_server.dart';
 import 'fake_worker_v2.dart';
-import 'memory_recovery_transport.dart';
 import 'phone_harness.dart';
 
 /// One request as the server saw it.
@@ -54,7 +57,6 @@ class GroupsWorker extends FakeWorkerV2 {
   /// What answers to v1, or a server that still has it.
   final SyncTransport? v1;
   final List<SeenRequest> requests = [];
-  final recoveries = MemoryRecoveryTransport();
   Completer<void>? hold;
   bool Function(String method, String path, Map<String, String> headers)? holds;
   int waiting = 0;
@@ -67,7 +69,10 @@ class GroupsWorker extends FakeWorkerV2 {
 
   /// The next request to a path that ends so is answered with a 429.
   (String end, int seconds)? limitNext;
+  String? limitMethod;
+  HttpSyncClock? serverClock;
   String? failNextGet;
+  SyncResponse? Function(String method, Uri uri)? replaceResponse;
 
   /// The network answers again, also to what was waiting.
   void release() {
@@ -93,10 +98,13 @@ class GroupsWorker extends FakeWorkerV2 {
     }
     Future<void> held() => _held(request.method, request.path, request.headers);
     if (holdRequests) await held();
-    final response = await recoveries.send(request);
+    final response = await sendRecovery(request);
     if (!holdRequests) await held();
     return response;
   }
+
+  Future<RecoveryResponse> sendRecovery(RecoveryRequest request) =>
+      recoveries.send(request);
 
   SyncV2Client get recorded => SyncV2Client(
     base: Uri.parse('https://sync.test'),
@@ -107,6 +115,9 @@ class GroupsWorker extends FakeWorkerV2 {
         credential: headers['Authorization'] ?? headers['authorization'],
       ));
       if (holdRequests) await _held(method, uri.path, headers);
+      if (replaceResponse?.call(method, uri) case final response?) {
+        return response;
+      }
       if (unreachable.any(uri.path.contains)) {
         throw const SyncTransportException(SyncFailure.network, 'unreachable');
       }
@@ -115,7 +126,9 @@ class GroupsWorker extends FakeWorkerV2 {
         failNextGet = null;
         throw const SyncTransportException(SyncFailure.network, 'offline');
       }
-      if (limitNext case (final end, final wait) when uri.path.endsWith(end)) {
+      if (limitNext case (final end, final wait)
+          when uri.path.endsWith(end) &&
+              (limitMethod == null || limitMethod == method)) {
         limitNext = null;
         // Answered here: `rateLimitNext` is read after a delay, so another
         // request in flight could take the 429 instead of this one.
@@ -124,21 +137,11 @@ class GroupsWorker extends FakeWorkerV2 {
         }, utf8.encode('{"error":"rate_limited"}'));
       }
       final response = await send(method, uri, body: body, headers: headers);
-      if (isFirstUpload(method, uri.path, headers) && response.status == 201) {
-        await recoveries.register(
-          V2Auth(
-            syncId: uri.path.split('/')[3],
-            deviceId: (body! as Map)['deviceId'] as String,
-            credential: base64Url.decode(
-              base64Url.normalize(headers['Authorization']!.substring(7)),
-            ),
-          ),
-        );
-      }
       if (!holdRequests) await _held(method, uri.path, headers);
       return response;
     },
     openSocket: socket,
+    serverClock: serverClock,
   );
 
   List<Override> get overrides => [
@@ -262,6 +265,31 @@ extension GroupsOnPhone on PhoneHarness {
     );
     await phone.published;
     return syncId;
+  }
+
+  Future<String> linkBrowser(GroupsWorker worker) async {
+    final person = opened.fullView.recipients.single.id;
+    await family.read(selfPersonGateActionsProvider).choose(person);
+    final local = (await family.read(
+      FutureProvider(AppSyncV2Local.load).future,
+    ))!;
+    final client = worker.client();
+    final web = await WebPairingGuest.create(transport: client);
+    final host = await PairingV2Host.start(
+      transport: client,
+      local: local,
+      lock: family.read(v2FamilyLockProvider),
+      web: web.qr,
+      guestPerson: person,
+    );
+    await web.poll();
+    final answered = (await host.poll())!;
+    await web.poll();
+    expect(web.code, answered.code);
+    web.confirmCode();
+    await host.confirm(confirmedPersonId: person);
+    await web.poll();
+    return web.joined!.identity.deviceId;
   }
 
   /// The same, without waiting for its first upload.

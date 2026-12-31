@@ -17,6 +17,19 @@ import '../helpers/fake_keychain.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+    'wipe verification also sees names filtered from family inventories',
+    () async {
+      final keychain = FakeKeychain();
+      keychain.values['old/secret'] = 'leftover';
+      final store = createSecretStore() as ListableSecretStore;
+      expect(await store.listKeys(), isEmpty);
+      await expectLater(requireEmptySecretStore(store), throwsStateError);
+      await wipeSecureStorage();
+      await requireEmptySecretStore(store);
+    },
+  );
+
   test('native handles invalidate cached hits and misses on write, delete and wipe', () async {
     final keychain = FakeKeychain();
     final otherHandle = FlutterSecretStore();

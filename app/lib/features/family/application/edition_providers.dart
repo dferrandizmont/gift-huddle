@@ -238,27 +238,41 @@ final editionOtherYearGiftIdsProvider = Provider<Set<String>>(
 
 /// Gifts that can contribute to the buying celebration for this person: those
 /// of the next celebration, never of the one that has just passed.
-final editionCompletionGiftsProvider = Provider.family<List<Gift>, String>((
-  ref,
-  personId,
-) {
-  final editions = ref.watch(_editionsProvider);
-  return [
-    for (final entry in editions.byPerson[personId] ?? const <_EditionGift>[])
-      if ((entry.list == _List.active || entry.list == _List.delivered) &&
-          entry.gift.status != GiftStatus.idea &&
-          entry.gift.occasionId != null &&
-          (entry.edition == null ||
-              entry.edition!.year ==
-                  switch (editions.occasions[entry.gift.occasionId]) {
-                    final Occasion occasion =>
-                      nextDateOf(occasion, editions.today)?.year ??
-                          occasion.year,
-                    null => null,
-                  }))
-        entry.gift,
-  ];
-});
+final editionCompletionGiftsProvider = Provider.family<List<Gift>, String>(
+  (ref, personId) => [
+    for (final gift in _ofBuyingCelebration(
+      ref.watch(_editionsProvider),
+      personId,
+    ))
+      if (gift.status != GiftStatus.idea) gift,
+  ],
+);
+
+/// The ideas of that same celebration: they do not count to complete it, but
+/// the header says that they are there.
+final editionCompletionIdeasProvider = Provider.family<List<Gift>, String>(
+  (ref, personId) => [
+    for (final gift in _ofBuyingCelebration(
+      ref.watch(_editionsProvider),
+      personId,
+    ))
+      if (gift.status == GiftStatus.idea) gift,
+  ],
+);
+
+Iterable<Gift> _ofBuyingCelebration(_Editions editions, String personId) => [
+  for (final entry in editions.byPerson[personId] ?? const <_EditionGift>[])
+    if ((entry.list == _List.active || entry.list == _List.delivered) &&
+        entry.gift.occasionId != null &&
+        (entry.edition == null ||
+            entry.edition!.year ==
+                switch (editions.occasions[entry.gift.occasionId]) {
+                  final Occasion occasion =>
+                    nextDateOf(occasion, editions.today)?.year ?? occasion.year,
+                  null => null,
+                }))
+      entry.gift,
+];
 
 /// The celebrations that have arrived and still have something to give,
 /// oldest first.

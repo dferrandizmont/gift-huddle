@@ -24,6 +24,40 @@ Iterable<(String, String, FamilyDoc)> _oneByOne(
   }
 }
 
+bool _allowsReviewedDelivery(
+  PendingEntry entry,
+  FamilyDoc scope,
+  FamilyDoc common,
+  DateTime today,
+) {
+  final reviewed = entry.reviewedDelivery;
+  if (reviewed == null) return true;
+  for (final MapEntry(key: collection, value: records)
+      in entry.delta.collections.entries) {
+    for (final record in records.values) {
+      if (record['status'] != GiftStatus.delivered.name) continue;
+      final current = scope.record(collection, record.id);
+      return current != null &&
+          matchesDeliveryReview(
+            current,
+            collection,
+            common,
+            today,
+            reviewed,
+            hasConflict: (plan) => scope
+                .readLivePlans(common: common)
+                .any(
+                  (other) =>
+                      other.planId != plan.planId &&
+                      other.sourceWishId == plan.sourceWishId &&
+                      other.recipientId == plan.recipientId,
+                ),
+          );
+    }
+  }
+  return false;
+}
+
 extension WebDeliveryWrites on WebSyncEngine {
   Future<Object?> writeDeliveryBatch(DeliveryBatch batch) async {
     if (_stopped || vault.status != VaultStatus.open || batch.ids.isEmpty) {
@@ -146,6 +180,7 @@ extension WebDeliveryWrites on WebSyncEngine {
             today: today,
             registry: registry,
             commonV4: commonV4,
+            visiblePlanIds: pv?.viewDocument().planGiftIds,
           ),
         );
         // One entry per gift, all stored at once: a gift that somebody deletes
@@ -158,6 +193,7 @@ extension WebDeliveryWrites on WebSyncEngine {
               '',
               delta,
               commonV4: commonV4,
+              reviewedDelivery: batch.reviewed[id],
               giftPeople: {
                 if (!plan) id: [previous['recipientId'] as String],
               },
@@ -195,6 +231,7 @@ extension WebDeliveryWrites on WebSyncEngine {
                 delta,
                 kind: PendingKind.privateScope,
                 inboxPerson: person,
+                reviewedDelivery: batch.reviewed[id],
                 giftPeople: {
                   if (collection == Collections.gifts) id: [person],
                 },

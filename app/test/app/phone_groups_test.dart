@@ -5,10 +5,14 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/intl.dart';
 import 'package:regalos/app/phone_state.dart';
-import 'package:regalos/core/sync/envelope.dart' show encodeBase64Url;
-import 'package:regalos/core/sync/hlc.dart' show kMaxHlcDrift;
+import 'package:regalos/core/prefs/family_preferences.dart';
+import 'package:regalos/core/sync/envelope.dart'
+    show encodeBase64Url, kFileEnvelopeVersion, seal;
+import 'package:regalos/core/sync/hlc.dart' show HlcClock, kMaxHlcDrift;
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/self_person_gate.dart';
@@ -18,8 +22,9 @@ import 'package:regalos/features/family/data/family_index_migration.dart';
 import 'package:regalos/features/family/data/family_manifest.dart';
 import 'package:regalos/features/family/data/family_removal.dart';
 import 'package:regalos/features/family/data/family_store.dart';
+import 'package:regalos/features/family/data/generation_store.dart';
 import 'package:regalos/features/family/data/generation_storage.dart'
-    show confirmedEraseFile;
+    show confirmedEraseFile, generationDirectoryKey;
 import 'package:regalos/features/groups/application/groups_view_provider.dart';
 import 'package:regalos/features/groups/application/group_join.dart';
 import 'package:regalos/features/groups/application/phone_groups.dart';
@@ -30,7 +35,9 @@ import 'package:regalos/features/sharing/application/incoming_share.dart';
 import 'package:regalos/features/sharing/application/share_service.dart';
 import 'package:regalos/features/sync/application/pairing_v2_controller.dart';
 import 'package:regalos/features/sync/application/sync_controller.dart';
+import 'package:regalos/features/sync/data/http_sync_clock.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
+import 'package:regalos/features/sync/data/sync_transport_common.dart';
 import 'package:regalos/features/sync/domain/sync_status.dart';
 import 'package:regalos/features/sync/presentation/removed_phone.dart';
 
@@ -65,6 +72,107 @@ void main() {
   }
 
   group('sending before removal', () {
+    test(
+      'a crash before the first upload still leaves an unsent edit',
+      () async {
+        var now = DateTime.utc(2026, 12, 30, 12);
+        await withClock(Clock(() => now), () async {
+          final worker = GroupsWorker(timing: const SyncTiming());
+          final (phone, casa, other) = await two(worker: worker);
+          await phone.actions.switchTo(casa);
+          await phone.addPerson('Nora');
+          await phone.family
+              .read(selfPersonGateActionsProvider)
+              .choose('Aritz');
+          final id = await phone.connect();
+          await phone.addPerson('Leo');
+          expect(phone.prefs.getString('sync.unsent'), isNull);
+          worker
+            ..limitMethod = 'PUT'
+            ..limitNext = ('/lists/$id', 3600);
+          await phone.restart();
+          final sync = phone.family.read(syncControllerProvider.notifier);
+          await sync.waitForCurrentSync();
+          expect(sync.hasUnsentChanges, isTrue);
+          await phone.restart();
+          await expectLater(
+            phone.actions.remove(casa),
+            throwsA(isA<FamilyExitUnconfirmed>()),
+          );
+          expect(phone.people, contains('Leo'));
+          expect(
+            worker.requests.where(
+              (r) => r.method == 'DELETE' || r.path.endsWith('/revoke'),
+            ),
+            isEmpty,
+          );
+          now = now.add(const Duration(hours: 1, seconds: 1));
+          worker.requests.clear();
+          await phone.restart();
+          await phone.actions.remove(casa);
+          expect(phone.told.groups.map((group) => group.id), [other]);
+          final upload = worker.requests.indexWhere(
+            (r) => r.method == 'PUT' && r.path.endsWith('/lists/$id'),
+          );
+          final departure = worker.requests.indexWhere(
+            (r) => r.method == 'DELETE' || r.path.endsWith('/revoke'),
+          );
+          expect(upload, greaterThanOrEqualTo(0));
+          expect(departure, greaterThan(upload));
+        });
+      },
+    );
+
+    test(
+      'service time keeps a fast phone from publishing future stamps',
+      () async {
+        var now = DateTime.utc(2026, 12, 30, 12);
+        final serviceTime = now;
+        var cached = false;
+        final date = DateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", 'en_US');
+        await withClock(Clock(() => now), () async {
+          final worker = GroupsWorker(timing: const SyncTiming())
+            ..serverClock = HttpSyncClock()
+            ..tamper = (method, uri, r) => SyncResponse(r.status, {
+              ...r.headers,
+              'date': date.format(serviceTime),
+              if (cached) 'age': '1',
+            }, r.body);
+          final phone = harness(worker: worker);
+          await phone.firstGroup();
+          await phone.family
+              .read(selfPersonGateActionsProvider)
+              .choose('Aritz');
+          final id = await phone.connect();
+          final version = worker.versionOf(id);
+          now = serviceTime.add(const Duration(days: 3));
+          // A new uncached response establishes that the local clock is ahead.
+          await phone.family.read(syncControllerProvider.notifier).syncNow();
+          await phone.addPerson('Leo');
+          await phone.family.read(syncControllerProvider.notifier).syncNow();
+          expect(worker.versionOf(id), version);
+          await phone.restart();
+          expect(phone.people, contains('Leo'));
+          now = serviceTime;
+          cached = true;
+          await phone.family.read(syncControllerProvider.notifier).syncNow();
+          expect(worker.versionOf(id), greaterThan(version!));
+          final stamps = phone.opened.doc
+              .record(Collections.recipients, 'Leo')!
+              .fields
+              .values;
+          expect(
+            stamps.every(
+              (field) =>
+                  field.stamp.millis <=
+                  serviceTime.add(kMaxHlcDrift).millisecondsSinceEpoch,
+            ),
+            isTrue,
+          );
+        });
+      },
+    );
+
     test(
       'a clock-held edit blocks removal after restart until it is sent',
       () async {
@@ -750,6 +858,246 @@ void main() {
       DateTime.now().millisecondsSinceEpoch,
     );
 
+    test(
+      'an interrupted exit still sends edits made after reopening',
+      () async {
+        final worker = GroupsWorker(timing: const SyncTiming());
+        final (phone, host, _, shared) = await twoWithGift(worker);
+        final sid =
+            (await phone.family.read(familyStoreProvider).readSyncV2())!.syncId;
+        worker
+          ..hold = Completer<void>()
+          ..holdRequests = true
+          ..holds = (method, path, _) =>
+              method == 'GET' && path == '/v2/lists/$sid';
+        addTearDown(worker.release);
+        final interrupted = phone.actions
+            .remove(shared)
+            .then<void>((_) {}, onError: (Object _) {});
+        await eventually(
+          () => worker.waiting > 0,
+          reason: 'the exit is on hold',
+        );
+        await phone.restart();
+        worker.failNextGet = '/v2/lists/$sid';
+        worker.release();
+        await interrupted;
+
+        await phone.controller.deleteGift(gift.id);
+        await phone.actions.remove(shared);
+        await host.phone.container
+            .read(syncControllerProvider.notifier)
+            .syncNow();
+        expect(
+          host.family.doc.record(Collections.gifts, gift.id)?.isDeleted,
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'removal waits for Undo and sends the deletion after it expires',
+      () async {
+        var now = journalTime();
+        await withClock(Clock(() => now), () async {
+          final worker = GroupsWorker(timing: const SyncTiming());
+          final (phone, host, _, shared) = await twoWithGift(worker);
+          expect(await phone.controller.deleteGiftWithUndo(gift.id), isTrue);
+          await expectLater(
+            phone.actions.remove(shared),
+            throwsA(isA<FamilyExitUnconfirmed>()),
+          );
+          expect(phone.openId, shared);
+          now = now.add(
+            FamilyController.undoWindow + const Duration(seconds: 1),
+          );
+          await phone.actions.remove(shared);
+          await host.phone.container
+              .read(syncControllerProvider.notifier)
+              .syncNow();
+          expect(
+            host.family.doc.record(Collections.gifts, gift.id)?.isDeleted,
+            isTrue,
+          );
+        });
+      },
+    );
+
+    for (final interruption in [
+      'no receipt',
+      '1.1.0 no receipt',
+      '1.1.0 receipt',
+      '1.1.0 reset prepared',
+      '1.1.0 reset activated',
+    ]) {
+      final legacy = interruption.startsWith('1.1.0');
+      final reset = interruption.contains('reset');
+      test(
+        'an edit after an interrupted departure stays on the phone ($interruption)',
+        () async {
+          final worker = GroupsWorker(timing: const SyncTiming());
+          final (phone, _, home, shared) = await twoWithGift(worker);
+          final leaving = (await phone.family
+              .read(familyStoreProvider)
+              .readSyncV2())!;
+          worker
+            ..hold = Completer<void>()
+            ..holds = (method, path, _) =>
+                method == 'POST' && path.endsWith('/${leaving.syncId}/revoke');
+          addTearDown(worker.release);
+          final interrupted = phone.actions
+              .remove(shared)
+              .then<void>((_) {}, onError: (Object _) {});
+          await eventually(
+            () => worker.waiting > 0,
+            reason: 'reply held after revocation',
+          );
+          expect(worker.devicesOf(leaving.syncId)[leaving.deviceId], isTrue);
+          if (legacy) {
+            phone.secrets.values.removeWhere(
+              (key, _) => key.endsWith('family.removalCoverage'),
+            );
+            await phone.family.read(familyPreferencesProvider).setStringList(
+              'sync.offLists',
+              [leaving.listId],
+            );
+          }
+          await phone.restart();
+          worker.release();
+          await interrupted;
+
+          if (reset) {
+            final store = phone.family.read(familyStoreProvider);
+            await store.confirmDeparture(leaving.syncId);
+            final generations = phone.family.read(generationStoreProvider);
+            await generations.adoptCurrent();
+            final directory = 'families.$shared.$generationDirectoryKey';
+            expect(phone.secrets.values, contains(directory));
+            final cut = interruption.endsWith('activated') ? 'after' : 'before';
+            phone.secrets.fault = (operation, key) {
+              if (operation != cut || key != directory) return;
+              final saved = jsonDecode(phone.secrets.values[key]!) as Map;
+              if (cut == 'before'
+                  ? (saved['entries'] as Map).length > 1
+                  : saved['active'] != leaving.syncId) {
+                throw StateError('cut during local reset');
+              }
+            };
+            try {
+              await expectLater(
+                generations.startLocalGeneration(),
+                throwsStateError,
+              );
+            } finally {
+              phone.secrets.fault = null;
+            }
+            expect(
+              (await generations.journal.read())?.data['localReset'],
+              true,
+            );
+            expect(
+              await generations.activeSyncId(),
+              cut == 'before' ? leaving.syncId : isNot(leaving.syncId),
+            );
+            await phone.restart();
+          }
+          final editing =
+              (await phone.family.read(familyStoreProvider).readSyncV2())!
+                  .syncId;
+          if (reset) expect(editing, isNot(leaving.syncId));
+          if (reset) {
+            expect(
+              await phone.controller.upsertGift(
+                const Gift(
+                  id: 'undo-gift',
+                  recipientId: 'h-Leo',
+                  title: 'Libro ilustrado',
+                  status: GiftStatus.idea,
+                  rawStatus: 'idea',
+                  surprise: false,
+                  year: 2026,
+                ),
+              ),
+              isTrue,
+            );
+          } else {
+            await phone.controller.deleteGift(gift.id);
+          }
+          if (interruption == '1.1.0 receipt') {
+            // Recreate the disk state left by 1.1.0 after the receipt, before
+            // the local generation switch, with an edit made while off.
+            await phone.family
+                .read(familyStoreProvider)
+                .confirmDeparture(leaving.syncId);
+            await phone.restart();
+          } else if (reset) {
+            await phone.restart();
+          }
+          for (var attempt = 0; attempt < 2; attempt++) {
+            await expectLater(
+              phone.actions.remove(shared),
+              throwsA(isA<FamilyExitUnconfirmed>()),
+            );
+            if (legacy) {
+              expect(
+                phone.family
+                    .read(familyPreferencesProvider)
+                    .getStringList('sync.offLists'),
+                contains(leaving.listId),
+              );
+              expect(
+                phone.family.read(syncControllerProvider).phase,
+                SyncPhase.disabled,
+              );
+            }
+            await phone.restart();
+            expect(phone.openId, shared);
+            expect(
+              (await phone.family.read(familyStoreProvider).readSyncV2())
+                  ?.syncId,
+              editing,
+            );
+          }
+          final store = phone.family.read(familyStoreProvider);
+          final saved = (await store.load())!.doc.record(
+            Collections.gifts,
+            gift.id,
+          );
+          if (reset) {
+            expect(saved?.isDeleted, isFalse);
+            expect(saved?['title'], 'Libro ilustrado');
+          } else {
+            expect(saved?.isDeleted, isTrue);
+          }
+          expect(phone.openId, shared);
+          await phone.actions.remove(shared, onlyHere: true);
+          expect(phone.openId, home);
+        },
+      );
+    }
+
+    test('a failed local removal decision lets the group be edited', () async {
+      final worker = GroupsWorker(timing: const SyncTiming());
+      final (phone, _, _, shared) = await twoWithGift(worker);
+      final leaving = (await phone.family
+          .read(familyStoreProvider)
+          .readSyncV2())!;
+      var failed = false;
+      phone.files.fault = (operation, name) {
+        if (operation == 'before' &&
+            name.endsWith(familyOperationsFile) &&
+            worker.devicesOf(leaving.syncId)[leaving.deviceId] == true) {
+          failed = true;
+          throw StateError('interrupted local removal decision');
+        }
+      };
+      await expectLater(phone.actions.remove(shared), throwsStateError);
+      phone.files.fault = null;
+      expect(failed, isTrue);
+      expect(phone.openId, shared);
+      expect(await phone.controller.deleteGiftWithUndo(gift.id), isTrue);
+    });
+
     test('a hurried switch and restart leave time to undo', () async {
       var now = journalTime();
       await withClock(Clock(() => now), () async {
@@ -1113,6 +1461,28 @@ void main() {
       });
     }
 
+    test('a migrated group can be removed with the retired API', () async {
+      final edge = EdgeWithoutV1();
+      final worker = GroupsWorker(v1: edge);
+      final (phone, casa, shared) = await two(worker: worker);
+      final sid = await phone.connect();
+      final sync = phone.family.read(syncControllerProvider.notifier);
+      sync.setV2Pairing(true);
+      await sync.syncNow();
+      expect(worker.hasList(sid), isTrue);
+      final store = phone.family.read(familyStoreProvider);
+      await store.saveLegacyV1({
+        'l': (await store.readSyncV2())!.listId,
+        'k': phone.controller.familyKey!.toBase64Url(),
+        'retirementPending': true,
+      });
+      await phone.actions.remove(shared);
+      await phone.quiet();
+      expect(phone.told.groups.map((group) => group.id), [casa]);
+      expect(worker.hasList(sid), isFalse);
+      expect(edge.requests, isEmpty);
+    });
+
     test(
       'one that never left this phone asks nothing to the network',
       () async {
@@ -1344,17 +1714,68 @@ void main() {
     });
 
     test('as many as fit, and the oldest goes first', () async {
-      final (phone, _, _) = await two();
+      final (phone, casa, primos) = await two();
       await phone.setPin();
-      final copy = Uint8List.fromList(
-        await phone.family.read(shareServiceProvider).buildEnvelope(),
-      );
+      final original = phone.opened.doc;
+      final identity = phone.opened.identity!;
+      final stamp = HlcClock(node: identity.node, last: original.maxStamp);
+      final copies = <Uint8List>[];
       for (var i = 0; i < 6; i++) {
+        final doc = original.set(stamp, Collections.recipients, 'person-$i', {
+          'name': 'Nora',
+          'colorIndex': i,
+          'archived': false,
+        });
+        final copy = await seal(
+          doc: doc.toJson(),
+          listId: identity.listId,
+          fromNode: identity.node,
+          at: '',
+          key: phone.controller.familyKey!,
+          version: kFileEnvelopeVersion,
+          pendingGiftTransfers: const {},
+        );
+        copies.add(copy);
         await send(phone, copy);
       }
+      expect(phone.phone.incomingFileRejections.value, 2);
+      expect(phone.opened.doc.toJson(), original.toJson());
+      await phone.actions.switchTo(casa);
+      final seen = <Uint8List>[];
       final sharing = phone.family.read(incomingShareProvider.notifier);
-      expect(sharing.takeWaiting(), hasLength(4));
-      expect(phone.family.read(incomingShareProvider), isNull);
+      IncomingShareEvent? next() => phone.family.read(incomingShareProvider);
+      await eventually(() => next() is IncomingNeedsGroup);
+      for (var event = next(); event is IncomingNeedsGroup; event = next()) {
+        seen.add(event.copy);
+        sharing.consume();
+      }
+      expect(
+        seen.map(
+          (copy) =>
+              copies.indexWhere((candidate) => listEquals(candidate, copy)),
+        ),
+        [2, 3, 4, 5],
+      );
+      expect(next(), isNull);
+      expect(phone.people, {'Aritz'});
+      await phone.actions.switchTo(primos);
+      expect(phone.opened.doc.toJson(), original.toJson());
+      expect(
+        await phone.actions.importInto(primos, seen.last),
+        GroupResult.done,
+      );
+      await eventually(
+        () =>
+            phone.opened.doc.record(
+              Collections.recipients,
+              'person-5',
+            )?['name'] ==
+            'Nora',
+      );
+      expect(
+        phone.opened.doc.record(Collections.recipients, 'person-4'),
+        isNull,
+      );
     });
   });
 
@@ -1385,6 +1806,200 @@ void main() {
       expect(phone.opened.hasFamily, isFalse);
     }
 
+    for (final (several, repair, failInOtherGroup) in [
+      (false, false, false),
+      (true, false, false),
+      (true, false, true),
+      (true, true, false),
+    ]) {
+      test(
+        'a revoked browser does not warn about web access '
+        '(several: $several, repair: $repair, other group fails: $failInOtherGroup)',
+        () async {
+          final worker = GroupsWorker();
+          final phone = harness(worker: worker);
+          await phone.firstGroup();
+          final first = phone.openId;
+          final firstSid = await phone.connect();
+          final firstMobile =
+              (await phone.family.read(familyStoreProvider).readSyncV2())!
+                  .deviceId;
+          if (several) {
+            await phone.addGroup('Primos', currentName: 'Casa');
+            await phone.addPerson('Leo');
+          }
+          final sid = await phone.connect();
+          final mobile =
+              (await phone.family.read(familyStoreProvider).readSyncV2())!
+                  .deviceId;
+          final web = await phone.linkBrowser(worker);
+          final failingSid = failInOtherGroup ? firstSid : sid;
+          final failingMobile = failInOtherGroup ? firstMobile : mobile;
+          if (several) {
+            expect(await phone.actions.switchTo(first), GroupResult.done);
+          }
+          await phone.quiet();
+          if (repair) {
+            await phone.kill();
+            phone.secrets.silent.add('family.localKey');
+            await phone.start();
+            expect(phone.state.stage, PhoneStage.repair);
+            phone.secrets.silent.remove('family.localKey');
+          }
+          var failures = 0;
+          worker.replaceResponse = (method, uri) {
+            final failsMobileRevoke =
+                uri.path == '/v2/lists/$failingSid/revoke' &&
+                method == 'POST' &&
+                (failInOtherGroup || worker.devicesOf(sid)[web] == true);
+            final failsListDelete =
+                failInOtherGroup &&
+                uri.path == '/v2/lists/$failingSid' &&
+                method == 'DELETE';
+            if (failsMobileRevoke || failsListDelete) {
+              failures++;
+              return SyncResponse(503, const {}, Uint8List(0));
+            }
+            return null;
+          };
+          var missedNoticeRead = false;
+          phone.files.fault = (operation, name) {
+            if (operation == 'read' &&
+                name == pendingEraseNoticeFile &&
+                !missedNoticeRead &&
+                phone.files.files.containsKey(pendingEraseNoticeFile) &&
+                !phone.files.files.containsKey(confirmedEraseFile)) {
+              missedNoticeRead = true;
+              throw StateError('notice could not be read after the sweep');
+            }
+          };
+
+          final result = repair
+              ? await phone.phone.eraseAll()
+              : await erase(phone);
+          final noticeBeforeRestart = phone.phone.eraseNotice.value;
+          phone.files.fault = null;
+          expect(failures, greaterThan(0));
+          expect(worker.devicesOf(sid)[web], isTrue);
+          expect(worker.devicesOf(failingSid)[failingMobile], isFalse);
+          await phone.restart();
+          expectNew(phone);
+          expect(
+            (result, phone.phone.eraseNotice.value),
+            (EraseAllResult.serverUnconfirmed, (web: false, several: several)),
+          );
+          expect(missedNoticeRead, isTrue);
+          expect(noticeBeforeRestart, (web: false, several: several));
+        },
+      );
+    }
+
+    test(
+      'a transient missing identity still records the web before a cut',
+      () async {
+        final worker = GroupsWorker();
+        final phone = harness(worker: worker);
+        await phone.firstGroup();
+        final sid = await phone.connect();
+        final web = await phone.linkBrowser(worker);
+        await phone.quiet();
+        await phone.family
+            .read(syncControllerProvider.notifier)
+            .suspendForRecovery();
+        final key = phone.secrets.values.keys.singleWhere(
+          (name) => name.endsWith('family.syncV2'),
+        );
+        final lookup = Object();
+        var reads = 0;
+        phone.secrets.fault = (operation, name) {
+          if (operation == 'read' && name == key) {
+            if (Zone.current[lookup] == true && ++reads == 1) {
+              phone.secrets.silent.add(key);
+            } else {
+              phone.secrets.silent.remove(key);
+            }
+          }
+        };
+        final sync = phone.family.read(syncControllerProvider.notifier);
+        expect(
+          await runZoned(
+            () => sync.hasKnownWebBeforeErase(phone.opened.doc),
+            zoneValues: {lookup: true},
+          ),
+          isTrue,
+        );
+        expect(reads, greaterThanOrEqualTo(2));
+        reads = 0;
+        phone.files.fault = (operation, name) {
+          if (operation == 'after' && name == confirmedEraseFile) {
+            throw StateError('cut after recording consent');
+          }
+        };
+        final eraser = phone.family.read(eraseAllProvider);
+        await expectLater(
+          runZoned(eraser.erase, zoneValues: {lookup: true}),
+          throwsStateError,
+        );
+        expect(reads, greaterThanOrEqualTo(2));
+        phone.secrets.fault = null;
+        phone.files.fault = null;
+        await phone.restart();
+        expectNew(phone);
+        expect(worker.devicesOf(sid)[web], isFalse);
+        expect(phone.phone.eraseNotice.value, (web: true, several: false));
+      },
+    );
+
+    test(
+      'an interrupted erase with all groups checked keeps the generic warning',
+      () async {
+        final (phone, _, _, _) = await three();
+        phone.files.fault = (operation, name) {
+          if (operation == 'after' && name == confirmedEraseFile) {
+            throw StateError('cut after recording consent');
+          }
+        };
+        await expectLater(
+          phone.family.read(eraseAllProvider).erase(),
+          throwsStateError,
+        );
+        final marker = jsonDecode(
+          utf8.decode(phone.files.files[confirmedEraseFile]!),
+        );
+        expect(marker['left'], 'server');
+      },
+    );
+
+    test(
+      'an interrupted erase warns about a browser in a closed group',
+      () async {
+        final (phone, worker, ids, syncs) = await three();
+        await phone.actions.switchTo(ids[1]);
+        await phone.linkBrowser(worker);
+        await phone.actions.switchTo(ids[0]);
+        await phone.quiet();
+        worker
+          ..hold = Completer<void>()
+          ..holds = (method, path, _) =>
+              method == 'POST' && path == '/v2/lists/${syncs[1]}/revoke';
+        addTearDown(worker.release);
+        final erasing = phone.family
+            .read(eraseAllProvider)
+            .erase()
+            .then<void>((_) {}, onError: (Object _) {});
+        try {
+          await eventually(() => worker.waiting > 0);
+          final marker = jsonDecode(
+            utf8.decode((await phone.files.read(confirmedEraseFile))!),
+          );
+          expect(marker['left'], 'web');
+        } finally {
+          worker.release();
+          await erasing;
+        }
+      },
+    );
+
     for (final other in [false, true]) {
       test('leaves every group on the server and nothing on the phone, from '
           'the ${other ? 'last' : 'first'} one', () async {
@@ -1401,7 +2016,7 @@ void main() {
         'said', () async {
       final (phone, worker, ids, syncs) = await three();
       phone.secrets.values.remove('families.${ids[1]}.family.localKey');
-      expect(await erase(phone), EraseAllResult.serverUnconfirmed);
+      expect(await erase(phone), EraseAllResult.webUnconfirmed);
       expect(syncs.map(worker.hasList), [false, true, false]);
       expectNew(phone);
     });
@@ -1460,7 +2075,7 @@ void main() {
         await phone.restart();
         expectNew(phone);
         // Every group was left: nothing to say.
-        expect(phone.phone.takeEraseNotice(), isNull);
+        expect(phone.phone.eraseNotice.value, isNull);
       },
     );
 
@@ -1564,11 +2179,10 @@ void main() {
         expect(phone.gate, isNot(LockGateContent.locked));
         expect(phone.family.read(phoneRemovedProvider), isFalse);
         // The departure never answered: said over the first use, once.
-        expect(phone.phone.takeEraseNotice(), (
-          web: false,
-          several: devices.length > 1,
-        ));
-        expect(phone.phone.takeEraseNotice(), isNull);
+        final notice = (web: false, several: devices.length > 1);
+        expect(phone.phone.eraseNotice.value, notice);
+        await phone.phone.acknowledgeEraseNotice(notice);
+        expect(phone.phone.eraseNotice.value, isNull);
         worker.release();
         await erasing;
         expectNew(phone);
@@ -1581,13 +2195,160 @@ void main() {
       phone.secrets.values.remove('family.localKey');
       await phone.start();
       expect(phone.state.stage, PhoneStage.repair, reason: ids[0]);
-      expect(await phone.phone.eraseAll(), EraseAllResult.serverUnconfirmed);
+      expect(await phone.phone.eraseAll(), EraseAllResult.webUnconfirmed);
       await phone.settled();
       expect(syncs.map(worker.hasList), [true, false, false]);
       expect(phone.bytes(where: (n) => n.contains('famil')), isEmpty);
       expect(phone.state.stage, PhoneStage.open);
       expect(phone.opened.hasFamily, isFalse);
     });
+
+    for (final (repair, failSyncState) in [
+      (false, false),
+      (true, false),
+      (false, true),
+    ]) {
+      test('a cut before revoking a web from '
+          '${repair
+              ? 'repair'
+              : failSyncState
+              ? 'settings with unreadable sync state'
+              : 'settings'} warns once', () async {
+        final worker = GroupsWorker();
+        final PhoneHarness phone;
+        final String? casa;
+        if (failSyncState) {
+          phone = harness(worker: worker);
+          await phone.firstGroup();
+          casa = null;
+        } else {
+          (phone, casa, _) = await two(worker: worker);
+        }
+        final sid = await phone.connect();
+        await phone.quiet();
+        final webId = await phone.linkBrowser(worker);
+        expect(
+          await phone.family
+              .read(syncControllerProvider.notifier)
+              .hasKnownWebBeforeErase(phone.opened.doc),
+          isTrue,
+          reason: 'browser can be checked while its group is open',
+        );
+        if (casa != null) {
+          expect(await phone.actions.switchTo(casa), GroupResult.done);
+          await phone.connect();
+        }
+        await phone.quiet();
+        if (!repair && casa != null) {
+          expect(
+            await phone.family.read(
+              otherGroupsHaveKnownWebBeforeEraseProvider,
+            )!(),
+            isTrue,
+          );
+        }
+        if (repair) {
+          await phone.kill();
+          phone.secrets.values.remove('family.localKey');
+          await phone.start();
+          expect(phone.state.stage, PhoneStage.repair);
+        }
+
+        worker
+          ..hold = Completer<void>()
+          ..holdRequests = true
+          ..holds = (method, path, _) =>
+              method == 'POST' &&
+              path.contains(sid) &&
+              path.endsWith('/revoke');
+        addTearDown(worker.release);
+        var failedReads = 0;
+        if (failSyncState) {
+          phone.secrets.fault = (operation, name) {
+            if (operation == 'read' &&
+                name.endsWith('family.syncV2State') &&
+                !phone.files.files.containsKey(confirmedEraseFile)) {
+              failedReads++;
+              throw StateError('unreadable sync state');
+            }
+          };
+        }
+        unawaited(
+          (repair
+                  ? phone.phone.eraseAll()
+                  : phone.family.read(eraseAllProvider).erase())
+              .then<void>((_) {}, onError: (Object _) {}),
+        );
+        await eventually(() => worker.waiting > 0, reason: 'web revoke held');
+        expect(
+          jsonDecode(
+            utf8.decode(phone.files.files[confirmedEraseFile]!),
+          )['left'],
+          'web',
+        );
+        if (failSyncState) {
+          expect(failedReads, greaterThan(0));
+          phone.secrets.fault = null;
+        }
+        expect(worker.devicesOf(sid)[webId], isFalse);
+        await phone.restart();
+        expectNew(phone);
+        expect(worker.devicesOf(sid)[webId], isFalse);
+        final notice = phone.phone.eraseNotice.value;
+        expect(notice?.web, isTrue);
+        await phone.phone.acknowledgeEraseNotice(notice!);
+        expect(phone.phone.eraseNotice.value, isNull);
+        await phone.restart();
+        expectNew(phone);
+        expect(phone.phone.eraseNotice.value, isNull);
+      });
+    }
+
+    for (final (label, several, marker) in [
+      ('settings', true, '{"v":2,"left":"server","several":true}'),
+      ('repair', false, '{"v":2,"left":"server"}'),
+    ]) {
+      test(
+        'a 1.1.0 erase from $label still warns on the next launch',
+        () async {
+          final worker = GroupsWorker();
+          final PhoneHarness phone;
+          final String? first;
+          if (several) {
+            (phone, first, _) = await two(worker: worker);
+          } else {
+            phone = harness(worker: worker);
+            await phone.firstGroup();
+            first = null;
+          }
+          final sid = await phone.connect();
+          final webId = await phone.linkBrowser(worker);
+          if (first != null) {
+            expect(await phone.actions.switchTo(first), GroupResult.done);
+          }
+          await phone.kill();
+          await phone.files.writeAtomic(
+            confirmedEraseFile,
+            Uint8List.fromList(utf8.encode(marker)),
+          );
+          final notice = (web: true, several: several);
+          await phone.start();
+          expectNew(phone);
+          expect(phone.phone.eraseNotice.value, notice);
+          await phone
+              .restart(); // The first process closed before displaying it.
+          expectNew(phone);
+          expect(phone.phone.eraseNotice.value, notice);
+          expect(worker.devicesOf(sid)[webId], isFalse);
+          await phone.phone.acknowledgeEraseNotice(notice);
+          await phone.createFamily();
+          final listId = phone.opened.listId;
+          await phone.restart();
+          expect(phone.opened.listId, listId);
+          expect(phone.phone.eraseNotice.value, isNull);
+        },
+      );
+    }
 
     test('from the repair does not wait for a network that does not '
         'answer', () async {
@@ -1597,7 +2358,7 @@ void main() {
       await phone.start();
       worker.hold = Completer<void>();
       final watch = Stopwatch()..start();
-      expect(await phone.phone.eraseAll(), EraseAllResult.serverUnconfirmed);
+      expect(await phone.phone.eraseAll(), EraseAllResult.webUnconfirmed);
       await phone.settled();
       // Ten seconds of patience, and room for a busy machine: without a limit
       // it would never end.

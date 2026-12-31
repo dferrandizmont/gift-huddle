@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../sync/model.dart';
 import 'accent_palette.dart';
+import 'vispera.dart';
 
 /// La ilustración de la cabecera de una ocasión (`OccasionBanner`).
 enum OccasionArt {
@@ -473,6 +474,41 @@ class OccasionTheme {
     OccasionKind.graduation => graduation,
     OccasionKind.custom => null,
   };
+
+  /// La misma ocasión con los colores de «Víspera»: conserva su dibujo y su
+  /// icono y toma su tono de [kVisperaTones]. Con [colored] a `false` («Temas
+  /// de ocasión» apagado) va en el verde de base; las que suelen convivir
+  /// siguen teniendo puntos distintos.
+  OccasionTheme inVispera({bool colored = true}) {
+    if (palette is VisperaPair) return this;
+    final tone = colored ? kVisperaTones[id] : null;
+    final colors = tone ?? kVisperaAccent;
+    final mark =
+        kVisperaMarks[switch (id) {
+          'tio' => 0,
+          'christmas' => 1,
+          'kings' => 2,
+          'birthday' => 3,
+          _ => id.codeUnits.fold(0, (a, b) => a + b) % kVisperaMarks.length,
+        }];
+    return OccasionTheme(
+      id: id,
+      palette: colors,
+      cardBorder: colors.swatchBorder,
+      ornament: tone?.tinta ?? kVisperaMarks[1].$1,
+      ornamentD: tone?.inkDark ?? kVisperaMarks[1].$2,
+      ornamentAlt: kVisperaKey,
+      ornamentAltD: kVisperaKeyDark,
+      ornamentLine: tone?.swatchBorder ?? kVisperaLine,
+      ornamentLineD: tone?.borderD ?? kVisperaLineDark,
+      art: art,
+      banner: [colors.pastel, colors.pastel],
+      bannerD: [colors.pastelD, colors.pastelD],
+      icon: icon,
+      markLight: tone?.dot ?? tone?.tinta ?? mark.$1,
+      markDark: tone?.dotDark ?? tone?.inkDark ?? mark.$2,
+    );
+  }
 
   /// El tema de una ocasión: el de su tipo o, si es «Otra», el de su color y
   /// su icono.

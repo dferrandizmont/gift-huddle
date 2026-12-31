@@ -12,14 +12,20 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+
 import '../../../core/platform/task_runner.dart';
+import '../../../core/sync/hlc.dart';
 import '../../../core/sync/device_keys.dart' show kSyncIdPattern;
 import '../../../core/sync/envelope.dart' show decodeBase64Url, encodeBase64Url;
 import '../../../core/sync/family_candidate.dart'
     show decodeCanonicalBase64Url, isFamilyHash, isJsonInt, isRecordDigest;
 import '../../../core/sync/legacy_contribution.dart';
+import '../../../core/sync/pairing_v2.dart'
+    show PairingException, PairingReveal, kPairingOfferVersion;
 import '../../../core/sync/protected_doc.dart' show kMaxSlotsPerList;
 import '../../../core/sync/renewal_protocol.dart';
+import '../domain/sync_clock.dart';
 import 'http_sync_clock.dart';
 import 'sync_transport.dart';
 import 'sync_transport_common.dart';
@@ -1050,6 +1056,28 @@ extension V2ServerTime on SyncV2Transport {
     _ => null,
   };
 
+  bool get hasServiceClock => _serverClock != null;
+
+  DateTime? get serviceStampTime => _serverClock?.stampNow;
+
+  /// A service sample can prove a bad clock. Without one, use the local
+  /// clock as older phones do. Other writers cannot relax the service bound.
+  void checkPhoneUploadStamp(Hlc? stamp, {Hlc? seen}) {
+    final reference = serviceStampTime;
+    if (reference == null) {
+      SyncUploadClockException.check(stamp, seen: seen);
+      return;
+    }
+    final wall = clock.now();
+    if (wall.difference(reference) > kMaxHlcDrift) {
+      throw SyncUploadClockException(reference, localClockAhead: true);
+    }
+    SyncUploadClockException.check(stamp, now: reference);
+    if (reference.isAfter(wall)) {
+      SyncUploadClockException.check(stamp, now: wall);
+    }
+  }
+
   DateTime? get serverNow => _serverClock?.serverNow;
   bool get needsServerTimeRefresh => _serverClock?.needsRefresh ?? false;
 
@@ -1145,6 +1173,44 @@ class SyncV2Client implements SyncV2Transport {
     if (expected != null) r.requireWorkerError(expected);
   }
 
+  static V2ForbiddenException _confirmedForbidden(SyncResponse r, String code) {
+    // Only service codes carry permission or credential semantics. A proxy
+    // can return this status with HTML, an empty body or its own JSON.
+    if ((r.headers['content-type']?.toLowerCase().startsWith('text/html') ??
+            false) ||
+        !const {
+          'revoked',
+          'credential_replaced',
+          'forbidden',
+          'forbidden_role',
+          'forbidden_slot',
+          'forbidden_package',
+          'mobile_required',
+          'renewal_context_mismatch',
+          'renewal_excluded',
+          'renewal_not_migrated',
+          'renewal_not_initiator',
+          'renewal_bad_signature',
+          'migration_not_authorized',
+          'migration_bad_signature',
+        }.contains(code)) {
+      throw UnconfirmedWorkerError(r.status, retryAfter: r.retryAfter);
+    }
+    if (code == 'revoked' || code == 'credential_replaced') {
+      r.requireWorkerError(code);
+    }
+    return V2ForbiddenException(
+      code,
+      selfDeparture: code != 'revoked'
+          ? null
+          : switch (r.headers['x-gh-self-departure']) {
+              '1' => true,
+              '0' => false,
+              _ => null,
+            },
+    );
+  }
+
   /// Los fallos comunes a todas las rutas.
   static Never _fail(SyncResponse r, {bool requireWorkerError = false}) {
     final status = r.status;
@@ -1161,19 +1227,7 @@ class SyncV2Client implements SyncV2Transport {
       case 401:
         throw SyncTransportException(SyncFailure.unauthorized, code);
       case 403:
-        if (code == 'revoked' || code == 'credential_replaced') {
-          r.requireWorkerError(code);
-        }
-        throw V2ForbiddenException(
-          code,
-          selfDeparture: code != 'revoked'
-              ? null
-              : switch (r.headers['x-gh-self-departure']) {
-                  '1' => true,
-                  '0' => false,
-                  _ => null,
-                },
-        );
+        throw _confirmedForbidden(r, code);
       case 410:
         throw SyncTransportException(SyncFailure.unauthorized, code);
       case 413:
@@ -1211,11 +1265,6 @@ class SyncV2Client implements SyncV2Transport {
       }
     }
     throw SyncTransportException(SyncFailure.protocol, '$what no válido');
-  }
-
-  static DateTime _time(Object? v) {
-    if (v is int) return DateTime.fromMillisecondsSinceEpoch(v, isUtc: true);
-    throw const SyncTransportException(SyncFailure.protocol, 'falta expiresAt');
   }
 
   static Map<String, Object?> _map(Object? v, String what) {
@@ -1577,8 +1626,8 @@ class SyncV2Client implements SyncV2Transport {
         if (ifNoneMatch != null) 'If-None-Match': _etag(ifNoneMatch),
       }),
     );
-    observeDate?.call(r.status, r.headers);
     if (requireWorkerError) _checkWorkerError(r);
+    observeDate?.call(r.status, r.headers);
     switch (r.status) {
       case 200:
         return r.body.length > syncLargeUploadBytes
@@ -1925,6 +1974,7 @@ class SyncV2Client implements SyncV2Transport {
         !const {404, 408, 410, 412}.contains(r.status)) {
       final code = _code(r);
       if (code != null) {
+        if (r.status == 403) _confirmedForbidden(r, code);
         r.requireWorkerError(code);
         throw V2AutomaticRetirementRejected(code);
       }
@@ -2338,16 +2388,108 @@ class SyncV2Client implements SyncV2Transport {
 
   // ---------------------------------------------------------- invitaciones
 
-  InviteTicket _ticket(SyncResponse r) {
-    final json = r.json();
-    final id = json['inviteId'];
-    if (id is! String || !_id16.hasMatch(id)) {
-      throw const SyncTransportException(SyncFailure.protocol, 'sin inviteId');
+  static Never _unconfirmedInvite(SyncResponse r) =>
+      throw UnconfirmedWorkerError(r.status, retryAfter: r.retryAfter);
+
+  static Map<String, Object?> _inviteJson(SyncResponse r) {
+    if (r.body.isEmpty) _unconfirmedInvite(r);
+    try {
+      return r.json();
+    } on SyncTransportException {
+      _unconfirmedInvite(r);
     }
-    return InviteTicket(inviteId: id, expiresAt: _time(json['expiresAt']));
   }
 
-  Never _inviteFail(SyncResponse r) {
+  static DateTime _inviteExpiry(SyncResponse r, Map<String, Object?> json) {
+    final expires = json['expiresAt'];
+    if (expires is! int || expires < 1 || expires > 8640000000000000) {
+      _unconfirmedInvite(r);
+    }
+    return DateTime.fromMillisecondsSinceEpoch(expires, isUtc: true);
+  }
+
+  static bool _storedOffer(Object? offer) => switch (offer) {
+    {
+      'v': 2 || kPairingOfferVersion,
+      'host': {'d': String()},
+      'c': final String nonce,
+    } =>
+      decodeCanonicalBase64Url(nonce, length: 32) != null,
+    _ => false,
+  };
+
+  static bool _storedAnswer(Object answer) => switch (answer) {
+    {'v': 2, 'guest': {'d': String()}, 'vouch': Map()} => true,
+    _ => false,
+  };
+
+  /// An intermediary can return any HTTP status. Only a response in the
+  /// invitation protocol can confirm a rejection or change of state.
+  static void _requireInviteError(
+    SyncResponse r, {
+    Set<(int, String)> additional = const {},
+  }) {
+    if (r.status == 408 || r.status == 429 || r.status >= 500) return;
+    final code = _code(r);
+    final expected = switch ((r.status, code)) {
+      (401, _) => 'unauthorized',
+      (404, _) => 'not_found',
+      (412, _) => 'precondition_failed',
+      (413, _) => 'too_large',
+      (
+        403,
+        'forbidden' || 'forbidden_role' || 'revoked' || 'credential_replaced',
+      ) ||
+      (
+        400,
+        'bad_answer' ||
+            'bad_request' ||
+            'bad_offer' ||
+            'bad_checkpoint' ||
+            'person_mismatch' ||
+            'role_mismatch' ||
+            'verifier_mismatch',
+      ) ||
+      (
+        409,
+        'already_answered' ||
+            'already_approved' ||
+            'checkpoint_mismatch' ||
+            'common_format_too_old' ||
+            'credential_exists' ||
+            'invalid_state' ||
+            'invite_exists' ||
+            'guard_rotation_required' ||
+            'renewal_in_progress' ||
+            'too_many_devices',
+      ) => code,
+      _ => null,
+    };
+    final routeError = code != null && additional.contains((r.status, code));
+    if (expected == null && !routeError) _unconfirmedInvite(r);
+    r.requireWorkerError(expected ?? code!);
+  }
+
+  static void _requireEmptyInviteReply(SyncResponse r) {
+    if (r.body.isNotEmpty ||
+        (r.headers['content-type']?.toLowerCase().startsWith('text/html') ??
+            false)) {
+      _unconfirmedInvite(r);
+    }
+  }
+
+  InviteTicket _ticket(SyncResponse r) {
+    final json = _inviteJson(r);
+    final id = json['inviteId'];
+    if (id is! String || !_id16.hasMatch(id)) _unconfirmedInvite(r);
+    return InviteTicket(inviteId: id, expiresAt: _inviteExpiry(r, json));
+  }
+
+  Never _inviteFail(
+    SyncResponse r, {
+    Set<(int, String)> additional = const {},
+  }) {
+    _requireInviteError(r, additional: additional);
     if (r.status == 404) throw const InviteGoneException();
     if (r.status == 409) {
       final code = _code(r) ?? 'conflict';
@@ -2390,14 +2532,25 @@ class SyncV2Client implements SyncV2Transport {
       headers: _authed(auth),
     );
     if (r.status != 200) _inviteFail(r);
-    final json = r.json();
+    final json = _inviteJson(r);
+    final answer = json['answer'];
+    if (!_storedOffer(json['offer']) ||
+        !json.containsKey('answer') ||
+        (answer != null && !_storedAnswer(answer)) ||
+        json['revealed'] is! bool ||
+        json['approved'] is! bool ||
+        (json.containsKey('canApprove') && json['canApprove'] is! bool) ||
+        (answer == null &&
+            (json['revealed'] == true || json['approved'] == true))) {
+      _unconfirmedInvite(r);
+    }
     return V2InviteState(
       offer: json['offer'],
       answer: json['answer'],
       revealed: json['revealed'] == true,
       approved: json['approved'] == true,
       canApprove: json['canApprove'] != false,
-      expiresAt: _time(json['expiresAt']),
+      expiresAt: _inviteExpiry(r, json),
     );
   }
 
@@ -2414,7 +2567,10 @@ class SyncV2Client implements SyncV2Transport {
       body: {'reveal': reveal},
       headers: _authed(auth),
     );
-    if (r.status != 200) _inviteFail(r);
+    if (r.status != 200) {
+      _inviteFail(r, additional: const {(400, 'bad_reveal')});
+    }
+    _inviteExpiry(r, _inviteJson(r));
   }
 
   @override
@@ -2442,17 +2598,27 @@ class SyncV2Client implements SyncV2Transport {
       headers: _authed(auth, {'If-Match': _etag(version)}),
     );
     if (r.status == 200) {
-      final v = _versioned(r, r.json());
-      if (v <= version) {
-        throw const SyncTransportException(
-          SyncFailure.protocol,
-          'la versión no ha subido',
-        );
+      final int v;
+      try {
+        v = _versioned(r, _inviteJson(r));
+      } on SyncTransportException {
+        _unconfirmedInvite(r);
       }
+      if (v <= version) _unconfirmedInvite(r);
       return V2WriteOk(v);
     }
-    if (r.status == 412) return V2WriteStale(etagVersion(r.headers['etag']));
-    _inviteFail(r);
+    if (r.status == 412) {
+      _requireInviteError(r);
+      return V2WriteStale(etagVersion(r.headers['etag']));
+    }
+    _inviteFail(
+      r,
+      additional: const {
+        (400, 'bad_package'),
+        (400, 'renewal_key_binding_required'),
+        (409, 'generation_full'),
+      },
+    );
   }
 
   @override
@@ -2463,7 +2629,9 @@ class SyncV2Client implements SyncV2Transport {
       _uri('${_list(auth)}/invites/$inviteId'),
       headers: _authed(auth),
     );
-    if (r.status == 204 || r.status == 404) return;
+    if (r.status == 204) return _requireEmptyInviteReply(r);
+    _requireInviteError(r);
+    if (r.status == 404) return;
     _fail(r);
   }
 
@@ -2479,19 +2647,25 @@ class SyncV2Client implements SyncV2Transport {
       allowNotYet ? uri.replace(queryParameters: {'pending': '204'}) : uri,
     );
     if (allowNotYet && (r.status == 204 || r.status == 404)) {
+      if (r.status == 204) {
+        _requireEmptyInviteReply(r);
+      } else {
+        _requireInviteError(r);
+      }
       throw const V2OfferNotYetException();
     }
     if (r.status != 200) _inviteFail(r);
-    final json = r.json();
+    final json = _inviteJson(r);
     final person = json['guestPerson'];
-    if (person != null &&
-        (person is! String || !kSyncIdPattern.hasMatch(person))) {
-      throw const SyncTransportException(SyncFailure.protocol, 'guestPerson');
+    if (!_storedOffer(json['offer']) ||
+        (person != null &&
+            (person is! String || !kSyncIdPattern.hasMatch(person)))) {
+      _unconfirmedInvite(r);
     }
     return V2InviteOffer(
       offer: json['offer'],
       guestPerson: person as String?,
-      expiresAt: _time(json['expiresAt']),
+      expiresAt: _inviteExpiry(r, json),
     );
   }
 
@@ -2510,7 +2684,10 @@ class SyncV2Client implements SyncV2Transport {
         'serviceCredentialVerifier': encodeBase64Url(verifier),
       },
     );
-    if (r.status == 201 || r.status == 200) return;
+    if (r.status == 201 || r.status == 200) {
+      _inviteExpiry(r, _inviteJson(r));
+      return;
+    }
     _inviteFail(r);
   }
 
@@ -2526,9 +2703,13 @@ class SyncV2Client implements SyncV2Transport {
       body: const <String, Object?>{},
       headers: {'Authorization': 'Bearer ${encodeBase64Url(credential)}'},
     );
-    if (r.status == 204) return V2InviteWithdrawal.withdrawn;
+    if (r.status == 204) {
+      _requireEmptyInviteReply(r);
+      return V2InviteWithdrawal.withdrawn;
+    }
+    _requireInviteError(r);
     if (r.status == 404) return V2InviteWithdrawal.gone;
-    if (r.status == 409 && r.json()['error'] == 'already_approved') {
+    if (r.status == 409 && _code(r) == 'already_approved') {
       return V2InviteWithdrawal.alreadyApproved;
     }
     _fail(r);
@@ -2547,30 +2728,46 @@ class SyncV2Client implements SyncV2Transport {
     );
     switch (r.status) {
       case 202:
-        return V2InvitePending(r.json()['reveal']);
-      case 200:
-        final json = r.json();
-        final syncId = json['syncId'];
-        if (syncId is! String || !_id16.hasMatch(syncId)) {
-          throw const SyncTransportException(
-            SyncFailure.protocol,
-            'syncId no válido',
-          );
+        final json = _inviteJson(r);
+        if (json['status'] != 'pending' || !json.containsKey('reveal')) {
+          _unconfirmedInvite(r);
         }
+        final reveal = json['reveal'];
+        if (reveal != null) _requireReveal(r, reveal);
+        return V2InvitePending(reveal);
+      case 200:
+        final json = _inviteJson(r);
+        final syncId = json['syncId'];
+        final package = json['package'];
+        final minVersion = json['minVersion'];
+        if (syncId is! String ||
+            !_id16.hasMatch(syncId) ||
+            package is! Map<String, Object?> ||
+            minVersion is! int ||
+            minVersion < 1) {
+          _unconfirmedInvite(r);
+        }
+        _requireReveal(r, json['reveal']);
         return V2InviteApproved(
           reveal: json['reveal'],
-          package: _map(json['package'], 'package'),
-          minVersion: _int(json['minVersion'], 'minVersion'),
+          package: package,
+          minVersion: minVersion,
           syncId: syncId,
         );
       case 404:
-        r.requireWorkerError('not_found');
+        _requireInviteError(r);
         return const V2InviteGone();
-      case 410:
-        // El Worker devuelve 404 en esta ruta incluso si la lista se retiró.
-        throw UnconfirmedWorkerError(r.status, retryAfter: r.retryAfter);
     }
+    _requireInviteError(r);
     _fail(r);
+  }
+
+  static void _requireReveal(SyncResponse r, Object? reveal) {
+    try {
+      PairingReveal.fromJson(reveal);
+    } on PairingException {
+      _unconfirmedInvite(r);
+    }
   }
 
   @override
@@ -2584,16 +2781,16 @@ class SyncV2Client implements SyncV2Transport {
       _uri('/v2/invites/$inviteId/checkpoint'),
       headers: {'Authorization': 'Bearer ${encodeBase64Url(credential)}'},
     );
-    if (r.status == 404) return null;
-    if (r.status != 200) _fail(r);
-    final json = r.json();
+    if (r.status != 200) {
+      _requireInviteError(r);
+      if (r.status == 404) return null;
+      _fail(r);
+    }
+    final json = _inviteJson(r);
     final common = json['common'];
     final registry = json['registry'];
     if (common is! String || registry is! String) {
-      throw const SyncTransportException(
-        SyncFailure.protocol,
-        'checkpoint no válido',
-      );
+      _unconfirmedInvite(r);
     }
     return V2InviteCheckpoint(common: common, registry: registry);
   }
@@ -2609,7 +2806,9 @@ class SyncV2Client implements SyncV2Transport {
       _uri('/v2/invites/$inviteId/checkpoint'),
       headers: {'Authorization': 'Bearer ${encodeBase64Url(credential)}'},
     );
-    if (r.status == 204 || r.status == 404) return;
+    if (r.status == 204) return _requireEmptyInviteReply(r);
+    _requireInviteError(r);
+    if (r.status == 404) return;
     _fail(r);
   }
 }

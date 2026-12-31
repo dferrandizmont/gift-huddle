@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/widgets/confirm_dialog.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../app/root_navigator.dart'
     show rootNavigationProvider, transferredNavigationProvider;
@@ -14,6 +15,20 @@ import '../../sync/presentation/invite_link_listener.dart';
 import '../application/incoming_share.dart';
 import 'share_error_text.dart';
 import '../../../core/widgets/close_route.dart';
+
+/// Antes de combinar una copia: dice que puede borrar y pregunta. Devuelve
+/// `true` solo si se confirma.
+Future<bool> confirmCopyMerge(BuildContext context) {
+  final l10n = AppLocalizations.of(context);
+  return showRegalosConfirm(
+    context,
+    title: l10n.copyMergeTitle,
+    body: l10n.copyMergeBody,
+    confirmLabel: l10n.copyMergeConfirm,
+    cancelLabel: l10n.actionCancel,
+    destructive: false,
+  );
+}
 
 /// Avisa de lo que trajo un envío: «3 regalos nuevos, 2 cambiados».
 Future<void> showImportSummaryDialog(
@@ -129,9 +144,12 @@ class _IncomingShareListenerState extends ConsumerState<IncomingShareListener> {
     if (dialogContext == null) {
       return;
     }
-    // Puede acabar cambiando de grupo: no mientras haya algo abierto encima
-    // (un regalo a medio escribir, una hoja). Espera a que se cierre.
+    // Con varios grupos puede acabar cambiando de grupo: no mientras haya algo
+    // abierto encima (un regalo a medio escribir, una hoja). Espera a que se
+    // cierre.
+    final several = ref.read(hasSeveralGroupsProvider);
     if (event is IncomingNeedsGroup &&
+        several &&
         (navigator.currentState?.canPop() ?? true)) {
       return;
     }
@@ -144,7 +162,14 @@ class _IncomingShareListenerState extends ConsumerState<IncomingShareListener> {
         case IncomingFailed(:final error):
           await showImportErrorDialog(dialogContext, error);
         case IncomingNeedsGroup(:final copy, :final listId):
-          await importIntoGroup(dialogContext, ref, copy, listId);
+          if (several) {
+            await importIntoGroup(dialogContext, ref, copy, listId);
+          } else {
+            final incoming = ref.read(incomingShareProvider.notifier);
+            if (await confirmCopyMerge(dialogContext) && mounted) {
+              await incoming.importConfirmed(copy);
+            }
+          }
       }
     } finally {
       _showing = false;

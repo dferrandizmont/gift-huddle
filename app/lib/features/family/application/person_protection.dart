@@ -558,7 +558,7 @@ extension PersonProtectionActions on FamilyController {
       );
       final pending = await _store.readOverflow(person);
       final withPending = scope.merge(_recordsDoc(before.listId, pending));
-      final clock = HlcClock(
+      final clock = _makeEditClock(
         node: ctx.view.me,
         last: _store.latestStoredStamp(withPending),
       );
@@ -597,7 +597,7 @@ extension PersonProtectionActions on FamilyController {
             keyring: ctx.keyring,
             policy: opened.effective(publishedPolicy(before, person)),
             doc: changed,
-            nowMillis: DateTime.now().millisecondsSinceEpoch,
+            nowMillis: _scopeEditTime().millisecondsSinceEpoch,
           );
           final (next, rejected) = await slots.merge([
             published.slot,
@@ -1016,7 +1016,7 @@ extension PersonProtectionActions on FamilyController {
     if (!activate) {
       scope = scope.merge(_recordsDoc(current.doc.listId, pending));
     }
-    final scopeClock = HlcClock(
+    final scopeClock = _makeEditClock(
       node: ctx.view.me,
       last: _store.latestStoredStamp(scope),
     );
@@ -1096,20 +1096,28 @@ extension PersonProtectionActions on FamilyController {
           doc.hasGiftRecipientConflict(record.id)) {
         continue;
       }
-      if (activate) {
-        final existing = next.record(Collections.surprises, record.id);
-        // An existing tombstone or a conflicting recipient does not
-        // establish that this ordinary record was transferred.
-        if (existing != null && existing['recipientId'] != person) {
-          continue;
-        }
-        next = _placeGift(next, Collections.surprises, record);
-      } else {
-        final published = _publishCommonV4Gift(next, record, person);
-        if (identical(published, next)) continue;
-        next = published;
-      }
-      next = next.delete(_clock!, source, record.id);
+      final target = activate ? Collections.surprises : Collections.gifts;
+      final id = activate
+          ? record.id
+          : _commonV4PublishedId(
+              next.listId,
+              person,
+              record.id,
+              switch (record[kPublishSaltField]) {
+                final String salt => salt,
+                _ => '',
+              },
+            );
+      if (next.hasGiftRecipientConflict(id)) continue;
+      final existing = next.record(target, id);
+      if (existing != null && existing['recipientId'] != person) continue;
+      next = _placeCommonV4Relocation(
+        next,
+        (source, record.id),
+        (target, id),
+        SyncRecord(id: id, fields: record.fields),
+        recipientChanged: false,
+      );
     }
     return next;
   }
@@ -1124,6 +1132,22 @@ extension PersonProtectionActions on FamilyController {
         ),
       );
 
+  FamilyDoc _placeCommonV4Relocation(
+    FamilyDoc doc,
+    GiftLocation from,
+    GiftLocation to,
+    SyncRecord gift, {
+    required bool recipientChanged,
+  }) => doc.merge(
+    giftRelocationDelta(
+      listId: doc.listId,
+      from: from,
+      to: to,
+      gift: gift,
+      placementStamp: recipientChanged ? null : _clock!.now(),
+    ),
+  );
+
   String _commonV4PublishedId(
     String listId,
     String person,
@@ -1136,46 +1160,6 @@ extension PersonProtectionActions on FamilyController {
     salt: salt,
     rev: 0,
   );
-
-  FamilyDoc _publishCommonV4Gift(
-    FamilyDoc doc,
-    SyncRecord record,
-    String person, {
-    String? replacementId,
-  }) {
-    final id =
-        replacementId ??
-        _commonV4PublishedId(
-          doc.listId,
-          person,
-          record.id,
-          switch (record[kPublishSaltField]) {
-            final String salt => salt,
-            _ => '',
-          },
-        );
-    if (doc.hasGiftRecipientConflict(id)) return doc;
-    final existing = doc.record(Collections.gifts, id);
-    if (existing != null &&
-        !existing.isDeleted &&
-        existing['recipientId'] != person) {
-      return doc;
-    }
-    return _placeGift(
-      doc,
-      Collections.gifts,
-      SyncRecord(
-        id: id,
-        fields: {
-          for (final field in record.fields.entries)
-            if (field.key != kPublishSaltField &&
-                field.key != kMovedInField &&
-                field.key != kWebNewField)
-              field.key: field.value,
-        },
-      ),
-    );
-  }
 
   Future<GiftWriteResult> _writeCommonV4Gift(
     FamilyState current,
@@ -1236,20 +1220,15 @@ extension PersonProtectionActions on FamilyController {
     if (result != GiftWriteResult.saved) return result;
 
     var next = prepared;
-    if (previous == null ||
-        (source == target &&
-            !(source == Collections.surprises && person != oldPerson))) {
+    if (previous == null || (source == target && person == oldPerson)) {
       next = next.setChanged(_clock!, target, gift.id, fields);
     } else {
       final record =
           _placeGift(FamilyDoc.empty(doc.listId), Collections.gifts, previous)
               .setChanged(_clock!, Collections.gifts, gift.id, fields)
               .record(Collections.gifts, gift.id)!;
-      final relocated =
-          oldPerson != person &&
-          (source == Collections.surprises || target == Collections.surprises);
-      final id = relocated
-          ? movedGiftId(
+      final id = oldPerson != person
+          ? relocatedGiftId(
               listId: doc.listId,
               fromPerson: oldPerson!,
               giftId: gift.id,
@@ -1262,26 +1241,13 @@ extension PersonProtectionActions on FamilyController {
           (id != gift.id && doc.collections[source]?.containsKey(id) == true)) {
         return GiftWriteResult.giftUnavailable;
       }
-      next = next.delete(_clock!, source!, gift.id);
-      if (target == Collections.surprises) {
-        next = _placeGift(
-          next,
-          target,
-          SyncRecord(
-            id: id,
-            fields: {
-              for (final field in record.fields.entries)
-                if (!relocated ||
-                    (field.key != kPublishSaltField &&
-                        field.key != kMovedInField &&
-                        field.key != kWebNewField))
-                  field.key: field.value,
-            },
-          ),
-        );
-      } else {
-        next = _publishCommonV4Gift(next, record, person, replacementId: id);
-      }
+      next = _placeCommonV4Relocation(
+        next,
+        (source!, gift.id),
+        (target, id),
+        SyncRecord(id: id, fields: record.fields),
+        recipientChanged: oldPerson != person,
+      );
     }
     await _saveCommonV4(current, next);
     if (!identical(next, prepared)) {
@@ -1331,7 +1297,7 @@ extension PersonProtectionActions on FamilyController {
       keyring: ctx.keyring,
       policy: policy,
       doc: scope,
-      nowMillis: DateTime.now().millisecondsSinceEpoch,
+      nowMillis: _scopeEditTime().millisecondsSinceEpoch,
     );
     final (slots, rejected) = await (preparedSlots ?? ctx.slots).merge([
       result.slot,
@@ -1585,7 +1551,7 @@ extension PersonProtectionActions on FamilyController {
       return GiftWriteResult.giftUnavailable;
     }
     final beforeEdit = scope;
-    final secretClock = HlcClock(
+    final secretClock = _makeEditClock(
       node: ctx.view.me,
       last: _store.latestStoredStamp(scope),
     );
@@ -1685,7 +1651,7 @@ extension PersonProtectionActions on FamilyController {
     if (scope.record(Collections.gifts, record.id)!.isDeleted) {
       return GiftWriteResult.giftDeleted;
     }
-    final clock = HlcClock(
+    final clock = _makeEditClock(
       node: ctx.view.me,
       last: _store.latestStoredStamp(scope),
     );
@@ -1746,7 +1712,7 @@ extension PersonProtectionActions on FamilyController {
         keyring: ctx.keyring,
         policy: targetOpened.effective(publishedPolicy(common, target)),
         doc: targetScope,
-        nowMillis: DateTime.now().millisecondsSinceEpoch,
+        nowMillis: _scopeEditTime().millisecondsSinceEpoch,
       );
       final merged = await slots.merge([published.slot], view: ctx.view);
       slots = merged.$1;
@@ -1951,7 +1917,10 @@ extension PersonProtectionActions on FamilyController {
           ? family.doc.delete(_clock!, Collections.gifts, id)
           : family.doc,
       scope.delete(
-        HlcClock(node: ctx.view.me, last: _store.latestStoredStamp(scope)),
+        _makeEditClock(
+          node: ctx.view.me,
+          last: _store.latestStoredStamp(scope),
+        ),
         Collections.gifts,
         id,
       ),
@@ -2276,7 +2245,7 @@ extension PersonProtectionActions on FamilyController {
           opened: opened,
           key: key,
           publicClock: _clock!,
-          scopeClock: HlcClock(
+          scopeClock: _makeEditClock(
             node: ctx.view.me,
             last: _store.latestStoredStamp(scope),
           ),
@@ -2294,7 +2263,7 @@ extension PersonProtectionActions on FamilyController {
             opened: opened,
             key: key,
             publicClock: _clock!,
-            scopeClock: HlcClock(
+            scopeClock: _makeEditClock(
               node: ctx.view.me,
               last: result.scope.maxStamp,
             ),
@@ -2740,7 +2709,7 @@ extension PersonProtectionActions on FamilyController {
     }
     // The scope clock only ever receives the public stamps; the public clock
     // never sees a scope stamp.
-    final clock = HlcClock(
+    final clock = _makeEditClock(
       node: ctx.view.me,
       last: _store.latestStoredStamp(scope),
     );

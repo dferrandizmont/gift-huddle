@@ -8,6 +8,7 @@ import 'package:cryptography/cryptography.dart';
 
 import '../../../core/platform/task_runner.dart';
 import '../domain/sync_keys.dart';
+import 'http_sync_clock.dart';
 import 'sync_endpoint.dart';
 import 'sync_routes.dart';
 import 'sync_transport.dart';
@@ -30,7 +31,8 @@ class HttpSyncTransport extends BaseSyncTransport {
     super.routes,
     this.connectTimeout = kSyncConnectTimeout,
     this.largeBodyTimeout,
-  }) : _client = client ?? HttpClient() {
+  }) : _client = client ?? HttpClient(),
+       super(serverClock: HttpSyncClock()) {
     _client.connectionTimeout = connectTimeout;
     _client.userAgent = 'GiftHuddle';
   }

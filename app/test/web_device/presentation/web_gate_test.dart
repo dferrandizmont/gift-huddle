@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/features/web_device/presentation/web_gate.dart';
 import 'package:regalos/features/web_device/presentation/web_gate_model.dart';
+import 'package:regalos/features/web_device/presentation/web_gate_parts.dart';
 import 'package:regalos/l10n/app_localizations.dart';
 
 import '../../helpers/fonts.dart';
@@ -546,6 +547,31 @@ void main() {
       );
       expect(l10n.webGateUnlockConnectionError, isNot(contains('fútbol')));
       expect(find.textContaining(l10n.webGateWrongPin), findsNothing);
+      await unmount(tester);
+    });
+
+    testWidgets('con el servicio caído lo dice, sin tratarlo como PIN erróneo', (
+      tester,
+    ) async {
+      await pumpWeb(
+        tester,
+        _gate(
+          const WebGateUnlock(serverUnavailable: true),
+          FakeGateActions(),
+        ),
+      );
+      final l10n = l10nOf(tester);
+      expect(
+        find.text(
+          'Gift Huddle no responde ahora. Vuelve a probar en un momento.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining(l10n.webGateWrongPin), findsNothing);
+      // Se puede volver a probar y el campo no queda marcado como erróneo.
+      final button = tester.widget<FilledButton>(find.byType(FilledButton));
+      expect(button.onPressed, isNotNull);
+      expect(tester.widget<WebPinField>(find.byType(WebPinField)).error, false);
       await unmount(tester);
     });
 

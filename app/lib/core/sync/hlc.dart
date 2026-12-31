@@ -219,10 +219,11 @@ class HlcClock {
   final String node;
 
   Hlc _last;
+  final DateTime Function()? _physicalNow;
 
   /// Creates a clock for [node]. [last] sets the state the clock resumes
   /// from, useful to keep it in sync with the stored document.
-  HlcClock({required this.node, Hlc? last})
+  HlcClock({required this.node, Hlc? last, this._physicalNow})
     : _last = last ?? Hlc(millis: 0, counter: 0, node: node);
 
   /// The last stamp written by this clock.
@@ -230,7 +231,8 @@ class HlcClock {
 
   /// Returns a stamp that is strictly newer than every stamp of this clock.
   Hlc now() {
-    final physical = clock.now().millisecondsSinceEpoch;
+    final physical =
+        (_physicalNow?.call() ?? clock.now()).millisecondsSinceEpoch;
     int millis;
     int counter;
     if (physical > _last.millis) {
@@ -255,8 +257,9 @@ class HlcClock {
   /// ahead of the clock of this device. In that case the clock does not move:
   /// a phone with the wrong date cannot push this one years ahead.
   void receive(Hlc remote) {
-    final physical = clock.now().millisecondsSinceEpoch;
-    checkDrift(remote, nowMillis: physical);
+    final physical =
+        (_physicalNow?.call() ?? clock.now()).millisecondsSinceEpoch;
+    checkDrift(remote, nowMillis: clock.now().millisecondsSinceEpoch);
     final last = _last;
     var millis = max(physical, max(last.millis, remote.millis));
     int counter;

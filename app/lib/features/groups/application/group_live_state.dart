@@ -51,5 +51,8 @@ FamilySeen seenOf(
     otherDevices: rows == null
         ? before?.otherDevices
         : rows.where((row) => !row.isSelf && !row.isInactiveWeb).length,
+    otherPhones: rows == null
+        ? before?.otherPhones
+        : rows.where((row) => !row.isSelf && !row.isWeb).length,
   );
 }

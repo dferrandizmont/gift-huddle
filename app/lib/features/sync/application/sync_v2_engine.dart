@@ -35,7 +35,8 @@ import '../../../core/sync/pairing_v2.dart';
 import '../../../core/sync/protected_doc.dart';
 import '../../../core/sync/protected_envelope.dart';
 import '../../family/data/family_session.dart';
-import '../../../core/sync/wish_boundary.dart' show FamilyDocPurpose;
+import '../../../core/sync/wish_boundary.dart'
+    show FamilyDocPurpose, WishBoundary;
 import '../../family/data/surprise_migration_journal.dart'
     show MigrationAttemptKind, MigrationAttemptResult;
 import '../data/sync_transport.dart';
@@ -119,6 +120,8 @@ class V2SyncState {
     this.commonMigration = false,
     this.commonMigrationPut = false,
     this.createSent = false,
+    this.unpublishedProtected = false,
+    this.protectedScopeCheck,
     this.webInboxFloors = const <String, SlotVersion>{},
     this.webInboxRejected = const <String, SlotVersion>{},
     this.webPlanInboxSeen = const <String, SlotVersion>{},
@@ -151,6 +154,8 @@ class V2SyncState {
   /// sabe que la ficha de este móvil pudo salir. Con ella ya no se sustituye
   /// la primera ficha al cambiar de persona en un móvil solo.
   final bool createSent;
+  final bool unpublishedProtected;
+  final String? protectedScopeCheck;
 
   /// De cada buzón de una web propia (`persona/web`), la última versión del
   /// slot (época y revisión) que ya está dentro del ámbito: la recogió este
@@ -295,6 +300,8 @@ class V2SyncState {
     bool? commonMigration,
     bool? commonMigrationPut,
     bool? createSent,
+    bool? unpublishedProtected,
+    String? protectedScopeCheck,
     Map<String, SlotVersion>? webInboxFloors,
     Map<String, SlotVersion>? webInboxRejected,
     Map<String, SlotVersion>? webPlanInboxSeen,
@@ -333,6 +340,8 @@ class V2SyncState {
     commonMigration: commonMigration ?? this.commonMigration,
     commonMigrationPut: commonMigrationPut ?? this.commonMigrationPut,
     createSent: createSent ?? this.createSent,
+    unpublishedProtected: unpublishedProtected ?? this.unpublishedProtected,
+    protectedScopeCheck: protectedScopeCheck ?? this.protectedScopeCheck,
     webInboxFloors: webInboxFloors ?? this.webInboxFloors,
     webInboxRejected: webInboxRejected ?? this.webInboxRejected,
     webPlanInboxSeen: webPlanInboxSeen ?? this.webPlanInboxSeen,
@@ -376,6 +385,8 @@ class V2SyncState {
     if (commonMigration) 'cm': true,
     if (commonMigrationPut) 'cmp': true,
     if (createSent) 'cs': true,
+    if (unpublishedProtected) 'unpublishedProtected': true,
+    if (protectedScopeCheck != null) 'protectedScopeCheck': protectedScopeCheck,
     if (webInboxFloors.isNotEmpty)
       'wf': {
         for (final e in webInboxFloors.entries)
@@ -471,6 +482,8 @@ class V2SyncState {
       commonMigration: json['cm'] == true,
       commonMigrationPut: json['cmp'] == true,
       createSent: json['cs'] == true,
+      unpublishedProtected: json['unpublishedProtected'] == true,
+      protectedScopeCheck: json['protectedScopeCheck'] as String?,
       version: v is int && v >= 0 ? v : null,
       retiredWebCommon: switch (json['rw']) {
         [final String hash, final String key] => (hash: hash, signingKey: key),
@@ -618,6 +631,11 @@ class V2RecoveryIncompleteException implements Exception {
 /// A durable registry that can be compared without verifying its signatures.
 abstract interface class RegistryRevisionLocal {
   Future<Future<bool> Function()> captureRegistryRevision();
+}
+
+/// Changes before any local protected scope is changed.
+abstract interface class ProtectedScopeRevisionLocal {
+  Future<String?> protectedScopeRevision();
 }
 
 /// What a write of the round can do to the projection already on screen.
@@ -821,10 +839,14 @@ class V2Published {
     required this.common,
     required this.registry,
     required this.keyPackages,
+    this.authenticatedLegacyCommon,
   });
 
   /// El común.
   final Uint8List common;
+
+  /// The RG 1/2 document opened from [common] in the authenticated snapshot.
+  final FamilyDoc? authenticatedLegacyCommon;
 
   /// El registro en JSON.
   final Object? registry;
@@ -850,6 +872,7 @@ class V2SyncOutcome {
     this.writerSlotsFull = false,
     this.legacySlotFull = false,
     this.morePending = false,
+    this.unpublishedProtected = false,
     this.commonStatus,
     this.commonKid,
     this.commonReplaced = false,
@@ -859,12 +882,17 @@ class V2SyncOutcome {
     this.migrationStatus = SurpriseMigrationStatus.idle,
     this.remoteConfirmed = true,
     this.syncedDoc,
+    this.commonCovered = false,
   });
 
   /// The local common this round finished with, already in the server except
   /// for what [remoteConfirmed] or [commonStatus] say. Null if the round could
   /// not compare it.
   final FamilyDoc? syncedDoc;
+
+  /// The authenticated server snapshot covers the publishable local common,
+  /// and the common is ready for departure without a pending decision.
+  final bool commonCovered;
 
   final SurpriseMigrationStatus migrationStatus;
 
@@ -946,6 +974,7 @@ class V2SyncOutcome {
   /// Quedan slots o paquetes por publicar que no cupieron en este `PUT`:
   /// hay que dar otra vuelta.
   final bool morePending;
+  final bool unpublishedProtected;
 }
 
 class _Restart implements Exception {
@@ -1277,6 +1306,7 @@ class SyncV2Engine {
   /// Crea el ciclo.
   SyncV2Engine({
     required this.transport,
+    this.lockedTransport,
     required this.local,
     this.maxRestarts = 3,
     this.commonV2Ready = kCommonV2Ready,
@@ -1285,6 +1315,7 @@ class SyncV2Engine {
     this.onProjectionChange,
     this.onLegacyUpload,
     this.onConservationAfterUpload,
+    this.onSnapshotPrepared,
     this.withinLock,
     this.withinRoundLock,
     this._slotBatchLimit = kV2MaxSlotsPerPut,
@@ -1297,6 +1328,7 @@ class SyncV2Engine {
 
   /// La API v2.
   final SyncV2Transport transport;
+  final SyncV2Transport? lockedTransport;
 
   /// Lo local.
   final SyncV2Local local;
@@ -1324,6 +1356,9 @@ class SyncV2Engine {
 
   /// Publishes the confirmation before starting follow-up conservation.
   final void Function()? onConservationAfterUpload;
+
+  /// Records the durable local revision before releasing the prepared snapshot.
+  final Future<void> Function()? onSnapshotPrepared;
 
   /// The app validates its current generation whenever it enters this lock.
   /// Isolated callers (such as recovery) already own their local stores.
@@ -1391,6 +1426,10 @@ class SyncV2Engine {
   /// after a lost answer.
   Future<void> ensureCreated({bool inviteCopy = false}) async {
     try {
+      if (transport.hasServiceClock && transport.serverNow == null) {
+        final state = await _runLocked(local.readState);
+        if (!state.created) await transport.getList(_auth);
+      }
       final creation = await _runLocked(
         () => _prepareCreation(inviteCopy: inviteCopy),
       );
@@ -1463,22 +1502,24 @@ class SyncV2Engine {
       );
       await durable?.saveRecoveryBootstrap(bootstrap);
     }
-    // 1.0.6: la intención de publicar, antes de enviar (ver createSent).
-    if (!state.createSent) {
-      state = state.copyWith(createSent: true);
-      await local.saveState(state);
-    }
     final seen = SyncUploadClockException.seenStamp(
       await local.common(),
       local.node,
     );
+    final stamp = await _creationStamp(bootstrap);
+    // Keep an unsent preparation replaceable if the clock prevents the PUT.
+    if (!state.createSent) {
+      transport.checkPhoneUploadStamp(stamp, seen: seen);
+      state = state.copyWith(createSent: true);
+      await local.saveState(state);
+    }
     return _Creation(
       bootstrap,
       cycle: cycle,
       plan: plan,
       durable: durable,
       seen: seen,
-      stamp: await _creationStamp(bootstrap),
+      stamp: stamp,
       // Older versions journaled the full upload before checking its size.
       replaceable:
           !full &&
@@ -1488,17 +1529,22 @@ class SyncV2Engine {
   }
 
   Future<void> _create(_Creation creation) async {
-    try {
-      SyncUploadClockException.check(creation.stamp, seen: creation.seen);
-    } on SyncUploadClockException {
-      // Nothing dated in the future goes up, but the list may already be there.
+    Future<bool> readExisting() async {
       final got = await transport.getList(_auth);
-      if (got is! V2GetOk) rethrow;
+      if (got is! V2GetOk) return false;
       await _runLocked(() async {
         if (await _alreadyCreated(creation)) return;
         await _finishCreate(null, got, creation);
       });
-      return;
+      return true;
+    }
+
+    try {
+      transport.checkPhoneUploadStamp(creation.stamp, seen: creation.seen);
+    } on SyncUploadClockException {
+      // A replay can still confirm a list created before this wait.
+      if (await readExisting()) return;
+      rethrow;
     }
     V2WriteResult result;
     try {
@@ -1525,7 +1571,7 @@ class SyncV2Engine {
         return true;
       });
       if (!pending) return;
-      SyncUploadClockException.check(creation.stamp, seen: creation.seen);
+      transport.checkPhoneUploadStamp(creation.stamp, seen: creation.seen);
       result = await transport.createList(_auth, creation.bootstrap);
     }
     if (result is V2WriteNotFound) throw const V2ListGoneException();
@@ -2027,6 +2073,7 @@ class SyncV2Engine {
   );
 
   Future<void> _retryPendingUnbackedRevocations() async {
+    final transport = lockedTransport ?? this.transport;
     final pending = (await local.readState()).pendingUnbackedRevocations;
     for (final id in pending.toList()..sort()) {
       var failures = 0;
@@ -2329,7 +2376,10 @@ class SyncV2Engine {
       _checkSavedRevocation(state);
       if (!readOnly) {
         try {
-          await _retryPendingRevocations(transport: transport, local: local);
+          await _retryPendingRevocations(
+            transport: lockedTransport ?? transport,
+            local: local,
+          );
           await _retryPendingUnbackedRevocations();
         } on _Restart {
           rethrow;
@@ -2361,7 +2411,12 @@ class SyncV2Engine {
           (await local.readCommonKeys())?.lastKid != null) {
         state = await CommonV2Bootstrap.finish(local);
       }
-      return (state, await local.common(), await local.slots());
+      return (
+        state,
+        await local.common(),
+        await local.slots(),
+        await local.commonFormatFloor(),
+      );
     });
     // Expresión, no `final snap;` asignado en un switch: Dart 3.14.0 se
     // cae al compilar en AOT si una clausura captura esa variable
@@ -2379,6 +2434,45 @@ class SyncV2Engine {
         };
     _checkSnapshotVersion(initial.$1, snap);
     _requireSnapshotFormat(snap.minCommonFormat);
+    final floor = initial.$4;
+    final full = snap.minCommonFormat == kCommonEnvelopeV4Version;
+    if ((readOnly || floor == kCommonEnvelopeV4Version) &&
+        snap.minCommonFormat < floor) {
+      throw const EnvelopeAuthException('Common format floor moved backwards');
+    }
+    final myCredential = activeCredential(snap.devices, auth.deviceId);
+    if (!full &&
+        !readOnly &&
+        commonV2Ready &&
+        myCredential != null &&
+        myCredential.role == 'device' &&
+        myCredential.commonFormat < kCommonFormatLatest) {
+      await transport.announceCommonFormat(auth, kCommonFormatLatest);
+      throw const _Restart();
+    }
+    // 1.0.6: este móvil lee listas de hasta kMaxSlotsPerList slots. El Worker
+    // no deja pasar de 64 (lo que admite un 1.0.5) mientras falte un móvil
+    // activo por anunciarlo. Una vez. Solo mueve la versión si con él cambia
+    // el tope (es el último): entonces se vuelve a empezar con la instantánea
+    // nueva; si no, la vuelta sigue. Si falla, se intenta en la siguiente.
+    if (!full &&
+        !readOnly &&
+        snap.slotCapacitySupported &&
+        myCredential != null &&
+        myCredential.role == 'device' &&
+        myCredential.slotCapacity < kV2SlotCapacity) {
+      int? moved;
+      try {
+        moved = await transport.announceSlotCapacity(auth);
+      } on SyncTransportException catch (error) {
+        if (error.failure == SyncFailure.rateLimited &&
+            error.retryAfter != null) {
+          rethrow;
+        }
+        // Se repite en la vuelta siguiente.
+      }
+      if (moved != null && moved != snap.version) throw const _Restart();
+    }
     final pendingFormats = pendingCommonFormatDevices(snap);
     _waitingOnOtherCapability =
         pendingFormats.any((d) => d.deviceId != auth.deviceId) &&
@@ -2416,13 +2510,21 @@ class SyncV2Engine {
       downloads[ref.key] = await _downloadSlot(snap, ref);
     }
 
+    if (withinLock != null && downloads.isNotEmpty) {
+      final current = await transport.getList(auth, ifNoneMatch: snap.version);
+      if (current is V2GetNotFound) throw const V2ListGoneException();
+      if (current is V2GetOk && current.snapshot.version != snap.version) {
+        throw const _Restart();
+      }
+    }
+
     final finish = await _runLocked(() async {
       if (local case final RecoverySyncLocal recovery
           when withinLock != null && !readOnly) {
         await recovery.assertSyncWritable();
       }
       final (state, common, slots) = withinLock == null
-          ? initial
+          ? (initial.$1, initial.$2, initial.$3)
           : (
               await local.readState(),
               await local.common(),
@@ -2458,16 +2560,6 @@ class SyncV2Engine {
       if (selection.missing.any((ref) => !downloads.containsKey(ref.key))) {
         throw const _Restart();
       }
-      if (withinLock != null && downloads.isNotEmpty) {
-        final current = await transport.getList(
-          auth,
-          ifNoneMatch: snap.version,
-        );
-        if (current is V2GetNotFound) throw const V2ListGoneException();
-        if (current is V2GetOk && current.snapshot.version != snap.version) {
-          throw const _Restart();
-        }
-      }
       final finish = await _applySnapshot(
         round,
         snap,
@@ -2481,6 +2573,7 @@ class SyncV2Engine {
         downloads,
         conserveWhileWaiting: conserveWhileWaiting,
       );
+      await onSnapshotPrepared?.call();
       _pendingSlots.removeWhere((key, _) => key.startsWith('${auth.syncId}|'));
       return finish;
     });
@@ -2703,38 +2796,6 @@ class SyncV2Engine {
     }
     final migrationLocal = local;
     final myCredential = activeCredential(snap.devices, me);
-    if (!full &&
-        !readOnly &&
-        commonV2Ready &&
-        myCredential != null &&
-        myCredential.role == 'device' &&
-        myCredential.commonFormat < kCommonFormatLatest) {
-      await transport.announceCommonFormat(auth, kCommonFormatLatest);
-      throw const _Restart();
-    }
-    // 1.0.6: este móvil lee listas de hasta kMaxSlotsPerList slots. El Worker
-    // no deja pasar de 64 (lo que admite un 1.0.5) mientras falte un móvil
-    // activo por anunciarlo. Una vez. Solo mueve la versión si con él cambia
-    // el tope (es el último): entonces se vuelve a empezar con la instantánea
-    // nueva; si no, la vuelta sigue. Si falla, se intenta en la siguiente.
-    if (!full &&
-        !readOnly &&
-        snap.slotCapacitySupported &&
-        myCredential != null &&
-        myCredential.role == 'device' &&
-        myCredential.slotCapacity < kV2SlotCapacity) {
-      int? moved;
-      try {
-        moved = await transport.announceSlotCapacity(auth);
-      } on SyncTransportException catch (error) {
-        if (error.failure == SyncFailure.rateLimited &&
-            error.retryAfter != null) {
-          rethrow;
-        }
-        // Se repite en la vuelta siguiente.
-      }
-      if (moved != null && moved != snap.version) throw const _Restart();
-    }
     // Se sigue por la marca, no por el interruptor (revisión de seguridad, M2): un móvil con
     // el interruptor encendido y sin la marca también la pone.
     final follow =
@@ -3032,7 +3093,10 @@ class SyncV2Engine {
           pendingRevocations: {...state.pendingRevocations, ...revoke},
         ),
       );
-      await _retryPendingRevocations(transport: transport, local: local);
+      await _retryPendingRevocations(
+        transport: lockedTransport ?? transport,
+        local: local,
+      );
       // POST /revoke cambia la versión de la instantánea.
       throw const _Restart();
     }
@@ -3042,7 +3106,7 @@ class SyncV2Engine {
             verified: verifiedFull,
             state: state,
             local: migrationLocal,
-            transport: transport,
+            transport: full ? transport : lockedTransport ?? transport,
             auth: auth,
             snapshot: snap,
             registry: registry,
@@ -3254,28 +3318,31 @@ class SyncV2Engine {
       if (missingPackage) {
         throw const V2RecoveryIncompleteException('missing_scope_package');
       }
-      // Confirm the manifest stayed coherent during the slot download.
-      final check = await transport.getList(auth);
-      if (check is! V2GetOk || check.snapshot.version != snap.version) {
-        throw const _Restart();
-      }
-      return () async => V2SyncOutcome(
-        version: snap.version,
-        view: view,
-        hasOtherActiveCredential: snap.devices.any(
-          (d) => !d.revoked && d.deviceId != me,
-        ),
-        uploaded: false,
-        unbackedCredentials: const [],
-        frozenPeople: const [],
-        publishedPeople: const [],
-        rejectedSlots: 0,
-        published: V2Published(
-          common: snap.common,
-          registry: snap.registry,
-          keyPackages: snap.keyPackages,
-        ),
-      );
+      return () async {
+        // A recovery workspace remains private until its manifest is checked.
+        final check = await transport.getList(auth, ifNoneMatch: snap.version);
+        if (check is! V2GetNotModified &&
+            (check is! V2GetOk || check.snapshot.version != snap.version)) {
+          throw const _Restart();
+        }
+        return V2SyncOutcome(
+          version: snap.version,
+          view: view,
+          hasOtherActiveCredential: snap.devices.any(
+            (d) => !d.revoked && d.deviceId != me,
+          ),
+          uploaded: false,
+          unbackedCredentials: const [],
+          frozenPeople: const [],
+          publishedPeople: const [],
+          rejectedSlots: 0,
+          published: V2Published(
+            common: snap.common,
+            registry: snap.registry,
+            keyPackages: snap.keyPackages,
+          ),
+        );
+      };
     }
 
     // 5. Rotación en cada vuelta (es idempotente; 7 resto).
@@ -3294,7 +3361,8 @@ class SyncV2Engine {
         } on Exception catch (error) {
           if (error is! SurpriseMigrationRetry &&
               error is! SyncTransportException &&
-              error is! SyncUploadClockException) {
+              error is! SyncUploadClockException &&
+              error is! SyncUploadTimeUnavailable) {
             rethrow;
           }
           // The common of this snapshot is already merged. Its slots stay
@@ -3584,6 +3652,12 @@ class SyncV2Engine {
               : !outgoing.sameContents(received.doc!)
         : !outgoing.sameContents(remoteCommon!);
     final nowMillis = clock.now().millisecondsSinceEpoch;
+    final slotNowMillis = transport.hasServiceClock
+        ? min(
+            nowMillis,
+            transport.serviceStampTime?.millisecondsSinceEpoch ?? nowMillis,
+          )
+        : nowMillis;
     // Los que no cupieron la vez anterior van primero: ninguno espera más
     // de una vuelta por culpa de los demás.
     final order = currentKeyring.people.toList()
@@ -3642,7 +3716,7 @@ class SyncV2Engine {
             mine: mine,
             epoch: view.epoch,
             sealingKid: sealing.kid,
-            nowMillis: nowMillis,
+            nowMillis: slotNowMillis,
             commonChanged: commonChanged,
           );
       // Un buzón por recoger no obliga a publicar: solo si se recoge (B2).
@@ -3731,7 +3805,7 @@ class SyncV2Engine {
           keyring: currentKeyring,
           policy: opened.effective(publishedPolicy(common, person)),
           doc: scope,
-          nowMillis: nowMillis,
+          nowMillis: slotNowMillis,
           confirmedOwnSlot: canCompact ? confirmedOwn : null,
           revisionFloor: local is RecoverySyncLocal
               ? await (local as RecoverySyncLocal).slotRevisionFloor(person)
@@ -3758,12 +3832,22 @@ class SyncV2Engine {
                 e.key.substring(person.length + 1): e.value,
           },
         );
-        final fieldStamp = result.sealed.maxStamp;
+        legacySlotFull |= result.leftOut.isNotEmpty;
+        final revision = transport.hasServiceClock
+            ? Hlc(millis: result.slot.header.revision, counter: 0, node: me)
+            : null;
+        final fields = result.sealed.maxStamp;
+        final latest = revision != null && (fields == null || revision > fields)
+            ? revision
+            : fields;
         try {
           SyncUploadClockException.check(
-            fieldStamp,
+            fields,
             seen: SyncUploadClockException.seenStamp(common, local.node),
           );
+          if (transport.serverNow case final reference?) {
+            SyncUploadClockException.check(revision, now: reference);
+          }
         } on SyncUploadClockException {
           // Waiting for the clock must not download these slots again.
           await _saveFetchedSlots(
@@ -3776,9 +3860,8 @@ class SyncV2Engine {
           );
           rethrow;
         }
-        if (fieldStamp != null &&
-            (slotStamp == null || fieldStamp.compareTo(slotStamp) > 0)) {
-          slotStamp = fieldStamp;
+        if (latest != null && (slotStamp == null || latest > slotStamp)) {
+          slotStamp = latest;
         }
         if (local case final RecoverySyncLocal recovery) {
           await recovery.rememberSlotRevision(
@@ -3959,6 +4042,7 @@ class SyncV2Engine {
     final slotSignatures = confirmedSlots.map(
       (key, slot) => MapEntry(key, base64Encode(slot.signature)),
     );
+    final previousSlotSignatures = state.slotSignatures;
     state = state.copyWith(
       created: true,
       version: snap.version,
@@ -4022,6 +4106,64 @@ class SyncV2Engine {
     // avisos del servicio no se pueden reconstruir sin conexión.
     await local.saveState(state);
 
+    Future<bool> hasUncoveredScopes() async {
+      // A late public gift can also remain local while its protected scope
+      // has no usable key. The common on disk still contains that gift.
+      final commonGifts = common
+          .wishBoundary()
+          .collections[Collections.gifts]
+          ?.keys;
+      if (commonGifts?.any(
+            (id) => outgoing.record(Collections.gifts, id) == null,
+          ) ??
+          false) {
+        return true;
+      }
+      SlotSet? remoteSlots;
+      for (final person in {...view.livePeople, ...localSlots.people}) {
+        if (tombstoned.contains(person)) continue;
+        final scope = await local.readScope(person);
+        if (scope == null || scope.collections.values.every((r) => r.isEmpty)) {
+          continue;
+        }
+        remoteSlots ??= (await SlotSet.verified(
+          confirmedSlots.values,
+          view: view,
+        )).$1;
+        final remote = await openScope(
+          personId: person,
+          slots: remoteSlots,
+          keyring: currentKeyring,
+          view: view,
+        );
+        if (remote == null ||
+            !remote.doc.merge(scope).sameContents(remote.doc)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    Future<({String? check, bool pending})> protectedCoverage(
+      int version,
+    ) async {
+      final revision = switch (local) {
+        ProtectedScopeRevisionLocal revision =>
+          await revision.protectedScopeRevision(),
+        _ => null,
+      };
+      final check = revision == null ? null : '$version:$revision';
+      if (check != null &&
+          check == state.protectedScopeCheck &&
+          !state.unpublishedProtected &&
+          !registryChanged &&
+          canonicalJsonOf(previousSlotSignatures) ==
+              canonicalJsonOf(slotSignatures)) {
+        return (check: check, pending: false);
+      }
+      return (check: check, pending: await hasUncoveredScopes());
+    }
+
     Future<void> checkConservation({required bool morePending}) async {
       // Wait for the last legacy batch and leave an incomplete pass for the
       // next sync. A completed pass can have missed changes made above.
@@ -4038,6 +4180,17 @@ class SyncV2Engine {
         !registryChanged &&
         !packagesChanged &&
         changes.isEmpty) {
+      final coverage = await protectedCoverage(snap.version);
+      if (state.unpublishedProtected != coverage.pending ||
+          state.protectedScopeCheck != coverage.check) {
+        await local.saveState(
+          state.copyWith(
+            unpublishedProtected: coverage.pending,
+            protectedScopeCheck: coverage.check,
+          ),
+        );
+      }
+      final authenticated = received == null ? remoteCommon : received.doc;
       await checkConservation(morePending: deferred.isNotEmpty);
       return () async => V2SyncOutcome(
         version: snap.version,
@@ -4056,16 +4209,23 @@ class SyncV2Engine {
         writerSlotsFull: writerSlotsFull,
         legacySlotFull: legacySlotFull,
         morePending: deferred.isNotEmpty,
+        unpublishedProtected: coverage.pending,
         commonStatus: received?.status,
         commonKid: received?.kid,
         commonPackagesFull: commonPackagesFull,
         commonCutover: cutover,
         migrationStatus: migrationStatus,
         syncedDoc: common,
+        commonCovered:
+            !commonBlocked &&
+            !commonPackagesFull &&
+            authenticated != null &&
+            (!commonChanged || authenticated.covers(outgoing)),
         published: V2Published(
           common: snap.common,
           registry: snap.registry,
           keyPackages: snap.keyPackages,
+          authenticatedLegacyCommon: authenticated,
         ),
       );
     }
@@ -4109,8 +4269,8 @@ class SyncV2Engine {
       final V2WriteResult put;
       try {
         onLegacyUpload?.call();
-        SyncUploadClockException.check(commonStamp, seen: seenStamp);
-        SyncUploadClockException.check(slotStamp, seen: seenStamp);
+        transport.checkPhoneUploadStamp(commonStamp, seen: seenStamp);
+        transport.checkPhoneUploadStamp(slotStamp, seen: seenStamp);
         put = await transport.putList(
           auth,
           version: snap.version,
@@ -4161,6 +4321,16 @@ class SyncV2Engine {
                       ),
                 )
                 .toList();
+            for (final change in changes) {
+              final key = '${change.personId}/${change.deviceId}';
+              final slot = localSlots.slotOf(change.personId, change.deviceId);
+              if (change.data == null || slot == null) {
+                confirmedSlots.remove(key);
+              } else {
+                confirmedSlots[key] = slot;
+              }
+            }
+            final coverage = await protectedCoverage(version);
             await local.saveState(
               state.copyWith(
                 version: version,
@@ -4170,6 +4340,8 @@ class SyncV2Engine {
                 revocationOperations: const {},
                 // El slot con lo recogido ya entró (B5).
                 deferred: deferred,
+                unpublishedProtected: coverage.pending,
+                protectedScopeCheck: coverage.check,
               ),
             );
             // La marca irreversible, al terminar: un cierre antes deja el
@@ -4203,6 +4375,7 @@ class SyncV2Engine {
               writerSlotsFull: writerSlotsFull,
               legacySlotFull: legacySlotFull,
               morePending: morePending,
+              unpublishedProtected: coverage.pending,
               commonStatus: received?.status,
               commonKid: plan == null
                   ? null

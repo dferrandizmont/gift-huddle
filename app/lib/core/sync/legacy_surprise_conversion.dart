@@ -294,7 +294,6 @@ LegacySurpriseConversion convertLegacySurprises({
                   !item.$2.fields.keys.any(kWishPlanOnlyFields.contains)),
         )
         .toList();
-    final terminal = candidates.any((item) => item.$2.isDeleted);
     final live = candidates.where((item) => !item.$2.isDeleted).toList();
     // A scrubbed tombstone still belongs to the authenticated scope it came
     // from. A matching record ID alone cannot authorize a deletion.
@@ -305,6 +304,12 @@ LegacySurpriseConversion convertLegacySurprises({
       ],
     };
     final recipientConflict = recipients.length > 1;
+    final deletedRecipient =
+        key.$1 == Collections.wishPlans &&
+        recipients.length == 1 &&
+        _personDeleted(common, recipients.single);
+    final terminal =
+        deletedRecipient || candidates.any((item) => item.$2.isDeleted);
     final public = key.$1 == Collections.surprises
         ? common.record(Collections.gifts, key.$2)
         : null;
@@ -343,7 +348,14 @@ LegacySurpriseConversion convertLegacySurprises({
 
     var merged = eligible.isEmpty
         ? null
-        : _mergeRecords(listId, eligible.map((item) => item.$2));
+        : _mergeRecords(listId, [
+            for (final item in eligible) item.$2,
+            if (deletedRecipient)
+              SyncRecord(
+                id: key.$2,
+                fields: {kDeletedField: derivedPlanDeletion},
+              ),
+          ]);
     if (merged != null &&
         !merged.isDeleted &&
         (!_validPrivateRecord(key.$1, merged, null, common) ||
@@ -533,6 +545,9 @@ bool _conflictingIdentity(String collection, Iterable<SyncRecord> records) {
   );
 }
 
+bool _personDeleted(FamilyDoc common, String person) =>
+    common.record(Collections.recipients, person)?.isDeleted == true;
+
 bool _validPrivateRecord(
   String name,
   SyncRecord record,
@@ -700,6 +715,7 @@ void _convertInboxes({
       },
     );
     final candidates = <String, Map<String, SyncRecord>>{};
+    final deletedRecipient = _personDeleted(common, person);
     for (final (key, record) in changes) {
       final current = out[key.$1]?[key.$2];
       final samePerson =
@@ -712,7 +728,18 @@ void _convertInboxes({
             key.$1 != Collections.wishPlans ||
             s.planInboxSeen[web.webId] == version,
       );
-      if (current?.isDeleted == true) {
+      if (key.$1 == Collections.wishPlans &&
+          deletedRecipient &&
+          samePerson &&
+          !apart.contains(key) &&
+          (record['recipientId'] == null || record['recipientId'] == person)) {
+        out.putIfAbsent(key.$1, () => {})[key.$2] = _mergeRecords(listId, [
+          ?current,
+          record,
+          SyncRecord(id: key.$2, fields: {kDeletedField: derivedPlanDeletion}),
+        ]);
+        decide(source, key, LegacyRecordOutcome.deleted);
+      } else if (current?.isDeleted == true) {
         decide(source, key, LegacyRecordOutcome.deleted);
       } else if (covered) {
         decide(source, key, LegacyRecordOutcome.dominated);

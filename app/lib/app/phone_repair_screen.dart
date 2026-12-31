@@ -11,7 +11,6 @@ import '../core/widgets/danger_button.dart';
 import '../core/widgets/settings_icons.dart';
 import '../features/groups/application/phone_groups.dart';
 import '../features/recovery/presentation/recovery_parts.dart';
-import '../features/settings/application/erase_all.dart' show EraseAllResult;
 import '../features/settings/presentation/erase_all_dialog.dart';
 import '../l10n/app_localizations.dart';
 import 'phone.dart';
@@ -238,14 +237,9 @@ class _RepairPageState extends ConsumerState<_RepairPage> {
                                   context,
                                   ref,
                                   lockIsBack: phone.lockIsBack,
-                                  erase: () async {
-                                    EraseAllResult? result;
-                                    await _run(() async {
-                                      result = await phone.eraseAll();
-                                    });
-                                    return result;
-                                  },
-                                  shownNavigator: phone.shownNavigator,
+                                  erase: () => _run(() async {
+                                    await phone.eraseAll();
+                                  }),
                                 ),
                               );
                             },

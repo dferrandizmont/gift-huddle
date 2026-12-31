@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/core/sync/common_envelope_v4.dart';
 import 'package:regalos/core/sync/family_doc.dart';
+import 'package:regalos/core/sync/hlc.dart';
 import 'package:regalos/core/sync/legacy_surprise_conversion.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/core/sync/protected_doc.dart';
@@ -51,6 +52,34 @@ void main() {
     sources: input,
     confirmed: confirmed,
   );
+
+  test('converting a late legacy reservation preserves only its deletion', () {
+    final deleted = common.doc.delete(
+      HlcClock(node: family.aritz.phone.id, last: common.doc.maxStamp),
+      Collections.recipients,
+      'nora',
+    );
+    final late = convert([aritz], confirmed: deleted);
+    final independentlyDeleted = common.doc.delete(
+      HlcClock(node: family.leo.phone.id, last: deleted.maxStamp),
+      Collections.recipients,
+      'nora',
+    );
+    final record = late.doc.record(Collections.wishPlans, Fixture.aritzPlanId);
+    expect(record?.isDeleted, isTrue);
+    expect(record!.hasTombstoneContent, isFalse);
+    final otherOrder = convert([
+      aritz,
+    ], confirmed: deleted.merge(independentlyDeleted));
+    expect(
+      otherOrder.doc.record(Collections.wishPlans, Fixture.aritzPlanId)?.fields,
+      record.fields,
+    );
+    expect(
+      convert([aritz], confirmed: late.doc).doc.sameContents(late.doc),
+      isTrue,
+    );
+  });
 
   test(
     'unión canónica, segunda pasada y cobertura del documento reabierto',

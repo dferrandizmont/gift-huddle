@@ -6,7 +6,6 @@ import '../../l10n/app_localizations.dart';
 import '../theme/regalos_motion.dart';
 import '../theme/regalos_shape.dart';
 import '../theme/regalos_tokens.dart';
-import 'person_avatar.dart' show personPalette;
 import 'settings_icons.dart';
 import 'stroke_icon.dart';
 
@@ -35,7 +34,7 @@ class _BlurredBars extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
-    final palette = personPalette(colorIndex);
+    final palette = t.personColors(colorIndex);
     return ExcludeSemantics(
       child: CustomPaint(
         painter: _BlurredBarsPainter(

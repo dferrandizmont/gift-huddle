@@ -1147,7 +1147,7 @@
   "@confirmDeleteBody": {
     "description": "Consecuencia de eliminar un regalo, en el diálogo de confirmación."
   },
-  "personCompletionProgress": "{occasion} · {done} de {total} comprados",
+  "personCompletionProgress": "{occasion} · {done} de {total} {total, plural, one{comprado} other{comprados}}",
   "@personCompletionProgress": {
     "description": "Línea de la cabecera de una persona: lo comprado de su próxima ocasión.",
     "placeholders": {
@@ -1821,9 +1821,17 @@
   "@syncStopConfirmTitle": {
     "description": "Título del aviso de confirmación de Dejar de sincronizar."
   },
-  "syncStopConfirmBody": "Este móvil dejará de enviar y recibir cambios. Los demás seguirán sincronizándose entre sí. Si ningún otro móvil ni la web tienen acceso al grupo, se borrará la copia cifrada para sincronizar. Cada móvil conservará sus datos. Para volver a sincronizar, conecta de nuevo este móvil con otro del grupo.",
+  "syncStopConfirmBody": "Este móvil dejará de enviar y recibir cambios. Los demás seguirán sincronizándose entre sí. Si ningún otro móvil, ni un navegador vinculado desde otro móvil, tiene acceso al grupo, se borrará la copia cifrada para sincronizar. Cada móvil conservará sus datos. Para volver a sincronizar, conecta de nuevo este móvil con otro del grupo.",
   "@syncStopConfirmBody": {
     "description": "Texto del aviso de confirmación de Dejar de sincronizar."
+  },
+  "syncStopRecoveryNote": "El código de recuperación de este móvil dejará de funcionar.",
+  "@syncStopRecoveryNote": {
+    "description": "Antes de dejar de sincronizar, si este móvil tiene un código."
+  },
+  "syncStopWebsNote": "Se desconectarán los navegadores que vinculaste con este móvil.",
+  "@syncStopWebsNote": {
+    "description": "Antes de dejar de sincronizar, si hay alguna web conectada."
   },
   "syncStopDone": "Sincronización apagada.",
   "@syncStopDone": {
@@ -2547,12 +2555,12 @@
   },
   "repartoOccasionFromEarlier": "{count} de años anteriores",
   "@repartoOccasionFromEarlier": {"placeholders": {"count": {"type": "int"}}},
-  "personOldIdeasCount": "{count, plural, one{{count} idea del año pasado} other{{count} ideas del año pasado}}",
+  "personOldIdeasCount": "{count, plural, one{{count} idea anterior} other{{count} ideas de años anteriores}}",
   "@personOldIdeasCount": {
     "description": "En vez de «Sin regalos», cuando a una persona solo le quedan ideas de otro año.",
     "placeholders": {"count": {"type": "int"}}
   },
-  "personAllBoughtIdeas": "{count, plural, one{todo comprado · {count} idea} other{todo comprado · {count} ideas}}",
+  "personAllBoughtIdeas": "{count, plural, one{todo comprado · {count} idea} other{todo comprado · {count} ideas}}",
   "@personAllBoughtIdeas": {
     "description": "Fila de Personas: lo que no es idea está comprado y quedan ideas.",
     "placeholders": {"count": {"type": "int"}}
@@ -2798,7 +2806,7 @@
   "@giftNotSaved": {
     "description": "Aviso del editor de regalos cuando el regalo o su persona se eliminaron en otro móvil."
   },
-  "giftDeletedNotice": "«{name}» eliminado",
+  "giftDeletedNotice": "Se ha eliminado el regalo «{name}»",
   "@giftDeletedNotice": {
     "description": "Aviso tras eliminar un regalo, con la acción Deshacer.",
     "placeholders": {
@@ -2860,7 +2868,7 @@
   "@settingsArchive": {
     "description": "Fila de Ajustes y título de la pantalla que reúne lo archivado."
   },
-  "settingsBackup": "Copia de seguridad",
+  "settingsBackup": "Copia para otro móvil",
   "@settingsBackup": {
     "description": "Fila de Ajustes y título de la pantalla del fichero .gifthuddle."
   },
@@ -2888,11 +2896,11 @@
   "@eraseAllConfirmBody": {
     "description": "Texto del primer diálogo de Borrar todo: qué se borra, que no se puede deshacer y que los demás móviles no cambian."
   },
-  "eraseAllConfirmRecovery": "El código de recuperación creado en este móvil dejará de valer y ya no servirá para recuperar la lista.",
+  "eraseAllConfirmRecovery": "El código de recuperación creado en este móvil dejará de valer cuando el servidor confirme la baja. Hasta entonces podría seguir dando acceso a la lista.",
   "@eraseAllConfirmRecovery": {
     "description": "Frase del primer diálogo de «Borrar todo», solo si este móvil tiene un código de recuperación activo."
   },
-  "eraseAllConfirmServer": "Antes, este móvil desconecta las webs que conectaste con él y sale de la sincronización del grupo. Si no queda nadie más conectado, también se borra la copia cifrada.",
+  "eraseAllConfirmServer": "Antes, este móvil intentará desconectar los navegadores que conectaste con él y salir del grupo. Si no queda nadie más conectado, también se borra la copia cifrada. Si no se puede confirmar, los datos de este móvil se borran igualmente.",
   "@eraseAllConfirmServer": {
     "description": "Frase que se añade al primer diálogo de Borrar todo cuando la app puede sincronizar: este móvil desconecta antes las webs que conectó (ADR 0012; las de otros móviles siguen) y sale de la familia; si no queda nadie más conectado, se borra la copia cifrada."
   },
@@ -2929,15 +2937,15 @@
   "@eraseAllLeavingGroups": {
     "description": "Espera de «Borrar todo» con varios grupos en el móvil."
   },
-  "eraseAllStillListedGroups": "Este móvil podría seguir apareciendo en «Móviles del grupo» de alguno de tus grupos. Puedes quitarlo desde otro móvil de ese grupo.",
+  "eraseAllStillListedGroups": "Este móvil podría seguir apareciendo en «Móviles del grupo» de alguno de tus grupos, y sus códigos de recuperación, si los creaste, podrían seguir funcionando. Puedes quitarlo desde otro móvil de ese grupo.",
   "@eraseAllStillListedGroups": {
     "description": "Tras «Borrar todo» con varios grupos, si el servidor no confirmó alguna salida."
   },
-  "eraseAllWebStillOpenGroups": "Una web que conectaste con este móvil podría seguir viendo la lista de alguno de tus grupos.\n\nEn otro móvil de ese grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
+  "eraseAllWebStillOpenGroups": "Una web que conectaste con este móvil podría seguir viendo la lista de alguno de tus grupos, y sus códigos de recuperación, si los creaste, podrían seguir funcionando.\n\nEn otro móvil de ese grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
   "@eraseAllWebStillOpenGroups": {
     "description": "Como eraseAllWebStillOpenBody, con varios grupos."
   },
-  "eraseAllConfirmRecoveryGroups": "Los códigos de recuperación creados en este móvil dejarán de valer y ya no servirán para recuperar las listas.",
+  "eraseAllConfirmRecoveryGroups": "Los códigos de recuperación creados en este móvil dejarán de valer cuando el servidor confirme la baja. Hasta entonces podrían seguir dando acceso a las listas.",
   "@eraseAllConfirmRecoveryGroups": {
     "description": "Como eraseAllConfirmRecovery, con varios grupos."
   },
@@ -3189,17 +3197,23 @@
   "@connectionHelpInviteTitle": {
     "description": "Ayuda de conexión, en la app del móvil."
   },
-  "connectionHelpInviteBody": "Cópialo y, en la app, usa «{paste}» (en {share}, {more}). En un móvil recién instalado: «{join}».",
+  "connectionHelpInviteBody": "Copia el enlace. Si ya tienes un grupo, ve a {share} › {more} › {other} › {paste}. Si acabas de instalar la app, elige {first} › {join}.",
   "@connectionHelpInviteBody": {
     "description": "Ayuda de conexión. Los huecos son los nombres exactos de los botones de la app.",
     "placeholders": {
-      "paste": {
-        "type": "String"
-      },
       "share": {
         "type": "String"
       },
       "more": {
+        "type": "String"
+      },
+      "other": {
+        "type": "String"
+      },
+      "paste": {
+        "type": "String"
+      },
+      "first": {
         "type": "String"
       },
       "join": {
@@ -3307,7 +3321,7 @@
   "@actionUnderstood": {
     "description": "Botón que cierra una explicación."
   },
-  "backupSubtitle": "Un fichero .gifthuddle cifrado, sin regalos en secreto ni planes de compra.",
+  "backupSubtitle": "Pasa la lista a un móvil que ya está en el grupo. No sirve para recuperarla si pierdes este móvil.",
   "@backupSubtitle": {
     "description": "Subtítulo de la pantalla Copia de seguridad."
   },
@@ -3315,11 +3329,11 @@
   "@backupSaveTitle": {
     "description": "Fila de Copia de seguridad: abre la hoja de compartir con el fichero."
   },
-  "backupSaveHint": "Un fichero .gifthuddle cifrado, donde tú quieras.",
+  "backupSaveHint": "Un fichero .gifthuddle cifrado, sin regalos en secreto ni planes de compra.",
   "@backupSaveHint": {
     "description": "Frase de la fila Guardar una copia."
   },
-  "backupRestoreTitle": "Recuperar una copia",
+  "backupRestoreTitle": "Abrir una copia",
   "@backupRestoreTitle": {
     "description": "Fila de Copia de seguridad y título de su hoja."
   },
@@ -3327,7 +3341,7 @@
   "@backupRestoreHint": {
     "description": "Frase de la fila Recuperar una copia."
   },
-  "backupRestoreSubtitle": "La copia se combina con la lista de este móvil. No se pierde nada.",
+  "backupRestoreSubtitle": "La copia se combina con tu lista: queda el cambio más reciente y también se aplican los borrados.",
   "@backupRestoreSubtitle": {
     "description": "Subtítulo de la hoja Recuperar una copia."
   },
@@ -3346,6 +3360,40 @@
   "backupNote": "La copia está cifrada con la clave del grupo. Solo puedes abrirla en un móvil que ya forme parte de ese grupo.",
   "@backupNote": {
     "description": "Nota al pie de la pantalla Copia de seguridad."
+  },
+  "incomingRejectedTitle": "{count, plural, one{Vuelve a abrir la copia} other{Vuelve a abrir las copias}}",
+  "@incomingRejectedTitle": {
+    "description": "Aviso: copias que llegaron y no se pudieron recibir.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "incomingRejectedBody": "{count, plural, one{No se ha podido recibir una copia. Ábrela otra vez desde donde te llegó.} other{No se han podido recibir {count} copias. Ábrelas otra vez desde donde te llegaron.}}",
+  "@incomingRejectedBody": {
+    "description": "Qué hacer con las copias que no se recibieron.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "backupRecoveryHint": "Para recuperar la lista si pierdes el móvil.",
+  "@backupRecoveryHint": {
+    "description": "Frase de la fila Código de recuperación en la pantalla de la copia."
+  },
+  "copyMergeTitle": "¿Combinar la copia con tu lista?",
+  "@copyMergeTitle": {
+    "description": "Antes de aplicar una copia recibida o pegada."
+  },
+  "copyMergeBody": "Queda el cambio más reciente de cada cosa. También se aplican sus borrados: puede quitar regalos o personas de tu lista.",
+  "@copyMergeBody": {
+    "description": "Aviso antes de combinar una copia: puede borrar."
+  },
+  "copyMergeConfirm": "Combinar",
+  "@copyMergeConfirm": {
+    "description": "Botón que aplica la copia."
   },
   "pairingV2Preparing": "Preparando la conexión…",
   "@pairingV2Preparing": {
@@ -3460,6 +3508,14 @@
   "@pairingV2ReconnectBody": {
     "description": "Explicación del aviso de volver a conectar."
   },
+  "replacedAccessTitle": "El acceso anterior puede seguir activo",
+  "@replacedAccessTitle": {
+    "description": "Móviles del grupo: la retirada de la copia que se dejó no está confirmada."
+  },
+  "replacedAccessBody": "Todavía no consta que se haya desconectado. Sus navegadores y su código de recuperación podrían seguir funcionando.",
+  "@replacedAccessBody": {
+    "description": "Explica qué puede seguir funcionando de la copia anterior."
+  },
   "pairingV2ClaimTitle": "¿El otro móvil es de {name}?",
   "@pairingV2ClaimTitle": {
     "description": "Título del paso del móvil que invita donde se confirma aparte de quién dice ser el móvil nuevo; name es la persona que eligió.",
@@ -3470,7 +3526,7 @@
       }
     }
   },
-  "pairingV2ClaimBody": "Confírmalo solo si es su móvil. La app le mostrará las sorpresas para los demás y ocultará las suyas.",
+  "pairingV2ClaimBody": "Confírmalo solo si es su móvil.",
   "@pairingV2ClaimBody": {
     "description": "Texto bajo el título del paso que confirma de quién es el móvil nuevo."
   },
@@ -3868,6 +3924,10 @@
   "webGateUnlockConnectionError": "No se puede conectar con Gift Huddle.",
   "@webGateUnlockConnectionError": {
     "description": "Error de desbloqueo de la web cuando no llega al servidor por ninguna ruta (sin red o con el servicio bloqueado). El PIN no se ha comprobado."
+  },
+  "webGateUnlockServerDown": "Gift Huddle no responde ahora. Vuelve a probar en un momento.",
+  "@webGateUnlockServerDown": {
+    "description": "Web: el servicio no responde al desbloquear; el PIN no se ha comprobado."
   },
   "webGateAttemptsLeft": "{count, plural, one{Te queda {count} intento.} other{Te quedan {count} intentos.}}",
   "@webGateAttemptsLeft": {
@@ -6100,6 +6160,14 @@
   "@recoveryFileProblemNotFileBody": {
     "description": "Explicación del error de fichero no válido."
   },
+  "recoveryFileProblemCopyTitle": "Es una copia para otro móvil",
+  "@recoveryFileProblemCopyTitle": {
+    "description": "Se ha elegido una copia donde se pedía el fichero de recuperación."
+  },
+  "recoveryFileProblemCopyBody": "No sirve para recuperar la lista: solo se abre en un móvil que ya está en el grupo. Aquí hace falta el fichero de recuperación o el código de 24 palabras.",
+  "@recoveryFileProblemCopyBody": {
+    "description": "Explica para qué sirve cada cosa."
+  },
   "recoveryFileProblemNewerTitle": "Fichero de una versión más nueva",
   "@recoveryFileProblemNewerTitle": {
     "description": "Error: el fichero es de una versión más nueva."
@@ -6253,7 +6321,7 @@
   "@obJoinLinkHint": {
     "description": "Frase de la opción del enlace en la hoja «Unirme a una familia»."
   },
-  "obRestoreBackup": "Recuperar una copia",
+  "obRestoreBackup": "Recuperar una lista",
   "@obRestoreBackup": {
     "description": "Botón de la bienvenida y título de su hoja: recuperar la lista desde una copia."
   },
@@ -6552,6 +6620,19 @@
         "type": "String"
       }
     }
+  },
+  "pairingV2Access": "Podrá ver y cambiar los regalos para las demás personas, con sus precios. Los regalos para {name} no se verán en su móvil.",
+  "@pairingV2Access": {
+    "description": "Antes de dar acceso: qué verá y podrá cambiar el otro móvil.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "pairingV2AccessAll": "Podrá ver y cambiar toda la lista, con los regalos para cada persona y sus precios.",
+  "@pairingV2AccessAll": {
+    "description": "Antes de dar acceso a un móvil que no es de nadie de la lista."
   },
   "pairingV2HostUpdateHint": "Si el otro móvil da un error, actualiza Gift Huddle en ese móvil y vuelve a empezar.",
   "@pairingV2HostUpdateHint": {
@@ -7495,7 +7576,7 @@
   "@eraseAllStillListedTitle": {
     "description": "Title after erasing when the server did not confirm the departure."
   },
-  "eraseAllStillListedBody": "Este móvil podría seguir apareciendo en «Móviles del grupo». Puedes quitarlo desde otro móvil del grupo.",
+  "eraseAllStillListedBody": "Este móvil podría seguir apareciendo en «Móviles del grupo», y su código de recuperación, si creaste uno, podría seguir funcionando. Puedes quitarlo desde otro móvil del grupo.",
   "@eraseAllStillListedBody": {
     "description": "Body after erasing when the server did not confirm the departure."
   },
@@ -7563,7 +7644,7 @@
       }
     }
   },
-  "eraseAllWebStillOpenBody": "La web que conectaste con este móvil podría seguir viendo la lista.\n\nEn otro móvil del grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
+  "eraseAllWebStillOpenBody": "La web que conectaste con este móvil podría seguir viendo la lista, y el código de recuperación, si creaste uno, podría seguir funcionando.\n\nEn otro móvil del grupo, quita este móvil en «Móviles del grupo». Después, en ese navegador, abre Ajustes y elige «Olvidar este ordenador».",
   "@eraseAllWebStillOpenBody": {
     "description": "Aviso tras «Borrar todo»: el navegador conectado desde este móvil quizá conserve el acceso. Nombra la pantalla Móviles de la familia y la fila Olvidar este ordenador de la web."
   },
@@ -7727,7 +7808,7 @@
   "@pendingBefore": {
     "description": "Regalos de varias celebraciones anteriores sin entregar."
   },
-  "oldIdeasTitle": "Ideas del año pasado",
+  "oldIdeasTitle": "Ideas de años anteriores",
   "@oldIdeasTitle": {
     "description": "Ideas de una celebración anterior."
   },
@@ -8181,9 +8262,17 @@
   "@groupsRemovePending": {
     "description": "Aviso del diálogo de quitar."
   },
-  "groupsRemoveNoCodeOthers": "Este grupo no tiene código de recuperación. Para volver a tenerlo aquí, tendrán que invitarte desde otro móvil.",
+  "groupsRemoveNoCodeOthers": "Este móvil no tiene un código de recuperación para este grupo. Para volver a entrar, necesitarás una invitación de otro móvil que siga conectado.",
   "@groupsRemoveNoCodeOthers": {
     "description": "Sin código y con otros móviles."
+  },
+  "groupsRemoveLastPhone": "Este es el último móvil del grupo. También se desconectarán los navegadores que vinculaste con él. Si lo quitas, perderás la lista y no podrás recuperarla.",
+  "@groupsRemoveLastPhone": {
+    "description": "Aviso al quitar un grupo que no está en ningún otro móvil pero sí en algún navegador."
+  },
+  "groupsRemoveMaybeLast": "Si no está en ningún otro móvil, sus personas y regalos se pierden para siempre.",
+  "@groupsRemoveMaybeLast": {
+    "description": "Aviso al quitar un grupo con código cuando no se sabe si hay más móviles."
   },
   "groupsRemoveNoCodeUnknown": "Este grupo no tiene código de recuperación. Si no está en ningún otro móvil, sus personas y regalos se pierden para siempre.",
   "@groupsRemoveNoCodeUnknown": {
@@ -8260,7 +8349,7 @@
   "@groupsImportTitle": {
     "description": "Hoja de destino de una copia importada."
   },
-  "groupsImportHint": "Comprueba a qué grupo va. Los grupos no se mezclan.",
+  "groupsImportHint": "Comprueba a qué grupo va. La copia puede cambiar y borrar cosas de su lista.",
   "@groupsImportHint": {
     "description": "Frase de la hoja de destino."
   },
@@ -8444,7 +8533,7 @@
       }
     }
   },
-  "eraseAllConfirmGroupsServer": "Antes, este móvil desconecta las webs que conectaste con él y sale de la sincronización de cada grupo. Si en alguno no queda nadie más conectado, también se borra su copia cifrada.",
+  "eraseAllConfirmGroupsServer": "Antes, este móvil intentará desconectar los navegadores que conectaste con él y salir de cada grupo. Si en alguno no queda nadie más conectado, también se borra su copia cifrada. Si no se puede confirmar, los datos de este móvil se borran igualmente.",
   "@eraseAllConfirmGroupsServer": {
     "description": "«Borrar todo» con varios grupos que sincronizan."
   },
@@ -8611,6 +8700,18 @@
     "description": "En la placa, cuántos móviles y navegadores tienen acceso.",
     "placeholders": {
       "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsAccessWithBrowsers": "{phones, plural, one{1 móvil} other{{phones} móviles}} y {browsers, plural, one{1 navegador} other{{browsers} navegadores}} con acceso",
+  "@groupsAccessWithBrowsers": {
+    "description": "En la placa, móviles y navegadores con acceso, cada cosa por su nombre.",
+    "placeholders": {
+      "phones": {
+        "type": "int"
+      },
+      "browsers": {
         "type": "int"
       }
     }
@@ -8783,5 +8884,92 @@
         "type": "int"
       }
     }
+  },
+  "inviteUnsavedTitle": "Tienes algo sin guardar",
+  "@inviteUnsavedTitle": {
+    "description": "Título: llega una invitación o un aviso de otro grupo con un formulario a medias."
+  },
+  "inviteUnsavedBody": "Guárdalo o descártalo para abrir la invitación. Si sigues editando, se abrirá cuando termines.",
+  "@inviteUnsavedBody": {
+    "description": "Con un formulario a medias, al llegar una invitación."
+  },
+  "groupUnsavedBody": "Guárdalo o descártalo antes de ir a otro grupo.",
+  "@groupUnsavedBody": {
+    "description": "Con un formulario a medias, al tocar un aviso que lleva a otro grupo."
+  },
+  "budgetFromLastYear": "El límite es el de la celebración anterior",
+  "@budgetFromLastYear": {
+    "description": "Al final de una ocasión con presupuesto, tras «Disponible» o «Te pasas»: el límite se puso para la celebración anterior."
+  },
+  "budgetFromYear": "El límite es el de {year}",
+  "@budgetFromYear": {
+    "description": "Como budgetFromLastYear, cuando se puso hace más de un año.",
+    "placeholders": {
+      "year": {
+        "type": "String"
+      }
+    }
+  },
+  "editorSuggested": "Sugerencia",
+  "@editorSuggested": {
+    "description": "Delante del chip con la ocasión o con quién regala que se propone en el primer regalo de una persona."
+  },
+  "giftAmountNotCounted": "Este importe todavía no cuenta en el gasto de casa.",
+  "@giftAmountNotCounted": {
+    "description": "Bajo el precio de un regalo sin nadie asignado en «Quién regala»."
+  },
+  "purchaseOnlyIdeas": "{count, plural, one{{count} idea} other{{count} ideas}}",
+  "@purchaseOnlyIdeas": {
+    "description": "Personas y Reparto: solo hay ideas, nada que comprar todavía.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "repartoCellIdeas": "{count, plural, one{idea} other{ideas}}",
+  "@repartoCellIdeas": {
+    "description": "Reparto: bajo la cifra de una celda que solo tiene ideas, qué son esas cosas. Una palabra.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "purchaseToBuyIdeas": "{ideas, plural, one{{toBuy} por comprar · {ideas} idea} other{{toBuy} por comprar · {ideas} ideas}}",
+  "@purchaseToBuyIdeas": {
+    "description": "Personas y Reparto: lo que falta por comprar y, aparte, las ideas.",
+    "placeholders": {
+      "toBuy": {
+        "type": "int"
+      },
+      "ideas": {
+        "type": "int"
+      }
+    }
+  },
+  "personCompletionDoneIdeas": "{count, plural, one{Todo comprado para {occasion} · {count} idea} other{Todo comprado para {occasion} · {count} ideas}}",
+  "@personCompletionDoneIdeas": {
+    "description": "Como personCompletionDone, cuando además quedan ideas para esa ocasión.",
+    "placeholders": {
+      "occasion": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsSelfNameHint": "Los regalos para ti quedan ocultos en este móvil. Para cambiar quién eres, tendrás que salir del grupo y volver a unirte.",
+  "@groupsSelfNameHint": {
+    "description": "Bajo «Tu nombre» al crear un grupo."
+  },
+  "accentVispera": "Víspera",
+  "@accentVispera": {
+    "description": "Nombre del tema escondido en Apariencia; es un nombre propio."
+  },
+  "visperaUnlocked": "Tema Víspera activado. Puedes cambiarlo en Apariencia.",
+  "@visperaUnlocked": {
+    "description": "Aviso al desbloquear el tema escondido."
   }
 }

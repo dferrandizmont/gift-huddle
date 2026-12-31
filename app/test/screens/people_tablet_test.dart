@@ -391,7 +391,9 @@ void main() {
         await tapText(tester, 'Aritz');
         await tapText(tester, 'Falta comprar');
         expect(find.text('Pijama de astronautas, talla 8'), findsNothing);
-        expect(find.text('Patinete'), findsOneWidget);
+        // El patinete es solo una idea: no es algo que falte comprar.
+        expect(find.text('Patinete'), findsNothing);
+        expect(find.text('Bici de 20" con cambios'), findsOneWidget);
         final state = tester.state(find.byType(PersonListScreen));
 
         await rotate(tester);
@@ -399,7 +401,7 @@ void main() {
         expect(windowSize(tester), kTabletLandscape);
         expect(tester.state(find.byType(PersonListScreen)), same(state));
         expect(find.text('Pijama de astronautas, talla 8'), findsNothing);
-        expect(find.text('Patinete'), findsOneWidget);
+        expect(find.text('Bici de 20" con cambios'), findsOneWidget);
         // Con dos paneles la lista de la persona es el detalle: a la derecha
         // de la lista y su filete, sin «+» flotante (el botón va en la
         // cabecera).
@@ -424,7 +426,7 @@ void main() {
         final column = _column(tester);
         expect(column.left, 80 + 40);
         expect(tester.getRect(find.byType(ScreenHeader)).left, column.left);
-        expect(find.text('Patinete'), findsOneWidget);
+        expect(find.text('Bici de 20" con cambios'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
       size: kTabletPortrait,

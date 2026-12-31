@@ -11,6 +11,7 @@ import 'package:regalos/features/sync/application/sync_controller.dart';
 import 'package:regalos/features/sync/data/sync_config.dart'
     show syncLikelyBlockedProvider;
 import 'package:regalos/features/sync/domain/sync_status.dart';
+import 'package:regalos/features/sync/presentation/join_invite_screen.dart';
 import 'package:regalos/features/web_device/application/web_app_provider.dart';
 import 'package:regalos/features/web_device/application/web_device_providers.dart';
 import 'package:regalos/features/web_device/application/web_sync_engine.dart'
@@ -71,9 +72,9 @@ Future<void> _openFromSettings(WidgetTester tester) async {
   await settle(tester);
 }
 
-/// El nombre exacto del botón de pegar el enlace, dentro de la ayuda.
+/// El nombre exacto del botón de pegar el enlace, dentro del paso de la ayuda.
 Finder _inviteStep(AppLocalizations l10n) =>
-    find.textContaining('«${l10n.devicesPasteLinkTitle}»');
+    find.textContaining('› ${l10n.devicesPasteLinkTitle}');
 
 void main() {
   setUpAll(loadInter);
@@ -99,6 +100,36 @@ void main() {
     },
     overrides: _offline(blocked: true),
   );
+
+  screenTest('el paso del enlace dice la ruta entera y deja pegarlo ya', (
+    tester,
+    phone,
+  ) async {
+    await seedSample(tester, phone);
+    await pumpRegalos(tester, phone);
+    await _openFromSettings(tester);
+    // Con un grupo falta «Unirme a otro grupo»; sin app, la bienvenida.
+    expect(
+      find.textContaining(
+        've a Móviles del grupo › Más opciones › Unirme a otro grupo › '
+        'Pegar un enlace de invitación',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Unirme a un grupo › Unirme con un enlace'),
+      findsOneWidget,
+    );
+    final direct = find.widgetWithText(
+      TextButton,
+      'Pegar un enlace de invitación',
+    );
+    await tester.ensureVisible(direct);
+    await tester.tap(direct);
+    await settle(tester);
+    expect(find.byType(JoinInviteScreen), findsOneWidget);
+    expect(find.byType(ConnectionHelp), findsNothing);
+  }, size: const Size(390, 1200));
 
   screenTest(
     'sin bloqueo probable no sale la acción de ayuda',
@@ -177,6 +208,7 @@ void main() {
         expect(find.text(l10n.connectionHelpKeepBodyWeb), findsOneWidget);
         expect(find.text(l10n.connectionHelpComputerBody), findsNothing);
         expect(_inviteStep(l10n), findsNothing);
+        expect(find.text(l10n.devicesPasteLinkTitle), findsNothing);
         expect(tester.takeException(), isNull);
       },
       size: size,

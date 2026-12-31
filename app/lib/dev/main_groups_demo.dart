@@ -33,6 +33,7 @@ const GroupSummary kDemoHome = GroupSummary(
   name: 'Casa',
   recovery: GroupRecoveryState.ready,
   otherDevices: 2,
+  otherPhones: 2,
 );
 
 /// «Familia de Girona», con envío pendiente y sin código.
@@ -41,6 +42,7 @@ const GroupSummary kDemoGirona = GroupSummary(
   name: 'Familia de Girona',
   sync: GroupSyncState.pendingChanges,
   otherDevices: 4,
+  otherPhones: 4,
 );
 
 const GroupSummary _broken = GroupSummary(
@@ -55,6 +57,7 @@ const GroupSummary _local = GroupSummary(
   sync: GroupSyncState.localOnly,
   recovery: GroupRecoveryState.unchecked,
   otherDevices: 0,
+  otherPhones: 0,
 );
 
 /// Uno, dos o cuatro grupos de muestra.
@@ -173,6 +176,7 @@ class _GroupsDemoState extends State<GroupsDemo> {
         name: names.newName,
         sync: GroupSyncState.localOnly,
         otherDevices: 0,
+        otherPhones: 0,
       ),
     ], id);
     _notice(l10n.groupsAddedNotice(names.newName));
@@ -184,6 +188,7 @@ class _GroupsDemoState extends State<GroupsDemo> {
     sync: g.sync,
     recovery: g.recovery,
     otherDevices: g.otherDevices,
+    otherPhones: g.otherPhones,
   );
 
   Future<void> _rename(BuildContext context, String id) async {

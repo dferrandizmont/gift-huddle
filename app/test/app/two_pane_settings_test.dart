@@ -162,7 +162,7 @@ void main() {
           'Bloqueo',
           'Apariencia',
           'Móviles del grupo',
-          'Copia de seguridad',
+          'Copia para otro móvil',
           'Acerca de Gift Huddle',
         ]) {
           await tester.ensureVisible(_row(row));
@@ -246,15 +246,15 @@ void main() {
       expect(find.byType(InviteScreen), findsNothing);
       expect(find.byType(ShareScreen), findsOneWidget);
       expect(_path(phone), '/settings/share');
-      // Copia de seguridad: dos filas.
-      await tester.tap(_row('Copia de seguridad'));
+      // Copia para otro móvil: sus dos filas y el enlace al código.
+      await tester.tap(_row('Copia para otro móvil'));
       await settle(tester);
       expect(find.byType(BackupScreen), findsOneWidget);
       final rows = find.descendant(
         of: find.byType(BackupScreen),
         matching: find.byType(SettingsRow),
       );
-      expect(rows, findsNWidgets(2));
+      expect(rows, findsNWidgets(3));
       expectFillsColumn(tester, rows);
       expect(tester.takeException(), isNull);
     }, size: _desktop);

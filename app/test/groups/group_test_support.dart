@@ -29,6 +29,7 @@ const GroupSummary home = GroupSummary(
   name: 'Casa',
   recovery: GroupRecoveryState.ready,
   otherDevices: 2,
+  otherPhones: 2,
 );
 
 const GroupSummary girona = GroupSummary(
@@ -36,6 +37,7 @@ const GroupSummary girona = GroupSummary(
   name: 'Familia de Girona',
   sync: GroupSyncState.pendingChanges,
   otherDevices: 4,
+  otherPhones: 4,
 );
 
 const GroupSummary broken = GroupSummary(

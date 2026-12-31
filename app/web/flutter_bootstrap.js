@@ -158,6 +158,25 @@ function ghFirstFrame() {
   });
 }
 
+// El fondo mientras carga el motor. index.html pone el de siempre según el
+// sistema; con el tema oculto puesto en este navegador va el suyo (que además
+// puede ser claro u oscuro por elección), para que no parpadee al arrancar.
+(function () {
+  try {
+    const read = function (key) {
+      return JSON.parse(localStorage.getItem('flutter.appearance.' + key));
+    };
+    if (read('visperaUnlocked') !== true || read('accent') !== 'vispera') return;
+    const mode = read('themeMode');
+    const dark =
+      mode === 'dark' ||
+      (mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+    const background = dark ? '#101D19' : '#FFFFFF';
+    document.documentElement.style.background = background;
+    document.body.style.background = background;
+  } catch (_) {}
+})();
+
 _flutter.loader.load({
   config: ghFlutterConfig,
   onEntrypointLoaded: function (engineInitializer) {

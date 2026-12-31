@@ -12,6 +12,8 @@ import 'package:cryptography/dart.dart';
 import 'hlc.dart';
 import 'model.dart' show Collections;
 
+part 'gift_relocation.dart';
+
 /// Version of the JSON format of the family document.
 const int kFamilyDocVersion = 1;
 
@@ -24,6 +26,14 @@ const int kMaxJsonDepth = 32;
 
 /// Name of the field that turns a record into a tombstone.
 const String kDeletedField = 'deleted';
+
+/// A recipient deletion implies an empty plan. Every replica derives the
+/// same marker, even if it learns of a different deletion of the recipient.
+/// A deletion written by the plan's author keeps its original stamp.
+const derivedPlanDeletion = FieldValue(
+  value: true,
+  stamp: Hlc(millis: 0, counter: 0, node: 'derived'),
+);
 
 /// A value of a field together with the stamp that wrote it.
 class FieldValue {
@@ -218,7 +228,10 @@ class FamilyDoc {
     // A tombstone wins over any content written afterwards: it stays empty.
     nextRecords[id] = SyncRecord(id: id, fields: nextFields).scrubbed();
     nextCollections[collection] = nextRecords;
-    return FamilyDoc(listId: listId, collections: nextCollections);
+    final next = FamilyDoc(listId: listId, collections: nextCollections);
+    return _giftCollections.contains(collection)
+        ? next.reconcileGiftRelocations()
+        : next;
   }
 
   /// Writes only the fields of [changes] that are different from the ones
@@ -288,10 +301,20 @@ class FamilyDoc {
   /// makes the clearing win by stamp on every version.
   List<(String, String)> staleTombstonesIn(FamilyDoc other, FamilyDoc merged) {
     final stale = <(String, String)>[];
+    final relocated = {
+      for (final group in _GiftRelocations(
+        merged,
+        FamilyDoc.empty(listId),
+      ).groups)
+        ...group.places,
+    };
     for (final collection in other.collections.entries) {
       for (final theirs in collection.value.values) {
         final result = merged.record(collection.key, theirs.id);
-        if (result == null || !result.isDeleted) {
+        if (result == null ||
+            !result.isDeleted ||
+            result.field(kDeletedField)?.stamp == _retiredGiftStamp ||
+            relocated.contains((collection.key, theirs.id))) {
           continue;
         }
         final mine = record(collection.key, theirs.id);
@@ -360,6 +383,7 @@ class FamilyDoc {
     }
     final nextCollections = <String, Map<String, SyncRecord>>{};
     final conflicts = <String, List<SyncRecord>>{};
+    final relocations = _GiftRelocations(this, other);
     final collectionNames = <String>{
       ...collections.keys,
       ...other.collections.keys,
@@ -370,22 +394,36 @@ class FamilyDoc {
           other.collections[collection] ?? const <String, SyncRecord>{};
       final nextRecords = <String, SyncRecord>{};
       for (final id in <String>{...mine.keys, ...theirs.keys}) {
+        final linked = relocations.records.containsKey((collection, id));
         final myRecord = mine[id];
         final theirRecord = theirs[id];
         if (collection == Collections.surprises) {
+          final mineHeld = record(Collections.surpriseConflicts, id) != null;
+          final theirsHeld =
+              other.record(Collections.surpriseConflicts, id) != null;
           final incompatible =
               myRecord != null &&
               theirRecord != null &&
+              (!linked ||
+                  (myRecord['recipientId'] != null &&
+                      theirRecord['recipientId'] != null)) &&
               _surpriseRecipientConflict(collection, myRecord, theirRecord);
           if (incompatible && rejectSurpriseRecipientConflicts) {
             throw SurpriseRecipientConflict(myRecord, theirRecord);
           }
-          if (incompatible ||
-              record(Collections.surpriseConflicts, id) != null ||
-              other.record(Collections.surpriseConflicts, id) != null) {
+          if (incompatible || (!linked && (mineHeld || theirsHeld))) {
+            // A linked document that already holds this surprise can still
+            // contain the projection of all its branches. Archive originals
+            // from a conflicting input without archiving that projection.
             final originals = [
-              for (final record in [?myRecord, ?theirRecord])
-                if (!record.isDeleted) record,
+              if (myRecord != null &&
+                  !myRecord.isDeleted &&
+                  !(linked && mineHeld))
+                myRecord,
+              if (theirRecord != null &&
+                  !theirRecord.isDeleted &&
+                  !(linked && theirsHeld))
+                theirRecord,
             ];
             if (originals.isNotEmpty) conflicts[id] = originals;
             if (myRecord?.isDeleted != true && theirRecord?.isDeleted != true) {
@@ -393,25 +431,18 @@ class FamilyDoc {
             }
           }
         }
-        if (myRecord == null) {
-          nextRecords[id] = theirRecord!.scrubbed();
-          continue;
-        }
-        if (theirRecord == null) {
-          nextRecords[id] = myRecord.scrubbed();
-          continue;
-        }
-        final nextFields = <String, FieldValue>{...myRecord.fields};
-        for (final entry in theirRecord.fields.entries) {
-          final current = nextFields[entry.key];
-          if (current == null ||
-              _compareField(entry.key, current, entry.value) < 0) {
-            nextFields[entry.key] = entry.value;
-          }
-        }
-        nextRecords[id] = SyncRecord(id: id, fields: nextFields).scrubbed();
+        if (!linked) nextRecords[id] = _joinRecord(myRecord, theirRecord);
       }
       nextCollections[collection] = nextRecords;
+    }
+    for (final MapEntry(key: (collection, id), value: record)
+        in relocations.records.entries) {
+      (nextCollections[collection] ??= {})[id] = record;
+    }
+    if (relocations.legacyPlacements.isNotEmpty) {
+      nextCollections[Collections.giftRelocations]!.addAll(
+        relocations.legacyPlacements,
+      );
     }
     if (conflicts.isNotEmpty) {
       final saved = nextCollections.putIfAbsent(
@@ -428,7 +459,46 @@ class FamilyDoc {
         );
       }
     }
-    return FamilyDoc(listId: listId, collections: nextCollections);
+    final archived = nextCollections[Collections.surpriseConflicts];
+    if (archived != null) {
+      nextCollections[Collections.surpriseConflicts] = relocations
+          .carryConflicts(archived);
+    }
+    return FamilyDoc(
+      listId: listId,
+      collections: nextCollections,
+    ).tombstonePlansForDeletedRecipients();
+  }
+
+  /// Clears reservations for a deleted recipient, even when the reservation
+  /// first appeared after the deletion. A missing person or a deleted wish
+  /// alone is not proof of a person deletion.
+  FamilyDoc tombstonePlansForDeletedRecipients() {
+    final plans = collections[Collections.wishPlans];
+    if (plans == null) return this;
+    Map<String, SyncRecord>? next;
+    for (final entry in plans.entries) {
+      final plan = entry.value;
+      final recipient = plan['recipientId'];
+      final deletion = recipient is String
+          ? record(Collections.recipients, recipient)?.field(kDeletedField)
+          : null;
+      final cleaned = plan.isDeleted
+          ? plan.scrubbed()
+          : deletion?.value == true
+          ? SyncRecord(
+              id: plan.id,
+              fields: {...plan.fields, kDeletedField: derivedPlanDeletion},
+            ).scrubbed()
+          : plan;
+      if (!identical(cleaned, plan)) (next ??= {...plans})[entry.key] = cleaned;
+    }
+    return next == null
+        ? this
+        : FamilyDoc(
+            listId: listId,
+            collections: {...collections, Collections.wishPlans: next},
+          );
   }
 
   /// Whether this ID needs recipient reconciliation before it can be used.
@@ -457,6 +527,13 @@ class FamilyDoc {
   /// Whether merging [delta] would leave the affected records unchanged.
   bool covers(FamilyDoc delta) {
     if (delta.listId != listId) return false;
+    if (delta.collections[Collections.giftRelocations]?.isNotEmpty == true ||
+        (collections[Collections.giftRelocations]?.isNotEmpty == true &&
+            _giftCollections.any(
+              (c) => delta.collections[c]?.isNotEmpty == true,
+            ))) {
+      return sameContents(merge(delta));
+    }
     for (final collection in delta.collections.entries) {
       final records = collections[collection.key];
       if (records == null) return false;
@@ -667,6 +744,19 @@ bool _surpriseRecipientConflict(
     !left.isDeleted &&
     !right.isDeleted &&
     left['recipientId'] != right['recipientId'];
+
+SyncRecord _joinRecord(SyncRecord? left, SyncRecord? right) {
+  if (left == null) return right!.scrubbed();
+  if (right == null) return left.scrubbed();
+  final fields = {...left.fields};
+  for (final entry in right.fields.entries) {
+    final current = fields[entry.key];
+    if (current == null || _compareField(entry.key, current, entry.value) < 0) {
+      fields[entry.key] = entry.value;
+    }
+  }
+  return SyncRecord(id: left.id, fields: fields).scrubbed();
+}
 
 /// Orders two fields of the same name: newer stamp first, and when the
 /// stamps are the same the bigger canonical value wins.

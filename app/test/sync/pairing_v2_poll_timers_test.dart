@@ -125,7 +125,11 @@ void main() {
         offers.add(requests.last);
         return offers.length == 1
             ? SyncResponse(429, {'retry-after': '40'}, Uint8List(0))
-            : SyncResponse(404, const {}, Uint8List(0));
+            : SyncResponse(
+                404,
+                const {},
+                Uint8List.fromList('{"error":"not_found"}'.codeUnits),
+              );
       };
 
       fakeAsync((time) {

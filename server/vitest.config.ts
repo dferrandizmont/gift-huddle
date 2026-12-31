@@ -36,6 +36,7 @@ export default defineConfig({
           LISTS_V2: { className: "ListV2Object", scriptName: applicationWorker },
           RECOVERIES_V2: { className: "RecoveryLocatorObject", scriptName: applicationWorker },
           STORAGE_LEDGER: { className: "StorageLedgerObject", scriptName: applicationWorker },
+          LIMITER_V2: { className: "LimiterV2Object", scriptName: applicationWorker },
         },
       }],
     },

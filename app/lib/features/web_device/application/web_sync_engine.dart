@@ -42,6 +42,7 @@ import 'pending_queue.dart';
 import 'vault_service.dart';
 import 'web_common.dart';
 import 'web_gift_move.dart';
+import 'web_pending_work.dart';
 import 'web_secrets.dart';
 import 'web_upload_clock.dart';
 
@@ -240,6 +241,25 @@ typedef _Rg4Pairing = ({
   Set<String> history,
 });
 
+typedef _QueueAppend = ({OpenVault before, PendingEntry entry});
+
+typedef _LegacyProjection = ({
+  OpenVault checkpoint,
+  FamilyDoc confirmed,
+  FamilyDoc publication,
+  Set<String> blocked,
+  bool hasAdmitted,
+});
+
+typedef _Rg4Projection = ({
+  OpenVault checkpoint,
+  PersonViewIdentity identity,
+  FamilyDoc confirmed,
+  PersonView confirmedView,
+  FamilyDoc publication,
+  PersonView publicationView,
+});
+
 typedef _SnapshotIdentity = ({
   RegistryView? screen,
   Set<String> history,
@@ -386,13 +406,21 @@ class WebSyncEngine {
     return stamps;
   }
 
-  Future<void> _addLocalEntry(
+  Future<_QueueAppend> _addLocalEntry(
     PendingEntry entry,
     FamilyDoc before, {
     FamilyDoc? editedFields,
-  }) => _addLocalEntries([entry], before, editedFields: editedFields);
+  }) async {
+    final checkpoint = vault.opened;
+    final dated = await _addLocalEntries(
+      [entry],
+      before,
+      editedFields: editedFields,
+    );
+    return (before: checkpoint, entry: dated.single);
+  }
 
-  Future<void> _addLocalEntries(
+  Future<List<PendingEntry>> _addLocalEntries(
     List<PendingEntry> entries,
     FamilyDoc before, {
     FamilyDoc? editedFields,
@@ -401,7 +429,7 @@ class WebSyncEngine {
     final wall = _uploadNow();
     final elapsed = _monotonicNow();
     final server = transport.serverNow;
-    final ids = await queue.addBatch([
+    final dated = [
       for (final entry in entries)
         _dateLocalEntry(
           entry,
@@ -410,12 +438,14 @@ class WebSyncEngine {
           wall,
           server,
         ),
-    ]);
+    ];
+    final appended = await queue.addBatch(dated);
     if (server == null) {
-      for (final id in ids) {
-        _unmeasuredEdits[id] = (wall, elapsed);
+      for (final entry in appended) {
+        _unmeasuredEdits[entry.id] = (wall, elapsed);
       }
     }
+    return appended;
   }
 
   PendingEntry _dateLocalEntry(
@@ -637,6 +667,15 @@ class WebSyncEngine {
           original,
         ) {
           if (original.node != node) return original;
+          if (entry.delta.record(collection, id)?.field(Occasion.budgetField)
+              case final edited?
+              when collection == Collections.occasions &&
+                  name.startsWith('${Occasion.budgetField}_') &&
+                  original < edited.stamp) {
+            // A budget cut or a materialized past limit carries the stamp
+            // of the old value, even if this browser wrote that value.
+            return original;
+          }
           final sourceId = entry.moves[id]?.fromId ?? id;
           final fieldCollection = _clockCollection(collection);
           final key = (fieldCollection, id, name);
@@ -693,7 +732,7 @@ class WebSyncEngine {
     return updates;
   }
 
-  /// Backup check after a successful sync, only while the tab is visible.
+  /// Backup check while the tab is visible and no retry is already scheduled.
   final Duration refreshInterval;
 
   /// ADR 0005, B4/B5: with it this web announces that it reads and writes
@@ -744,6 +783,9 @@ class WebSyncEngine {
   /// before RG 4 or before the first candidate is constructed.
   PersonView? personView;
 
+  _LegacyProjection? _legacyProjection;
+  _Rg4Projection? _rg4Projection;
+
   /// Latest verified [PersonViewIdentity] computed from the own-phone root in
   /// RG 4.
   PersonViewIdentity? _rg4Identity;
@@ -789,6 +831,16 @@ class WebSyncEngine {
   final void Function()? onChanged, onDisconnected;
   final void Function(Object)? onError;
   FamilyDoc? candidate;
+  int _candidateRevision = 0;
+
+  /// Changes when the family container needs to adopt a new projection.
+  int get candidateRevision => _candidateRevision;
+
+  void _notifyCandidateChanged() {
+    _candidateRevision++;
+    onChanged?.call();
+  }
+
   FamilyDoc? _publicationCandidate;
   bool _needsWishRepair = false;
   RegistryView? view;
@@ -946,7 +998,12 @@ class WebSyncEngine {
   Future<void>? get pendingLocalSaves => _savesSettled?.future;
 
   /// A failed local write still blocks a tab takeover.
-  bool get hasFailedLocalSave => _failedLocalWrites.isNotEmpty;
+  bool get hasFailedLocalSave {
+    _failedLocalWrites.removeWhere(
+      (target) => target is WebEditorWork && !target.isRegistered,
+    );
+    return _failedLocalWrites.isNotEmpty;
+  }
 
   /// Network activity for the status line; [onChanged] fires when it changes.
   WebSyncActivity get activity => _syncOffline
@@ -1041,13 +1098,18 @@ class WebSyncEngine {
     Future<T> Function() action, {
     bool writesChange = true,
   }) async {
+    final editor = WebPendingWork.savingEditor;
+    final tracked = editor == null ? targets : [editor];
     try {
       final result = await action();
-      if (writesChange) _failedLocalWrites.removeAll(targets);
+      if (writesChange) {
+        _failedLocalWrites.removeAll(targets);
+        _failedLocalWrites.remove(editor);
+      }
       return result;
     } catch (_, stack) {
       if (_stopped) rethrow;
-      _failedLocalWrites.addAll(targets);
+      if (editor?.isRegistered != false) _failedLocalWrites.addAll(tracked);
       Error.throwWithStackTrace(_LocalSaveFailure(), stack);
     }
   }
@@ -1151,18 +1213,20 @@ class WebSyncEngine {
     _syncRetry?.cancel();
     _syncRetry = null;
     _syncRequests++;
-    var refreshed = false;
+    var tooLarge = false;
     try {
       await _syncVisible(backupRefresh: backupRefresh);
-      refreshed = true;
     } catch (e) {
+      tooLarge =
+          e is SyncTransportException && e.failure == SyncFailure.tooLarge;
       if (!_stopped && !identical(_reportedSyncFailure, e)) {
         _reportedSyncFailure = e;
         onError?.call(e);
       }
     } finally {
       _syncRequests--;
-      if (refreshed) _scheduleRefresh();
+      // The same list would be refused again: wait for an edit or a notice.
+      if (!tooLarge) _scheduleRefresh();
     }
   }
 
@@ -1265,6 +1329,8 @@ class WebSyncEngine {
     _commonDoc = null;
     _pendingUndoStamp = null;
     _publicationCandidate = null;
+    _legacyProjection = null;
+    _rg4Projection = null;
     personView = null;
     _rg4Identity = null;
     _rg4Access = WebFamilyAccess.checking;
@@ -1523,11 +1589,7 @@ class WebSyncEngine {
           if (existingCollection != null &&
               !r.isDeleted &&
               target is String &&
-              target != knownRec!['recipientId'] &&
-              (existingCollection == Collections.surprises ||
-                  publishedPolicy(confirmed, target)?.hideOwnGifts != false)) {
-            // Only a person who shows their gifts can take one in its record.
-            // Any other move ends the record and creates another (ADR 0011).
+              target != knownRec!['recipientId']) {
             if (beforeRec?['recipientId'] != knownRec['recipientId']) {
               throw const WebOperationException('giftMoveUnavailable');
             }
@@ -1575,7 +1637,7 @@ class WebSyncEngine {
         commonV4: true,
       );
       if (moved.isNotEmpty) action = _movedAction(action);
-      await _storeLocalChange(
+      final appended = await _storeLocalChange(
         targets,
         () => _addLocalEntry(
           action.copyWith(
@@ -1595,7 +1657,7 @@ class WebSyncEngine {
         ),
       );
       _check(g);
-      await _candidate(g);
+      await _candidate(g, appended: appended);
       return;
     }
     Future<Set<String>> readBlockedPeople() =>
@@ -1639,7 +1701,7 @@ class WebSyncEngine {
     }
     final target = _inboxPerson(entry, common);
     final inboxPerson = writableSecretPeople.contains(target) ? target : null;
-    await _storeLocalChange(
+    final appended = await _storeLocalChange(
       targets,
       () => _addLocalEntry(
         PendingEntry(
@@ -1663,7 +1725,7 @@ class WebSyncEngine {
       ),
     );
     _check(g);
-    await _candidate(g);
+    await _candidate(g, appended: appended);
   }
 
   /// [action] with its gift moves as they will be published. It throws, before
@@ -1676,7 +1738,12 @@ class WebSyncEngine {
     if (planned == null ||
         plan!.lost ||
         planned.moves.isEmpty ||
-        !_allowsRg4Entry(planned, base, base.merge(planned.delta), view)) {
+        !_allowsRg4Entry(
+          planned,
+          base,
+          base.merge(rg4DeltaOn(planned, base)),
+          view,
+        )) {
       throw const WebOperationException('giftMoveUnavailable');
     }
     return planned;
@@ -1771,6 +1838,14 @@ class WebSyncEngine {
     } catch (e) {
       // Record the deadline before releasing the serial queue to other reads.
       _scheduleSyncRetry(e);
+      final clockReadAfter = _clockReadAfter;
+      final now = _monotonicNow();
+      if (_syncRetry == null &&
+          clockReadAfter != null &&
+          now >= clockReadAfter) {
+        // A refusal without its own retry must wait for the next clock poll.
+        _clockReadAfter = now + _clockReadInterval;
+      }
       rethrow;
     }
   }
@@ -1921,6 +1996,12 @@ class WebSyncEngine {
         SyncFailure.server,
         'too many conflicts',
       );
+    } on V2ForbiddenException catch (e) {
+      if (_isLostCredential(e)) {
+        _disconnect();
+        return false;
+      }
+      rethrow;
     } on SyncTransportException catch (e) {
       if (_stopped) return false;
       _check(g);
@@ -2295,6 +2376,8 @@ class WebSyncEngine {
   }
 
   void _installSnapshot(_PreparedSnapshot prepared, int newVersion) {
+    _legacyProjection = null;
+    _rg4Projection = null;
     final next = prepared.identity;
     _isCommonV4 = prepared.mode != null;
     _commonMode = prepared.mode;
@@ -2404,6 +2487,12 @@ class WebSyncEngine {
       ? kCommonFormatLatest
       : kSimpleEnvelopeVersion;
 
+  static bool _isLostCredential(Object error) => switch (error) {
+    V2ForbiddenException(code: 'revoked' || 'credential_replaced') => true,
+    SyncTransportException(failure: SyncFailure.unauthorized) => true,
+    _ => false,
+  };
+
   Future<bool> _announceFormat(int g, V2Snapshot s) async {
     _check(g);
     final mine = activeCredential(s.devices, auth.deviceId);
@@ -2418,10 +2507,7 @@ class WebSyncEngine {
         await transport.announceCommonFormat(auth, desiredFormat);
         sent = true;
       } on Exception catch (e) {
-        if (e is SyncTransportException &&
-            e.failure == SyncFailure.unauthorized) {
-          rethrow;
-        }
+        if (_isLostCredential(e)) rethrow;
         if (desiredFormat == kCommonEnvelopeV4Version &&
             commonV2Ready &&
             mine.commonFormat < kCommonFormatLatest) {
@@ -2429,10 +2515,7 @@ class WebSyncEngine {
             await transport.announceCommonFormat(auth, kCommonFormatLatest);
             sent = true;
           } on Exception catch (fallbackError) {
-            if (fallbackError is SyncTransportException &&
-                fallbackError.failure == SyncFailure.unauthorized) {
-              rethrow;
-            }
+            if (_isLostCredential(fallbackError)) rethrow;
           }
         }
       }
@@ -3378,10 +3461,11 @@ class WebSyncEngine {
           ? WebSecretsState.noPerson
           : WebSecretsState.off,
     );
-    if (changed) onChanged?.call();
+    if (changed) _notifyCandidateChanged();
   }
 
   void _clearRg4Projection() {
+    _rg4Projection = null;
     candidate = null;
     _commonDoc = null;
     _pendingUndoStamp = null;
@@ -3688,6 +3772,11 @@ class WebSyncEngine {
     final V2MigrationResult<V2MigrationManifest> got;
     try {
       got = await transport.getMigration(auth, version: snap.version);
+    } on V2ForbiddenException catch (e) {
+      // The service does not count this browser in yet: nothing to declare,
+      // as on the phone. Letting it out would send the unlock back to the PIN.
+      if (e.code == 'migration_not_authorized') return false;
+      rethrow;
     } on V2MigrationException {
       return false;
     } on SyncTransportException catch (e) {
@@ -3755,6 +3844,9 @@ class WebSyncEngine {
         if (put is V2MigrationOk || put is V2MigrationStale) return true;
       } on V2MigrationResponseLost {
         return true;
+      } on V2ForbiddenException catch (e) {
+        if (e.code != 'migration_not_authorized') rethrow;
+        return false;
       } on V2MigrationException {
         return false;
       }
@@ -3997,6 +4089,9 @@ class WebSyncEngine {
       return result is V2MigrationOk || result is V2MigrationStale;
     } on V2MigrationResponseLost {
       return true;
+    } on V2ForbiddenException catch (e) {
+      if (e.code != 'migration_not_authorized') rethrow;
+      return false;
     } on V2MigrationException {
       return false;
     }
@@ -4377,7 +4472,7 @@ class WebSyncEngine {
       final plans = delta.collections[Collections.wishPlans];
       if (plans == null || plans.isEmpty) return write;
       _check(g);
-      await _storeLocalChange(
+      final appended = await _storeLocalChange(
         _localWriteTargets(scope, delta),
         () => _addLocalEntry(
           PendingEntry(
@@ -4393,7 +4488,7 @@ class WebSyncEngine {
         ),
       );
       _check(g);
-      await _candidate(g);
+      await _candidate(g, appended: appended);
       return write;
     }
     final view = secrets.view;
@@ -4773,11 +4868,18 @@ class WebSyncEngine {
                 ]
               : const <List<PendingEntry>>[]) {
         if (group.isEmpty) continue;
+        final byId = {for (final entry in group) entry.id: entry};
         final next = buildWebInbox(
           personId: person,
           scope: opened.doc,
           webPersonId: secrets.person,
           plansAllowed: plansAllowed,
+          allowsEntry: (id, scope) => _allowsReviewedDelivery(
+            byId[id]!,
+            scope,
+            _publicationCandidate!,
+            now(),
+          ),
           entries: [
             for (final e in group)
               WebInboxEntry(
@@ -4995,6 +5097,7 @@ class WebSyncEngine {
 
   Future<List<String>> _candidate(
     int g, {
+    _QueueAppend? appended,
     int? acknowledgeCommonAt,
     Map<String, PendingEntry>? sentCommon,
     FamilyDoc? sentPublication,
@@ -5014,6 +5117,7 @@ class WebSyncEngine {
       }
       return _candidateRg4(
         g,
+        appended: appended,
         acknowledgeCommonAt: acknowledgeCommonAt,
         sentCommon: sentCommon,
         sentPublication: sentPublication,
@@ -5021,16 +5125,29 @@ class WebSyncEngine {
         commit: commit,
       );
     }
-    final raw = commit?.prepared.basis ?? await _openSavedCommon();
+    final checkpoint = vault.opened;
+    final prior = _legacyProjection;
+    _legacyProjection = null;
+    final prefix =
+        appended != null &&
+            commit == null &&
+            acknowledgeCommonAt == null &&
+            prior != null &&
+            _isOnlyAppend(prior.checkpoint, appended, checkpoint) &&
+            _canAppendLegacy(appended.entry)
+        ? prior
+        : null;
+    final raw =
+        prefix?.confirmed ?? commit?.prepared.basis ?? await _openSavedCommon();
     _check(g);
-    final needsWishRepair = !identical(
-      raw.tombstoneWishesForDeletedRecipients(),
-      raw,
-    );
-    final confirmed = raw.wishBoundary();
-    var doc = confirmed;
+    final needsWishRepair = prefix != null
+        ? _needsWishRepair
+        : !identical(raw.tombstoneWishesForDeletedRecipients(), raw);
+    final confirmed = prefix?.confirmed ?? raw.wishBoundary();
+    var doc = prefix?.publication ?? confirmed;
     var publication = doc;
     final blocked =
+        prefix?.blocked ??
         commit?.blocked ??
         await queue.blockedPeople(
           remember: {
@@ -5040,8 +5157,9 @@ class WebSyncEngine {
           },
         );
     _check(g);
-    final entries =
-        commit?.entries ?? await queue.entries(expireUndoAt: _undoExpiryTime);
+    final entries = prefix != null
+        ? [appended!.entry]
+        : commit?.entries ?? await queue.entries(expireUndoAt: _undoExpiryTime);
     _check(g);
     final nextStatus = commit?.prepared.status ?? status;
     final nextCommonStatus = commit == null
@@ -5176,6 +5294,10 @@ class WebSyncEngine {
           if (!nextSecrets.openedPeople.contains(person)) held++;
         }
       } else {
+        if (!_allowsReviewedDelivery(entry, publication, publication, now())) {
+          receipts[entry.id] = {'dropped': true};
+          continue;
+        }
         doc = doc.merge(entry.delta);
         if (!waiting) {
           admitted.add(entry.id);
@@ -5238,14 +5360,29 @@ class WebSyncEngine {
     };
     candidate = display;
     _publicationCandidate = outgoing;
-    _uploading = (admitted.isNotEmpty || needsWishRepair) && !nextHeld;
+    final hasAdmitted = (prefix?.hasAdmitted ?? false) || admitted.isNotEmpty;
+    _uploading = (hasAdmitted || needsWishRepair) && !nextHeld;
+    if (commit == null &&
+        identical(vault.opened, checkpoint) &&
+        entries.length == admitted.length &&
+        entries.every(_canAppendLegacy) &&
+        changes.isEmpty &&
+        receipts.isEmpty) {
+      _legacyProjection = (
+        checkpoint: checkpoint,
+        confirmed: confirmed,
+        publication: publication,
+        blocked: blocked,
+        hasAdmitted: hasAdmitted,
+      );
+    }
     if (deadline != null) {
       _undoDeadline = Timer(
         deadline.difference(editTime),
         () => unawaited(requestSync()),
       );
     }
-    onChanged?.call();
+    _notifyCandidateChanged();
     return admitted;
   }
 
@@ -5258,6 +5395,7 @@ class WebSyncEngine {
   /// actually changed.
   Future<List<String>> _candidateRg4(
     int g, {
+    _QueueAppend? appended,
     int? acknowledgeCommonAt,
     Map<String, PendingEntry>? sentCommon,
     FamilyDoc? sentPublication,
@@ -5277,7 +5415,9 @@ class WebSyncEngine {
         _ownChangesUnconfirmed = false;
         _uploading = false;
         _undoDeadline?.cancel();
-        if (hadProjection || before != _observableUiState()) onChanged?.call();
+        if (hadProjection || before != _observableUiState()) {
+          _notifyCandidateChanged();
+        }
       }
       return const [];
     }
@@ -5285,38 +5425,74 @@ class WebSyncEngine {
     previousUiState ??= _observableUiState();
 
     final identity = commit?.prepared.identity.identity ?? _rg4Identity!;
-    final raw = commit?.prepared.basis ?? await _openSavedCommon();
+    final checkpoint = vault.opened;
+    final prior = _rg4Projection;
+    _rg4Projection = null;
+    // Reuse a fully admitted prefix only after our own durable append.
+    // A snapshot, PIN change, undo or queue rewrite changes the checkpoint.
+    final prefix =
+        appended != null &&
+            commit == null &&
+            acknowledgeCommonAt == null &&
+            prior != null &&
+            identical(prior.identity, identity) &&
+            _isOnlyAppend(prior.checkpoint, appended, checkpoint) &&
+            _canAppendToProjection(appended.entry) &&
+            // Edits to a reservation need the queued ones it came from.
+            (appended.entry.delta.collections[Collections.wishPlans]?.isEmpty ??
+                true) &&
+            // A move also changes the gift it came from.
+            (appended
+                    .entry
+                    .delta
+                    .collections[Collections.giftRelocations]
+                    ?.isEmpty ??
+                true)
+        ? prior
+        : null;
+    final raw =
+        prefix?.confirmed ?? commit?.prepared.basis ?? await _openSavedCommon();
     _check(g);
     if (commit == null && !identical(identity, _rg4Identity)) return const [];
-    final needsWishRepair = !identical(
-      raw.tombstoneWishesForDeletedRecipients(),
-      raw,
-    );
-    final confirmed = raw.commonBoundary(
-      format: kCommonEnvelopeV4Version,
-      purpose: FamilyDocPurpose.sync,
-    );
+    final needsWishRepair = prefix != null
+        ? _needsWishRepair
+        : !identical(
+            raw
+                .reconcileGiftRelocations()
+                .tombstoneWishesForDeletedRecipients()
+                .tombstonePlansForDeletedRecipients(),
+            raw,
+          );
+    final confirmed =
+        prefix?.confirmed ??
+        raw.commonBoundary(
+          format: kCommonEnvelopeV4Version,
+          purpose: FamilyDocPurpose.sync,
+        );
     // A verified copy of the complete upload proves its queued move chain.
     final exactUpload =
         sentPublication != null &&
         confirmed.canonicalJson() == sentPublication.canonicalJson();
-    var fullDoc = confirmed;
-    var publication = confirmed;
+    var publication = prefix?.publication ?? confirmed;
+    var fullDoc = publication;
     final nextRegistry = commit == null ? view : commit.prepared.view;
     final nextCommonStatus = commit?.prepared.commonStatus ?? commonStatus;
     final nextHeld = commit == null
         ? commonHeld
         : commit.prepared.mode == CommonKeyMode.epoch &&
               commit.prepared.sealing == null;
-    final confirmedView = PersonView.web(
-      confirmed,
-      pairingMobile: (commit?.prepared.identity.secrets ?? secrets).view!,
-      webDeviceId: auth.deviceId,
-      localPersonId: identity.localPersonId,
-      rootHistory: commit?.prepared.identity.history ?? phonePeople,
-    );
-    final entries =
-        commit?.entries ?? await queue.entries(expireUndoAt: _undoExpiryTime);
+    final confirmedView =
+        prefix?.confirmedView ??
+        PersonView.web(
+          confirmed,
+          pairingMobile: (commit?.prepared.identity.secrets ?? secrets).view!,
+          webDeviceId: auth.deviceId,
+          localPersonId: identity.localPersonId,
+          rootHistory: commit?.prepared.identity.history ?? phonePeople,
+        );
+    final entries = prefix != null
+        ? [appended!.entry]
+        : commit?.entries ?? await queue.entries(expireUndoAt: _undoExpiryTime);
     _check(g);
     if (commit == null && !identical(identity, _rg4Identity)) return const [];
     final canAcknowledgeCommon =
@@ -5355,10 +5531,42 @@ class WebSyncEngine {
     var discarded = 0;
     var conflicts = 0;
     var awaitingInbox = 0;
-    var current = PersonView.fromDoc(publication, identity);
+    var current =
+        prefix?.publicationView ?? PersonView.fromDoc(publication, identity);
 
-    for (final queued in entries) {
+    // Field-only edits to a reservation created offline do not repeat its
+    // recipient. Resolve them before removing any of the queued changes.
+    final pendingPlanRecipients = <String, String?>{};
+    for (final entry in entries) {
+      for (final id in entry.newPlans) {
+        final record = entry.delta.record(Collections.wishPlans, id);
+        final recipient = record?['recipientId'] ?? entry.inboxPerson;
+        if (recipient is! String) continue;
+        pendingPlanRecipients.update(
+          id,
+          (previous) => previous == recipient ? previous : null,
+          ifAbsent: () => recipient,
+        );
+      }
+    }
+
+    for (final original in entries) {
       _check(g);
+      final queued = _withoutDeletedPlans(
+        original,
+        confirmed,
+        pendingPlanRecipients,
+      );
+      if (!identical(queued, original)) rewritten[original.id] = queued;
+      if (queued == null) continue;
+      void discardMoveRewrite() {
+        if (identical(queued, original)) {
+          rewritten.remove(queued.id);
+        } else {
+          rewritten[queued.id] = queued;
+        }
+      }
+
       if (queued.isLegacyPrivate &&
           confirmedView.ownPeople.contains(queued.inboxPerson)) {
         continue;
@@ -5390,7 +5598,17 @@ class WebSyncEngine {
         continue;
       }
       if (movedIds.isNotEmpty && entry.commonV4 && !entry.setAside) {
-        final followed = followMovedGifts(entry, movedIds, current);
+        // A queued move may already name a valid, retired branch. Keep its
+        // original link so a rebase doesn't change the ID it will publish.
+        final redirects = entry.moves.isEmpty
+            ? movedIds
+            : {
+                for (final redirect in movedIds.entries)
+                  if (redirect.value == null ||
+                      publication.relocatedGiftAt(redirect.key) == null)
+                    redirect.key: redirect.value,
+              };
+        final followed = followMovedGifts(entry, redirects, current);
         if (followed == null) {
           rewritten[entry.id] = null;
           if (_changesLiveGift(entry)) discarded++;
@@ -5466,12 +5684,18 @@ class WebSyncEngine {
           if (wasAside) asideCount++;
           continue;
         }
+        if (!_allowsReviewedDelivery(entry, current.doc, current.doc, now())) {
+          rewritten[entry.id] = null;
+          continue;
+        }
         var merged = publication.merge(
           wasAside
               ? FamilyDoc.empty(publication.listId)
               : rg4DeltaOn(entry, publication),
         );
-        final sent = entry.moves.isNotEmpty && publication.covers(entry.delta);
+        final sent =
+            entry.moves.isNotEmpty &&
+            publication.covers(rg4DeltaOn(entry, publication));
         if (!sent &&
             (wasAside ||
                 entry.moves.isNotEmpty ||
@@ -5487,7 +5711,7 @@ class WebSyncEngine {
           if (plan != null) {
             if (plan.hold != null) {
               waitingForMove.addAll(plan.waitingIds);
-              rewritten.remove(entry.id);
+              discardMoveRewrite();
               if (!wasAside) {
                 rewritten[entry.id] = entry.copyWith(setAside: true);
               }
@@ -5508,7 +5732,7 @@ class WebSyncEngine {
           }
           if (plan == null ||
               !_allowsRg4Entry(entry, publication, merged, current)) {
-            rewritten.remove(entry.id);
+            discardMoveRewrite();
             if (!wasAside) rewritten[entry.id] = entry.copyWith(setAside: true);
             asideCount++;
             continue;
@@ -5528,7 +5752,7 @@ class WebSyncEngine {
     _check(g);
     final publicationView = identical(fullDoc, confirmed)
         ? confirmedView
-        : PersonView.fromDoc(fullDoc, identity);
+        : current;
     final nextPersonView = undoHiddenGiftIds.isEmpty
         ? publicationView
         : PersonView.fromDoc(
@@ -5566,7 +5790,7 @@ class WebSyncEngine {
     rejectedSecretRecipientDeletes = rejectedDeletes;
     discardedSecretCount += discarded;
     _ownChangesUnconfirmed =
-        admitted.isNotEmpty &&
+        (prefix != null || admitted.isNotEmpty) &&
         !confirmedView.sameVisibleContents(publicationView);
     _inbox = const {};
     _heldPlans.clear();
@@ -5582,6 +5806,22 @@ class WebSyncEngine {
     candidate = display;
     _publicationCandidate = outgoing;
     _uploading = ownChangesUnconfirmed;
+    if (commit == null &&
+        identical(vault.opened, checkpoint) &&
+        !nextHeld &&
+        entries.length == admitted.length &&
+        entries.every(_canAppendToProjection) &&
+        rewritten.isEmpty &&
+        receipts.isEmpty) {
+      _rg4Projection = (
+        checkpoint: checkpoint,
+        identity: identity,
+        confirmed: confirmed,
+        confirmedView: confirmedView,
+        publication: publication,
+        publicationView: current,
+      );
+    }
     if (deadline != null) {
       _undoDeadline = Timer(
         deadline.difference(editTime),
@@ -5594,10 +5834,31 @@ class WebSyncEngine {
         !previousPersonView.sameVisibleContents(nextPersonView) ||
         previousUiState != nextUiState;
     if (visibleChanged) {
-      onChanged?.call();
+      _notifyCandidateChanged();
     }
     return admitted;
   }
+
+  bool _canAppendToProjection(PendingEntry entry) =>
+      entry.commonV4 &&
+      !entry.setAside &&
+      entry.moves.isEmpty &&
+      entry.publishAfter == null;
+
+  bool _canAppendLegacy(PendingEntry entry) =>
+      !entry.commonV4 &&
+      !entry.isLegacyPrivate &&
+      !entry.setAside &&
+      entry.publishAfter == null;
+
+  bool _isOnlyAppend(
+    OpenVault base,
+    _QueueAppend appended,
+    OpenVault current,
+  ) =>
+      identical(base, appended.before) &&
+      identical(current.key, base.key) &&
+      current.counter == base.counter + 1;
 
   Future<void> _persistProjection(
     int g,
@@ -5638,6 +5899,43 @@ class WebSyncEngine {
             true,
       );
 
+  PendingEntry? _withoutDeletedPlans(
+    PendingEntry entry,
+    FamilyDoc confirmed,
+    Map<String, String?> pendingPlanRecipients,
+  ) {
+    final plans = entry.delta.collections[Collections.wishPlans];
+    if (plans == null || plans.isEmpty) return entry;
+    final removed = <String>{};
+    for (final plan in plans.values) {
+      final saved = confirmed.record(Collections.wishPlans, plan.id);
+      final recipient =
+          saved?['recipientId'] ??
+          plan['recipientId'] ??
+          entry.inboxPerson ??
+          pendingPlanRecipients[plan.id];
+      if (saved?.isDeleted == true ||
+          (recipient is String &&
+              confirmed.record(Collections.recipients, recipient)?.isDeleted ==
+                  true)) {
+        removed.add(plan.id);
+      }
+    }
+    if (removed.isEmpty) return entry;
+    final collections = {...entry.delta.collections};
+    final remaining = {...plans}..removeWhere((id, _) => removed.contains(id));
+    if (remaining.isEmpty) {
+      collections.remove(Collections.wishPlans);
+    } else {
+      collections[Collections.wishPlans] = remaining;
+    }
+    if (collections.values.every((records) => records.isEmpty)) return null;
+    return entry.copyWith(
+      delta: FamilyDoc(listId: entry.delta.listId, collections: collections),
+      newPlans: entry.newPlans.difference(removed),
+    );
+  }
+
   bool _allowsRg4Entry(
     PendingEntry entry,
     FamilyDoc base,
@@ -5646,11 +5944,36 @@ class WebSyncEngine {
   ) {
     final live = livePeopleOf(base);
     final deletedPeople = _deletedPeople(entry);
+    final moveLocations = <GiftLocation>{};
+    for (final MapEntry(key: id, value: move) in entry.moves.entries) {
+      final from = move.sourceIn(entry.delta);
+      final target = publishedPolicy(base, move.toPerson)?.hideOwnGifts == false
+          ? Collections.gifts
+          : Collections.surprises;
+      final proposed = entry.delta.record(target, id);
+      if (from == null ||
+          proposed == null ||
+          proposed['recipientId'] != move.toPerson ||
+          Gift.fromRecord(proposed) == null ||
+          !live.contains(move.toPerson) ||
+          receivesNoGifts(base, move.toPerson) ||
+          current.ownPeople.contains(move.toPerson) ||
+          current.ownPeople.contains(move.fromPerson)) {
+        return false;
+      }
+      final visible = base.relocatedGiftAt(move.fromId) ?? from;
+      if (current.giftCollection(visible.$2) != visible.$1 ||
+          merged.relocatedGiftAt(id) == null) {
+        return false;
+      }
+      moveLocations.addAll([from, (target, id)]);
+    }
     for (final collection in [Collections.gifts, Collections.surprises]) {
       for (final record
           in (entry.delta.collections[collection] ??
                   const <String, SyncRecord>{})
               .values) {
+        if (moveLocations.contains((collection, record.id))) continue;
         final prior = base.record(collection, record.id);
         final result = merged.record(collection, record.id);
         if (result == null) return false;

@@ -516,7 +516,7 @@ double _cardsHeight(
         width: width,
         days: next.days,
         title: texts.title,
-        date: texts.date,
+        date: low ? texts.lineDate : texts.date,
         meta: low ? texts.shortMeta : texts.meta,
         low: low,
         unit: texts.unit,
@@ -857,14 +857,18 @@ class _CardTexts {
        ),
        unit = l10n.daysUnit(next.days),
        date = longDayMonth(next.date.month, next.date.day, l10n.localeName) {
-    final bought = mine.where((g) => !needsBuying(g)).length;
+    // Las ideas no son compras: van aparte («1 de 2 comprados · 1 idea»).
+    final count = countOf(mine);
     // Una ocasión que solo tiene deseos dice cuántos, no «Sin regalos todavía»
     // (QA 1.0.7, m1).
     final free = wishes.ofOccasion(next.occasion.id);
     // Mientras falte algo por leer, ni «Sin regalos» ni «2 de 2 comprados»:
     // en su sitio, qué pasa (un espacio mientras se espera, para que la
     // tarjeta no cambie de alto).
-    final unknown = reading.pending && (mine.isEmpty || bought == mine.length);
+    final unknown =
+        reading.pending &&
+        (mine.isEmpty ||
+            count.purchases > 0 && count.bought == count.purchases);
     final slot = giftsSlotText(l10n, reading, reconnect: reconnect);
     final none = free > 0
         ? l10n.wishCount(free)
@@ -874,13 +878,18 @@ class _CardTexts {
         : (slot.isEmpty ? '\u00A0' : slot);
     meta = unknown
         ? unread
-        : (mine.isEmpty ? none : l10n.occasionGiftsBought(bought, mine.length));
-    shortMeta = unknown
-        ? unread
         : (mine.isEmpty
               ? none
-              : l10n.occasionGiftsBoughtShort(bought, mine.length));
+              : boughtSummaryText(l10n, count, long: true));
+    shortMeta = unknown
+        ? unread
+        : (mine.isEmpty ? none : boughtSummaryText(l10n, count));
     shortDate = shortDayMonth(next.date.month, next.date.day, l10n.localeName);
+    // Con las dos cuentas («1 de 2 comprados · 1 idea») no queda sitio para el
+    // mes entero en una línea: la fecha va abreviada.
+    lineDate = !unknown && count.purchases > 0 && count.ideas > 0
+        ? shortDate
+        : date;
   }
 
   final String title;
@@ -892,6 +901,9 @@ class _CardTexts {
   /// comprados»).
   late final String shortMeta;
   late final String shortDate;
+
+  /// La fecha de las tarjetas que la llevan en la misma línea que las cuentas.
+  late final String lineDate;
 }
 
 /// Una tarjeta de cuenta atrás con el tema de su ocasión (si el interruptor
@@ -1021,7 +1033,7 @@ class _OccasionCard extends ConsumerWidget {
             days: next.days,
             unit: texts.unit,
             title: texts.title,
-            date: texts.date,
+            date: compact || low ? texts.lineDate : texts.date,
             // La tarjeta compacta de «Resumen» y la baja del teléfono llevan la
             // fecha y los regalos en una sola línea: con el texto abreviado
             // cabe entera.

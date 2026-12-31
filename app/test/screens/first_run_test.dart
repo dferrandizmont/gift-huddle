@@ -241,6 +241,8 @@ void main() {
       findsOneWidget,
     );
     await tapText(tester, 'Ahora no');
+    // The group shows up first; who this phone belongs to is saved right after.
+    await settleSaved(tester);
 
     // Ya en Personas, con la cuenta atrás y las dos personas.
     expect(find.text('Te damos la bienvenida a Gift Huddle'), findsNothing);
@@ -366,7 +368,7 @@ void main() {
 
   group('los dos botones de la bienvenida', () {
     final join = find.widgetWithText(OutlinedButton, 'Unirme a un grupo');
-    final restore = find.widgetWithText(OutlinedButton, 'Recuperar una copia');
+    final restore = find.widgetWithText(OutlinedButton, 'Recuperar una lista');
 
     screenTest('van lado a lado, de medio ancho y de 48 de alto como mínimo', (
       tester,
@@ -445,7 +447,7 @@ void main() {
       expect(find.text('Unirme a un grupo'), findsOneWidget);
     });
 
-    screenTest('«Recuperar una copia» ofrece el código y el fichero', (
+    screenTest('«Recuperar una lista» ofrece el código y el fichero', (
       tester,
       phone,
     ) async {

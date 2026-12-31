@@ -21,6 +21,7 @@ Future<bool> showRegalosConfirm(
   required String body,
   required String confirmLabel,
   required String cancelLabel,
+  bool destructive = true,
 }) async {
   final result = await showRegalosDialog<bool>(
     context,
@@ -30,6 +31,7 @@ Future<bool> showRegalosConfirm(
       body: body,
       confirmLabel: confirmLabel,
       cancelLabel: cancelLabel,
+      destructive: destructive,
     ),
   );
   return result ?? false;
@@ -154,6 +156,7 @@ class ConfirmDialog extends StatelessWidget {
     required this.body,
     required this.confirmLabel,
     required this.cancelLabel,
+    this.destructive = true,
   });
 
   /// Lo que se pregunta («¿Borrar «Patinete»?»).
@@ -167,6 +170,10 @@ class ConfirmDialog extends StatelessWidget {
 
   /// El botón que cierra sin hacer nada.
   final String cancelLabel;
+
+  /// Si lo que se confirma borra: el botón va en rojo claro. Si no, con el
+  /// relleno del acento.
+  final bool destructive;
 
   @override
   Widget build(BuildContext context) {
@@ -195,7 +202,9 @@ class ConfirmDialog extends StatelessWidget {
               child: Text(cancelLabel),
             ),
             confirm: FilledButton(
-              style: regalosDialogDangerStyle(t),
+              style: destructive
+                  ? regalosDialogDangerStyle(t)
+                  : regalosDialogPrimaryStyle(t),
               onPressed: () => closeOwnRoute(context, true),
               child: Text(confirmLabel),
             ),

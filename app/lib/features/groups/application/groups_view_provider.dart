@@ -61,17 +61,18 @@ GroupSummary _closed(PhoneGroup group) {
   final recovery =
       GroupRecoveryState.values.asNameMap()[seen?.recovery] ??
       GroupRecoveryState.unchecked;
+  final sync = GroupSyncState.values.asNameMap()[seen?.sync];
   return GroupSummary(
     id: group.id,
     name: group.name,
     sync: group.broken
         ? GroupSyncState.cannotOpen
-        : group.leaving
+        : group.leaving && sync != GroupSyncState.pendingChanges
         ? GroupSyncState.removalUnfinished
-        : GroupSyncState.values.asNameMap()[seen?.sync] ??
-              GroupSyncState.upToDate,
+        : sync ?? GroupSyncState.upToDate,
     recovery: recovery,
     otherDevices: seen?.otherDevices,
+    otherPhones: seen?.otherPhones,
   );
 }
 
@@ -80,17 +81,19 @@ GroupSummary _open(Ref ref, PhoneGroup group) {
   final rows = ref.watch(familyDeviceRowsProvider).value;
   final pendingDelete = ref.watch(pendingGiftDeleteWorkProvider);
   final unsent = ref.watch(unsentChangesProvider);
-  final sync = groupSyncState(
-    phase,
-    unsent:
-        pendingDelete ||
-        unsent ||
-        group.seen?.sync == GroupSyncState.pendingChanges.name,
-  );
+  final pending =
+      pendingDelete ||
+      unsent ||
+      group.seen?.sync == GroupSyncState.pendingChanges.name;
+  final sync = groupSyncState(phase, unsent: pending);
   return GroupSummary(
     id: group.id,
     name: group.name,
-    sync: group.leaving ? GroupSyncState.removalUnfinished : sync,
+    sync: group.leaving
+        ? pending
+              ? GroupSyncState.pendingChanges
+              : GroupSyncState.removalUnfinished
+        : sync,
     recovery: groupRecoveryState(
       ref.watch(recoveryStatusProvider.select((s) => s.readiness)),
     ),
@@ -99,6 +102,7 @@ GroupSummary _open(Ref ref, PhoneGroup group) {
               ? 0
               : null
         : rows.where((row) => !row.isSelf && !row.isInactiveWeb).length,
+    otherPhones: rows?.where((row) => !row.isSelf && !row.isWeb).length,
   );
 }
 
@@ -179,7 +183,7 @@ final knownGroupWayProvider = Provider<KnownGroupWay>((ref) {
   final (sync, transferred, others) = ref.watch(
     groupsViewProvider.select((data) {
       final group = data?.groups.where((g) => g.id == id).firstOrNull;
-      return (group?.sync, group?.isTransferred ?? false, group?.otherDevices);
+      return (group?.sync, group?.isTransferred ?? false, group?.otherPhones);
     }),
   );
   // Read-only here: its identity is in another phone.

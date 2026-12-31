@@ -217,7 +217,7 @@ class _BoardSidebarState extends ConsumerState<BoardSidebar> {
                     .firstOrNull;
                 final colors = person == null
                     ? (fill: t.selection, ink: t.ink)
-                    : boardColorsOf(t, personPalette(person.colorIndex));
+                    : boardColorsOf(t, t.personColors(person.colorIndex));
                 return Builder(
                   builder: (context) {
                     final compact = _Compact.of(context);
@@ -630,7 +630,7 @@ class _PersonItemState extends ConsumerState<_PersonItem> {
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     final compact = _Compact.of(context);
-    final colors = boardColorsOf(t, personPalette(widget.colorIndex));
+    final colors = boardColorsOf(t, t.personColors(widget.colorIndex));
     final l10n = AppLocalizations.of(context);
     final count = ref.watch(boardPersonCountProvider(widget.personId));
     // Los deseos sin coger, como en Personas y en la cabecera de la lista
@@ -683,7 +683,10 @@ class _PersonItemState extends ConsumerState<_PersonItem> {
                 ),
                 if (count.total > 0)
                   _Count(
-                    text: '${count.bought}/${count.total}',
+                    // Las ideas no se compran: con solo ideas, cuántas son.
+                    text: count.purchases > 0
+                        ? '${count.bought}/${count.purchases}'
+                        : l10n.purchaseOnlyIdeas(count.ideas),
                     selected: widget.selected,
                   ),
               ],

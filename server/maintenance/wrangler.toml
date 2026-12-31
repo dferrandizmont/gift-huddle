@@ -28,3 +28,8 @@ script_name = "gift-huddle-sync"
 name = "STORAGE_LEDGER"
 class_name = "StorageLedgerObject"
 script_name = "gift-huddle-sync"
+
+[[durable_objects.bindings]]
+name = "LIMITER_V2"
+class_name = "LimiterV2Object"
+script_name = "gift-huddle-sync"

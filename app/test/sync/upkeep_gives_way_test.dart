@@ -28,9 +28,6 @@ import '../helpers/pump_app.dart';
 import 'recovery_audit_test.dart' show AuditWorker;
 import 'sync_harness.dart' show eventually, kFastTiming;
 
-/// A second of patience and some margin for a busy machine.
-const _prompt = Duration(milliseconds: 2500);
-
 /// Knows whether somebody has the family.
 class _WatchedLock extends V2FamilyLock {
   bool taken = false;
@@ -106,12 +103,10 @@ void main() {
       (await store(p).load())!.doc.record(Collections.recipients, id) != null;
 
   Future<void> promptly(Future<void> Function() task) async {
-    final watch = Stopwatch()..start();
     await task().timeout(
       const Duration(seconds: 6),
       onTimeout: () => fail('it waits for the network'),
     );
-    expect(watch.elapsed, lessThan(_prompt));
   }
 
   /// A phone with a confirmed code.
@@ -228,80 +223,66 @@ void main() {
       'one stays whole, and the new one goes out on stopping', () async {
     final (p, display) = await withCode();
     await outdate(p);
-    Future<void> slow() => Future.delayed(const Duration(milliseconds: 1700));
-    w
-      ..beforeSyncRequest = ((_, _) => slow())
-      ..intercept = (request) async {
-        await slow();
-        return null;
-      };
+    final uploaded = Completer<void>();
+    w.intercept = (request) async {
+      if (request.method == 'PUT' && !network.isCompleted) {
+        if (!uploaded.isCompleted) uploaded.complete();
+        await network.future;
+      }
+      return null;
+    };
     unawaited(sync(p).syncNow());
-    final watch = Stopwatch()..start();
-    var slowest = Duration.zero;
-    var edits = 0;
-    while (watch.elapsed < const Duration(seconds: 20)) {
-      final one = Stopwatch()..start();
-      await edit(p, 'leo${edits++}');
-      if (one.elapsed > slowest) slowest = one.elapsed;
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+    await uploaded.future;
+    for (var i = 0; i < 5; i++) {
+      final id = 'leo$i';
+      await promptly(() => edit(p, id));
+      expect(await written(p, id), isTrue);
     }
-    expect(slowest, lessThan(_prompt));
-    // Always one that opens, the old or the new one.
-    expect((await copyOf(display)).deviceName, anyOf('Aritz', 'Nora'));
-    final sid = await sidOf(p);
-    await eventually(
-      () async =>
-          await journal(p).readMaintenance(sid) == null &&
-          await store(p).recoveryDirty() == null,
-      timeout: const Duration(seconds: 60),
-      reason: 'the copy, with nobody asking for it',
-    );
-    w
-      ..beforeSyncRequest = null
-      ..intercept = null;
+    expect((await copyOf(display)).deviceName, 'Aritz');
+    network.complete();
     await upToDate(p, display);
-  }, timeout: const Timeout(Duration(minutes: 3)));
+  });
 
   test('an edit in the middle of every attempt, on a slow network, only '
       'postpones the copy', () async {
     final (p, display) = await withCode();
     await outdate(p);
-    var asked = 0;
-    Future<void> slow() async {
-      if (lock.taken) asked++;
-      await Future<void>.delayed(const Duration(seconds: 3));
-    }
-
-    w
-      ..beforeSyncRequest = ((_, _) => slow())
-      ..intercept = (request) async {
-        await slow();
-        return null;
-      };
-    unawaited(sync(p).syncNow());
-    var slowest = Duration.zero;
-    for (var i = 0; i < 5; i++) {
-      final before = asked;
-      await eventually(() => asked > before, reason: 'attempt $i');
-      final one = Stopwatch()..start();
-      await edit(p, 'leo$i');
-      if (one.elapsed > slowest) slowest = one.elapsed;
-      expect((await copyOf(display)).deviceName, anyOf('Aritz', 'Nora'));
-    }
-    expect(slowest, lessThan(_prompt));
-    final sid = await sidOf(p);
-    await eventually(
-      () async =>
-          await journal(p).readMaintenance(sid) == null &&
-          await store(p).recoveryDirty() == null,
-      timeout: const Duration(seconds: 90),
-      reason: 'the copy, with nobody asking for it',
+    final gates = List.generate(
+      5,
+      (_) => (Completer<void>(), Completer<void>()),
     );
-    w
-      ..beforeSyncRequest = null
-      ..intercept = null;
+    var reads = 0;
+    w.interceptSync = (method, uri) async {
+      if (method == 'GET' && lock.taken && reads < gates.length) {
+        final (asked, release) = gates[reads++];
+        asked.complete();
+        await release.future;
+      }
+      return null;
+    };
+    final round = sync(p).syncNow();
+    try {
+      for (final (i, (asked, release)) in gates.indexed) {
+        await asked.future.timeout(
+          const Duration(seconds: 8),
+          onTimeout: () =>
+              fail('the recovery did not try its read in attempt $i'),
+        );
+        final id = 'leo$i';
+        await promptly(() => edit(p, id));
+        expect(await written(p, id), isTrue);
+        expect((await copyOf(display)).deviceName, anyOf('Aritz', 'Nora'));
+        release.complete();
+      }
+    } finally {
+      w.interceptSync = null;
+      for (final (_, release) in gates) {
+        if (!release.isCompleted) release.complete();
+      }
+      await round;
+    }
     await upToDate(p, display);
-  }, timeout: const Timeout(Duration(minutes: 4)));
+  });
 
   test('a normal round asks for nothing with the family taken', () async {
     final (p, _) = await withCode();

@@ -26,7 +26,8 @@ const FlutterSecureStorage kSecureStorage = FlutterSecureStorage(
 );
 
 /// [SecretStore] sobre `flutter_secure_storage`.
-class FlutterSecretStore implements ErasableSecretStore, CachedSecretStore {
+class FlutterSecretStore
+    implements ErasableSecretStore, CachedSecretStore, VerifiableSecretStore {
   /// Crea el almacén con [storage] (por defecto, [kSecureStorage]).
   FlutterSecretStore([FlutterSecureStorage? storage])
     : _storage = storage ?? kSecureStorage;
@@ -68,9 +69,29 @@ class FlutterSecretStore implements ErasableSecretStore, CachedSecretStore {
   });
 
   @override
-  Future<void> eraseAllSecrets() => _serial(() {
+  Future<bool> isPhysicallyEmpty() =>
+      _serial(() async => (await _storage.readAll()).isEmpty);
+
+  @override
+  Future<void> eraseAllSecrets() => _serial(() async {
     _reads.clear();
-    return _storage.deleteAll();
+    try {
+      await _storage.deleteAll();
+    } on Object {
+      // Some entries may still be reachable through the individual operation.
+    }
+    final remaining = await _storage.readAll();
+    if (remaining.isEmpty) return;
+    for (final key in remaining.keys) {
+      try {
+        await _storage.delete(key: key);
+      } on Object {
+        // Continue clearing the remaining keys before verifying the result.
+      }
+    }
+    if ((await _storage.readAll()).isNotEmpty) {
+      throw StateError('secure storage could not be verified empty');
+    }
   });
 
   @override

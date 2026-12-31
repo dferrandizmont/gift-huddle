@@ -18,6 +18,7 @@ class SectionHeader extends StatelessWidget {
     this.trailing,
     this.bordered = true,
     this.padding = const EdgeInsets.fromLTRB(16, 10, 16, 6),
+    this.prominent = false,
   }) : count = null;
 
   /// El subrótulo de un bloque: [title] y cuántos elementos tiene.
@@ -27,7 +28,8 @@ class SectionHeader extends StatelessWidget {
     required int this.count,
     this.padding = const EdgeInsets.fromLTRB(16, 14, 16, 6),
   }) : trailing = null,
-       bordered = true;
+       bordered = true,
+       prominent = false;
 
   final String title;
   final String? trailing;
@@ -36,6 +38,9 @@ class SectionHeader extends StatelessWidget {
   final int? count;
   final bool bordered;
   final EdgeInsetsGeometry padding;
+
+  /// El título de la sección de «Víspera»: mayor, y lo de la derecha en tinta.
+  final bool prominent;
 
   @override
   Widget build(BuildContext context) {
@@ -46,14 +51,25 @@ class SectionHeader extends StatelessWidget {
     // apilan en vez de partir el título letra a letra.
     final stacked = MediaQuery.textScalerOf(context).scale(16) > 16 * 1.5;
     final count = this.count;
-    final titleStyle = count == null
+    final titleStyle = prominent
+        ? t.styles.sectionTitle.copyWith(fontSize: 19)
+        : count == null
         ? t.styles.sectionTitle
         : t.styles.label.copyWith(color: t.textSecondary);
     final Widget? end = count != null
         ? RollingNumber(value: count, style: t.styles.meta, background: t.bg)
         : trailing == null
         ? null
-        : Text(trailing!, style: t.styles.meta, textAlign: TextAlign.end);
+        : Text(
+            trailing!,
+            style: prominent
+                ? t.styles.meta.copyWith(
+                    color: t.ink,
+                    fontWeight: FontWeight.w600,
+                  )
+                : t.styles.meta,
+            textAlign: TextAlign.end,
+          );
     return Container(
       // El filete cruza todo el ancho también con el título apilado.
       width: double.infinity,

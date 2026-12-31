@@ -390,25 +390,47 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
     _focusNext(i);
   }
 
-  Future<void> _paste() async {
+  Future<void> _paste({int? word}) async {
     final l10n = AppLocalizations.of(context);
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = (data?.text ?? '').trim();
-    if (!mounted) {
+    final before = word == null ? null : _controllers[word].value;
+    final String? copied;
+    try {
+      copied = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    } on Exception {
       return;
     }
+    if (!mounted || _stage != _Stage.entry) return;
+    final text = copied?.trim() ?? '';
     if (text.isEmpty) {
-      setState(() => _hint = l10n.recoverPasteEmpty);
+      if (word == null) setState(() => _hint = l10n.recoverPasteEmpty);
       return;
     }
     final tokens = text.split(RegExp(r'\s+'));
     if (tokens.length != _count) {
-      setState(() => _hint = l10n.recoverPasteWrong);
+      if (word == null) {
+        setState(() => _hint = l10n.recoverPasteWrong);
+      } else if (before!.selection.isValid &&
+          _controllers[word].value == before) {
+        final caret = TextSelection.collapsed(offset: before.selection.end);
+        final pasted = before
+            .copyWith(selection: caret)
+            .replaced(before.selection, copied!);
+        _controllers[word].value = pasted;
+        _onChanged(word, pasted.text);
+      }
       return;
     }
     _fill(0, tokens);
-    // Las palabras no se quedan en el portapapeles.
-    unawaited(Clipboard.setData(const ClipboardData(text: '')));
+    try {
+      final wordlist = _wordlist ?? await loadRecoveryWordlist();
+      RecoveryCode.fromWords(text, wordlist);
+      final latest = await Clipboard.getData(Clipboard.kTextPlain);
+      if (latest?.text == copied) {
+        await Clipboard.setData(const ClipboardData(text: ''));
+      }
+    } on Exception {
+      // The words remain in the form if validation or clipboard access fails.
+    }
   }
 
   Future<void> _scan() async {
@@ -1040,7 +1062,10 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
                 child: Text(l10n.recoverAbandon),
               ),
             if (fresh)
-              TextButton(onPressed: _exit, child: Text(l10n.recoverBackToStart)),
+              TextButton(
+                onPressed: _exit,
+                child: Text(l10n.recoverBackToStart),
+              ),
           ],
         );
       case _Stage.done:
@@ -1159,6 +1184,7 @@ class _RecoveryRestoreScreenState extends ConsumerState<RecoveryRestoreScreen> {
                           invalid: _isInvalid(i),
                           last: i == _count - 1,
                           onChanged: (text) => _onChanged(i, text),
+                          onPaste: () => _paste(word: i),
                           onSubmitted: () => _focusNext(i),
                         ),
                       ),
@@ -1248,6 +1274,7 @@ class _WordCell extends StatelessWidget {
     required this.invalid,
     required this.last,
     required this.onChanged,
+    required this.onPaste,
     required this.onSubmitted,
   });
 
@@ -1258,6 +1285,7 @@ class _WordCell extends StatelessWidget {
   final bool invalid;
   final bool last;
   final ValueChanged<String> onChanged;
+  final Future<void> Function() onPaste;
   final VoidCallback onSubmitted;
 
   @override
@@ -1271,57 +1299,83 @@ class _WordCell extends StatelessWidget {
         );
     return Semantics(
       label: l10n.recoverWordField(number),
-      child: TextField(
-        controller: controller,
-        focusNode: node,
-        autocorrect: false,
-        enableSuggestions: false,
-        enableIMEPersonalizedLearning: false,
-        keyboardType: TextInputType.visiblePassword,
-        textInputAction: last ? TextInputAction.done : TextInputAction.next,
-        textCapitalization: TextCapitalization.none,
-        onChanged: onChanged,
-        onSubmitted: (_) => onSubmitted(),
-        style: t.styles.rowTitle,
-        decoration: InputDecoration(
-          isDense: true,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: 12,
+      child: Actions(
+        actions: {
+          PasteTextIntent: CallbackAction<PasteTextIntent>(
+            onInvoke: (_) {
+              unawaited(onPaste());
+              return null;
+            },
           ),
-          prefixIcon: SizedBox(
-            width: 34,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Padding(
-                padding: const EdgeInsets.only(left: 10),
-                child: Text(
-                  '$number',
-                  style: t.styles.meta.copyWith(
-                    fontFeatures: const [FontFeature.tabularFigures()],
+        },
+        child: TextField(
+          controller: controller,
+          focusNode: node,
+          autocorrect: false,
+          enableSuggestions: false,
+          enableIMEPersonalizedLearning: false,
+          keyboardType: TextInputType.visiblePassword,
+          textInputAction: last ? TextInputAction.done : TextInputAction.next,
+          textCapitalization: TextCapitalization.none,
+          onChanged: onChanged,
+          contextMenuBuilder: (context, editable) =>
+              AdaptiveTextSelectionToolbar.buttonItems(
+                anchors: editable.contextMenuAnchors,
+                buttonItems: [
+                  for (final item in editable.contextMenuButtonItems)
+                    if (item.type == ContextMenuButtonType.paste)
+                      item.copyWith(
+                        onPressed: () {
+                          editable.hideToolbar();
+                          unawaited(onPaste());
+                        },
+                      )
+                    else
+                      item,
+                ],
+              ),
+          onSubmitted: (_) => onSubmitted(),
+          style: t.styles.rowTitle,
+          decoration: InputDecoration(
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 8,
+              vertical: 12,
+            ),
+            prefixIcon: SizedBox(
+              width: 34,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 10),
+                  child: Text(
+                    '$number',
+                    style: t.styles.meta.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                    semanticsLabel: '',
                   ),
-                  semanticsLabel: '',
                 ),
               ),
             ),
+            prefixIconConstraints: const BoxConstraints(minWidth: 34),
+            suffixIcon: valid
+                ? Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: StrokeIcon(
+                      AppIcons.check,
+                      size: 16,
+                      color: t.ink,
+                      strokeWidth: 2.2,
+                    ),
+                  )
+                : null,
+            suffixIconConstraints: const BoxConstraints(minWidth: 24),
+            enabledBorder: invalid
+                ? border(t.danger, 1.5)
+                : border(t.controlBorder),
+            focusedBorder: invalid ? border(t.danger, 2) : border(t.ink, 2),
           ),
-          prefixIconConstraints: const BoxConstraints(minWidth: 34),
-          suffixIcon: valid
-              ? Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: StrokeIcon(
-                    AppIcons.check,
-                    size: 16,
-                    color: t.ink,
-                    strokeWidth: 2.2,
-                  ),
-                )
-              : null,
-          suffixIconConstraints: const BoxConstraints(minWidth: 24),
-          enabledBorder: invalid
-              ? border(t.danger, 1.5)
-              : border(t.controlBorder),
-          focusedBorder: invalid ? border(t.danger, 2) : border(t.ink, 2),
         ),
       ),
     );

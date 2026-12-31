@@ -10,14 +10,12 @@ import '../../../core/layout/touch_targets.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../core/motion/flat_fade.dart';
 import '../../../core/sync/model.dart';
-import '../../../core/theme/accent_palette.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/widgets/dashed_box.dart';
 import '../../../core/widgets/fit_text.dart';
 import '../../../core/widgets/giver_dot.dart';
-import '../../../core/widgets/person_avatar.dart' show personPalette;
 import '../../../core/widgets/spring_pulse.dart';
 import '../../../core/widgets/secret_block.dart';
 import '../../../core/widgets/stroke_icon.dart';
@@ -49,6 +47,7 @@ class RepartoCellStats {
   const RepartoCellStats({
     this.count = 0,
     this.bought = 0,
+    this.ideas = 0,
     this.cents = 0,
     this.hasPrice = false,
     this.ids = const <String>[],
@@ -60,6 +59,9 @@ class RepartoCellStats {
 
   /// Los que ya están comprados (o más allá).
   final int bought;
+
+  /// Los que son solo una idea: no entran en lo que se compra.
+  final int ideas;
 
   /// Total estimado: el precio real de cada regalo o, si falta, el previsto.
   final int cents;
@@ -73,10 +75,13 @@ class RepartoCellStats {
   /// Si se puede dar por completa: no, mientras falte algo por leer.
   final bool settled;
 
-  /// Vacía, o con todo comprado, o con algo por comprar.
+  /// Los que se compran: todos menos las ideas.
+  int get purchases => count - ideas;
+
+  /// Vacía, o con todo comprado, o con algo pendiente (también solo ideas).
   RepartoCellKind get kind => count == 0
       ? RepartoCellKind.nothing
-      : (bought >= count && settled
+      : (purchases > 0 && bought >= purchases && settled
             ? RepartoCellKind.allBought
             : RepartoCellKind.toBuy);
 
@@ -85,12 +90,14 @@ class RepartoCellStats {
       other is RepartoCellStats &&
       other.count == count &&
       other.bought == bought &&
+      other.ideas == ideas &&
       other.cents == cents &&
       other.hasPrice == hasPrice &&
       other.settled == settled;
 
   @override
-  int get hashCode => Object.hash(count, bought, cents, hasPrice, settled);
+  int get hashCode =>
+      Object.hash(count, bought, ideas, cents, hasPrice, settled);
 }
 
 /// Los tres estados de una celda, que se distinguen por la forma.
@@ -98,7 +105,7 @@ enum RepartoCellKind {
   /// Discontinua con «+».
   nothing,
 
-  /// Número y barra de comprados.
+  /// Número y barra de comprados (con solo ideas, número e «ideas»).
   toBuy,
 
   /// Pastel de la persona con visto.
@@ -539,7 +546,7 @@ class RepartoLayout {
 
 /// La paleta de una persona, resuelta para el brillo: relleno y tinta.
 ({Color fill, Color ink}) repartoPersonColors(RegalosTokens t, int colorIndex) {
-  final p = personPalette(colorIndex);
+  final p = t.personColors(colorIndex);
   return t.isDark
       ? (fill: p.tintD, ink: p.tintaD)
       : (fill: p.pastel, ink: p.tinta);
@@ -2260,7 +2267,9 @@ class _RepartoCellState extends State<_RepartoCell> {
     final price = s.hasPrice
         ? formatCents(s.cents, l10n.localeName)
         : l10n.familyNoPrice;
-    final state = s.kind == RepartoCellKind.allBought
+    final state = s.purchases == 0
+        ? l10n.purchaseOnlyIdeas(s.ideas)
+        : s.kind == RepartoCellKind.allBought
         ? l10n.familyLegendAllBought.toLowerCase()
         : l10n.familyLegendPending.toLowerCase();
     final label = StringBuffer(
@@ -2402,6 +2411,9 @@ class _CellFace extends StatefulWidget {
 }
 
 class _CellFaceState extends State<_CellFace> {
+  /// La celda más estrecha en la que «ideas» se lee bajo la cifra.
+  static const double _ideasWordMinCell = 30;
+
   /// La forma que tenía antes del último cambio.
   RepartoCellKind? _from;
 
@@ -2473,6 +2485,7 @@ class _CellFaceState extends State<_CellFace> {
   @override
   Widget build(BuildContext context) {
     final _CellFace(:layout, :recipient, :stats, :duplicate) = widget;
+    final l10n = AppLocalizations.of(context);
     final t = RegalosTokens.of(context);
     final motion = RegalosMotion.of(context);
     final colors = repartoPersonColors(t, recipient.colorIndex);
@@ -2540,7 +2553,12 @@ class _CellFaceState extends State<_CellFace> {
             ),
             SizedBox(
               height:
-                  (kind == RepartoCellKind.allBought ? 3 : 5) * layout.scale,
+                  (kind == RepartoCellKind.allBought
+                      ? 3
+                      : stats.purchases == 0
+                      ? 1
+                      : 5) *
+                  layout.scale,
             ),
             if (kind == RepartoCellKind.allBought)
               StrokeIcon(
@@ -2549,13 +2567,30 @@ class _CellFaceState extends State<_CellFace> {
                 color: colors.ink,
                 strokeWidth: 2.25 * layout.textScale,
               )
-            else
+            else if (stats.purchases > 0)
               _ProgressBar(
                 width: layout.barWidth,
                 height: layout.barHeight,
-                fraction: stats.count == 0 ? 0 : stats.bought / stats.count,
+                fraction: stats.bought / stats.purchases,
                 color: colors.ink,
                 track: t.track,
+              )
+            // Solo ideas: nada que comprar y sin barra; bajo la cifra, qué
+            // son. En las celdas mínimas no cabe y lo dice la etiqueta.
+            else if (layout.cellWidth >= _ideasWordMinCell)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    l10n.repartoCellIdeas(stats.ideas),
+                    textScaler: scaler,
+                    style: t.styles.caption.copyWith(
+                      fontSize: 11 * layout.scale,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
               ),
           ],
         ),
@@ -2642,7 +2677,7 @@ class _DuplicateMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
-    final warn = AccentId.butter.palette;
+    final warn = t.notice;
     return ExcludeSemantics(
       child: DecoratedBox(
         decoration: BoxDecoration(

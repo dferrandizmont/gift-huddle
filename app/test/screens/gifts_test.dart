@@ -522,7 +522,8 @@ void main() {
     await tapText(tester, 'Falta comprar');
     expect(find.text('Pijama de astronautas, talla 8'), findsNothing);
     expect(find.text('Estación de bomberos de bloques'), findsNothing);
-    expect(find.text('Patinete'), findsOneWidget);
+    // El patinete es solo una idea: todavía no falta comprarlo.
+    expect(find.text('Patinete'), findsNothing);
     expect(find.text('Bici de 20" con cambios'), findsOneWidget);
 
     await tapText(tester, 'Falta comprar');

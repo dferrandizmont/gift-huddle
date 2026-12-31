@@ -20,8 +20,8 @@ const List<String> kSettingsSections = <String>[
   'security',
   'appearance',
   'share',
-  'backup',
   'recovery',
+  'backup',
   'about',
 ];
 

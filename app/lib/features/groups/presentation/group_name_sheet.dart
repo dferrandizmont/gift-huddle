@@ -26,7 +26,7 @@ enum GroupNamingMode {
 @immutable
 class GroupNames {
   /// Crea los nombres.
-  const GroupNames({required this.newName, this.currentName});
+  const GroupNames({required this.newName, this.currentName, this.selfName});
 
   /// El del grupo nuevo.
   final String newName;
@@ -34,27 +34,38 @@ class GroupNames {
   /// El del que ya había, solo al pasar de uno a dos; `null` si no se pedía.
   final String? currentName;
 
+  /// Quién es este móvil en el grupo nuevo, solo al crearlo.
+  final String? selfName;
+
   @override
   bool operator ==(Object other) =>
       other is GroupNames &&
       other.newName == newName &&
-      other.currentName == currentName;
+      other.currentName == currentName &&
+      other.selfName == selfName;
 
   @override
-  int get hashCode => Object.hash(newName, currentName);
+  int get hashCode => Object.hash(newName, currentName, selfName);
 }
 
 /// Pide el nombre de un grupo nuevo. Con un solo grupo en [data] pide también
-/// el del que ya había (propone «Casa»). Devuelve `null` si se cierra.
+/// el del que ya había (propone «Casa»). Al crear pregunta además quién es este
+/// móvil en el grupo nuevo (propone [selfName]). Devuelve `null` si se cierra o
+/// se cancela, y entonces no se crea nada.
 Future<GroupNames?> showGroupNamingSheet(
   BuildContext context,
   GroupsViewData data, {
   GroupNamingMode mode = GroupNamingMode.create,
+  String selfName = '',
 }) => showGroupSheet<GroupNames>(
   context,
   builder: (sheetContext) => GroupNamingForm(
     data: data,
     mode: mode,
+    selfName: selfName,
+    onCancel: mode == GroupNamingMode.create
+        ? () => closeOwnRoute(sheetContext)
+        : null,
     onSubmit: (names) => closeOwnRoute(sheetContext, names),
   ),
 );
@@ -68,7 +79,15 @@ class GroupNamingForm extends StatefulWidget {
     required this.onSubmit,
     this.mode = GroupNamingMode.create,
     this.embedded = false,
+    this.selfName = '',
+    this.onCancel,
   });
+
+  /// El nombre que se propone en «Tu nombre».
+  final String selfName;
+
+  /// Se cierra sin crear nada; `null` no pinta «Cancelar».
+  final VoidCallback? onCancel;
 
   /// Si va dentro de una pantalla que ya pone el título y los márgenes: sin
   /// cabecera y sin abrir el teclado solo.
@@ -91,11 +110,19 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
   final TextEditingController _current = TextEditingController();
   final TextEditingController _name = TextEditingController();
   final FocusNode _nameFocus = FocusNode();
+  late final TextEditingController _self = TextEditingController(
+    text: widget.selfName,
+  );
+  final FocusNode _selfFocus = FocusNode();
   bool _seeded = false;
   bool _sent = false;
 
   /// Si se nombran los dos: solo al pasar de un grupo a dos.
   bool get _both => !widget.data.hasSeveral;
+
+  /// Al crear se pregunta antes quién es este móvil: después, el grupo nuevo ya
+  /// no dejaría volver sin contestar.
+  bool get _asksSelf => widget.mode == GroupNamingMode.create;
 
   @override
   void didChangeDependencies() {
@@ -115,6 +142,8 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
     _current.dispose();
     _name.dispose();
     _nameFocus.dispose();
+    _self.dispose();
+    _selfFocus.dispose();
     super.dispose();
   }
 
@@ -126,7 +155,10 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
 
   GroupNameProblem? get _nameProblem => groupNameProblem(_name.text, _others);
 
-  bool get _valid => _currentProblem == null && _nameProblem == null;
+  bool get _valid =>
+      _currentProblem == null &&
+      _nameProblem == null &&
+      (!_asksSelf || _self.text.trim().isNotEmpty);
 
   void _submit() {
     if (_sent || !_valid) return;
@@ -135,6 +167,7 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
       GroupNames(
         newName: normalizeGroupName(_name.text),
         currentName: _both ? normalizeGroupName(_current.text) : null,
+        selfName: _asksSelf ? _self.text.trim() : null,
       ),
     );
   }
@@ -198,7 +231,8 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
                     ? l10n.groupsNameTaken
                     : null,
                 onChanged: () => setState(() {}),
-                onSubmitted: _submit,
+                action: _asksSelf ? TextInputAction.next : TextInputAction.done,
+                onSubmitted: _asksSelf ? _selfFocus.requestFocus : _submit,
               ),
               if (suggestions.isNotEmpty) ...[
                 const SizedBox(height: 8),
@@ -223,6 +257,24 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
                   ],
                 ),
               ],
+              if (_asksSelf) ...[
+                const SizedBox(height: 14),
+                TextField(
+                  key: const ValueKey<String>('groups-self-name'),
+                  controller: _self,
+                  focusNode: _selfFocus,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.done,
+                  decoration: InputDecoration(
+                    labelText: l10n.whoAreYouNameLabel,
+                    helperText: l10n.groupsSelfNameHint,
+                    helperMaxLines: 5,
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  onEditingComplete: () {},
+                  onSubmitted: (_) => _submit(),
+                ),
+              ],
               const SizedBox(height: 16),
               FilledButton(
                 key: const ValueKey<String>('groups-name-submit'),
@@ -245,6 +297,14 @@ class _GroupNamingFormState extends State<GroupNamingForm> {
                   textAlign: TextAlign.center,
                 ),
               ),
+              if (widget.onCancel != null) ...[
+                const SizedBox(height: 4),
+                TextButton(
+                  style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                  onPressed: widget.onCancel,
+                  child: Text(l10n.actionCancel),
+                ),
+              ],
             ],
           ),
         ),

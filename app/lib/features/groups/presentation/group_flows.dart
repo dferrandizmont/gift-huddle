@@ -15,11 +15,16 @@ import '../../../core/widgets/close_route.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../family/application/self_recipient_provider.dart';
 import '../../family/data/family_index.dart' show FamilyRemoteExit;
 import '../../family/data/family_index_migration.dart'
     show FamilyIndexPublication;
 import '../../family/data/family_removal.dart' show FamilyExitUnconfirmed;
 import '../../settings/presentation/verify_owner.dart';
+import '../../sharing/presentation/sync_stop_text.dart';
+import '../../sync/application/family_device_rows.dart';
+import '../../sync/application/family_devices.dart';
+import '../../sync/application/recovery_providers.dart';
 import '../../sync/application/sync_controller.dart';
 import '../../sync/domain/sync_status.dart';
 import '../../sync/presentation/join_invite_screen.dart';
@@ -54,6 +59,7 @@ GroupsViewData namedGroups(AppLocalizations l10n, GroupsViewData data) {
                 sync: g.sync,
                 recovery: g.recovery,
                 otherDevices: g.otherDevices,
+                otherPhones: g.otherPhones,
               ),
     ],
   );
@@ -196,12 +202,17 @@ Future<void> createGroup(BuildContext context, WidgetRef ref) async {
     if (!context.mounted) return;
   }
   final ready = _read(context, ref) ?? data;
-  final names = await showGroupNamingSheet(context, ready);
+  final names = await showGroupNamingSheet(
+    context,
+    ready,
+    selfName: ref.read(selfRecipientProvider)?.name ?? '',
+  );
   if (names == null || !context.mounted) return;
   final l10n = AppLocalizations.of(context);
   final result = await actions.create(
     name: names.newName,
     currentName: names.currentName,
+    selfName: names.selfName,
     // El nombre del móvil solo viaja si alguien lo ha escrito para ese grupo:
     // ni el modelo ni el que tenga en otro.
     deviceName: '',
@@ -401,10 +412,23 @@ class _GroupDetailPageState extends ConsumerState<GroupDetailPage> {
 
   Future<void> _stopSync() => _run(() async {
     final l10n = AppLocalizations.of(context);
+    var rowsKnown = true;
+    List<FamilyDeviceRow>? rows;
+    try {
+      rows = await ref.read(familyDeviceRowsProvider.future);
+    } on Object {
+      rowsKnown = false;
+    }
+    if (!mounted) return;
     final sure = await showRegalosConfirm(
       context,
       title: l10n.syncStopConfirmTitle,
-      body: l10n.syncStopConfirmBody,
+      body: syncStopBody(
+        l10n,
+        recovery: ref.read(recoveryStatusProvider),
+        rows: rows,
+        rowsKnown: rowsKnown,
+      ),
       confirmLabel: l10n.syncStopTitle,
       cancelLabel: l10n.actionCancel,
     );

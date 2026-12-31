@@ -313,10 +313,10 @@ void main() {
         await _openBudget(tester, phone);
 
         await tester.tap(
-          find.bySemanticsLabel('Cambiar el presupuesto de Reyes'),
+          find.bySemanticsLabel('Cambiar el presupuesto de Reyes 2027'),
         );
         await settle(tester);
-        expect(find.text('Presupuesto de Reyes'), findsOneWidget);
+        expect(find.text('Presupuesto de Reyes 2027'), findsOneWidget);
         expect(tester.widget<TextField>(_field()).controller!.text, '300');
         await tester.enterText(_field(), '1.000');
         await tester.tap(find.text('Guardar'));
@@ -330,7 +330,7 @@ void main() {
         );
 
         await tester.tap(
-          find.bySemanticsLabel('Cambiar el presupuesto de Reyes'),
+          find.bySemanticsLabel('Cambiar el presupuesto de Reyes 2027'),
         );
         await settle(tester);
         await tester.enterText(_field(), '');
@@ -366,7 +366,7 @@ void main() {
         await tester.tap(
           find.descendant(
             of: _occasion('seed-santa'),
-            matching: find.text('Navidad'),
+            matching: find.text('Navidad 2026'),
           ),
         );
         await settle(tester);
@@ -630,7 +630,7 @@ void main() {
             findsOneWidget,
           );
           await tester.tap(
-            find.bySemanticsLabel('Poner presupuesto a Boda de Leo'),
+            find.bySemanticsLabel('Poner presupuesto a Boda de Leo 2027'),
           );
           await settle(tester);
           await tester.enterText(_field(), '60');
@@ -715,13 +715,15 @@ void main() {
           expect(
             find.descendant(
               of: card,
-              matching: find.text('Cumpleaños de $name'),
+              matching: find.textContaining('Cumpleaños de $name 20'),
             ),
             findsOneWidget,
             reason: id,
           );
           expect(
-            find.bySemanticsLabel('Poner presupuesto a Cumpleaños de $name'),
+            find.bySemanticsLabel(
+              RegExp('^Poner presupuesto a Cumpleaños de $name 20[0-9][0-9]\$'),
+            ),
             findsOneWidget,
             reason: id,
           );
@@ -1013,7 +1015,7 @@ void main() {
         await tester.tap(
           find.descendant(
             of: _occasion('vieja'),
-            matching: find.text('Fiesta de Leo'),
+            matching: find.text('Fiesta de Leo 2024'),
           ),
         );
         await settle(tester);
@@ -1093,7 +1095,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: _occasion('seed-kings'),
-          matching: find.text('Reyes'),
+          matching: find.text('Reyes 2027'),
         ),
       );
       await settle(tester);

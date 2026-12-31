@@ -67,16 +67,19 @@ class FamilySeen {
     this.sync,
     this.recovery,
     this.otherDevices,
+    int? otherPhones,
     this.broken = false,
-  });
+  }) : otherPhones = otherPhones ?? (otherDevices == 0 ? 0 : null);
 
   static FamilySeen? fromJson(Object? json) {
     if (json is! Map) return null;
     final others = json['otherDevices'];
+    final phones = json['otherPhones'];
     return FamilySeen(
       sync: json['sync'] is String ? json['sync'] as String : null,
       recovery: json['recovery'] is String ? json['recovery'] as String : null,
       otherDevices: others is int && others >= 0 ? others : null,
+      otherPhones: phones is int && phones >= 0 ? phones : null,
       broken: json['broken'] == true,
     );
   }
@@ -86,6 +89,10 @@ class FamilySeen {
   final String? recovery;
   final int? otherDevices;
 
+  /// How many of them are phones. Null when it is not known, as in what 1.1.0
+  /// noted, which counted browsers with them.
+  final int? otherPhones;
+
   /// The last attempt to open it failed.
   final bool broken;
 
@@ -93,6 +100,7 @@ class FamilySeen {
     'sync': ?sync,
     'recovery': ?recovery,
     'otherDevices': ?otherDevices,
+    'otherPhones': ?otherPhones,
     if (broken) 'broken': true,
   };
 
@@ -102,10 +110,12 @@ class FamilySeen {
       other.sync == sync &&
       other.recovery == recovery &&
       other.otherDevices == otherDevices &&
+      other.otherPhones == otherPhones &&
       other.broken == broken;
 
   @override
-  int get hashCode => Object.hash(sync, recovery, otherDevices, broken);
+  int get hashCode =>
+      Object.hash(sync, recovery, otherDevices, otherPhones, broken);
 }
 
 class FamilyIndexEntry {

@@ -292,6 +292,7 @@ final class PersonView {
             rules: evidence.rules,
           );
     final common4 = identity.rules == IdentityRules.common4;
+    if (common4) full = full.reconcileGiftRelocations();
     final people = livePeopleOf(full);
     final person = identity.personId;
     final local =

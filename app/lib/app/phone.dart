@@ -27,6 +27,7 @@ import '../features/family/data/family_removal.dart';
 import '../features/family/data/family_scoped_storage.dart';
 import '../features/family/data/family_store.dart';
 import '../features/family/data/generation_storage.dart';
+import '../features/family/data/generation_store.dart';
 import '../features/family/data/recovery_store.dart';
 import '../features/family/data/secure_wipe.dart';
 import '../features/family/data/storage.dart';
@@ -45,7 +46,8 @@ import '../features/settings/application/erase_all.dart'
         EraseAllResult,
         installationErasedProvider,
         installationEraseInterruptedProvider,
-        installationEraseProvider;
+        installationEraseProvider,
+        otherGroupsHaveKnownWebBeforeEraseProvider;
 import '../features/settings/application/installation_erase.dart';
 import '../features/sharing/application/incoming_share.dart';
 import '../features/sync/application/app_sync_v2_local.dart'
@@ -207,45 +209,82 @@ class PhoneController with WidgetsBindingObserver {
       ..mayDeliver = _canReceive
       ..start();
     _gate ??= installation.listen(lockGateContentProvider, _onGateContent);
+    await _recognizeAndOpen();
+  }
+
+  Future<void> _recognizeAndOpen() async {
     // iPhone, primer arranque tras instalar: el llavero sobrevive a
     // desinstalar la app y se vacía aquí, antes de que nada lea una clave.
     // A pending erase is looked for at the same time: it is another file.
     final erasing = _erasePending();
-    await clearKeychainOnFreshInstall(
-      prefs: prefs,
+    final recognition = await recognizeInstallation(
+      prefs: installation.read(sharedPreferencesProvider),
       files: _files,
-      wipeSecureStorage: installation.read(secureStorageWipeProvider),
+      wipeSecureStorage: () async {
+        await installation.read(secureStorageWipeProvider)();
+        await requireEmptySecretStore(_secrets);
+      },
     );
-    await _open(erasing: await erasing);
-    _sayErased();
+    final pendingErase = await erasing;
+    if (_disposed) return;
+    if (recognition == InstallationRecognition.pending) {
+      _set(const PhoneState(stage: PhoneStage.installationPending));
+      return;
+    }
+    await _open(erasing: pendingErase);
+    await _sayErased();
   }
 
-  /// What an erase that was cut short, and has just finished, leaves to be
-  /// said over the first use. The screen takes it, once.
+  /// What a completed erase leaves to be said over the first use. It stays
+  /// pending until dismissed.
   ValueListenable<EraseNotice?> get eraseNotice => _eraseNotice;
   final ValueNotifier<EraseNotice?> _eraseNotice = ValueNotifier(null);
 
-  EraseNotice? takeEraseNotice() {
-    final notice = _eraseNotice.value;
-    _eraseNotice.value = null;
-    return notice;
+  /// Copies that the platform could not receive. They can be opened again
+  /// from their original location. This count has no file or group data.
+  ValueListenable<int> get incomingFileRejections => _inbox.fileRejections;
+
+  int takeIncomingFileRejections() {
+    final count = _inbox.fileRejections.value;
+    _inbox.fileRejections.value = 0;
+    return count;
   }
 
-  void _sayErased() {
+  Future<void> acknowledgeEraseNotice(EraseNotice notice) async {
     if (_disposed) return;
-    final notice = installation.read(installationEraseProvider).takeNotice();
-    if (notice != null) _eraseNotice.value = notice;
+    final erase = installation.read(installationEraseProvider);
+    await erase.acknowledgeNotice(notice);
+    if (!_disposed && _eraseNotice.value == notice) _eraseNotice.value = null;
+  }
+
+  Future<void> _sayErased({EraseNotice? fallback}) async {
+    if (_disposed || state.stage == PhoneStage.eraseIncomplete) return;
+    try {
+      final notice = await installation
+          .read(installationEraseProvider)
+          .readNotice();
+      if (!_disposed) _eraseNotice.value = notice ?? fallback;
+    } on Object {
+      // The just-finished erase can still report its result in this process.
+      if (!_disposed) _eraseNotice.value ??= fallback;
+    }
   }
 
   /// «Try again» on the cover and in the repair: everything is read anew. A
   /// lock that could not be read does not touch the family that is open.
   Future<void> retry() async {
     if (installation.read(installationEraseProvider).departing) return;
-    await _rereadSecrets();
+    if (state.stage == PhoneStage.recognizing) return;
+    if (state.stage == PhoneStage.installationPending) {
+      _set(const PhoneState());
+      await _recognizeAndOpen();
+      return;
+    }
+    if (state.stage != PhoneStage.eraseIncomplete) await _rereadSecrets();
     if (state.stage case PhoneStage.eraseIncomplete || PhoneStage.repair) {
       await _closeFamily(drain: false);
       await _open();
-      _sayErased();
+      await _sayErased();
     }
   }
 
@@ -293,9 +332,7 @@ class PhoneController with WidgetsBindingObserver {
       return;
     } on Object {
       // The disk did not answer about the erase: nothing can be opened.
-      _set(
-        const PhoneState(stage: PhoneStage.repair, repair: PhoneRepair.family),
-      );
+      _set(const PhoneState(stage: PhoneStage.eraseIncomplete));
       return;
     }
     if (_disposed || opening != _opening) return;
@@ -407,9 +444,24 @@ class PhoneController with WidgetsBindingObserver {
   /// What a family can ask the phone.
   List<Override> _overridesOf(_Root root) => [
     familyRemovalProvider.overrideWithValue(removeOpenFamily),
+    familyRemovalPendingProvider.overrideWithValue(
+      () => root.entry?.state == FamilyEntryState.deleting,
+    ),
+    familyRemovalJournalProvider.overrideWithValue(() async {
+      final entry = root.entry;
+      if (entry == null) return null;
+      final saved = (await _index.operations()).removals[entry.root];
+      return saved != null && saved.isOf(entry) ? saved : null;
+    }),
     familyIndexPublicationProvider.overrideWithValue(publishIndex),
     groupActionsProvider.overrideWithValue(groups),
     groupJoinActionsProvider.overrideWithValue(join),
+    onIncomingCopyRejectedProvider.overrideWithValue(
+      _inbox.recordFileRejection,
+    ),
+    otherGroupsHaveKnownWebBeforeEraseProvider.overrideWithValue(
+      () => _storedGroupsHaveKnownWeb(exceptRoot: root.name),
+    ),
     onSyncRoundConfirmedProvider.overrideWithValue(() {
       if (root.entry case final entry?) join.forgetReturn(entry.localFamilyId);
       _clearSentGroupWork(root, confirmed: true);
@@ -845,6 +897,7 @@ class PhoneController with WidgetsBindingObserver {
   Future<EraseAllResult?> eraseAll() async {
     final erase = installation.read(installationEraseProvider);
     final several = installation.read(phoneGroupsProvider)?.hasSeveral ?? false;
+    final web = await _storedGroupsHaveKnownWeb();
     final result = await erase.leaveBeforeSweep(
       () async {
         final joinUnconfirmed = await join.stopForErase();
@@ -853,7 +906,7 @@ class PhoneController with WidgetsBindingObserver {
         final departure = await _leaveOthersForErase(includeCurrent: true);
         return EraseAllResult.of([departure], joinUnconfirmed: joinUnconfirmed);
       },
-      ifCut: (web: false, several: several),
+      ifCut: (web: web, several: several),
       after: (result) => result.notice(several: several),
     );
     try {
@@ -865,11 +918,48 @@ class PhoneController with WidgetsBindingObserver {
         return null;
       }
     }
-    // Whoever called says it from the result.
-    erase.takeNotice();
     installation.reloadState();
     await _open();
+    await _sayErased(fallback: result.notice(several: several));
     return result;
+  }
+
+  Future<bool> _storedGroupsHaveKnownWeb({String? exceptRoot}) async {
+    const patience = Duration(seconds: 1);
+    Future<bool> lookup() async {
+      final read = await _index.read();
+      if (read is! FamilyIndexValid) return true;
+      Future<bool> scan(FamilyIndexEntry entry) async {
+        try {
+          final root = _Root(entry);
+          return await families.withDeparture(
+            localFamilyId: root.localFamilyId,
+            overrides: _overridesOf(root),
+            within: patience,
+            leave: (family) => SyncController.hasKnownWebInStoredGroup(
+              family.read(familyStoreProvider),
+              family.read(generationStoreProvider),
+            ),
+          );
+        } on Object {
+          return true;
+        }
+      }
+
+      final scanned = await Future.wait([
+        for (final entry in read.index.entries)
+          if (entry.state != FamilyEntryState.erasing &&
+              entry.root != exceptRoot)
+            scan(entry),
+      ]);
+      return scanned.contains(true);
+    }
+
+    try {
+      return await lookup().timeout(patience, onTimeout: () => true);
+    } on Object {
+      return true;
+    }
   }
 
   // ------------------------------------------------------------- removal
@@ -930,12 +1020,30 @@ class PhoneController with WidgetsBindingObserver {
       await _remover.leave(
         entry,
         onlyHere: onlyHere,
+        activeSyncId: onlyHere
+            ? null
+            : () async =>
+                  (await family.read(familyStoreProvider).readSyncV2())?.syncId,
         exit: transferred
             ? null
             : family
                   .read(syncControllerProvider.notifier)
                   .stopSyncingForRemoval,
       );
+    } on Object {
+      try {
+        final saved = (await _index.operations()).removals[entry.root];
+        if (saved != null &&
+            saved.isOf(entry) &&
+            saved.phase == FamilyRemovalPhase.remote) {
+          family
+              .read(familyControllerProvider.notifier)
+              .pauseEditsForRemoval(false);
+        }
+      } on FamilyOperationsUnreadable {
+        // A decision may already be durable. Keep edits paused until we know.
+      }
+      rethrow;
     } finally {
       await _retell();
     }
@@ -1017,21 +1125,22 @@ class PhoneController with WidgetsBindingObserver {
 
   /// «Erase everything» asked for from a family. The inherited root starts
   /// again where it is; another root no longer exists.
-  Future<void> _afterErase() async {
+  Future<void> _afterErase(EraseNotice? notice) async {
     _tellGroups(null);
     if (_root.name == inheritedFamilyRoot) {
       // Nothing that was reading before the sweep ends after this.
       await _publishing;
       _unfinished = const {};
       join.release();
-      return;
+    } else {
+      _opening++;
+      _set(const PhoneState(stage: PhoneStage.opening));
+      await _unmounted();
+      await _closeFamily(drain: false);
+      await _publishing;
+      await _open();
     }
-    _opening++;
-    _set(const PhoneState(stage: PhoneStage.opening));
-    await _unmounted();
-    await _closeFamily(drain: false);
-    await _publishing;
-    await _open();
+    await _sayErased(fallback: notice);
   }
 
   /// Opens another group when the one that was open cannot be: from the

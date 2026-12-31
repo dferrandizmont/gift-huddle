@@ -526,6 +526,66 @@ void main() {
     expect(gate.view, isA<WebGateOpen>());
   });
 
+  test(
+    'a 503 leaves the vault locked and reports server unavailability',
+    () async {
+      var opens = 0;
+      h.worker.tamper = (method, uri, response) {
+        if (uri.path.endsWith('/open')) {
+          opens++;
+          return SyncResponse(503, const {}, Uint8List(0));
+        }
+        return response;
+      };
+      await gate.submitPin('123456');
+      expect(opens, 1);
+      expect(h.vault.status, VaultStatus.locked);
+      expect(
+        gate.view,
+        isA<WebGateUnlock>()
+            .having((v) => v.connectionError, 'connection', false)
+            .having((v) => v.wrongPin, 'wrong PIN', false)
+            .having((v) => v.serverUnavailable, 'server unavailable', true),
+      );
+      h.worker.tamper = null;
+      cooldown();
+      await gate.submitPin('123456');
+      expect(gate.view, isA<WebGateOpen>());
+    },
+  );
+
+  for (final (code, seconds) in [
+    ('row_counter_unavailable', 5),
+    ('storage_unavailable', 30),
+  ]) {
+    test('PIN unlock treats $code as temporary and keeps the vault', () async {
+      var opens = 0;
+      h.worker.tamper = (method, uri, response) {
+        if (!uri.path.endsWith('/open')) return response;
+        opens++;
+        return SyncResponse(503, {
+          'retry-after': '$seconds',
+        }, utf8.encode('{"error":"$code"}'));
+      };
+      final before = (await h.store.read()).toJson();
+      await gate.submitPin('123456');
+      expect(opens, 1);
+      expect(
+        gate.view,
+        isA<WebGateUnlock>()
+            .having((v) => v.retryAfter, 'wait', Duration(seconds: seconds))
+            .having((v) => v.serverUnavailable, 'server unavailable', true)
+            .having((v) => v.wrongPin, 'wrong PIN', false),
+      );
+      expect(h.vault.status, VaultStatus.locked);
+      expect((await h.store.read()).toJson(), before);
+      h.worker.tamper = null;
+      cooldown();
+      await gate.submitPin('123456');
+      expect(gate.view, isA<WebGateOpen>());
+    });
+  }
+
   test('a server error is not a connection error', () async {
     h.worker.tamper = (method, uri, response) {
       if (uri.path.endsWith('/open')) {

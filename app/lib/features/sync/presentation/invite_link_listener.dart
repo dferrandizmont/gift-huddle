@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../app/root_navigator.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/unsaved_forms.dart';
 import '../../lock/application/lock_gate_state.dart';
 
 import '../application/pairing_v2_controller.dart';
@@ -35,6 +36,10 @@ class InviteLinkListener extends ConsumerStatefulWidget {
 class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
   bool _scheduled = false;
   bool _joining = false;
+
+  /// La invitación por la que ya se preguntó con un formulario a medias: no se
+  /// repite la pregunta; espera a que el formulario se cierre.
+  String? _asked;
   late final _navigatorObserver = ref.read(rootNavigationProvider).observer;
 
   @override
@@ -85,6 +90,18 @@ class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
     if (navigator == null) {
       return;
     }
+    // Entrar en ella puede acabar cambiando de grupo, y lo escrito sin guardar
+    // se iría con este: antes se guarda o se descarta.
+    final forms = ref.read(unsavedFormsProvider);
+    final form = forms.pending;
+    if (form != null) {
+      if (!form.busy() && _asked != inviteId) {
+        _asked = inviteId;
+        unawaited(_settleForms(navigator.context, forms));
+      }
+      return;
+    }
+    _asked = null;
     ref.read(incomingInviteProvider.notifier).consume();
     _joining = true;
     final route = MaterialPageRoute<void>(
@@ -95,6 +112,17 @@ class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
       _joining = false;
       if (mounted) _retryWhenReady();
     });
+  }
+
+  Future<void> _settleForms(BuildContext context, UnsavedForms forms) async {
+    final settled = await settleUnsavedForms(
+      context,
+      forms,
+      body: AppLocalizations.of(context).inviteUnsavedBody,
+    );
+    if (!settled || !mounted) return;
+    _asked = null;
+    _retryWhenReady();
   }
 
   /// Este móvil ya está dentro, pero quizá ninguna vista de unirse lo va a
@@ -138,7 +166,11 @@ class _InviteLinkListenerState extends ConsumerState<InviteLinkListener> {
         _joinedWithoutScreen(next.assignedPersonId);
       }
     });
-    ref.listen<String?>(incomingInviteProvider, (_, _) => _retryWhenReady());
+    ref.listen<String?>(incomingInviteProvider, (_, next) {
+      // Volver a tocar el enlace vuelve a preguntar.
+      if (next != null) _asked = null;
+      _retryWhenReady();
+    });
     ref.listen(lockGateContentProvider, (_, _) => _retryWhenReady());
     return widget.child;
   }

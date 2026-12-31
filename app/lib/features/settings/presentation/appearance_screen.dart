@@ -14,6 +14,7 @@ import '../../../core/theme/accent_palette.dart';
 import '../../../core/theme/gift_status.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
+import '../../../core/theme/vispera.dart';
 import '../../../core/widgets/countdown_card.dart';
 import '../../../core/widgets/gift_row.dart';
 import '../../../core/widgets/regalos_switch.dart';
@@ -35,6 +36,12 @@ extension AccentIdL10n on AccentId {
     AccentId.rose => l10n.accentRose,
     AccentId.butter => l10n.accentButter,
   };
+}
+
+/// El nombre de lo elegido en «Color»: un color o «Víspera».
+extension AppearanceL10n on AppearanceSettings {
+  String colorName(AppLocalizations l10n) =>
+      vispera ? l10n.accentVispera : accent.label(l10n);
 }
 
 /// Ajustes › Apariencia: color, tema, temas de ocasión y vista previa.
@@ -63,18 +70,28 @@ class AppearanceScreen extends ConsumerWidget {
           children: [
             _ColorHeader(
               title: l10n.appearanceColorSection,
-              name: settings.accent.label(l10n),
+              name: settings.colorName(l10n),
             ),
             _AccentGrid(
-              selected: settings.accent,
+              selected: settings.vispera ? null : settings.accent,
               groupLabel: l10n.appearanceColorGroup,
               onSelected: (accent) {
-                if (accent != settings.accent) {
+                if (settings.vispera || accent != settings.accent) {
                   haptics.selection();
                 }
                 notifier.setAccent(accent);
               },
             ),
+            if (settings.visperaUnlocked)
+              _VisperaOption(
+                selected: settings.vispera,
+                onTap: () {
+                  if (!settings.vispera) {
+                    haptics.selection();
+                  }
+                  notifier.setVispera();
+                },
+              ),
           ],
         ),
       ),
@@ -287,7 +304,8 @@ class _AccentGrid extends StatelessWidget {
     required this.onSelected,
   });
 
-  final AccentId selected;
+  /// El color elegido; `null` con «Víspera» puesto.
+  final AccentId? selected;
   final String groupLabel;
   final ValueChanged<AccentId> onSelected;
 
@@ -318,6 +336,124 @@ class _AccentGrid extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
         child: Column(children: rows),
+      ),
+    );
+  }
+}
+
+/// «Víspera» en Apariencia, cuando ya está desbloqueado: su muestra (sus tres
+/// pasteles y el acento) y su nombre, en una fila propia bajo los colores,
+/// porque no es un color más sino un tema entero.
+class _VisperaOption extends StatelessWidget {
+  const _VisperaOption({required this.selected, required this.onTap});
+
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = RegalosTokens.of(context);
+    final l10n = AppLocalizations.of(context);
+    final motion = RegalosMotion.of(context);
+    final dark = t.isDark;
+    return Semantics(
+      container: true,
+      inMutuallyExclusiveGroup: true,
+      enabled: true,
+      checked: selected,
+      label: l10n.accentVispera,
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: RegalosShape.card,
+          child: AnimatedContainer(
+            key: const ValueKey<String>('vispera-option'),
+            duration: motion.duration(RegalosSprings.softDuration),
+            curve: motion.curve(RegalosCurves.soft),
+            constraints: const BoxConstraints(minHeight: 56),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: selected
+                  ? kVisperaAccent.surfaceOf(dark)
+                  : kVisperaAccent.surfaceOf(dark).withValues(alpha: 0),
+              border: Border.all(
+                color: selected ? kVisperaAccent.inkOf(dark) : t.separator,
+              ),
+              borderRadius: RegalosShape.card,
+            ),
+            child: Row(
+              children: [
+                const _VisperaSample(),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    l10n.accentVispera,
+                    style: t.styles.rowTitleCompact.copyWith(
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ),
+                Opacity(
+                  opacity: selected ? 1 : 0,
+                  child: StrokeIcon(
+                    AppIcons.check,
+                    color: kVisperaAccent.inkOf(dark),
+                    strokeWidth: 2.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// La muestra de «Víspera»: el fondo del tema, sus tres pasteles y una raya
+/// del acento.
+class _VisperaSample extends StatelessWidget {
+  const _VisperaSample();
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = RegalosTokens.of(context).isDark;
+    final neutral = dark ? kVisperaNeutralDark : kVisperaNeutralLight;
+    return Container(
+      width: 64,
+      height: 40,
+      padding: const EdgeInsets.all(5),
+      decoration: BoxDecoration(
+        color: neutral.bg,
+        border: Border.all(color: neutral.outline),
+        borderRadius: RegalosShape.chip,
+      ),
+      child: Column(
+        children: [
+          Expanded(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (i, pair) in kVisperaPeople.indexed) ...[
+                  if (i > 0) const SizedBox(width: 3),
+                  Expanded(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: pair.surfaceOf(dark),
+                        borderRadius: RegalosShape.hairline,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 4),
+          Container(height: 5, color: kVisperaAccent.inkOf(dark)),
+        ],
       ),
     );
   }

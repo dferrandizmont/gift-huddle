@@ -11,6 +11,49 @@ String newId() => _uuid.v4();
 /// Si al regalo todavía le falta comprarlo: es solo una idea o está decidido.
 bool needsBuying(Gift gift) => gift.status.index < GiftStatus.bought.index;
 
+/// Cuántos regalos hay, cuántos ya están comprados y cuántos son solo una
+/// idea. Una idea todavía no es una compra: «1 de 2 comprados» se dice sobre
+/// [purchases] y las ideas van aparte.
+class GiftCount {
+  /// Crea el recuento.
+  const GiftCount({
+    required this.bought,
+    required this.total,
+    required this.ideas,
+  });
+
+  /// Los comprados, llegados, envueltos o entregados.
+  final int bought;
+
+  /// Todos.
+  final int total;
+
+  /// Los que son solo una idea.
+  final int ideas;
+
+  /// Los que se compran: todos menos las ideas.
+  int get purchases => total - ideas;
+
+  /// Lo comprado, de 0 a 1, o `null` si no hay nada que comprar (sin barra).
+  double? get progress => purchases == 0 ? null : bought / purchases;
+}
+
+/// El recuento de [gifts].
+GiftCount countOf(Iterable<Gift> gifts) {
+  var bought = 0;
+  var total = 0;
+  var ideas = 0;
+  for (final gift in gifts) {
+    total++;
+    if (gift.status == GiftStatus.idea) {
+      ideas++;
+    } else if (gift.status.isBoughtOrLater) {
+      bought++;
+    }
+  }
+  return GiftCount(bought: bought, total: total, ideas: ideas);
+}
+
 /// Si el regalo está en casa y sin envolver.
 bool needsWrapping(Gift gift) => gift.status == GiftStatus.arrived;
 
@@ -37,7 +80,8 @@ class GiftFilter {
   /// Solo los que están en este estado.
   final GiftStatus? status;
 
-  /// Solo los que faltan por comprar.
+  /// Solo los que faltan por comprar: los decididos. Una idea todavía no es
+  /// una compra.
   final bool needsBuy;
 
   /// Solo los que faltan por envolver.
@@ -77,7 +121,8 @@ class GiftFilter {
     if (status != null && gift.status != status) {
       return false;
     }
-    if (needsBuy && !needsBuying(gift)) {
+    if (needsBuy &&
+        (gift.status == GiftStatus.idea || !needsBuying(gift))) {
       return false;
     }
     if (needsWrap && !needsWrapping(gift)) {

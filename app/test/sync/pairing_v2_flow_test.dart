@@ -160,6 +160,80 @@ void main() {
     expect((await aritz.view()).paired, isTrue);
   });
 
+  test('a committed mobile answer with a truncated reply is reused', () async {
+    final host = await PairingV2Host.start(
+      transport: client,
+      local: aritz,
+      lock: lock,
+      guestPerson: 'leo',
+      hostPicksPerson: true,
+    );
+    final guest = await PairingV2Guest.open(
+      transport: client,
+      inviteId: host.inviteId,
+      keys: await _keys(2),
+      deviceIdFor: (_, _) => 'leo-phone',
+    );
+    var answers = 0;
+    worker.tamper = (method, uri, reply) {
+      if (method == 'POST' && uri.path.endsWith('/answer')) {
+        answers++;
+        expect(reply.status, 201);
+        return SyncResponse(201, {}, Uint8List(0));
+      }
+      return reply;
+    };
+    await guest.answer(personId: 'leo');
+    final answered = (await host.poll())!;
+    expect(await guest.code(), answered.code);
+    guest.confirmCode();
+    await host.confirm(confirmedPersonId: 'leo');
+    expect((await guest.finish())?.identity.deviceId, 'leo-phone');
+    expect(answers, 1);
+  });
+
+  test(
+    'a committed reveal with a truncated reply can be confirmed once',
+    () async {
+      final host = await PairingV2Host.start(
+        transport: client,
+        local: aritz,
+        lock: lock,
+        guestPerson: 'leo',
+        hostPicksPerson: true,
+      );
+      final guest = await PairingV2Guest.open(
+        transport: client,
+        inviteId: host.inviteId,
+        keys: await _keys(2),
+        deviceIdFor: (_, _) => 'leo-phone',
+      );
+      await guest.answer(personId: 'leo');
+      final posts = <String>[];
+      var deletes = 0;
+      worker.tamper = (method, uri, reply) {
+        if (method == 'DELETE' && uri.path.endsWith('/${host.inviteId}')) {
+          deletes++;
+        }
+        if (method == 'POST') posts.add(uri.pathSegments.last);
+        if (method == 'POST' && uri.path.endsWith('/reveal')) {
+          expect(reply.status, 200);
+          return SyncResponse(200, {}, Uint8List(0));
+        }
+        return reply;
+      };
+      await expectLater(host.poll(), throwsA(isA<UnconfirmedWorkerError>()));
+      final answered = (await host.poll())!;
+      expect(await guest.code(), answered.code);
+      guest.confirmCode();
+      await host.confirm(confirmedPersonId: 'leo');
+      expect((await guest.finish())?.identity.deviceId, 'leo-phone');
+      expect(posts.where((route) => route == 'reveal'), hasLength(1));
+      expect(posts.where((route) => route == 'approve'), hasLength(1));
+      expect(deletes, 0);
+    },
+  );
+
   test('un anfitrión pendiente no guarda la ficha ni los avales', () async {
     await aritz.engine(client).ensureCreated();
     aritz.reg = (await changePerson(

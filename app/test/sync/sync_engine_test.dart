@@ -32,6 +32,7 @@ class _ControlledSyncTransport extends FakeSyncTransport {
 
   final sockets = <StreamController<SyncEvent>>[];
   Future<void> Function()? beforeNextGet;
+  int readAttempts = 0;
 
   @override
   Stream<SyncEvent> watch(SyncCredentials auth) {
@@ -45,6 +46,7 @@ class _ControlledSyncTransport extends FakeSyncTransport {
     SyncCredentials auth, {
     int? ifNoneMatch,
   }) async {
+    readAttempts++;
     final before = beforeNextGet;
     beforeNextGet = null;
     await before?.call();
@@ -604,6 +606,42 @@ void main() {
       },
     );
 
+    test('HTTP catches up when the socket never opens', () async {
+      await _withSyncTimers((time) async {
+        final transport = _ControlledSyncTransport(server);
+        final a = await SyncPhone.create(
+          server,
+          transport: transport,
+          monotonic: () => time.elapsed,
+        );
+        phones.add(a);
+        await a.createPairedFamily();
+        await a.sync.waitForCurrentSync();
+        await eventually(() => transport.sockets.isNotEmpty);
+        final reads = transport.readAttempts;
+        transport.getError = const SyncTransportException(
+          SyncFailure.rateLimited,
+          '429',
+          retryAfter: Duration(minutes: 3),
+        );
+        await transport.sockets.last.close();
+        time.elapse(const Duration(seconds: 55));
+        await a.sync.waitForCurrentSync();
+        expect(transport.readAttempts, reads + 1);
+        transport.getError = null;
+        time.elapse(const Duration(minutes: 2, seconds: 58));
+        expect(transport.readAttempts, reads + 1);
+        time.elapse(const Duration(seconds: 3));
+        await a.sync.waitForCurrentSync();
+        expect(transport.readAttempts, reads + 2);
+        final after = transport.readAttempts;
+        _lifecycle(AppLifecycleState.paused);
+        addTearDown(() => _lifecycle(AppLifecycleState.resumed));
+        time.elapse(const Duration(minutes: 10));
+        expect(transport.readAttempts, after);
+      });
+    });
+
     test(
       '500 ms sockets with hello keep the mobile reconnection backoff',
       () async {
@@ -716,37 +754,46 @@ void main() {
     );
 
     test('a WebSocket that opens and drops does not feed the rounds', () async {
-      final a = await newPhone(
-        timing: const SyncTiming(
-          debounce: Duration(milliseconds: 30),
-          backoff: [Duration(milliseconds: 80)],
-          watchBackoff: [
-            Duration(milliseconds: 50),
-            Duration(milliseconds: 100),
-            Duration(milliseconds: 200),
-            Duration(milliseconds: 400),
-          ],
-        ),
-      );
-      await a.createPairedFamily();
-      final syncId = await SyncKeys.syncId(a.family.familyKey!);
-      var opened = 0;
-      final flapping = Timer.periodic(const Duration(milliseconds: 5), (_) {
-        if (server.watchers(syncId) == 0) return;
-        opened++;
-        a.transport.dropSockets(syncId);
+      await _withSyncTimers((time) async {
+        final transport = _ControlledSyncTransport(server);
+        final a = await SyncPhone.create(
+          server,
+          transport: transport,
+          monotonic: () => time.elapsed,
+          timing: const SyncTiming(
+            debounce: Duration(milliseconds: 30),
+            backoff: [Duration(milliseconds: 80)],
+            watchBackoff: [
+              Duration(milliseconds: 500),
+              Duration(seconds: 1),
+              Duration(seconds: 2),
+              Duration(seconds: 4),
+            ],
+          ),
+        );
+        phones.add(a);
+        await a.createPairedFamily();
+        await a.sync.waitForCurrentSync();
+        expect(transport.sockets, hasLength(1));
+        for (final wait in [500, 1000, 2000, 4000, 4000]) {
+          final opened = transport.sockets.length;
+          transport.sockets.last.add(const SyncOpenEvent());
+          await transport.sockets.last.close();
+          time.elapse(Duration(milliseconds: wait - 1));
+          expect(transport.sockets, hasLength(opened));
+          time.elapse(const Duration(milliseconds: 1));
+          expect(transport.sockets, hasLength(opened + 1));
+        }
+        await transport.sockets.last.close();
+        // A local edit uploads with the socket waiting to reconnect.
+        final syncId = await SyncKeys.syncId(a.family.familyKey!);
+        final version = server.versionOf(syncId)!;
+        await a.putGift('g1', 'Con la red a saltos');
+        await eventually(
+          () => server.versionOf(syncId)! > version,
+          reason: 'subida',
+        );
       });
-      addTearDown(flapping.cancel);
-      await Future<void>.delayed(const Duration(seconds: 2));
-      // 50 + 100 + 200 + 400 + 400 + 400… Without the wait there are hundreds.
-      expect(opened, inInclusiveRange(4, 9));
-      // A change of this phone still leaves at once.
-      final version = server.versionOf(syncId)!;
-      await a.putGift('g1', 'Con la red a saltos');
-      await eventually(
-        () => server.versionOf(syncId)! > version,
-        reason: 'subida',
-      );
     });
 
     test('coming back to the app does not wait for the backoff', () async {

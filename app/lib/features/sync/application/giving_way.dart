@@ -7,27 +7,47 @@ import 'v2_family_lock.dart';
 /// What a round asks the server for with the family lock taken gives way to
 /// the person: seen from the round, the network was cut.
 ///
-/// Only for requests that can be repeated and do no harm if the server gets
-/// them late, because giving one up does not take it back: reads, the receipt
-/// of an invitation and the replacement of the recovery copy, which names the
-/// revision it replaces. Deleting a list or a recovery code, or creating
-/// anything, always waits for its answer.
+/// Only used for reads and journaled operations which can reconcile a lost
+/// response. Giving up a request does not take it back.
 const _gaveWay = SyncTransportException(
   SyncFailure.network,
   'somebody waits for the family',
 );
 
 /// [transport] for the requests made with [lock] taken.
-SyncV2Transport givingWay(SyncV2Transport transport, V2FamilyLock lock) {
-  if (transport is! SyncV2Client) return transport;
+SyncV2Transport givingWay(
+  SyncV2Transport transport,
+  V2FamilyLock lock, {
+  bool migration = false,
+  bool automaticRetirement = false,
+}) {
+  // A subclass can implement routes outside sendRequest.
+  if (transport is! SyncV2Client || transport.runtimeType != SyncV2Client) {
+    return transport;
+  }
   return SyncV2Client(
     base: transport.base,
     openSocket: transport.openSocket,
+    serverClock: transport.serverClock,
     sendRequest: (method, uri, {body, headers = const {}}) {
       Future<SyncResponse> send() =>
           transport.sendRequest(method, uri, body: body, headers: headers);
       final receipt = method == 'DELETE' && uri.path.endsWith('/checkpoint');
-      return method == 'GET' || receipt
+      final migrationWrite =
+          migration &&
+          (uri.pathSegments.contains('migration') ||
+              uri.path.endsWith('/capability') ||
+              (method == 'PUT' &&
+                  uri.pathSegments.length == 3 &&
+                  uri.pathSegments[1] == 'lists'));
+      final revoke =
+          migration && method == 'POST' && uri.path.endsWith('/revoke');
+      final retire =
+          automaticRetirement &&
+          method == 'DELETE' &&
+          uri.pathSegments.length == 3 &&
+          uri.pathSegments[1] == 'lists';
+      return method == 'GET' || receipt || migrationWrite || revoke || retire
           ? lock.whileNobodyWaits(send, gaveUp: _gaveWay)
           : send();
     },

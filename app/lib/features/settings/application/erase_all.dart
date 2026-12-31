@@ -59,6 +59,10 @@ enum EraseAllResult {
   }
 }
 
+/// Local lookup of browsers connected to groups outside the current session.
+final otherGroupsHaveKnownWebBeforeEraseProvider =
+    Provider<Future<bool> Function()?>((_) => null);
+
 /// «Borrar todo» de Ajustes: deja este móvil como recién instalado.
 ///
 /// [erase] saca antes el móvil de la sincronización de cada grupo, unos
@@ -80,10 +84,12 @@ class EraseAll {
 
   Future<EraseAllResult> _erase() async {
     final attemptRemote = hasServerCopy;
-    Future<EraseAllResult> leave() => _leave(attemptRemote);
     final erase = kIsWeb ? null : _ref.read(installationEraseProvider);
     final several = _ref.read(phoneGroupsProvider)?.hasSeveral ?? false;
-    final web = erase != null && attemptRemote && await _knowsWeb();
+    // Record what is known before contacting the service with any group's
+    // credentials. A local check without an answer leaves a possible web.
+    final web = erase != null && attemptRemote && await _mayHaveWeb(several);
+    Future<EraseAllResult> leave() => _leave(attemptRemote);
     final result = erase == null
         ? await leave()
         : await erase.leaveBeforeSweep(
@@ -94,22 +100,29 @@ class EraseAll {
     await _eraseLocal(
       syncAlreadyPaused: attemptRemote,
       consentRecorded: !kIsWeb,
+      notice: result.notice(several: several),
     );
-    // Whoever called says it from the result.
-    erase?.takeNotice();
     return result;
   }
 
   /// For what to say if the app closes while leaving. Not knowing in time must
   /// not hold up the erase.
-  Future<bool> _knowsWeb() async {
+  Future<bool> _mayHaveWeb(bool several) async {
     try {
-      return await _ref
-          .read(syncControllerProvider.notifier)
-          .hasKnownWebBeforeErase()
-          .timeout(const Duration(seconds: 1));
+      final family = _ref.read(familyStateProvider);
+      if (family == null) return true;
+      final current = _ref.read(syncControllerProvider.notifier);
+      final others = _ref.read(otherGroupsHaveKnownWebBeforeEraseProvider);
+      Future<bool> lookup() async =>
+          (family.hasFamily &&
+              await current.hasKnownWebBeforeErase(family.doc)) ||
+          (await others?.call() ?? several);
+      return await lookup().timeout(
+        const Duration(seconds: 1),
+        onTimeout: () => true,
+      );
     } on Object {
-      return false;
+      return true;
     }
   }
 
@@ -126,8 +139,10 @@ class EraseAll {
           _ref.read(syncControllerProvider.notifier).stopSyncingForErase,
         ),
         if (several)
-          if (_ref.read(groupActionsProvider) case final groups?)
-            _departure(groups.leaveOthersForErase),
+          switch (_ref.read(groupActionsProvider)) {
+            final groups? => _departure(groups.leaveOthersForErase),
+            null => Future.value(EraseRemoteDeparture.webUnconfirmed),
+          },
       ]);
     }
     return EraseAllResult.of(departures, joinUnconfirmed: await join ?? false);
@@ -139,7 +154,7 @@ class EraseAll {
     try {
       return await leave();
     } on Object {
-      return EraseRemoteDeparture.unconfirmed;
+      return EraseRemoteDeparture.webUnconfirmed;
     }
   }
 
@@ -188,6 +203,7 @@ class EraseAll {
   Future<void> _eraseLocal({
     bool syncAlreadyPaused = false,
     bool consentRecorded = false,
+    EraseNotice? notice,
   }) async {
     Object? failure;
     StackTrace? failureStack;
@@ -300,7 +316,7 @@ class EraseAll {
       if (!erasing) join?.goOn();
       Error.throwWithStackTrace(error, failureStack ?? StackTrace.current);
     }
-    await _ref.read(installationErasedProvider)?.call();
+    await _ref.read(installationErasedProvider)?.call(notice);
   }
 
   Future<Never> _reportIncomplete(Object? cause) async {
@@ -322,9 +338,8 @@ final reloadInstallationStateProvider = Provider<void Function()>(
 
 /// After «Erase everything»: a group with its own root has nowhere to start
 /// again, so the phone opens what a new one would. Null outside the phone.
-final installationErasedProvider = Provider<Future<void> Function()?>(
-  (ref) => null,
-);
+final installationErasedProvider =
+    Provider<Future<void> Function(EraseNotice?)?>((ref) => null);
 
 /// Shows the existing end-of-erase recovery screen on the phone.
 final installationEraseInterruptedProvider = Provider<Future<void> Function()?>(

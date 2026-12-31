@@ -47,6 +47,7 @@ class AppSyncV2Local
         SurpriseMigrationLocal,
         SurpriseMigrationProjectionLocal,
         RegistryRevisionLocal,
+        ProtectedScopeRevisionLocal,
         ProtectionSyncLocal,
         DeviceNameSyncLocal,
         RecoverySyncLocal,
@@ -268,6 +269,9 @@ class AppSyncV2Local
 
   @override
   Future<FamilyDoc?> readScope(String personId) => _store.readScope(personId);
+
+  @override
+  Future<String?> protectedScopeRevision() => _store.readSyncRevision();
 
   @override
   Future<void> saveScope(

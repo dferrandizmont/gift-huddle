@@ -225,9 +225,9 @@ class RepartoPersonSheet extends ConsumerWidget {
                                       ExcludeSemantics(
                                         child: DecoratedBox(
                                           decoration: BoxDecoration(
-                                            color: groups[i].theme.mark(
-                                              dark: t.isDark,
-                                            ),
+                                            color: t
+                                                .occasionLook(groups[i].theme)
+                                                .mark(dark: t.isDark),
                                             shape: BoxShape.circle,
                                           ),
                                           child: const SizedBox.square(

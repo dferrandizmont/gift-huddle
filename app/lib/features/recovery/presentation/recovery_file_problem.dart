@@ -39,6 +39,9 @@ enum RecoveryFileProblemKind {
   /// Hay otra operación de fichero en marcha.
   busy,
 
+  /// Lo elegido es una copia para otro móvil, que no recupera nada.
+  exchangeCopy,
+
   /// Un error de la recuperación de siempre ([RecoveryFileProblem.inner]).
   recovery,
 }
@@ -75,6 +78,10 @@ RecoveryFileProblem? recoveryFileProblemOf(Object error) {
       switch (error) {
         case RecoveryFileFlowError.cancelled:
           return null;
+        case RecoveryFileFlowError.exchangeCopy:
+          return const RecoveryFileProblem(
+            RecoveryFileProblemKind.exchangeCopy,
+          );
         case RecoveryFileFlowError.busy:
           return const RecoveryFileProblem(RecoveryFileProblemKind.busy);
         case RecoveryFileFlowError.hasFamily:
@@ -136,6 +143,7 @@ String recoveryFileProblemTitle(
     l10n.recoveryFileProblemNotCurrentTitle,
   RecoveryFileProblemKind.hasFamily => l10n.recoveryFileProblemHasFamilyTitle,
   RecoveryFileProblemKind.busy => l10n.recoveryProblemBusyTitle,
+  RecoveryFileProblemKind.exchangeCopy => l10n.recoveryFileProblemCopyTitle,
   RecoveryFileProblemKind.recovery => recoveryProblemTitle(
     l10n,
     problem.inner ?? RecoveryProblem.other,
@@ -160,6 +168,7 @@ String recoveryFileProblemBody(
     l10n.recoveryFileProblemNotCurrentBody,
   RecoveryFileProblemKind.hasFamily => l10n.recoveryFileProblemHasFamilyBody,
   RecoveryFileProblemKind.busy => l10n.recoveryProblemBusyBody,
+  RecoveryFileProblemKind.exchangeCopy => l10n.recoveryFileProblemCopyBody,
   RecoveryFileProblemKind.recovery => recoveryProblemBody(
     l10n,
     problem.inner ?? RecoveryProblem.other,

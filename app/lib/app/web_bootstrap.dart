@@ -13,12 +13,14 @@ import '../core/motion/pop_in.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/accent_palette.dart';
 import '../core/theme/regalos_tokens.dart';
+import '../core/theme/vispera.dart';
 import '../core/sync/envelope.dart';
 import '../features/family/application/family_controller.dart';
 import '../features/family/application/protection_providers.dart'
     show screenRegistryViewProvider;
 import '../features/family/data/device_keys_store.dart';
 import '../features/family/data/family_store.dart';
+import '../features/settings/application/appearance_provider.dart';
 import '../features/sync/application/sync_controller.dart';
 import '../features/sync/data/sync_config.dart';
 import '../features/sync/data/sync_endpoint.dart';
@@ -87,7 +89,8 @@ class WebBootstrap extends StatefulWidget {
 }
 
 class _WebBootstrapState extends State<WebBootstrap> {
-  late SharedPreferences _preferences;
+  SharedPreferences? _loaded;
+  SharedPreferences get _preferences => _loaded!;
   WebGateController? _gate;
   _StartupProblem? _startupProblem;
   bool _initializing = false;
@@ -175,11 +178,14 @@ class _WebBootstrapState extends State<WebBootstrap> {
     final vault = VaultService(
       store: store,
       // Forgetting this computer also forgets the dismissed notice.
-      onForgotten: () => unawaited(
-        _preferences
-            .remove(kWebSecretsSharedNoticeSeenKey)
-            .catchError((Object _) => false),
-      ),
+      onForgotten: () {
+        unawaited(
+          _preferences
+              .remove(kWebSecretsSharedNoticeSeenKey)
+              .catchError((Object _) => false),
+        );
+        unawaited(hideVispera(_preferences).catchError((Object _) {}));
+      },
       guard: GuardClient(
         base: Uri.parse(kSyncHost),
         send: (method, uri, {body, headers = const {}}) =>
@@ -222,6 +228,8 @@ class _WebBootstrapState extends State<WebBootstrap> {
       createContainer: _createContainer,
       disposeContainer: _disposeContainer,
       candidateChanged: _candidateChanged,
+      engineStateChanged: () =>
+          _sessionContainer?.invalidate(webDeviceStateProvider),
     );
   }
 
@@ -245,7 +253,7 @@ class _WebBootstrapState extends State<WebBootstrap> {
       final preferences =
           widget.preferences ?? await SharedPreferences.getInstance();
       if (!mounted) return;
-      _preferences = preferences;
+      _loaded = preferences;
       SyncRoutes.useStore(PrefsSyncRouteStore(preferences));
       final gate =
           widget.gateFactory?.call(
@@ -405,6 +413,15 @@ class _WebBootstrapState extends State<WebBootstrap> {
         child: RegalosApp(webSession: true, versionCheck: _version),
       );
     }
+    // Antes de abrir la sesión no se conoce la apariencia elegida en la
+    // familia: la puerta va en su color y sigue al sistema, como la app recién
+    // instalada. Solo «Víspera», que es de este navegador, se respeta aquí.
+    final stored = switch (_loaded) {
+      final prefs? => readAppearance(prefs),
+      null => null,
+    };
+    final vispera = stored?.vispera ?? false;
+    final accent = vispera ? kVisperaAccent : AccentId.rose.palette;
     return MaterialApp(
       // El nombre de la marca no se traduce: así `document.title` lo lleva
       // desde el primer fotograma, antes de que carguen los textos.
@@ -416,11 +433,9 @@ class _WebBootstrapState extends State<WebBootstrap> {
         GlobalCupertinoLocalizations.delegate,
       ],
       supportedLocales: AppLocalizations.supportedLocales,
-      theme: buildTheme(AccentId.rose.palette, Brightness.light),
-      // Antes de abrir la sesión aún no se conoce la apariencia elegida en la
-      // familia: se sigue la del sistema, como hace la app al instalarse.
-      darkTheme: buildTheme(AccentId.rose.palette, Brightness.dark),
-      themeMode: ThemeMode.system,
+      theme: buildTheme(accent, Brightness.light),
+      darkTheme: buildTheme(accent, Brightness.dark),
+      themeMode: vispera ? stored!.themeMode : ThemeMode.system,
       // El teclado del PIN va abajo: el aviso de versión nueva, arriba.
       builder: _version == null
           ? null

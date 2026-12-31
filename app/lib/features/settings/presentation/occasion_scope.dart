@@ -20,7 +20,7 @@ class OccasionScope extends ConsumerWidget {
     if (!settings.occasionThemes) return child;
     return Theme(
       data: buildTheme(
-        settings.accent.palette,
+        settings.palette,
         Theme.of(context).brightness,
         occasion: occasion,
       ),

@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/layout/pane_scope.dart';
+import '../../../core/layout/pane_selection.dart';
 import '../../../core/motion/sheet_motion.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/theme/regalos_tokens.dart';
@@ -14,6 +17,7 @@ import '../../../core/widgets/settings_row.dart';
 import '../../../core/widgets/sheet_parts.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../core/sync/envelope.dart' show parseShared;
+import '../../family/application/family_controller.dart';
 import '../../groups/application/groups_view_provider.dart';
 import '../../groups/presentation/group_flows.dart';
 import '../application/incoming_share.dart' show listIdOfCopy;
@@ -23,9 +27,9 @@ import 'share_dialogs.dart';
 import 'share_error_text.dart';
 import '../../../core/widgets/close_route.dart';
 
-/// Ajustes › Copia de seguridad: guardar la lista en un fichero `.gifthuddle`
-/// cifrado y recuperarla (lo que antes eran «Enviar cambios» y «Pegar
-/// cambios» de Compartir).
+/// Ajustes › Copia para otro móvil: guardar la lista en un fichero
+/// `.gifthuddle` cifrado y abrirlo en otro (lo que antes eran «Enviar cambios»
+/// y «Pegar cambios» de Compartir).
 ///
 /// La copia va cifrada y no lleva ninguna clave en claro: solo se abre en un
 /// móvil que ya esté conectado, y la pantalla lo dice. Sin la marca del
@@ -37,6 +41,18 @@ class BackupScreen extends ConsumerWidget {
 
   void _say(BuildContext context, String text) {
     showRegalosSnackBar(context, SnackBar(content: Text(text)));
+  }
+
+  /// En dos paneles cambia el detalle, con su fila elegida; en el móvil se
+  /// abre encima y «atrás» vuelve aquí.
+  void _openRecovery(BuildContext context, WidgetRef ref) {
+    const path = '/settings/recovery';
+    if (PaneScope.roleOf(context) == PaneRole.detail) {
+      ref.read(paneSelectionProvider).choose(PaneTab.settings, 'recovery');
+      context.go(path);
+    } else {
+      unawaited(context.push(path));
+    }
   }
 
   Future<void> _save(BuildContext context, WidgetRef ref) async {
@@ -75,12 +91,23 @@ class BackupScreen extends ConsumerWidget {
       return;
     }
     try {
+      final copy = parseShared(text);
+      final listId = listIdOfCopy(copy);
       if (ref.read(hasSeveralGroupsProvider)) {
-        final copy = parseShared(text);
-        await importIntoGroup(context, ref, copy, listIdOfCopy(copy));
+        await importIntoGroup(context, ref, copy, listId);
         return;
       }
-      final summary = await ref.read(shareServiceProvider).importFromText(text);
+      // La de otra lista se rechaza sin preguntar nada.
+      final own = ref.read(familyControllerProvider).value?.identity?.listId;
+      if (own == listId && !await confirmCopyMerge(context)) {
+        return;
+      }
+      if (!context.mounted) {
+        return;
+      }
+      final summary = await ref
+          .read(shareServiceProvider)
+          .importEnvelopeBytes(copy);
       if (context.mounted) {
         await showImportSummaryDialog(context, summary);
       }
@@ -117,6 +144,8 @@ class BackupScreen extends ConsumerWidget {
                       : context.go('/settings'),
                 ),
               ),
+              // Primero lo que esta copia no hace: quien teme perder el móvil
+              // va al código de recuperación (ADR 0004).
               StaggerItem(
                 index: 0,
                 dy: 10,
@@ -125,6 +154,21 @@ class BackupScreen extends ConsumerWidget {
                   decoration: BoxDecoration(
                     border: Border(top: BorderSide(color: t.separator)),
                   ),
+                  child: SettingsRow(
+                    icon: SettingsIcons.key,
+                    title: l10n.settingsRecovery,
+                    hint: l10n.backupRecoveryHint,
+                    onTap: () => _openRecovery(context, ref),
+                  ),
+                ),
+              ),
+              StaggerItem(
+                index: 1,
+                dy: 10,
+                // Separada de la recuperación solo por aire: con otra línea
+                // encima de la suya quedaba una franja vacía.
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 20),
                   child: Column(
                     children: [
                       Builder(
@@ -145,11 +189,8 @@ class BackupScreen extends ConsumerWidget {
                   ),
                 ),
               ),
-              // ADR 0004 (R-b y R-c): aquí irá el grupo «Para un móvil
-              // nuevo» con la fila «Código de recuperación» y su hoja.
-              // Oculto hasta que funcione.
               StaggerItem(
-                index: 1,
+                index: 2,
                 dy: 10,
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
@@ -164,7 +205,7 @@ class BackupScreen extends ConsumerWidget {
   }
 }
 
-/// La hoja «Recuperar una copia»: pegar desde el portapapeles y cómo se abre
+/// La hoja «Abrir una copia»: pegar desde el portapapeles y cómo se abre
 /// un fichero. Devuelve `true` si se elige pegar.
 class _RestoreSheet extends StatelessWidget {
   const _RestoreSheet();

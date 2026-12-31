@@ -18,6 +18,7 @@ import '../../settings/application/erase_all.dart'
 import '../../web_device/application/web_app_provider.dart';
 import '../data/recovery_transport.dart';
 import '../data/sync_config.dart';
+import '../data/sync_request_limits.dart';
 import '../data/sync_transport_common.dart';
 import '../data/sync_transport_v2.dart';
 import '../domain/sync_status.dart';
@@ -46,10 +47,27 @@ final recoveryTransportProvider = Provider<RecoveryTransport?>((ref) {
   if (!ref.watch(recoverySupportedProvider)) return null;
   final base = ref.watch(syncTransportProvider);
   if (base is! BaseSyncTransport) return null;
+  final limits = ref.watch(syncRequestLimitsProvider);
   return RecoveryClient(
     base: base.endpoint.base,
-    sendRequest: (method, uri, {body, headers = const {}}) =>
-        base.send(method, uri, body: body, headers: headers),
+    sendRequest: (method, uri, {body, headers = const {}}) async {
+      try {
+        return await limits.send(
+          base.send,
+          method,
+          uri,
+          body: body,
+          headers: headers,
+        );
+      } on SyncTransportException catch (error) {
+        if (error.failure != SyncFailure.rateLimited) rethrow;
+        throw RecoveryTransportException(
+          429,
+          'rate_limited',
+          retryAfter: error.retryAfter,
+        );
+      }
+    },
   );
 });
 
@@ -121,7 +139,7 @@ Future<void> resumeRecoveryBeforeFamily(Ref ref) async {
 }
 
 /// With [givesWay], the upkeep that nobody asked for gives way to somebody who
-/// waits for the family. A code that is being created or changed never does.
+/// waits for the family. Code creation and rotation keep their exclusive turn.
 Future<RecoveryMaintenance?> recoveryMaintenanceWithinLock(
   Ref ref, {
   bool givesWay = false,

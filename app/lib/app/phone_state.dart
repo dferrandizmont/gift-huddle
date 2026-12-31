@@ -10,6 +10,9 @@ enum PhoneStage {
   /// nobody may read a secret, not even the lock.
   recognizing,
 
+  /// iOS installation recognition or its verified keychain wipe must retry.
+  installationPending,
+
   /// Reading the index and loading the family, covered.
   opening,
 
@@ -108,6 +111,12 @@ LockGateContent phoneGateContent(Ref ref) {
     phoneStateProvider.select((s) => (stage: s.stage, gate: s.gate)),
   );
   if (phone.stage == PhoneStage.recognizing) return LockGateContent.loading;
+  if (phone.stage == PhoneStage.installationPending) {
+    return LockGateContent.error;
+  }
+  if (phone.stage == PhoneStage.eraseIncomplete) {
+    return LockGateContent.eraseIncomplete;
+  }
   final open = phone.stage == PhoneStage.open;
   return lockGateContent(
     lock: ref.watch(lockControllerProvider),
@@ -115,6 +124,5 @@ LockGateContent phoneGateContent(Ref ref) {
         phone.stage == PhoneStage.opening || (open && phone.gate.loading),
     hasFamily: open && phone.gate.hasFamily,
     recoveryHeld: phone.gate.recoveryHeld,
-    eraseIncomplete: phone.stage == PhoneStage.eraseIncomplete,
   );
 }

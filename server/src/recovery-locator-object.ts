@@ -59,14 +59,24 @@ export class RecoveryLocatorObject extends DurableObject<Env> {
     });
   }
 
-  async retire(sid: string, reservationId: string): Promise<void> {
+  async retire(sid: string, reservationId: string, deadline: number | null = Date.now() + LIST_TTL_MS): Promise<void> {
     await this.ctx.blockConcurrencyWhile(async () => {
       const row = await this.read();
-      if (row?.state === "retired") return;
-      if (row && (row.sid !== sid || row.reservationId !== reservationId)) return;
-      const retiredUntil = Date.now() + LIST_TTL_MS;
-      await this.ctx.storage.put("locator", { state: "retired", alarmAt: retiredUntil, retiredUntil } satisfies Locator);
-      await this.ctx.storage.setAlarm(retiredUntil);
+      const now = Date.now();
+      // Old queue records have no timestamp. They can still retire a matching
+      // reservation, but an empty locator may already have expired.
+      if (!row && (deadline === null || deadline <= now)) return;
+      if (row?.state === "retired" || (row && (row.sid !== sid || row.reservationId !== reservationId))) return;
+      const retiredUntil = deadline ?? now + LIST_TTL_MS;
+      await this.ctx.storage.transaction(async (txn) => {
+        if (retiredUntil <= now) {
+          await txn.delete("locator");
+          await txn.deleteAlarm();
+        } else {
+          await txn.put("locator", { state: "retired", alarmAt: retiredUntil, retiredUntil } satisfies Locator);
+          await txn.setAlarm(retiredUntil);
+        }
+      });
     });
   }
 
@@ -79,7 +89,7 @@ export class RecoveryLocatorObject extends DurableObject<Env> {
       const ns = euNamespace(this.env.LISTS_V2, this.env);
       const state = await ns.get(ns.idFromName(row.sid)).recoveryReconcile(row.reservationId);
       if (state === "linked") await this.confirm(row.sid, row.reservationId);
-      else if (state === "retired") await this.retire(row.sid, row.reservationId);
+      else if (state === "retired") await this.retire(row.sid, row.reservationId, null);
     } catch {
       // An unavailable list cannot authorize releasing a reservation.
     }

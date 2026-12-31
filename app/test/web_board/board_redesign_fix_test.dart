@@ -131,7 +131,7 @@ void main() {
         final card = find.byType(BoardOccasionCard).first;
         final label = tester.getSemantics(card).label;
         expect(label, contains('días'));
-        expect(label, matches(RegExp(r'\d+ de \d+ comprados|Sin regalos')));
+        expect(label, matches(RegExp(r'\d+ de \d+ comprados?|Sin regalos')));
       },
       size: const Size(1440, 920),
       overrides: _web(),

@@ -5,7 +5,7 @@ documented in [the server README](../README.md#operator-storage-occupancy-and-se
 
 ## Shared maintenance rules
 
-Every route, including `GET /storage-occupancy` and `POST /apply-retention`,
+Every route, including `GET /storage-occupancy` and `POST /inspect-retention`,
 requires the exact `Host: 127.0.0.1:8791` and rejects any `Origin` header.
 Run the CLI against the configured loopback address and port.
 
@@ -37,12 +37,12 @@ here has been run against production. No application route, cron, new Durable
 Object namespace or migration is added. Do not publish a maintenance route.
 
 `wrangler.toml` binds only existing classes in `gift-huddle-sync`.
-The sweep's two namespaces are selected with `.jurisdiction("eu")` before `idFromString`;
+The sweep selects each namespace with `.jurisdiction("eu")` before `idFromString`;
 these are **Durable Object IDs from the API**, not sync IDs/recovery IDs and not
 names to pass to `idFromName`. Wrong namespace/jurisdiction IDs are rejected by
 the platform. The maintenance HTTP handler belongs only to this separate
 unrouted Worker, used through the operator's authenticated remote dev session.
-It is not an HTTP method on either Durable Object or on the sync service.
+The sync service exposes no HTTP route for the sweep.
 
 ## Effect and limits
 
@@ -53,11 +53,16 @@ It is not an HTTP method on either Durable Object or on the sync service.
   Old undated ones get the same 400 days; dated ones keep their deadline.
 - Old revoked writers that still have encrypted secret-gift blocks receive a
   fixed 30-day grace from this wake. Existing graces are never extended.
-- Live list alarms use their existing retention deadlines. This call does not
-  refresh activity, count requests, alter credentials, change live content or
-  versions, or notify clients. It does not drain live lists' release queues.
-  A list already expired/malformed follows exactly the usual first-wake
-  retirement, including erasure and durable release reconciliation.
+- Live list alarms use the original activity and fixed invitation deadlines.
+  When old metadata rounded the list's hour down, the sweep recovers the
+  already-recorded activity hour. It issues no client request, writes no new
+  activity, sends no notification and drains no live release queue. The list
+  alarm performs ordinary expiry. The sweep itself never retires a list with
+  live metadata. **A state row the Worker cannot read is retired and its
+  server-side content is erased.** The retirement marker stays for 400 days.
+- Historical network references are moved out of the legacy report queue.
+  Expired or unreadable sealed references are removed. A failed quota service
+  leaves unsettled reports available for retry on the next alarm or request.
 - Current objects retain their data and deadlines; empty objects stay empty.
   Repeating any call after a timeout is safe. Normal alarms perform the later
   deletion. New objects created after the inventory already use current rules.
@@ -71,27 +76,41 @@ into commands, files, terminal output or tickets.
 
 1. Deploy the reviewed `gift-huddle-sync` version through the normal authorized
    release procedure. Confirm the account and the **existing namespace IDs** for
-   `ListV2Object` and `RecoveryLocatorObject` in that script. Do not use a preview,
-   v1 or another account's namespace. No maintenance deploy is needed.
+   `ListV2Object` and `RecoveryLocatorObject` in that script. Include
+   `LimiterV2Object` to sweep historical daily IP counters. Do not use a preview,
+   v1 or another account's namespace. Use the remote dev session in step 4
+   for maintenance. The only maintenance deployment is the authorized,
+   unrouted Worker in the fallback procedure below.
 2. The maintainer supplies `CLOUDFLARE_API_TOKEN` in the process environment through
    their usual secure mechanism. Listing needs account-scoped Workers Scripts
-   read access. From `server/`, run (substitute the three non-secret IDs and a
-   private absolute output path):
+   read access. From `server/`, run with the applicable IDs and a private
+   absolute output path:
 
    ```sh
-   node scripts/list-do-objects.mjs ACCOUNT_ID LISTS_NAMESPACE_ID RECOVERIES_NAMESPACE_ID /private/path/retention-objects.json
+   node scripts/list-do-objects.mjs ACCOUNT_ID LISTS_NAMESPACE_ID RECOVERIES_NAMESPACE_ID /private/path/retention-objects.json LIMITERS_NAMESPACE_ID
    ```
 
    This uses only paginated `GET /accounts/:account/workers/durable_objects/namespaces/:ns/objects`
    with `limit=1000` and `result_info.cursors.after` (also accepts the legacy
    `result_info.cursor`). It includes objects without stored data, deduplicates
-   IDs and detects a repeating cursor. There are no automatic retries. Both
+   IDs and detects a repeating cursor. The final limiter ID is optional for
+   older inventories and sweeps limited to lists and recovery locators.
+   There are no automatic retries. All
    listings must finish before output is created; an existing file is never
    overwritten. On failure, fix API access/network first and choose a new output
    path if a file was partially written by the filesystem. No sweep has started.
-3. Review the inventory's account, script, EU jurisdiction, namespace IDs and
-   counts. Preserve this file unchanged until the sweep finishes. Enumeration
-   is read-only. It is not a transactional snapshot; run in a quiet window.
+3. Before opening the listener, run the local count.
+
+   ```sh
+   node maintenance/run-retention.mjs /private/path/retention-objects.json --dry-run
+   ```
+
+   Expect `Dry run: N objects (ListV2Object=L, RecoveryLocatorObject=R, LimiterV2Object=I)`.
+   The command reads the inventory and prints counts. It opens no connection
+   and writes no file. Match the counts and namespace IDs to the intended
+   account, script and EU jurisdiction. Keep the file unchanged for the rest
+   of the run. The inventory is a read-only enumeration taken at one point
+   during ongoing operation.
 4. Authenticate Wrangler for the same account using the maintainer's normal secure
    mechanism (a read-only listing token alone cannot create a remote dev
    session). From `server/`, start this separate Worker:
@@ -100,14 +119,47 @@ into commands, files, terminal output or tickets.
    pnpm exec wrangler dev --config maintenance/wrangler.toml --remote --ip 127.0.0.1 --port 8791
    ```
 
+   Expect Wrangler to listen on `127.0.0.1:8791` with the four external
+   bindings. From the second terminal, check the read-only ledger route:
+
+   ```sh
+   curl --fail-with-body http://127.0.0.1:8791/storage-occupancy
+   ```
+
+   Expect HTTP 200 and JSON with `reservedBytes`, `ceilingBytes`, `percent`
+   and `alert`. If it fails, stop and follow the fallback below.
    No token is a Worker variable or request body. Keep Wrangler's authenticated
    preview/session credentials private. `workers_dev=false`,
    `preview_urls=false`, empty routes and no scheduled trigger prevent a
-   published maintenance endpoint. Do not add routes or deploy a dev proxy.
-5. In another terminal, from `server/`, invoke the loopback listener:
+   published maintenance endpoint. The fallback keeps the relay local and
+   deploys only the unrouted maintenance Worker.
+
+   For the rehearsal, count unreadable list states before applying any item.
 
    ```sh
-   node maintenance/run-retention.mjs /private/path/retention-objects.json
+   node maintenance/run-retention.mjs /private/path/retention-objects.json --inspect
+   ```
+
+   Expect `Retention inspection: U unreadable states in L list objects`.
+   The command uses the same inventory and listener, sends only list IDs,
+   and reads state without touching data, counters, activity or alarms.
+   The count covers list rows this version cannot read. It excludes empty
+   objects and retirement markers, old or current. The sweep keeps the
+   content of those rows, but an ordinary request or alarm still retires
+   them. Record the count and investigate anything other than 0 before
+   step 5. The inventory and inspection can differ from the
+   eventual sweep as requests and alarms continue to run.
+5. From `server/` in the second terminal, apply a single item first. For an
+   empty inventory skip directly to completion.
+
+   ```sh
+   node maintenance/run-retention.mjs /private/path/retention-objects.json 0 --limit 1
+   ```
+
+   Expect `Completed 1/N`. Continue from offset 1.
+
+   ```sh
+   node maintenance/run-retention.mjs /private/path/retention-objects.json 1
    ```
 
    The entire inventory is validated before the first request. Each request
@@ -116,16 +168,17 @@ into commands, files, terminal output or tickets.
    alone are printed, never IDs or remote exceptions. Other paths/methods,
    non-JSON requests, oversized bodies and invalid batches are rejected. There
    is no CORS handler. The invoker only contacts `127.0.0.1:8791`.
-6. If a batch fails, execution stops immediately without automatic retries.
-   Fix the problem and reuse the **same unchanged inventory**, passing the
-   reported zero-based start offset:
+6. To pause, press Ctrl+C in the runner terminal. Use the last `Completed X/N`
+   as the next offset, or 0 if no batch completed. If the runner reports
+   `Stopped. Resume with start offset X`, use that offset. After addressing
+   the failure, reuse the **same unchanged inventory**.
 
    ```sh
    node maintenance/run-retention.mjs /private/path/retention-objects.json START_OFFSET
    ```
 
-   Offset order is every list ID in inventory order followed by every locator
-   ID. If the response was lost, the offset points to the start of the uncertain
+   Offset order is lists, recovery locators, then limiters, keeping the order
+   from the inventory in each group. If the response was lost, the offset points to the start of the uncertain
    batch, so some calls repeat without extending any deadline. Offset 0 also
    safely repeats the entire sweep. Do not regenerate/reorder the inventory
    when resuming. Record the final `Completed N/N` count in the release record
@@ -151,18 +204,97 @@ This verifies cross-script RPC locally, **not a live Cloudflare remote dev
 session**. Plain `wrangler dev --local` does not operate on production objects;
 in this pinned version the DO binding schema does not accept `remote=true`.
 Do not silently replace `--remote` with local mode or add that flag to bindings.
-If Cloudflare rejects external RPC in remote preview, stop. The safest fallback
-is an explicitly authorized temporary deployment of this same **unrouted**
-maintenance Worker, invoked by a separate operator dev Worker through a private
-service binding. External DO RPC then runs in the normal deployed runtime; the
-sync service and DOs still gain no HTTP route. That fallback needs separate
-review/configuration and has not been deployed or exercised here. Do not fall
-back to a public admin endpoint or expose DO storage.
+If remote preview rewrites the host or rejects the external DO calls, stop it
+with Ctrl+C and retain the inventory and offset. With explicit operational
+authorization, deploy this same **unrouted** Worker and reach it through a
+remote service binding from a local-only relay. External DO RPC then runs in
+the normal deployed runtime. The sync service and DOs gain no new routes.
 
-Local checks, always through the shared queue:
+1. Deploy the unrouted Worker from `server/`.
+
+   ```sh
+   pnpm exec wrangler deploy --config maintenance/wrangler.toml
+   ```
+
+   Expect `gift-huddle-retention-maintenance` in the same account with the
+   four external bindings and no HTTP triggers. If it has an older route in
+   the account, stop before invoking it.
+2. In a private scratch directory outside the checkout, create these two files.
+   The relay requires a local request and forwards to a fixed host and private
+   service binding.
+
+   `relay.toml`
+
+   ```toml
+   name = "gift-huddle-retention-relay"
+   main = "relay.mjs"
+   compatibility_date = "2026-10-01"
+   workers_dev = false
+   preview_urls = false
+   routes = []
+
+   [[services]]
+   binding = "MAINTENANCE"
+   service = "gift-huddle-retention-maintenance"
+   remote = true
+   ```
+
+   `relay.mjs`
+
+   ```js
+   export default {
+     fetch(request, env) {
+       const host = "127.0.0.1:8791";
+       if (request.headers.get("Host") !== host || request.headers.has("Origin")) {
+         return new Response(null, { status: 403 });
+       }
+       const headers = new Headers(request.headers);
+       headers.set("Host", host);
+       return env.MAINTENANCE.fetch(new Request(
+         `http://${host}${new URL(request.url).pathname}`,
+         { method: request.method, headers, body: request.body, redirect: "error" },
+       ));
+     },
+   };
+   ```
+
+3. Start the relay from `server/` and check its ledger access.
+
+   ```sh
+   pnpm exec wrangler dev --config /private/path/relay.toml --ip 127.0.0.1 --port 8791
+   curl --fail-with-body http://127.0.0.1:8791/storage-occupancy
+   ```
+
+   Run `curl` in the second terminal. Expect the same HTTP 200 and ledger
+   fields. Here `remote = true` belongs to the **service** binding. The relay
+   stays in local dev. Stop if the ledger check fails. Resume with the same
+   inventory and offset from step 6. Run `--inspect` to check the read-only
+   list RPC or repeat the rehearsal. Use `--limit 1` first when applying.
+4. At `Completed N/N`, stop the relay and remove the temporary deployed Worker.
+
+   ```sh
+   pnpm exec wrangler delete --config maintenance/wrangler.toml --name gift-huddle-retention-maintenance
+   ```
+
+   Expect confirmation for that exact Worker. Remove the relay files and
+   follow step 7 for the inventory. Neither remote procedure has been exercised
+   against Cloudflare in this checkout.
+
+## Rollback and local checks
+
+The previous Worker on `main` can reopen the four-column recovery queue and
+the compact admission counters. If an intermediate Worker had written the
+five-column queue or armed the first admission's expiry, finish the sweep
+before rolling back so dormant objects receive those repairs. On `main`,
+sealed list reports remain separate from its counter names. Return to this
+version while the keys are still valid to settle those reports. Writes on
+`main` can record network addresses again and the next sweep or request on
+this version migrates them.
+
+Run the local checks from `server/`.
 
 ```sh
-pnpm vitest run test/retention.test.ts
+pnpm exec vitest run test/retention.test.ts
 node --test scripts/maintenance.spec.mjs
 pnpm typecheck
 ```

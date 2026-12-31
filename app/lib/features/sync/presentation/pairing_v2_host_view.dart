@@ -652,6 +652,15 @@ class _Compare extends StatelessWidget {
             text: l10n.pairingV2HostCompareFor(personName!),
           ),
         ],
+        if (hostPicked) ...[
+          const SizedBox(height: 12),
+          Text(
+            personName == null
+                ? l10n.pairingV2AccessAll
+                : l10n.pairingV2Access(personName!),
+            style: t.styles.body,
+          ),
+        ],
         const SizedBox(height: 20),
         if (busy) ...[
           const Center(child: CircularProgressIndicator()),
@@ -722,6 +731,8 @@ class _ConfirmPerson extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         Text(l10n.pairingV2ClaimBody, style: t.styles.body),
+        const SizedBox(height: 8),
+        Text(l10n.pairingV2Access(name), style: t.styles.body),
         const SizedBox(height: 20),
         if (busy) ...[
           const Center(child: CircularProgressIndicator()),

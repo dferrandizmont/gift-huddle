@@ -105,7 +105,15 @@ class FakeDeliveries implements DeliveryService {
   bool fails = false;
 
   @override
-  Future<DeliveryResult> deliver(Set<String> giftIds) async {
+  Future<DeliveryResult> deliver(
+    Set<String> giftIds, {
+    Map<String, DeliverySelection>? reviewed,
+  }) async {
+    if (reviewed == null ||
+        reviewed.length != giftIds.length ||
+        !giftIds.every(reviewed.containsKey)) {
+      throw StateError('The sheet did not pass the reviewed selection');
+    }
     if (fails) throw StateError('no');
     delivered.add(giftIds);
     return DeliveryResult(count: giftIds.length, undo: _Undo(this));

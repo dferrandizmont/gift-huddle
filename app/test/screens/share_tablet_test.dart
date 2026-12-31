@@ -14,7 +14,7 @@ import '../helpers/settings_column.dart';
 import '../helpers/tablet.dart';
 
 // Tanda T2 del plan de tablet (la guía de diseño para tablet, §6): Móviles de
-// la familia, Copia de seguridad y la invitación van en una columna de 560
+// la familia, Copia para otro móvil y la invitación van en una columna de 560
 // centrada; en el móvil no cambia nada.
 
 Finder _row(String title) => find.widgetWithText(SettingsRow, title);
@@ -119,14 +119,15 @@ void main() {
   );
 
   tabletScreenTest(
-    'Copia de seguridad va en la columna y sus filas se pueden pulsar',
+    'Copia para otro móvil va en la columna y sus filas se pueden pulsar',
     (tester, phone, size) async {
       await seedSample(tester, phone);
       await pumpRegalos(tester, phone);
-      await _openSection(tester, 'Copia de seguridad');
+      await _openSection(tester, 'Copia para otro móvil');
 
       expectColumnScreen(tester);
-      expect(find.byType(SettingsRow), findsNWidgets(2));
+      // Guardar, abrir y el enlace al código de recuperación.
+      expect(find.byType(SettingsRow), findsNWidgets(3));
       expectFillsColumn(tester, find.byType(SettingsRow));
       expectFillsColumn(
         tester,
@@ -134,7 +135,7 @@ void main() {
         inset: 16,
       );
 
-      await tapVisible(tester, _row('Recuperar una copia'));
+      await tapVisible(tester, _row('Abrir una copia'));
       expect(find.byType(BottomSheet), findsOneWidget);
       expect(find.text('Pegar desde el portapapeles'), findsOneWidget);
       await tester.tapAt(const Offset(10, 10));
@@ -191,7 +192,7 @@ void main() {
       expectColumnScreen(tester, rail: false, scrollable: _inviteList);
       await tapLabel(tester, 'Volver a Móviles del grupo');
       await tapLabel(tester, 'Volver a Ajustes');
-      await tapVisible(tester, _row('Copia de seguridad'));
+      await tapVisible(tester, _row('Copia para otro móvil'));
       expectColumnScreen(tester);
       expectFillsColumn(tester, find.byType(SettingsRow));
     },

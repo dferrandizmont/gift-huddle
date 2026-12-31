@@ -598,6 +598,63 @@ describe("recovery quotas and atomic rejection", () => {
 });
 
 describe("recovery interruption, durable discovery and retirement", () => {
+  it.each(["request", "alarm"] as const)("respects the last accessed hour on %s, including its capsule", async (wake) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const day = 86_400_000, start = Math.floor(Date.now() / day) * day;
+    try {
+      vi.setSystemTime(start + 605 * 60_000);
+      const id = await setup(), r = await recovery(id);
+      vi.setSystemTime(start + 710 * 60_000);
+      expect((await call("GET", id.path, { key: id.key })).status).toBe(200);
+      await reopen(id, r.rid);
+      vi.setSystemTime(start + 400 * day + 661 * 60_000);
+      if (wake === "alarm") expect(await runDurableObjectAlarm(listStub(id.syncId))).toBe(true);
+      expect((await get(r)).status).toBe(200);
+      vi.setSystemTime(start + 400 * day + 720 * 60_000);
+      if (wake === "alarm") expect(await runDurableObjectAlarm(listStub(id.syncId))).toBe(true);
+      expect((await get(r)).status).toBe(404);
+      expect(await locator(r.rid).locate()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not recreate a removed code marker when its active list is later deleted", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const day = 86_400_000, start = Date.now();
+    try {
+      const id = await setup(), r = await recovery(id);
+      expect((await remove(id, r)).status).toBe(204);
+      const inspect = () => runInDurableObject(locator(r.rid), async (_o, s) => ({ rows: (await s.storage.list()).size, alarm: await s.storage.getAlarm() }));
+      vi.setSystemTime(start + 399 * day);
+      expect((await call("GET", id.path, { key: id.key })).status).toBe(200);
+      vi.setSystemTime(start + 401 * day);
+      await reopen(id, r.rid);
+      expect(await runDurableObjectAlarm(locator(r.rid))).toBe(true);
+      expect(await inspect()).toEqual({ rows: 0, alarm: null });
+      expect((await call("DELETE", id.path, { key: id.key, headers: { "If-Match": '"1"' } })).status).toBe(204);
+      await reopen(id, r.rid);
+      expect(await inspect()).toEqual({ rows: 0, alarm: null });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([2, 401])("honors the original locator deadline after %i days of failed releases", async (delay) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const day = 86_400_000, now = Date.now(), stub = await setup(), r = await recovery(stub);
+    const original = RecoveryLocatorObject.prototype.retire;
+    await runInDurableObject(locator(r.rid), (o) => {
+      Object.getPrototypeOf(o).retire = () => { throw new Error("Locator unavailable"); };
+    });
+    try { expect((await remove(stub, r)).status).toBe(204); }
+    finally { await runInDurableObject(locator(r.rid), (o) => { Object.getPrototypeOf(o).retire = original; }); }
+    try {
+      vi.setSystemTime(now + delay * day);
+      await reopen(stub, r.rid);
+      expect(await runDurableObjectAlarm(listStub(stub.syncId))).toBe(true);
+      const marker = await runInDurableObject(locator(r.rid), (_o, s) => s.storage.getAlarm());
+      expect(marker).toBe(delay < 400 ? now + 400 * day : null);
+      expect(await locator(r.rid).locate()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("looks up only the requested rid and expires candidates on recovery routes rather than ordinary v2 reads", async () => {
     const id = await setup(), r = await recovery(id), candidate = await prepare(id, r);
     await runInDurableObject(listStub(id.syncId), (_o, s) => {

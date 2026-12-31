@@ -4,7 +4,7 @@ import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "c
 import { StorageLedgerObject } from "../src/storage-ledger-object";
 import { ListStorageBudget, ListTooLarge } from "../src/list-storage-budget";
 import { routeV2 } from "../src/v2-router";
-import { dailyRows, type RowStatus } from "../src/daily-row-budget";
+import { dailyRows, packRowReports, unpackRowReports, type RowStatus } from "../src/daily-row-budget";
 import { decodeB64Url, encodeB64Url, sha256 } from "../src/encoding";
 import { clientKey, clientKey48 } from "../src/ip";
 import { LIST_TTL_MS, V2_BODY_READ_DEADLINE_MS, V2_CREDENTIAL_CAP_AGE_MS, V2_CLIENT_ROWS_PER_DAY, V2_CLIENT_ROWS_PER_DAY_48, V2_GLOBAL_LIST_ROWS_PER_DAY, V2_LIST_BASE_BYTES, V2_STORAGE_BLOCK_BYTES, WINDOW_MS, v2ListByteLimit } from "../src/limits";
@@ -23,11 +23,20 @@ const create = async (ip?: string) => {
   return { ...id, path };
 };
 type Setup = Awaited<ReturnType<typeof create>>;
+function readState(sql: SqlStorage) {
+  const m = JSON.parse(sql.exec<{ data: string }>("SELECT data FROM state").one().data);
+  if (m.rowReports) m.rowReports = unpackRowReports(m.rowReports);
+  return m;
+}
 const edit = (id: Setup, change: (m: any) => void) => runInDurableObject(list(id.syncId), (_o, s) => {
-  const m = JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data);
-  change(m); s.storage.sql.exec("UPDATE state SET data = ?", JSON.stringify(m));
+  const m = readState(s.storage.sql);
+  change(m);
+  if (m.rowReports) m.rowReports = packRowReports(m.rowReports);
+  s.storage.sql.exec("UPDATE state SET data = ?", JSON.stringify(m));
 });
-const readMeta = (id: Setup) => runInDurableObject(list(id.syncId), (_o, s) => JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data));
+const readMeta = (id: Setup) => runInDurableObject(list(id.syncId), (_o, s) => readState(s.storage.sql));
+const reportKey = (m: Awaited<ReturnType<typeof readMeta>>, name: string) => name === "global" ? name :
+  Object.keys(m.rowReports.keys).find((key) => key.startsWith(name.startsWith("v2:rows48:") ? "w:" : "i:"))!;
 const total = () => runInDurableObject(ledger(), (_o, s) => s.storage.sql.exec<{ n: number }>("SELECT COALESCE(SUM(blocks), 0) AS n FROM balances").one().n);
 const put = (id: Setup, version = 1, common = "BBBB") => call("PUT", `${id.path}/common`, { key: id.key, ip: id.ip, headers: { "If-Match": `"${version}"` }, body: { common } });
 const rowQuota = (stub: ReturnType<typeof limiter> | ReturnType<typeof ledger>) => runInDurableObject(stub, (_o, s) => s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'row_quota'").toArray().length ? s.storage.sql.exec<{ written: number }>("SELECT written FROM row_quota WHERE id = 1").toArray()[0]?.written ?? 0 : 0);
@@ -35,6 +44,68 @@ const verify = async (value: string) => encodeB64Url(await sha256(decodeB64Url(v
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("account mutation row budgets", () => {
+  it.each(["ipv4", "ipv6"] as const)("keeps %s and its prefixes out of persisted list accounting after eviction", async (kind) => {
+    const id = await create(kind === "ipv6" ? ipv6() : undefined);
+    expect((await put(id)).status).toBe(200);
+    await evictDurableObject(list(id.syncId));
+    const reports = (await readMeta(id)).rowReports;
+    expect(Object.keys(reports.keys)).toHaveLength(kind === "ipv6" ? 3 : 2);
+    for (const address of new Set([id.ip, clientKey(id.ip), clientKey48(id.ip)])) {
+      expect(JSON.stringify(reports)).not.toContain(address);
+      expect(JSON.stringify(reports)).not.toContain(encodeB64Url(await sha256(new TextEncoder().encode(address))));
+    }
+  });
+
+  it.each(["read", "alarm"] as const)("migrates historic network keys on %s and settles their old tail", async (wake) => {
+    const id = await create(ipv6());
+    const day = Math.floor(Date.now() / 86400000);
+    const wide = `v2:rows48:${clientKey48(id.ip)}`, narrow = `v2:rows:${clientKey(id.ip)}`;
+    const entry = { day: day - 1, remaining: 1000, exhausted: false, pending: 19, checkedAt: 0, reportedAt: 0, usedAt: 0 };
+    await edit(id, (m) => { m.rowReports = { day: day - 1, keys: { [wide]: entry, [narrow]: entry } }; });
+    // Older successful creations could leave the copied attempt row beside state.
+    await runInDurableObject(list(id.syncId), (_o, s) => {
+      s.storage.sql.exec("CREATE TABLE row_attempts (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
+      s.storage.sql.exec("INSERT INTO row_attempts VALUES (1, ?)", JSON.stringify({
+        rowReports: { day: day - 1, keys: { [narrow]: entry } },
+      }));
+    });
+    const before = await Promise.all([rowQuota(limiter(wide)), rowQuota(limiter(narrow))]);
+    await evictDurableObject(list(id.syncId));
+    if (wake === "read") expect((await call("GET", id.path, { key: id.key, ip: id.ip })).status).toBe(200);
+    else expect(await runDurableObjectAlarm(list(id.syncId))).toBe(true);
+    await evictDurableObject(list(id.syncId));
+    const reports = JSON.stringify((await readMeta(id)).rowReports);
+    expect(reports).not.toContain(clientKey(id.ip));
+    expect(reports).not.toContain(clientKey48(id.ip));
+    expect(await Promise.all([rowQuota(limiter(wide)), rowQuota(limiter(narrow))])).toEqual(before.map((count) => count + 19));
+    await runInDurableObject(list(id.syncId), (_o, s) => {
+      expect(s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'row_attempts'").toArray()).toHaveLength(0);
+    });
+  });
+
+  it("uses unrelated persisted references for two lists sharing one counter", async () => {
+    const first = await create(), second = await create(first.ip);
+    const name = `v2:rows:${first.ip}`;
+    const a = reportKey(await readMeta(first), name), b = reportKey(await readMeta(second), name);
+    expect(a?.startsWith("i:")).toBe(true);
+    expect(b?.startsWith("i:")).toBe(true);
+    expect(a).not.toBe(b);
+  });
+
+  it("alarms a paid daily IP counter at UTC midnight and deletes its stored data after eviction", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const midnight = (Math.floor(Date.now() / 86400000) + 1) * 86400000;
+    vi.setSystemTime(midnight - 1000);
+    const counter = limiter(`v2:rows:${newList().ip}`);
+    await counter.rows(V2_CLIENT_ROWS_PER_DAY, 10);
+    expect(await runInDurableObject(counter, (_o, s) => s.storage.getAlarm())).toBe(midnight);
+    await evictDurableObject(counter);
+    vi.setSystemTime(midnight);
+    expect(await runDurableObjectAlarm(counter)).toBe(true);
+    expect(await rowQuota(counter)).toBe(0);
+    expect(await runInDurableObject(counter, (_o, s) => s.storage.getAlarm())).toBeNull();
+  });
+
   it.each([V2_CLIENT_ROWS_PER_DAY, V2_CLIENT_ROWS_PER_DAY_48, V2_GLOBAL_LIST_ROWS_PER_DAY])("reports real rows against %i, queries without writes and resets at midnight", async (limit) => {
     const stub = limit === V2_GLOBAL_LIST_ROWS_PER_DAY ? ledger() : limiter(`test:rows:${limit}`);
     const rows = (amount = 0) => limit === V2_GLOBAL_LIST_ROWS_PER_DAY ? ledger().rows(amount) : limiter(`test:rows:${limit}`).rows(limit, amount);
@@ -90,7 +161,7 @@ describe("account mutation row budgets", () => {
     for (const id of ids) {
       const m = await readMeta(id);
       actual += m.rowBudget.written;
-      pending += m.rowReports.keys[`v2:rows:${ip}`].pending;
+      pending += m.rowReports.keys[reportKey(m, `v2:rows:${ip}`)].pending;
     }
     expect(await rowQuota(limiter(`v2:rows:${ip}`))).toBe(actual - pending - ids.length);
     expect(actual).toBeLessThan(1000);
@@ -115,16 +186,19 @@ describe("account mutation row budgets", () => {
 
   it("bounds saved keys and reports the oldest client's tail before eviction", async () => {
     const id = await create();
-    let first = "";
+    let first = "", firstReference = "";
     for (let n = 0; n < 10; n++) {
       const ip = newList().ip;
-      if (!n) first = ip;
+      const before = !n ? Object.keys((await readMeta(id)).rowReports.keys) : [];
       expect((await put({ ...id, ip }, n + 1, n % 2 ? "AAAA" : "BBBB")).status).toBe(200);
       await evictDurableObject(list(id.syncId));
-      expect(Object.keys((await readMeta(id)).rowReports.keys).length).toBeLessThanOrEqual(8);
+      const after = Object.keys((await readMeta(id)).rowReports.keys);
+      if (!n) { first = ip; firstReference = after.find((key) => !before.includes(key))!; }
+      expect(after.length).toBeLessThanOrEqual(8);
     }
     expect(await rowQuota(limiter(`v2:rows:${first}`))).toBeGreaterThan(0);
-    expect((await readMeta(id)).rowReports.keys[`v2:rows:${first}`]).toBeUndefined();
+    expect(firstReference).toBeTruthy();
+    expect((await readMeta(id)).rowReports.keys[firstReference]).toBeUndefined();
   });
 
   it.each(["client", "48", "global"] as const)("charges a large mutation entirely near the %s limit across eviction", async (kind) => {
@@ -132,10 +206,11 @@ describe("account mutation row budgets", () => {
     const name = kind === "global" ? "global" : kind === "48" ? `v2:rows48:${clientKey48(id.ip)}` : `v2:rows:${id.ip}`;
     const limit = kind === "global" ? V2_GLOBAL_LIST_ROWS_PER_DAY : kind === "48" ? V2_CLIENT_ROWS_PER_DAY_48 : V2_CLIENT_ROWS_PER_DAY;
     const counter = kind === "global" ? ledger() : limiter(name);
-    const tail = (await readMeta(id)).rowReports.keys[name].pending;
+    const saved = await readMeta(id), reference = reportKey(saved, name);
+    const tail = saved.rowReports.keys[reference].pending;
     if (kind === "global") await ledger().rows(limit - tail - 2);
     else await limiter(name).rows(limit, limit - tail - 2);
-    await edit(id, (m) => { m.rowReports.keys[name].checkedAt -= 60_001; });
+    await edit(id, (m) => { m.rowReports.keys[reference].checkedAt -= 60_001; });
     const before = (await readMeta(id)).rowBudget.written;
     expect((await put(id, 1, "A".repeat(V2_STORAGE_BLOCK_BYTES * 2))).status).toBe(200);
     const m = await readMeta(id);
@@ -144,7 +219,7 @@ describe("account mutation row budgets", () => {
     // the reverted probe's persistence) consume only the local list budget.
     expect(await rowQuota(counter)).toBe(limit + 3);
     expect(m.rowBudget.written - before).toBe(9);
-    expect(m.rowReports.keys[name].exhausted).toBe(true);
+    expect(m.rowReports.keys[reference].exhausted).toBe(true);
     await evictDurableObject(list(id.syncId));
     const billed = await rowQuota(counter);
     for (let n = 0; n < 5; n++) expect((await put(id, 2)).status).toBe(429);
@@ -173,6 +248,8 @@ describe("account mutation row budgets", () => {
   it.each([false, true])("reports each 25-row block with one RPC and counter write per key (IPv6 %s)", async (isV6) => {
     const id = await create(isV6 ? ipv6() : undefined);
     const names = ["global", ...(isV6 ? [`v2:rows48:${clientKey48(id.ip)}`] : []), `v2:rows:${clientKey(id.ip)}`];
+    const saved = await readMeta(id);
+    const counterNames = new Map(names.map((name) => [reportKey(saved, name), name]));
     const calls: Record<string, number[]> = {};
     const rpcs: Record<string, number[][]> = {};
     for (const name of names) await runInDurableObject(name === "global" ? ledger() : limiter(name), (o, s) => {
@@ -188,7 +265,10 @@ describe("account mutation row budgets", () => {
     await runInDurableObject(list(id.syncId), (o) => {
       const internal = o as unknown as { rowCounter: (key: string, amount?: number) => Promise<RowStatus> };
       const counter = internal.rowCounter.bind(internal);
-      vi.spyOn(internal, "rowCounter").mockImplementation((name, amount = 0) => { rpcs[name]!.push([amount]); return counter(name, amount); });
+      vi.spyOn(internal, "rowCounter").mockImplementation((reference, amount = 0) => {
+        rpcs[counterNames.get(reference)!]!.push([amount]);
+        return counter(reference, amount);
+      });
     });
     for (let version = 1; version <= 26; version++) {
       expect((await put(id, version, version % 2 ? "BBBB" : "AAAA")).status).toBe(200);
@@ -199,7 +279,7 @@ describe("account mutation row budgets", () => {
       expect(rpcs[name]!.length).toBe(2);
       expect(rpcs[name]!.every((args) => args.at(-1)! >= 25)).toBe(true);
       expect(calls[name]!.every((written) => written === 1)).toBe(true);
-      expect(await rowQuota(name === "global" ? ledger() : limiter(name))).toBe(m.rowBudget.written - m.rowReports.keys[name].pending - 2);
+      expect(await rowQuota(name === "global" ? ledger() : limiter(name))).toBe(m.rowBudget.written - m.rowReports.keys[reportKey(m, name)].pending - 2);
     }
   });
 
@@ -235,7 +315,7 @@ describe("reverted writes and cleanup", () => {
     const id = await create();
     await runInDurableObject(list(id.syncId), (o, s) => {
       const budget = (o as unknown as { budget: ListStorageBudget }).budget;
-      const saved = JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data);
+      const saved = readState(s.storage.sql);
       budget.rowContext = { keys: Object.keys(saved.rowReports.keys), reports: structuredClone(saved.rowReports) };
       const before = saved.rowBudget.written;
       const pending = saved.rowReports.keys.global.pending;
@@ -243,7 +323,7 @@ describe("reverted writes and cleanup", () => {
       budget.preview(() => budget.sql.exec("UPDATE common SET data = 'BBBB'"));
       expect(() => budget.preview(() => budget.sql.exec("UPDATE common SET data = ?", "A".repeat(V2_LIST_BASE_BYTES)))).toThrow(ListTooLarge);
       expect(() => budget.stage(() => budget.sql.exec("UPDATE common SET data = ?", "A".repeat(V2_STORAGE_BLOCK_BYTES)), 1)).toThrow();
-      const m = JSON.parse(s.storage.sql.exec<{ data: string }>("SELECT data FROM state").one().data);
+      const m = readState(s.storage.sql);
       expect(m.rowBudget.written - before).toBe(budget.rowsWritten - start);
       expect(m.rowBudget.written - before).toBeGreaterThanOrEqual(9);
       // Three common-row writes were attempted; six rows persisted accounting.

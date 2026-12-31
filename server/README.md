@@ -916,17 +916,19 @@ for older lists over the allowance.
 
 New lists have three creation budgets: **12/hour and 12/day per IPv4 or IPv6 /56**,
 **24/hour and 24/day per IPv6 /48**, and **250/hour plus 1,500/day globally**, in sliding
-windows. The /48 is checked first; rejection never writes a /56 counter. IPv4
-uses its full address and only one counter call. The fixed-name
+windows. IPv4 uses its full address. IPv6 checks the /48 before the /56.
+The fixed-name
 `CREATION_BUDGET` object (`v2:new-lists`) is selected with `euNamespace()` just
 like every other namespace. A list PUT with `If-Match: "0"` passes the edge IP
 limit before the Worker reads up to 400 KiB of JSON with a 60-second deadline.
 The initial snapshot still has a 256 KiB limit after JSON normalization.
 The list object receives the parsed body only after that read succeeds.
 A body read that reaches the deadline returns `408 {"error":"bad_request"}`.
-The Durable Object applies its creation IP quotas before snapshot validation; only a fully
-validated creation reserves a global slot immediately before commit. The global
-counter keeps at most 300 rows, overwrites an expired row on acceptance, writes
+After validating the snapshot, the Durable Object checks the creation IP quotas
+without writing. It then checks the row budgets and reserves storage before
+spending creation quota. Requests with an invalid snapshot can spend network
+quota. A validated creation also reserves a global slot immediately before
+commit. The global counter keeps at most 1,500 rows, overwrites an expired row on acceptance, writes
 one row per accepted creation, writes nothing on rejection and has no alarm.
 Exhaustion returns **429 `rate_limited`**, with `Retry-After` until the next slot
 (up to 3600 seconds). Existing lists bypass the creation budgets.
@@ -940,7 +942,8 @@ Growth reserves remotely immediately before the validated local commit, with a
 durable reconciliation intention and alarm covering crashes, lost responses and
 failed commits. Shrinking, deletion, inactivity expiry, invitation-copy expiry
 and cleanup return blocks. Legacy lists enrol on first load even above the
-ceiling; subsequent growth returns **413 `too_large`**. SQLite/index overhead
+ceiling; growth beyond the global ceiling returns **503 `storage_unavailable`**.
+The list's own size limit returns **413 `too_large`**. SQLite/index overhead
 and small counters are outside the payload estimate. At full occupancy, 10 GiB
 (about 10.7 GB) costs approximately $6.15/month: $5 for Workers Paid plus
 (10.7 GB − 5 GB included) × $0.20/GB-month. The 1,000,000-row daily budget
@@ -1067,6 +1070,16 @@ reports in the existing `state` write. Pending amounts, cached counter status
 and its timestamp are durable across eviction and hibernation. There are at
 most **8 counter keys per list**, including the global key; adding a key to a
 full map first reports the oldest unused key's tail, then removes that key.
+Client references in list storage are authenticated and scoped to the list.
+Independent limiter objects hold the sealing keys for today and yesterday in
+UTC. Each expiry alarm erases only its own day's key, including during a
+rollback. Old, malformed or unreadable ciphertext is discarded on use or maintenance.
+Historical addresses in list and attempt rows are migrated with their pending
+amounts; the same IPv4 and prefix counters retain their existing balances.
+Sealed references live outside the set of counter names read by the
+previous Worker and outside the list's content capacity. Rolling back pauses
+settlement of those sealed references until this version is restored. The
+previous Worker itself still records network addresses for new mutations.
 
 A key reports when it accumulates **25 rows** (`V2_ROW_REPORT_BLOCK`), or when
 more than **10 minutes** have elapsed since its last report (checked on the next
@@ -1090,30 +1103,51 @@ status or status older than **60 seconds** is refreshed with a read-only RPC
 (no table creation, row update or alarm), or by reporting the pending amount.
 Pending rows that reach the last known remainder are also reported immediately.
 An exhausted counter returns **429 `rate_limited`** until midnight UTC, capped
-at 3,600 seconds, with the same exemptions as the list budget. A large admitted
+at 3,600 seconds, with the same exemptions as the list budget. An unavailable
+row counter returns **503 `row_counter_unavailable`** with a five-second
+`Retry-After`. The global storage ceiling returns **503 `storage_unavailable`**
+with a 30-second `Retry-After`. A first upload checks counter availability and
+reserves storage before consuming creation admissions. Either temporary error
+on first upload asks for a retry in 30 to 60 seconds. The list's own size limit returns **413
+`too_large`**. A large admitted
 mutation is charged in full; its excess survives restart and the next mutation
 is refused. Counter queries, early reports, key eviction and cold schemas are
 additional to the steady-state reporting table above.
 
 Pending tails survive UTC midnight and eviction. The next request or existing
-alarm reports them against each counter's current UTC day, refreshing yesterday's
-status. A list that keeps writing pays its pending application rows; one that
-stops loses at most **one tail of fewer than 25 rows per counter key**, once.
-Acknowledgements produce no further tail. Only a real reporting RPC failure
-arms a retry, at least 60 seconds ahead, preserving any earlier reconciliation
-alarm. Repeated requests keep an already valid earlier or equal alarm. Orphan
+alarm reports them against each counter's current UTC day while the sealing
+key is available. The next daily write reuses the reported status and seals a
+fresh reference before recording new debt. Daily IP counter objects arm deletion
+at midnight UTC on their first charge of the day. Historical counter objects
+acquire alarms or are cleared on their next use or through the retention sweep.
+A list that keeps writing pays its pending application rows in the normal
+reporting window. An idle list can leave one tail of fewer than 25 rows per
+counter key when its sealing key expires. A prolonged counter outage can
+leave larger pending amounts when the associated key expires.
+Acknowledgements produce no further tail. Reporting RPC failures and the
+settlement of excess reports after a rollback arm a retry, preserving any
+earlier reconciliation alarm. Repeated requests keep an already valid earlier
+or equal alarm. Orphan
 first-creation attempt accounting expires after 400 days, and retirement erases
 it together with all other accounting. A list making one PUT each day needs at
 most one reporting round per day: two counter RPCs, two counter rows and one
-list acknowledgement row for IPv4 (three RPCs and four rows for IPv6), after
-counter schema setup. An idle tail creates no additional requests or rows. With
+list acknowledgement row for IPv4 (three RPCs and four rows for IPv6), when
+each counter already has a pending tail. A missing tail or cold counter adds
+status reads or schema setup. An isolate can look up today's key and yesterday's
+key once each per UTC day. Key lookup and expiry alarms are separate from
+counter RPCs. An
+idle tail creates no additional requests or rows. With
 successful counter RPCs, stale admission can exceed a counter by at most
 **one block (25 rows) plus one admitted mutation per list and key**. For N lists
 sharing a counter the bound is the sum of those per-list allowances; it is not
 a strict account-wide 1,000,000-row stop. A reporting outage keeps pending amounts
 durable and requires reporting before further admission; an interrupted or lost
-report response can conservatively charge the same pending rows again, rather
-than silently losing them.
+ordinary report response can conservatively charge the pending rows again.
+When merging report caches after a rollback, each excess network charge is
+acknowledged before the next RPC. An expiring receipt prevents a lost reply
+from charging twice, including when a retry crosses midnight. The receipt
+can keep its counter object until the end of the following UTC day. The
+daily quota still resets at midnight.
 
 An attacker with many IPs can still exhaust the daily global write budget; it does not cap requests or CPU, whose variable cost is covered by the account's $7 spend alert.
 

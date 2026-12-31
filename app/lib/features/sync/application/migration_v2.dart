@@ -7,26 +7,15 @@
 //   móvil es su nodo del reloj, el mismo que firma sus cambios en v1.
 // - El que entra con la misma lista fusiona su copia local de v1
 //   (`mergeLocalV1IntoV2`); conserva su nodo, que pasa a ser su id de móvil.
-// - La copia v1 del servidor se borra cuando todos los que habían escrito en
-//   ella al migrar están en el registro v2 ([v1WritersMigrated]), a los
-//   [kLegacyV1MaxAge] de migrar (se dan por perdidos los que falten) o con
-//   «Dejar de sincronizar». Hasta entonces, los móviles v2 que guardan la
-//   clave v1 la leen de vez en cuando y fusionan lo que hayan escrito los que
-//   aún no han migrado, sin su marca del protocolo: nada se pierde, y quien
-//   tenga la clave v1 no puede bajar la marca de la familia v2 (hallazgo 1).
-//   Un móvil v1 que quede fuera no pierde nada: al volver a conectarse fusiona
-//   su copia local (`mergeLocalV1IntoV2`).
+// - El servicio v1 se retiró. La clave histórica solo sirve para identificar
+//   la misma lista al volver a emparejarse y fusionar la copia local.
 library;
-
-import 'package:clock/clock.dart';
 
 import '../../../core/sync/common_envelope_v4.dart';
 import '../../../core/sync/device_registry.dart';
 import '../../../core/sync/envelope.dart';
 import '../../../core/sync/family_doc.dart';
 import '../../../core/sync/pairing_v2.dart';
-import '../data/sync_transport.dart';
-import '../domain/sync_keys.dart';
 
 /// Los nodos que han escrito algo en [doc] (las marcas de sus campos).
 Set<String> writerNodesOf(FamilyDoc doc) => {
@@ -35,14 +24,12 @@ Set<String> writerNodesOf(FamilyDoc doc) => {
       for (final field in record.fields.values) field.stamp.node,
 };
 
-/// Lo que dura como mucho la copia v1 tras migrar: después se borra aunque
-/// falte alguno por volver a conectarse (hallazgo 1).
+/// Plazo máximo para volver a conectar una copia local anterior.
 const Duration kLegacyV1MaxAge = Duration(days: 30);
 
 /// Si todos los que habían escrito en la copia v1 cuando este móvil migró
 /// ([known], sus nodos) tienen ya ficha en el registro v2 (su id de móvil es
-/// su nodo de v1). Los nodos que aparecen después no cuentan: quien tenga la
-/// clave v1 no puede retener la copia escribiendo con nodos nuevos.
+/// su nodo de v1). Solo se cuentan los nodos guardados al migrar.
 bool v1WritersMigrated({
   required Set<String> known,
   required DeviceRegistry registry,
@@ -51,7 +38,7 @@ bool v1WritersMigrated({
   return devices.containsAll(known);
 }
 
-/// Lo que se recuerda de la lista v1 mientras no se borra del servidor.
+/// Identidad histórica de una lista ya migrada de v1.
 class LegacyV1 {
   /// Crea el recuerdo.
   const LegacyV1({
@@ -85,8 +72,7 @@ class LegacyV1 {
   };
 
   /// Lee [toJson]. Lanza [FormatException] si no vale. Un recuerdo sin fecha
-  /// o sin nodos (de antes de este formato) se da por caducado: la copia v1
-  /// se borra en la siguiente vuelta.
+  /// o sin nodos (de antes de este formato) se da por caducado.
   factory LegacyV1.fromJson(Object? json) {
     if (json is! Map || json['l'] is! String || json['k'] is! String) {
       throw const FormatException('v1 no válida');
@@ -103,71 +89,6 @@ class LegacyV1 {
             if (x is String) x,
       },
     );
-  }
-}
-
-/// Resultado de mirar la copia v1 del servidor.
-enum V1Retirement {
-  /// Ya no está (o se acaba de borrar): la clave v1 sobra.
-  retired,
-
-  /// Sigue, porque algún móvil que escribió en v1 aún no ha migrado.
-  kept,
-}
-
-/// Lee la copia v1 del servidor, le pasa a [absorb] su documento sin la
-/// marca del protocolo (para fusionarlo en v2) y la borra si todos los que
-/// se esperaban ya están en [registry], si ha caducado ([kLegacyV1MaxAge]) o
-/// si [force] («Dejar de sincronizar»). Los fallos de red se lanzan: se
-/// vuelve a mirar después.
-///
-/// Con [closed] (la familia ya pasó al formato 2 del común: la marca
-/// irreversible de ADR 0005, B4) el puente está cerrado: no se lee ni se
-/// fusiona nada de la copia v1, que se borra. Quien escribió en ella y no ha
-/// migrado conserva su copia local y la fusiona al volver a emparejarse.
-Future<V1Retirement> retireV1({
-  required SyncTransport transport,
-  required LegacyV1 legacy,
-  required DeviceRegistry registry,
-  required Future<void> Function(FamilyDoc v1Doc) absorb,
-  bool force = false,
-  bool closed = false,
-}) async {
-  final auth = SyncCredentials(
-    listId: legacy.listId,
-    syncId: await SyncKeys.syncId(legacy.key),
-    authKey: await SyncKeys.authKey(legacy.key),
-  );
-  if (closed) {
-    await transport.deleteList(auth);
-    return V1Retirement.retired;
-  }
-  final got = await transport.getList(auth);
-  switch (got) {
-    case SyncGetNotFound():
-      return V1Retirement.retired;
-    case SyncGetNotModified():
-      throw const SyncTransportException(SyncFailure.protocol, '304');
-    case SyncGetOk():
-      final opened = await open(
-        got.envelope,
-        key: legacy.key,
-        expectedListId: legacy.listId,
-      );
-      final FamilyDoc doc;
-      try {
-        doc = FamilyDoc.fromJson(opened.doc);
-      } on FormatException {
-        throw const EnvelopeFormatException('documento no válido');
-      }
-      if (syncProtocolOf(doc) == 1) await absorb(withoutProtocolMark(doc));
-      final done =
-          force ||
-          legacy.expiredAt(clock.now()) ||
-          v1WritersMigrated(known: legacy.nodes, registry: registry);
-      if (!done) return V1Retirement.kept;
-      await transport.deleteList(auth);
-      return V1Retirement.retired;
   }
 }
 

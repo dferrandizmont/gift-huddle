@@ -871,7 +871,13 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String personCompletionProgress(String occasion, int done, int total) {
-    return '$occasion · $done de $total comprats';
+    String _temp0 = intl.Intl.pluralLogic(
+      total,
+      locale: localeName,
+      other: 'comprats',
+      one: 'comprat',
+    );
+    return '$occasion · $done de $total $_temp0';
   }
 
   @override
@@ -1365,7 +1371,15 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get syncStopConfirmBody =>
-      'Aquest mòbil deixarà d\'enviar i rebre canvis. Els altres continuaran sincronitzant-se entre ells. Si cap altre mòbil ni la web tenen accés al grup, s\'esborrarà la còpia xifrada per sincronitzar. Cada mòbil conservarà les seves dades. Per tornar a sincronitzar, connecta de nou aquest mòbil amb un altre del grup.';
+      'Aquest mòbil deixarà d\'enviar i rebre canvis. Els altres continuaran sincronitzant-se entre ells. Si cap altre mòbil, ni un navegador vinculat des d\'un altre mòbil, té accés al grup, s\'esborrarà la còpia xifrada per sincronitzar. Cada mòbil conservarà les seves dades. Per tornar a sincronitzar, connecta de nou aquest mòbil amb un altre del grup.';
+
+  @override
+  String get syncStopRecoveryNote =>
+      'El codi de recuperació d\'aquest mòbil deixarà de funcionar.';
+
+  @override
+  String get syncStopWebsNote =>
+      'Es desconnectaran els navegadors que vas vincular amb aquest mòbil.';
 
   @override
   String get syncStopDone => 'Sincronització apagada.';
@@ -1907,8 +1921,8 @@ class AppLocalizationsCa extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count idees de l\'any passat',
-      one: '$count idea de l\'any passat',
+      other: '$count idees d\'anys anteriors',
+      one: '$count idea anterior',
     );
     return '$_temp0';
   }
@@ -2116,7 +2130,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String giftDeletedNotice(String name) {
-    return '«$name» eliminat';
+    return 'S\'ha eliminat el regal «$name»';
   }
 
   @override
@@ -2159,7 +2173,7 @@ class AppLocalizationsCa extends AppLocalizations {
   String get settingsArchive => 'Arxiu';
 
   @override
-  String get settingsBackup => 'Còpia de seguretat';
+  String get settingsBackup => 'Còpia per a un altre mòbil';
 
   @override
   String get settingsAboutApp => 'Quant a Gift Huddle';
@@ -2183,11 +2197,11 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get eraseAllConfirmRecovery =>
-      'El codi de recuperació creat en aquest mòbil deixarà de valer i ja no servirà per recuperar la llista.';
+      'El codi de recuperació creat en aquest mòbil deixarà de valer quan el servidor confirmi la baixa. Fins llavors podria continuar donant accés a la llista.';
 
   @override
   String get eraseAllConfirmServer =>
-      'Abans, aquest mòbil desconnecta les webs que hi vas connectar i surt de la sincronització del grup. Si no hi queda ningú més connectat, també s\'esborra la còpia xifrada.';
+      'Abans, aquest mòbil intentarà desconnectar els navegadors que hi vas connectar i sortir del grup. Si no hi queda ningú més connectat, també s\'esborra la còpia xifrada. Si no es pot confirmar, les dades d\'aquest mòbil s\'esborren igualment.';
 
   @override
   String get eraseAllContinue => 'Continuar';
@@ -2215,15 +2229,15 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get eraseAllStillListedGroups =>
-      'Aquest mòbil podria continuar apareixent a «Mòbils del grup» d\'algun dels teus grups. El pots treure des d\'un altre mòbil d\'aquell grup.';
+      'Aquest mòbil podria continuar apareixent a «Mòbils del grup» d\'algun dels teus grups, i els seus codis de recuperació, si els vas crear, podrien continuar funcionant. El pots treure des d\'un altre mòbil d\'aquell grup.';
 
   @override
   String get eraseAllWebStillOpenGroups =>
-      'Una web que vas connectar amb aquest mòbil podria continuar veient la llista d\'algun dels teus grups.\n\nEn un altre mòbil d\'aquell grup, treu aquest mòbil a «Mòbils del grup». Després, en aquell navegador, obre Ajustos i tria «Oblidar aquest ordinador».';
+      'Una web que vas connectar amb aquest mòbil podria continuar veient la llista d\'algun dels teus grups, i els seus codis de recuperació, si els vas crear, podrien continuar funcionant.\n\nEn un altre mòbil d\'aquell grup, treu aquest mòbil a «Mòbils del grup». Després, en aquell navegador, obre Ajustos i tria «Oblidar aquest ordinador».';
 
   @override
   String get eraseAllConfirmRecoveryGroups =>
-      'Els codis de recuperació creats en aquest mòbil deixaran de valer i ja no serviran per recuperar les llistes.';
+      'Els codis de recuperació creats en aquest mòbil deixaran de valer quan el servidor confirmi la baixa. Fins llavors podrien continuar donant accés a les llistes.';
 
   @override
   String get eraseAllFailed =>
@@ -2414,12 +2428,14 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String connectionHelpInviteBody(
-    String paste,
     String share,
     String more,
+    String other,
+    String paste,
+    String first,
     String join,
   ) {
-    return 'Copia\'l i, a l\'app, fes servir «$paste» (a $share, $more). En un mòbil acabat d\'instal·lar: «$join».';
+    return 'Copia l\'enllaç. Si ja tens un grup, ves a $share › $more › $other › $paste. Si acabes d\'instal·lar l\'app, tria $first › $join.';
   }
 
   @override
@@ -2504,23 +2520,24 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get backupSubtitle =>
-      'Un fitxer .gifthuddle xifrat, sense regals en secret ni plans de compra.';
+      'Passa la llista a un mòbil que ja és al grup. No serveix per recuperar-la si perds aquest mòbil.';
 
   @override
   String get backupSaveTitle => 'Desar una còpia';
 
   @override
-  String get backupSaveHint => 'Un fitxer .gifthuddle xifrat, on tu vulguis.';
+  String get backupSaveHint =>
+      'Un fitxer .gifthuddle xifrat, sense regals en secret ni plans de compra.';
 
   @override
-  String get backupRestoreTitle => 'Recuperar una còpia';
+  String get backupRestoreTitle => 'Obrir una còpia';
 
   @override
   String get backupRestoreHint => 'Des d\'un fitxer o des del porta-retalls.';
 
   @override
   String get backupRestoreSubtitle =>
-      'La còpia es combina amb la llista d\'aquest mòbil. No es perd res.';
+      'La còpia es combina amb la teva llista: queda el canvi més recent i també s\'hi apliquen les eliminacions.';
 
   @override
   String get backupPasteTitle => 'Enganxar des del porta-retalls';
@@ -2535,6 +2552,42 @@ class AppLocalizationsCa extends AppLocalizations {
   @override
   String get backupNote =>
       'La còpia està xifrada amb la clau del grup. Només la pots obrir en un mòbil que ja formi part d\'aquest grup.';
+
+  @override
+  String incomingRejectedTitle(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Torna a obrir les còpies',
+      one: 'Torna a obrir la còpia',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String incomingRejectedBody(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'No s\'han pogut rebre $count còpies. Torna-les a obrir des d\'on t\'han arribat.',
+      one: 'No s\'ha pogut rebre una còpia. Torna-la a obrir des d\'on t\'ha arribat.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get backupRecoveryHint => 'Per recuperar la llista si perds el mòbil.';
+
+  @override
+  String get copyMergeTitle => 'Vols combinar la còpia amb la teva llista?';
+
+  @override
+  String get copyMergeBody =>
+      'Queda el canvi més recent de cada cosa. També s\'apliquen les seves eliminacions: pot treure regals o persones de la teva llista.';
+
+  @override
+  String get copyMergeConfirm => 'Combina';
 
   @override
   String get pairingV2Preparing => 'Preparant la connexió…';
@@ -2646,13 +2699,19 @@ class AppLocalizationsCa extends AppLocalizations {
       'Cada mòbil es torna a connectar amb «Connectar un altre mòbil» i comparant un codi.';
 
   @override
+  String get replacedAccessTitle => 'L\'accés anterior pot continuar actiu';
+
+  @override
+  String get replacedAccessBody =>
+      'Encara no consta que s\'hagi desconnectat. Els seus navegadors i el seu codi de recuperació podrien continuar funcionant.';
+
+  @override
   String pairingV2ClaimTitle(String name) {
     return 'L\'altre mòbil és de $name?';
   }
 
   @override
-  String get pairingV2ClaimBody =>
-      'Confirma-ho només si és el seu mòbil. L\'app li mostrarà les sorpreses per als altres i amagarà les seves.';
+  String get pairingV2ClaimBody => 'Confirma-ho només si és el seu mòbil.';
 
   @override
   String pairingV2ClaimYes(String name) {
@@ -2969,6 +3028,10 @@ class AppLocalizationsCa extends AppLocalizations {
   @override
   String get webGateUnlockConnectionError =>
       'No es pot connectar amb Gift Huddle.';
+
+  @override
+  String get webGateUnlockServerDown =>
+      'Gift Huddle no respon ara mateix. Torna-ho a provar d\'aquí a un moment.';
 
   @override
   String webGateAttemptsLeft(int count) {
@@ -4746,6 +4809,14 @@ class AppLocalizationsCa extends AppLocalizations {
       'Tria el fitxer que vas desar en crear el codi. Acaba en .gifthuddle.';
 
   @override
+  String get recoveryFileProblemCopyTitle =>
+      'És una còpia per a un altre mòbil';
+
+  @override
+  String get recoveryFileProblemCopyBody =>
+      'No serveix per recuperar la llista: només s\'obre en un mòbil que ja és al grup. Aquí cal el fitxer de recuperació o el codi de 24 paraules.';
+
+  @override
   String get recoveryFileProblemNewerTitle => 'Fitxer d\'una versió més nova';
 
   @override
@@ -4884,7 +4955,7 @@ class AppLocalizationsCa extends AppLocalizations {
       'Si l\'altre mòbil és lluny, enganxa l\'enllaç que t\'han enviat.';
 
   @override
-  String get obRestoreBackup => 'Recuperar una còpia';
+  String get obRestoreBackup => 'Recuperar una llista';
 
   @override
   String get obRestoreBackupHint => 'Tria com vols recuperar la llista.';
@@ -5097,6 +5168,15 @@ class AppLocalizationsCa extends AppLocalizations {
   String pairingV2HostCompareFor(String name) {
     return 'Connectaràs el mòbil de $name.';
   }
+
+  @override
+  String pairingV2Access(String name) {
+    return 'Podrà veure i canviar els regals per a les altres persones, amb els preus. Els regals per a $name no es veuran al seu mòbil.';
+  }
+
+  @override
+  String get pairingV2AccessAll =>
+      'Podrà veure i canviar tota la llista, amb els regals per a cada persona i els preus.';
 
   @override
   String get pairingV2HostUpdateHint =>
@@ -5832,7 +5912,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get eraseAllStillListedBody =>
-      'Aquest mòbil podria continuar apareixent a «Mòbils del grup». El pots treure des d\'un altre mòbil del grup.';
+      'Aquest mòbil podria continuar apareixent a «Mòbils del grup», i el seu codi de recuperació, si en vas crear un, podria continuar funcionant. El pots treure des d\'un altre mòbil del grup.';
 
   @override
   String get giftsReconnectTitle => 'Torna a connectar aquest mòbil';
@@ -5895,7 +5975,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get eraseAllWebStillOpenBody =>
-      'La web que vas connectar amb aquest mòbil podria continuar veient la llista.\n\nEn un altre mòbil del grup, treu aquest mòbil a «Mòbils del grup». Després, en aquell navegador, obre Ajustos i tria «Oblidar aquest ordinador».';
+      'La web que vas connectar amb aquest mòbil podria continuar veient la llista, i el codi de recuperació, si en vas crear un, podria continuar funcionant.\n\nEn un altre mòbil del grup, treu aquest mòbil a «Mòbils del grup». Després, en aquell navegador, obre Ajustos i tria «Oblidar aquest ordinador».';
 
   @override
   String get recoveryProblemRotationCancelledTitle =>
@@ -6038,7 +6118,7 @@ class AppLocalizationsCa extends AppLocalizations {
   String get pendingBefore => 'Pendents d\'abans';
 
   @override
-  String get oldIdeasTitle => 'Idees de l\'any passat';
+  String get oldIdeasTitle => 'Idees d\'anys anteriors';
 
   @override
   String oldIdeasMoveAll(int year) {
@@ -6369,7 +6449,15 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get groupsRemoveNoCodeOthers =>
-      'Aquest grup no té codi de recuperació. Per tornar a tenir-lo aquí, t\'hauran de convidar des d\'un altre mòbil.';
+      'Aquest mòbil no té cap codi de recuperació per a aquest grup. Per tornar-hi a entrar, necessitaràs una invitació d\'un altre mòbil que continuï connectat.';
+
+  @override
+  String get groupsRemoveLastPhone =>
+      'Aquest és l\'últim mòbil del grup. També es desconnectaran els navegadors que hi vas vincular. Si el treus, perdràs la llista i no la podràs recuperar.';
+
+  @override
+  String get groupsRemoveMaybeLast =>
+      'Si no és a cap altre mòbil, les seves persones i regals es perden per sempre.';
 
   @override
   String get groupsRemoveNoCodeUnknown =>
@@ -6430,7 +6518,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get groupsImportHint =>
-      'Comprova a quin grup va. Els grups no es barregen.';
+      'Comprova a quin grup va. La còpia pot canviar i esborrar coses de la seva llista.';
 
   @override
   String get groupsImportWrongGroup => 'Aquesta còpia no és d\'aquest grup';
@@ -6544,7 +6632,7 @@ class AppLocalizationsCa extends AppLocalizations {
 
   @override
   String get eraseAllConfirmGroupsServer =>
-      'Abans, aquest mòbil desconnecta les webs que hi vas connectar i surt de la sincronització de cada grup. Si en algun no hi queda ningú més connectat, també se n\'esborra la còpia xifrada.';
+      'Abans, aquest mòbil intentarà desconnectar els navegadors que hi vas connectar i sortir de cada grup. Si en algun no hi queda ningú més connectat, també se n\'esborra la còpia xifrada. Si no es pot confirmar, les dades d\'aquest mòbil s\'esborren igualment.';
 
   @override
   String get groupsSeeProblem => 'Veure què passa';
@@ -6676,6 +6764,23 @@ class AppLocalizationsCa extends AppLocalizations {
   }
 
   @override
+  String groupsAccessWithBrowsers(int phones, int browsers) {
+    String _temp0 = intl.Intl.pluralLogic(
+      phones,
+      locale: localeName,
+      other: '$phones mòbils',
+      one: '1 mòbil',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      browsers,
+      locale: localeName,
+      other: '$browsers navegadors',
+      one: '1 navegador',
+    );
+    return '$_temp0 i $_temp1 amb accés';
+  }
+
+  @override
   String get groupsNotThisGroup => 'No és aquest grup';
 
   @override
@@ -6798,4 +6903,85 @@ class AppLocalizationsCa extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get inviteUnsavedTitle => 'Tens una cosa sense desar';
+
+  @override
+  String get inviteUnsavedBody =>
+      'Desa-ho o descarta-ho per obrir la invitació. Si continues editant, s\'obrirà quan acabis.';
+
+  @override
+  String get groupUnsavedBody =>
+      'Desa-ho o descarta-ho abans d\'anar a un altre grup.';
+
+  @override
+  String get budgetFromLastYear => 'El límit és el de la celebració anterior';
+
+  @override
+  String budgetFromYear(String year) {
+    return 'El límit és el de $year';
+  }
+
+  @override
+  String get editorSuggested => 'Suggeriment';
+
+  @override
+  String get giftAmountNotCounted =>
+      'Aquest import encara no compta en la despesa de casa.';
+
+  @override
+  String purchaseOnlyIdeas(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count idees',
+      one: '$count idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String repartoCellIdeas(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'idees',
+      one: 'idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String purchaseToBuyIdeas(int toBuy, int ideas) {
+    String _temp0 = intl.Intl.pluralLogic(
+      ideas,
+      locale: localeName,
+      other: '$toBuy per comprar · $ideas idees',
+      one: '$toBuy per comprar · $ideas idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String personCompletionDoneIdeas(String occasion, int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Tot comprat per a $occasion · $count idees',
+      one: 'Tot comprat per a $occasion · $count idea',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get groupsSelfNameHint =>
+      'Els regals per a tu queden amagats en aquest mòbil. Per canviar qui ets, hauràs de sortir del grup i tornar-t\'hi a unir.';
+
+  @override
+  String get accentVispera => 'Víspera';
+
+  @override
+  String get visperaUnlocked =>
+      'Tema Víspera activat. El pots canviar a Aparença.';
 }

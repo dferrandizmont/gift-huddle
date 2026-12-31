@@ -5,6 +5,7 @@ import 'app_typography.dart';
 import 'gift_status.dart';
 import 'neutral_palette.dart';
 import 'occasion_theme.dart';
+import 'vispera.dart';
 
 /// Tokens del diseño «Tareas» que Material no cubre, ya resueltos para el
 /// brillo (claro u oscuro) y, si lo hay, para el tema de ocasión.
@@ -16,6 +17,7 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
     required this.accent,
     required this.brightness,
     required this.occasion,
+    required this.occasionColors,
     required this.neutral,
     required this.fill,
     required this.onFill,
@@ -37,17 +39,33 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
     required AccentPalette accent,
     required Brightness brightness,
     OccasionTheme? occasion,
+    bool occasionColors = true,
   }) {
     final dark = brightness == Brightness.dark;
-    final p = occasion?.palette ?? accent;
-    final n = dark ? NeutralPalette.dark : NeutralPalette.light;
+    // Con Víspera la ocasión toma su tono (en la familia del tema) y el botón
+    // principal va lleno con el acento.
+    final vispera = accent == kVisperaAccent;
+    final look = vispera
+        ? occasion?.inVispera(colored: occasionColors)
+        : occasion;
+    final p = look?.palette ?? accent;
+    final n = vispera
+        ? (dark ? kVisperaNeutralDark : kVisperaNeutralLight)
+        : (dark ? NeutralPalette.dark : NeutralPalette.light);
+    final fill = vispera
+        ? (dark ? kVisperaKeyDark : kVisperaKey)
+        : (dark ? p.pastelD : p.pastel);
+    final onFill = vispera
+        ? (dark ? kVisperaOnKeyDark : kVisperaOnKey)
+        : (dark ? p.onFill : p.tinta);
     return RegalosTokens._(
       accent: accent,
       brightness: brightness,
-      occasion: occasion,
+      occasion: look,
+      occasionColors: occasionColors,
       neutral: n,
-      fill: dark ? p.pastelD : p.pastel,
-      onFill: dark ? p.onFill : p.tinta,
+      fill: fill,
+      onFill: onFill,
       ink: dark ? p.tintaD : p.tinta,
       soft: dark ? p.tintD : p.pastel,
       swatchBorder: p.swatchBorder,
@@ -58,9 +76,10 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
         dark ? p.tintaD : p.tinta,
         0.7,
       )!,
-      cardBorder: occasion == null
+      // En Víspera solo lleva borde de color la ocasión con tono propio.
+      cardBorder: look == null || (vispera && look.palette is! VisperaTone)
           ? null
-          : (dark ? occasion.cardBorderD : occasion.cardBorder),
+          : (dark ? look.cardBorderD : look.cardBorder),
       givers: [for (final g in giverColors) dark ? g.$2 : g.$1],
       giverOns: [for (final g in giverOnColors) dark ? g.$2 : g.$1],
       styles: RegalosTextStyles(
@@ -77,6 +96,10 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
 
   /// Tema de ocasión activo, o `null`.
   final OccasionTheme? occasion;
+
+  /// El interruptor «Temas de ocasión». Solo lo mira Víspera, donde cada
+  /// ocasión tiene su tono.
+  final bool occasionColors;
   final NeutralPalette neutral;
 
   /// Relleno del acento: «Añadir regalo», «Guardar», segmento activo. En
@@ -118,6 +141,22 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
   final RegalosTextStyles styles;
 
   bool get isDark => brightness == Brightness.dark;
+
+  /// Si está puesto el tema «Víspera».
+  bool get vispera => accent == kVisperaAccent;
+
+  /// El color de una persona: una de las seis parejas o, con Víspera, uno de
+  /// sus tres pasteles.
+  AccentPalette personColors(int colorIndex) => vispera
+      ? kVisperaPeople[colorIndex.abs() % kVisperaPeople.length]
+      : AccentId.values[colorIndex.abs() % AccentId.values.length].palette;
+
+  /// Cómo se ve una ocasión: sus colores o, con Víspera, los de Víspera.
+  OccasionTheme occasionLook(OccasionTheme theme) =>
+      vispera ? theme.inVispera(colored: occasionColors) : theme;
+
+  /// La pareja de los avisos (ni error ni alarma).
+  AccentPalette get notice => vispera ? kVisperaWarm : AccentId.butter.palette;
 
   Color get bg => neutral.bg;
   Color get surface => neutral.surface;
@@ -208,6 +247,7 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
     accent: accent ?? this.accent,
     brightness: brightness ?? this.brightness,
     occasion: occasion ?? this.occasion,
+    occasionColors: occasionColors,
   );
 
   /// Los tokens no se interpolan: el cambio de tema es un corte limpio.

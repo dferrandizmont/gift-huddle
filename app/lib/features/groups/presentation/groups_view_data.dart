@@ -60,7 +60,8 @@ class GroupSummary {
     this.sync = GroupSyncState.upToDate,
     this.recovery = GroupRecoveryState.missing,
     this.otherDevices,
-  });
+    int? otherPhones,
+  }) : otherPhones = otherPhones ?? (otherDevices == 0 ? 0 : null);
 
   /// El `localFamilyId`.
   final String id;
@@ -75,8 +76,12 @@ class GroupSummary {
   final GroupRecoveryState recovery;
 
   /// Cuántos otros móviles y navegadores tienen acceso; 0 si solo está en
-  /// este móvil y `null` si no se sabe. Decide qué avisa «Quitar».
+  /// este móvil y `null` si no se sabe.
   final int? otherDevices;
+
+  /// Cuántos de ellos son móviles, o `null` si no se sabe. Decide qué avisa
+  /// «Quitar»: desde un navegador no se puede volver a invitar a este móvil.
+  final int? otherPhones;
 
   /// Si la copia de este móvil es de solo lectura.
   bool get isTransferred => recovery == GroupRecoveryState.transferred;
@@ -91,10 +96,12 @@ class GroupSummary {
       other.name == name &&
       other.sync == sync &&
       other.recovery == recovery &&
-      other.otherDevices == otherDevices;
+      other.otherDevices == otherDevices &&
+      other.otherPhones == otherPhones;
 
   @override
-  int get hashCode => Object.hash(id, name, sync, recovery, otherDevices);
+  int get hashCode =>
+      Object.hash(id, name, sync, recovery, otherDevices, otherPhones);
 }
 
 /// Los grupos de este móvil y cuál está abierto.

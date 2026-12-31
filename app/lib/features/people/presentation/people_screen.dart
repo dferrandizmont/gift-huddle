@@ -34,7 +34,6 @@ import '../../../core/widgets/regalos_snack_bar.dart' show SnackBarClearance;
 import '../../../core/motion/unfold_section.dart';
 import '../../../core/widgets/header_button.dart';
 import '../../../core/widgets/pane_list_row.dart';
-import '../../../core/widgets/person_avatar.dart' show personPalette;
 import '../../../core/widgets/pointer_surface.dart';
 import '../../../core/widgets/screen_header.dart';
 import '../../../core/widgets/secret_block.dart';
@@ -62,6 +61,7 @@ import '../../gifts/presentation/person_list_screen.dart';
 import '../../review/application/review_providers.dart';
 import '../../review/presentation/review_on_people_return.dart';
 import 'countdown_carousel.dart';
+import 'vispera_cover.dart';
 
 /// Pestaña Personas: la cuenta atrás de las próximas ocasiones (un carrusel
 /// si hay varias) y la lista de personas con sus regalos.
@@ -414,7 +414,7 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
         : people.where((p) => p.id == widget.selectedId).firstOrNull;
     final palette = selected == null
         ? null
-        : personPalette(selected.colorIndex);
+        : t.personColors(selected.colorIndex);
 
     // Los bloques entran de arriba abajo una sola vez por visita; las filas
     // llevan clave estable (el id) para que su estado no salte de una a otra.
@@ -545,7 +545,18 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                       child: PendingDeliveriesCard(),
                                     ),
                                   ),
-                                  if (upcoming.isNotEmpty &&
+                                  // La portada de «Víspera» sustituye a la
+                                  // fila y al carrusel; el único sitio donde
+                                  // se elige.
+                                  if (t.vispera &&
+                                      widget.upcomingStyle !=
+                                          UpcomingStyle.none)
+                                    StaggerItem(
+                                      index: order++,
+                                      child: VisperaCover(items: upcoming),
+                                    ),
+                                  if (!t.vispera &&
+                                      upcoming.isNotEmpty &&
                                       widget.upcomingStyle == UpcomingStyle.row)
                                     StaggerItem(
                                       index: order++,
@@ -575,7 +586,8 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                         ),
                                       ),
                                     ),
-                                  if (upcoming.isNotEmpty &&
+                                  if (!t.vispera &&
+                                      upcoming.isNotEmpty &&
                                       widget.upcomingStyle ==
                                           UpcomingStyle.carousel) ...[
                                     StaggerItem(
@@ -602,7 +614,12 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
                                   ],
                                   // Con dos paneles, el título de la cabecera ya dice
                                   // «Personas»: la lista empieza en la primera fila.
-                                  if (!panes)
+                                  if (!panes && t.vispera)
+                                    StaggerItem(
+                                      index: order++,
+                                      child: const _VisperaPeopleHeader(),
+                                    ),
+                                  if (!panes && !t.vispera)
                                     StaggerItem(
                                       index: order++,
                                       child: SectionHeader(
@@ -766,6 +783,38 @@ class _PeopleListPaneState extends ConsumerState<PeopleListPane> {
   }
 }
 
+/// El sitio de las rayas de avance al final de una fila de «Víspera».
+const double _kRowStrokes = 62;
+
+/// «Para quién» y cuántos regalos suman las filas de debajo. Las personas
+/// cerradas en este móvil no llevan cifras, así que tampoco suman.
+class _VisperaPeopleHeader extends ConsumerWidget {
+  const _VisperaPeopleHeader();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
+    final locked = ref.watch(lockedPeopleProvider);
+    final quiet =
+        ref.watch(giftsNoticeProvider).pending ||
+        ref.watch(giftsHiddenByRemovalProvider);
+    var total = 0;
+    if (!quiet) {
+      for (final person in ref.watch(recipientsProvider)) {
+        if (person.noGifts || locked.contains(person.id)) continue;
+        total += ref.watch(personGiftCountsProvider(person.id)).total;
+      }
+    }
+    return SectionHeader(
+      title: l10n.fieldFor,
+      trailing: total == 0 ? null : l10n.giftCount(total),
+      bordered: false,
+      prominent: true,
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 4),
+    );
+  }
+}
+
 /// Lo que mide una fila de persona del panel de lista de escritorio.
 const double kPersonRowHeight = 64;
 
@@ -824,11 +873,13 @@ class _PersonRow extends ConsumerWidget {
     final pendingText =
         locked || onlyGives || total == 0 || (reading.pending && pending == 0)
         ? null
-        // Las ideas no cuentan para estar completa, como en su ficha: si solo
-        // quedan ideas y lo demás está, no «falta por comprar».
-        : pending > 0 && pending == ideas && total > pending
-        ? l10n.personAllBoughtIdeas(pending)
-        : (pending > 0 ? l10n.personPendingBuy(pending) : l10n.personAllBought);
+        // Las ideas no cuentan para estar completa, como en su ficha.
+        : purchaseSummaryText(
+            l10n,
+            total: total,
+            pending: pending,
+            ideas: ideas,
+          );
     // Los deseos sin coger, aparte de los regalos (QA 1.0.7, m1).
     final freeWishes = ref.watch(freeWishCountsProvider).ofPerson(person.id);
     final hidden = ref.watch(giftsHiddenByRemovalProvider);
@@ -942,6 +993,9 @@ class _PersonRow extends ConsumerWidget {
       );
     }
 
+    // «Víspera» pone las rayas de avance al final de la fila; con letra grande
+    // se quedan debajo, como siempre.
+    final strokes = t.vispera && !isLargeText(context);
     return Semantics(
       container: true,
       button: true,
@@ -1035,30 +1089,45 @@ class _PersonRow extends ConsumerWidget {
                                   ),
                                 ),
                               ],
-                              if (pendingText != null) ...[
+                              if (pendingText != null && strokes)
+                                Text(
+                                  _capitalized(pendingText),
+                                  style: t.styles.meta.copyWith(
+                                    color: pending == 0 ? t.ink : t.text,
+                                    fontWeight: pending == 0
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                  ),
+                                ),
+                              if (pendingText != null && !strokes) ...[
                                 const SizedBox(height: 6),
                                 LayoutBuilder(
-                                  builder: (context, box) => Row(
+                                  // Si lo que falta no cabe al lado, baja y
+                                  // usa todo el ancho (letra grande).
+                                  builder: (context, box) => Wrap(
+                                    spacing: 10,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
                                     children: [
                                       // Los segmentos en la tinta del acento
                                       // y, al lado, lo que falta (en tinta y
-                                      // negrita con todo comprado).
-                                      Flexible(
-                                        child: ConstrainedBox(
+                                      // negrita con todo comprado). Las ideas
+                                      // no llevan segmento.
+                                      if (total > ideas)
+                                        ConstrainedBox(
                                           constraints: BoxConstraints(
                                             maxWidth: box.maxWidth * 0.38,
                                           ),
                                           child: GiftSegments(
-                                            total: total,
+                                            total: total - ideas,
                                             done: total - pending,
                                             color: t.ink,
                                           ),
                                         ),
-                                      ),
-                                      const SizedBox(width: 10),
                                       ConstrainedBox(
                                         constraints: BoxConstraints(
-                                          maxWidth: box.maxWidth * 0.62,
+                                          maxWidth: box.maxWidth,
                                         ),
                                         child: ValueSwitcher(
                                           child: Text(
@@ -1082,6 +1151,23 @@ class _PersonRow extends ConsumerWidget {
                             ],
                           ),
                         ),
+                        if (pendingText != null &&
+                            strokes &&
+                            total > ideas) ...[
+                          SizedBox(
+                            key: ValueKey<String>('row-strokes:${person.id}'),
+                            width: _kRowStrokes,
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: GiftSegments(
+                                total: total - ideas,
+                                done: total - pending,
+                                color: t.ink,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                        ],
                         StrokeIcon(
                           AppIcons.chevronRight,
                           color: t.textSecondary,

@@ -25,6 +25,8 @@ import 'package:share_plus/share_plus.dart' show ShareResult;
 
 import '../../../core/platform/document_exchange.dart';
 import '../../../core/sync/device_keys.dart' show constantTimeEquals;
+import '../../../core/sync/envelope.dart' show kMaxEnvelopeBytes;
+import '../../../core/sync/exchange_file.dart' show detectExchangeFileFormat;
 import '../../../core/sync/exchange_file_names.dart';
 import '../../../core/sync/recovery.dart';
 import '../../../core/sync/recovery_file.dart';
@@ -71,6 +73,9 @@ enum RecoveryFileFlowError {
 
   /// Lo que se releyó del destino no da la misma E: no se confirma nada.
   verificationFailed,
+
+  /// Lo elegido es una copia para otro móvil del grupo: no recupera nada.
+  exchangeCopy,
 }
 
 /// Un error del flujo. Nunca lleva secretos.
@@ -722,7 +727,9 @@ class RecoveryFileController extends Notifier<RecoveryFileState> {
     _activity(op, RecoveryFileActivity.picking);
     final Uint8List? bytes;
     try {
-      bytes = await _exchange.openWithPicker(maxBytes: kRecoveryFileMaxBytes);
+      // Más que un fichero de recuperación: así se reconoce una copia para
+      // otro móvil y se dice, en vez de «no es un fichero».
+      bytes = await _exchange.openWithPicker(maxBytes: kMaxEnvelopeBytes);
     } on DocumentPickerException catch (e) {
       _check(op);
       if (e.failure == DocumentPickerFailure.tooLarge) {
@@ -737,9 +744,23 @@ class RecoveryFileController extends Notifier<RecoveryFileState> {
 
   RecoveryFile _parsePicked(Uint8List bytes) {
     if (!isRecoveryFile(bytes)) {
+      if (_isCopy(bytes)) {
+        throw const RecoveryFileFlowException(
+          RecoveryFileFlowError.exchangeCopy,
+        );
+      }
       throw const RecoveryFileException(RecoveryFileFailure.notRecoveryFile);
     }
     return parseRecoveryFile(bytes);
+  }
+
+  static bool _isCopy(Uint8List bytes) {
+    try {
+      detectExchangeFileFormat(bytes);
+      return true;
+    } on Exception {
+      return false;
+    }
   }
 }
 

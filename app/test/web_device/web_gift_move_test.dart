@@ -322,6 +322,108 @@ void main() {
       await f.pull(f.nora);
     }
 
+    test(
+      'a phone move keeps a purchase already confirmed by the web',
+      () async {
+        await open();
+        expect(
+          await f.moveOnPhone(f.aritz, 'Telescopio', 'leo'),
+          GiftWriteResult.saved,
+        );
+        expect(await f.web.setGiftStatus('g1', GiftStatus.bought), isTrue);
+        await f.syncWeb();
+        expect(await f.queue.entries(), isEmpty);
+        expect(f.webGift('Telescopio').status, GiftStatus.bought);
+
+        f.aritz.container.invalidate(familyControllerProvider);
+        await f.aritz.container.read(familyControllerProvider.future);
+        await f.pull(f.aritz);
+        await f.push(f.aritz);
+        await f.reopenWeb();
+        expect(liveCopies(await f.remote()), hasLength(1));
+        expect(f.webTitles, ['leo: Telescopio']);
+        expect(f.webGift('Telescopio').status, GiftStatus.bought);
+        await f.pull(f.leo);
+        expect(await f.phoneGifts(f.leo), isEmpty);
+      },
+    );
+
+    test('two offline phones move one gift to different people', () async {
+      await open();
+      expect(
+        await f.moveOnPhone(f.leo, 'Telescopio', 'casa'),
+        GiftWriteResult.saved,
+      );
+      final gift = (await f.viewOf(f.leo))
+          .giftRecord(f.leo.common.recordsIn(Collections.gifts).single.id)!;
+      expect(
+        await f.leo.controller.setGiftStatus(gift.id, GiftStatus.bought),
+        isTrue,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(
+        await f.moveOnPhone(f.aritz, 'Telescopio', 'leo'),
+        GiftWriteResult.saved,
+      );
+      await f.push(f.aritz);
+      await f.push(f.leo);
+      await f.reopenWeb();
+      expect(liveCopies(await f.remote()), hasLength(1));
+      expect(f.webTitles, ['leo: Telescopio']);
+      expect(f.webGift('Telescopio').status, GiftStatus.bought);
+    });
+
+    test(
+      'a 412 keeps the queued destination ID and the other branch edits',
+      () async {
+        await open();
+        await f.moveOnPhone(f.leo, 'Telescopio', 'casa');
+        final moved = (await f.viewOf(f.leo))
+            .toFamilyView(currentYear: 2026)
+            .allGifts
+            .single;
+        await f.leo.controller.setGiftStatus(moved.id, GiftStatus.bought);
+        await f.moveOnWeb('Telescopio', 'leo', edits: {'note': 'De la web'});
+        final promised = f.webGift('Telescopio').id;
+        f.transport.beforeNextPut = () => f.push(f.leo);
+
+        await f.syncWeb();
+        expect(f.transport.puts, 2);
+        expect(await f.queue.entries(), isEmpty);
+        await f.reopenWeb();
+        expect(liveCopies(await f.remote()), hasLength(1));
+        expect(f.webGift('Telescopio').id, promised);
+        expect(f.webGift('Telescopio').status, GiftStatus.bought);
+        expect(f.webGift('Telescopio').note, 'De la web');
+      },
+    );
+
+    for (final moveFirst in [true, false]) {
+      test(
+        'an offline deletion ends the moved gift (move first: $moveFirst)',
+        () async {
+          await open();
+          await f.moveOnPhone(f.aritz, 'Telescopio', 'leo');
+          await f.leo.controller.deleteGift('g1');
+          await f.push(moveFirst ? f.aritz : f.leo);
+          await f.push(moveFirst ? f.leo : f.aritz);
+          await f.reopenWeb();
+          expect(liveCopies(await f.remote()), isEmpty);
+          expect(f.webTitles, isEmpty);
+        },
+      );
+    }
+
+    test('an authorized queued web deletion follows a phone move', () async {
+      await open();
+      await f.moveOnPhone(f.aritz, 'Telescopio', 'leo');
+      await f.web.deleteGift('g1');
+      await f.push(f.aritz);
+      await f.syncWeb();
+      expect(await f.queue.entries(), isEmpty);
+      expect(liveCopies(await f.remote()), isEmpty);
+    });
+
     test('an edit of a phone that arrives first goes with the gift', () async {
       await open();
       await f.moveOnWeb('Telescopio', 'leo', edits: {'note': 'De la web'});

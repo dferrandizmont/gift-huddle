@@ -1,5 +1,5 @@
 import { LIST_TTL_MS, V2_STORAGE_BLOCK_BYTES, v2ListByteLimit } from "./limits";
-import type { RowReports } from "./daily-row-budget";
+import { packRowReports, unpackRowReports, type RowReports, type StoredRowReports } from "./daily-row-budget";
 
 export class ListTooLarge extends Error {}
 export class StorageBlocksNeeded extends Error {
@@ -13,7 +13,14 @@ const applicationContent = (value: object) => {
   const { storedBytes: _bytes, rowBudget: _budget, rowReports: _reports, ...rest } = value as Record<string, unknown>;
   return JSON.stringify(rest);
 };
-const ignored = new Set(["state", "rate", "recovery_quota", "renewal_usage", "row_attempts"]);
+const ignored = new Set(["state", "rate", "recovery_quota", "renewal_usage", "row_attempts", "recovery_release_deadline"]);
+
+function stateSize(meta: Record<string, unknown>): number {
+  const reports = meta.rowReports as StoredRowReports | undefined;
+  // The bounded private report cache is independent of content capacity.
+  const rowReports = reports?.privateKeys ? { day: reports.day, keys: reports.keys } : reports;
+  return size({ id: 1, data: JSON.stringify({ ...meta, rowReports, storedBytes: 0 }) });
+}
 
 /** Tracks changed rows, including keys and UTF-8 bytes, without rescanning payloads.
  * The one cold scan also migrates old lists. Only bounded counters are excluded.
@@ -29,7 +36,7 @@ export class ListStorageBudget {
       const entry = rowReports.keys[key];
       if (entry) { entry.pending += written; entry.usedAt = Date.now(); }
     }
-    return Math.ceil((rows.reduce((n, row) => n + size(row), 0) + size({ id: 1, data: JSON.stringify({ ...meta, rowBudget, ...(rowReports ? { rowReports } : {}), storedBytes: 0 }) })) / V2_STORAGE_BLOCK_BYTES);
+    return Math.ceil((rows.reduce((n, row) => n + size(row), 0) + stateSize({ ...meta, rowBudget, ...(rowReports ? { rowReports: packRowReports(rowReports) } : {}) })) / V2_STORAGE_BLOCK_BYTES);
   }
   private tables?: Map<string, Table>;
   private payload = 0;
@@ -79,7 +86,7 @@ export class ListStorageBudget {
     this.tables = new Map(); this.payload = 0;
     const m = this.meta();
     if (m && Number.isSafeInteger(m.storedBytes)) {
-      this.payload = (m.storedBytes as number) - size({ id: 1, data: JSON.stringify({ ...m, storedBytes: 0 }) });
+      this.payload = (m.storedBytes as number) - stateSize(m);
       return;
     }
     for (const { name } of this.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%' AND name NOT LIKE '_cf%'")) {
@@ -119,7 +126,7 @@ export class ListStorageBudget {
     return row ? JSON.parse(row.data) as Record<string, unknown> : null;
   }
   private total(m: Record<string, unknown>): number {
-    return this.payload + size({ id: 1, data: JSON.stringify({ ...m, storedBytes: 0 }) });
+    return this.payload + stateSize(m);
   }
   /** Check a cutover while its legacy contributions are still present. */
   checkPeak(m: object): void {
@@ -128,7 +135,7 @@ export class ListStorageBudget {
       throw new ListTooLarge();
     }
   }
-  private accounting(written: number, pending = this.reportWritten): { rowBudget: { day: number; written: number }; rowReports?: RowReports } {
+  private accounting(written: number, pending = this.reportWritten): { rowBudget: { day: number; written: number }; rowReports?: StoredRowReports } {
     const day = Math.floor(Date.now() / 86400000);
     const source = this.reportStart;
     const reports = source && structuredClone(source);
@@ -136,13 +143,13 @@ export class ListStorageBudget {
       const entry = reports.keys[key];
       if (entry) { entry.pending += pending; if (pending) entry.usedAt = this.rowTime; }
     }
-    return { rowBudget: { day, written: this.rowStart + written }, ...(reports ? { rowReports: reports } : {}) };
+    return { rowBudget: { day, written: this.rowStart + written }, ...(reports ? { rowReports: packRowReports(reports) } : {}) };
   }
   decorate<T extends object>(m: T): T {
     this.initialize();
     if (!("credentials" in m)) return m;
     const current = this.meta();
-    let updated = { ...m, ...(current?.rowBudget ? { rowBudget: current.rowBudget } : {}), ...(this.rowContext ? { rowReports: this.rowContext.reports } : {}) };
+    let updated = { ...m, ...(current?.rowBudget ? { rowBudget: current.rowBudget } : {}), ...(this.rowContext ? { rowReports: packRowReports(this.rowContext.reports) } : {}) };
     const content = (value: object) => {
       const { storedBytes: _storedBytes, ...rest } = value as Record<string, unknown>;
       return JSON.stringify(rest);
@@ -159,7 +166,7 @@ export class ListStorageBudget {
     const prior = this.meta();
     const accountingPrior = prior ?? this.attempts();
     this.rowTime = Date.now();
-    this.reportStart = this.rowContext?.reports ?? accountingPrior?.rowReports as RowReports | undefined;
+    this.reportStart = this.rowContext?.reports ?? unpackRowReports(accountingPrior?.rowReports as StoredRowReports | undefined);
     this.written = 0; this.reportWritten = 0;
     const rowBudget = accountingPrior?.rowBudget as { day: number; written: number } | undefined;
     this.rowStart = rowBudget?.day === Math.floor(Date.now() / 86400000) ? rowBudget.written : 0;
@@ -181,7 +188,7 @@ export class ListStorageBudget {
             if (!cleanup && finalTotal > before && finalTotal > v2ListByteLimit(final.credentials as Parameters<typeof v2ListByteLimit>[0], Date.now(), this.slotRows())) throw new ListTooLarge();
             const blocks = Math.ceil((final.storedBytes as number) / V2_STORAGE_BLOCK_BYTES);
             if (this.capacity !== undefined && blocks !== this.capacity && (!cleanup || blocks < this.capacity)) throw new StorageBlocksNeeded(blocks, this.statements!.slice());
-            if (!this.previewing && this.rowContext && final.rowReports) this.rowContext.reports = final.rowReports as RowReports;
+            if (!this.previewing && this.rowContext && final.rowReports) this.rowContext.reports = unpackRowReports(final.rowReports as StoredRowReports)!;
           } else if (this.capacity !== undefined && this.capacity > 0) {
             throw new StorageBlocksNeeded(0, this.statements!.slice());
           }
@@ -209,7 +216,7 @@ export class ListStorageBudget {
     this.rowTime = Date.now();
     const prior = priorAccounting?.rowBudget as { day: number; written: number } | undefined;
     this.rowStart = prior?.day === day ? prior.written : 0;
-    this.reportStart = this.rowContext?.reports ?? priorAccounting?.rowReports as RowReports | undefined;
+    this.reportStart = this.rowContext?.reports ?? unpackRowReports(priorAccounting?.rowReports as StoredRowReports | undefined);
     const schemaRows = m ? 0 : this.storage.sql.exec("CREATE TABLE IF NOT EXISTS row_attempts (id INTEGER PRIMARY KEY, data TEXT NOT NULL)").rowsWritten;
     this.rowsWritten += schemaRows;
     const updated = { ...(m ?? { expiresAt: priorAccounting?.expiresAt ?? Date.now() + LIST_TTL_MS }), ...this.accounting(written + schemaRows + 1, pending) };
@@ -217,7 +224,7 @@ export class ListStorageBudget {
     else {
       this.rowsWritten += this.storage.sql.exec("INSERT INTO row_attempts VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data", JSON.stringify(updated)).rowsWritten;
     }
-    if (this.rowContext && updated.rowReports) this.rowContext.reports = updated.rowReports;
+    if (this.rowContext && updated.rowReports) this.rowContext.reports = unpackRowReports(updated.rowReports)!;
   }
   attemptsExpireAt(): number | undefined {
     const attempts = this.attempts();
@@ -226,8 +233,12 @@ export class ListStorageBudget {
     return typeof attempts.expiresAt === "number" ? attempts.expiresAt : (day ?? Math.floor(Date.now() / 86400000)) * 86400000 + LIST_TTL_MS;
   }
   pendingReports(): RowReports | undefined {
+    return unpackRowReports(this.pendingStoredReports());
+  }
+
+  pendingStoredReports(): StoredRowReports | undefined {
     const prior = this.meta() ?? this.attempts();
-    return prior?.rowReports as RowReports | undefined;
+    return prior?.rowReports as StoredRowReports | undefined;
   }
   acknowledgeReports(): void { this.persistAttempts(0, 0, true); }
   /** Only a block crossing rolls back. Replay SQL, never application callbacks:
@@ -259,11 +270,11 @@ export class ListStorageBudget {
     }
   }
   private exec(query: string, ...bindings: SqlStorageValue[]): SqlStorageCursor<Row> {
-    if (this.statements && /^(INSERT|UPDATE|DELETE|CREATE|DROP)/i.test(query)) this.statements.push([query, bindings]);
+    if (this.statements && /^(INSERT|UPDATE|DELETE|CREATE|ALTER TABLE|DROP)/i.test(query)) this.statements.push([query, bindings]);
     const mutation = /^(?:INSERT(?: OR \w+)? INTO|UPDATE|DELETE FROM) (\w+)/i.exec(query);
     const drop = /^DROP TABLE (?:IF EXISTS )?(\w+)/i.exec(query);
     if (!mutation && !drop) {
-      if (!/^CREATE/i.test(query)) return this.storage.sql.exec(query, ...bindings);
+      if (!/^(CREATE|ALTER TABLE)/i.test(query)) return this.storage.sql.exec(query, ...bindings);
       return this.transaction(() => {
         const cursor = this.storage.sql.exec(query, ...bindings);
         this.count(cursor);

@@ -17,12 +17,16 @@ final tempDirectoryProvider = Provider<Future<Directory> Function()>(
   (ref) => getTemporaryDirectory,
 );
 
-class NativeDocumentExchange implements DocumentExchange {
+class NativeDocumentExchange
+    implements DocumentExchange, IncomingFileFailureSource {
   NativeDocumentExchange(
     this.directory, {
     this.recoveryShareRetention = const Duration(minutes: 5),
   });
   final Future<Directory> Function() directory;
+
+  @override
+  void Function(int count)? onIncomingFileRejected;
 
   /// Margen tras volver de la hoja de compartir antes de borrar el fichero de
   /// recuperación temporal (la otra app puede seguir leyéndolo un momento).
@@ -62,6 +66,11 @@ class NativeDocumentExchange implements DocumentExchange {
     kIncomingChannel.setMethodCallHandler((call) async {
       if (call.method == 'onFile' && call.arguments is Uint8List) {
         await receive(call.arguments as Uint8List);
+      }
+      if (call.method == 'onFileRejected') {
+        if (call.arguments case final int count when count > 0) {
+          onIncomingFileRejected?.call(count);
+        }
       }
       return null;
     });

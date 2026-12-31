@@ -1152,6 +1152,36 @@ void main() {
     await expectStillOf(b, 'nora');
   });
 
+  test(
+    'a confirmed exit finishes after a cut before local preparation',
+    () async {
+      final (_, nora) = await pair();
+      final local = (await nora.container.read(_local.future))!;
+      final old = local.identity.syncId;
+      await sync(nora).setEnabled(false);
+      await store(nora).markDeparturePending(old);
+      await worker.client().revoke(
+        V2Auth(
+          syncId: old,
+          deviceId: local.identity.deviceId,
+          credential: local.keys.serviceCredential,
+        ),
+        local.identity.deviceId,
+      );
+      await store(nora).confirmDeparture(old);
+
+      await reopen(nora);
+      await eventually(
+        () async => await syncIdOf(nora) != old,
+        reason: 'the confirmed exit is finished locally',
+      );
+      await reopen(nora);
+      expect(await syncIdOf(nora), isNot(old));
+      expect(await seen(nora), noraSees);
+      await expectStillOf(nora, 'nora');
+    },
+  );
+
   test('a silent key store stops the exit before the server hears of it, and '
       'nothing is lost', () async {
     final secrets = UnreadSecretStore();

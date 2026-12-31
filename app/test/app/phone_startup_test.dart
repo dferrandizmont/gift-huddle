@@ -8,6 +8,8 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/fresh_install.dart';
 import 'package:regalos/app/installation_container.dart';
+import 'package:regalos/core/theme/accent_palette.dart';
+import 'package:regalos/features/settings/application/appearance_provider.dart';
 import 'package:regalos/app/phone.dart';
 import 'package:regalos/app/phone_app.dart';
 import 'package:regalos/app/phone_repair_screen.dart';
@@ -27,6 +29,8 @@ import 'package:regalos/features/lock/data/pin_vault.dart';
 import 'package:regalos/features/lock/presentation/lock_gate.dart';
 import 'package:regalos/features/lock/presentation/lock_screen.dart';
 import 'package:regalos/features/onboarding/presentation/onboarding_screen.dart';
+import 'package:regalos/features/settings/application/installation_erase.dart'
+    show pendingEraseNoticeFile;
 import 'package:regalos/features/sharing/application/incoming_share.dart';
 import 'package:regalos/features/sync/data/sync_config.dart';
 import 'package:regalos/features/sync/invites/incoming_invite.dart';
@@ -55,6 +59,8 @@ class _LoggedSecrets extends MemorySecretStore {
 class _LoggedFiles extends MemoryFileStore {
   _LoggedFiles(this.log);
   final List<String> log;
+  bool failNoticeDelete = false;
+  int noticeDeletes = 0;
 
   @override
   Future<Uint8List?> read(String name) {
@@ -66,6 +72,15 @@ class _LoggedFiles extends MemoryFileStore {
   Future<void> writeAtomic(String name, Uint8List bytes) {
     log.add('write $name');
     return super.writeAtomic(name, bytes);
+  }
+
+  @override
+  Future<void> delete(String name) async {
+    if (name == pendingEraseNoticeFile) {
+      noticeDeletes++;
+      if (failNoticeDelete) throw StateError('notice could not be deleted');
+    }
+    await super.delete(name);
   }
 }
 
@@ -105,10 +120,12 @@ void main() {
   late _LoggedFiles files;
   late _LoggedLinks links;
   late bool brokenKeystore;
+  late bool partialWipe;
 
   setUp(() {
     log = [];
     brokenKeystore = false;
+    partialWipe = false;
     secrets = _LoggedSecrets(log);
     files = _LoggedFiles(log);
     links = _LoggedLinks(log, null);
@@ -133,7 +150,9 @@ void main() {
         secureStorageWipeProvider.overrideWithValue(() async {
           log.add('wipe');
           if (brokenKeystore) throw StateError('keystore');
-          secrets.values.clear();
+          secrets.values.removeWhere(
+            (key, _) => !partialWipe || key != 'lock.pin',
+          );
         }),
         biometricAuthenticatorProvider.overrideWithValue(FakeBiometrics()),
         pinVaultProvider.overrideWithValue(
@@ -191,6 +210,24 @@ void main() {
     for (final e in secrets.values.entries) 'secret ${e.key}': e.value,
     for (final e in files.files.entries) 'file ${e.key}': base64Encode(e.value),
   };
+
+  test(
+    'el tema Víspera se pone desde una familia y lo guarda la instalación',
+    () async {
+      await seed();
+      final phone = await start(await installation(), familyOverrides: network);
+      addTearDown(phone.dispose);
+      final family = phone.families.current!;
+      await family.read(familyControllerProvider.future);
+      expect(family.read(appearanceProvider).vispera, isFalse);
+      expect(family.read(appearanceProvider.notifier).unlockVispera(), isTrue);
+      expect(family.read(appearanceProvider).vispera, isTrue);
+      family.read(appearanceProvider.notifier).setAccent(AccentId.sage);
+      expect(family.read(appearanceProvider).vispera, isFalse);
+      family.read(appearanceProvider.notifier).setVispera();
+      expect(family.read(appearanceProvider).vispera, isTrue);
+    },
+  );
 
   test('reconoce la instalación antes de leer una clave y escucha lo de fuera '
       'antes de pintar', () async {
@@ -264,6 +301,78 @@ void main() {
     expect(files.files.keys, [kInstallMarkerFileName]);
     expect(secrets.values, isEmpty);
   });
+
+  test(
+    'un PIN que sobrevive al borrado no vuelve a abrir el bloqueo',
+    () async {
+      await seed();
+      await files.writeAtomic(confirmedEraseFile, Uint8List(0));
+      partialWipe = true;
+      final phone = await start(await installation(), familyOverrides: network);
+      addTearDown(phone.dispose);
+      expect(phone.state.stage, PhoneStage.eraseIncomplete);
+      expect(phone.families.current, isNull);
+      final lock = opened.listen(lockControllerProvider, (_, _) {});
+      addTearDown(lock.close);
+      await phone.retry();
+      expect(phone.state.stage, PhoneStage.eraseIncomplete);
+      expect(files.files, contains(confirmedEraseFile));
+      expect(log.where((entry) => entry.startsWith('secret ')), isEmpty);
+      expect(secrets.values.keys, ['lock.pin']);
+
+      partialWipe = false;
+      await phone.retry();
+      await phone.published;
+      final family = await phone.families.current!.read(
+        familyControllerProvider.future,
+      );
+      expect(family.hasFamily, isFalse);
+      expect(
+        (await opened.read(lockControllerProvider.future)).pinSet,
+        isFalse,
+      );
+      expect(files.files, isNot(contains(confirmedEraseFile)));
+      expect(secrets.values, isEmpty);
+    },
+  );
+
+  for (final partial in [false, true]) {
+    test('reinstalación de iOS con vaciado ${partial ? 'parcial' : 'fallido'} '
+        'espera el reintento sin abrir el llavero anterior', () async {
+      await seed();
+      files.files.clear();
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      brokenKeystore = !partial;
+      partialWipe = partial;
+      final phone = await start(await installation(), familyOverrides: network);
+      addTearDown(phone.dispose);
+      expect(phone.families.current, isNull);
+      expect(log.where((entry) => entry.startsWith('secret ')), isEmpty);
+      expect(files.files, isNot(contains(kInstallMarkerFileName)));
+
+      // LockGate also subscribes to this provider directly.
+      final lock = opened.listen(lockControllerProvider, (_, _) {});
+      addTearDown(lock.close);
+      await Future<void>.delayed(Duration.zero);
+      expect(log.where((entry) => entry.startsWith('secret ')), isEmpty);
+
+      brokenKeystore = partialWipe = false;
+      await phone.retry();
+      await phone.published;
+      final family = await phone.families.current!.read(
+        familyControllerProvider.future,
+      );
+      expect(family.hasFamily, isFalse);
+      expect(
+        (await opened.read(lockControllerProvider.future)).pinSet,
+        isFalse,
+      );
+      expect(secrets.values, isEmpty);
+      expect(log.where((entry) => entry == 'wipe'), hasLength(2));
+      expect(files.files, contains(kInstallMarkerFileName));
+    });
+  }
 
   test('la invitación y el fichero que abrieron la app llegan a la '
       'familia', () async {
@@ -418,5 +527,107 @@ void main() {
     expect(closed, isTrue);
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
+  });
+
+  group('aviso web recuperado', () {
+    Future<PhoneController> launch(
+      WidgetTester tester, {
+      bool cut = false,
+    }) async {
+      final phone = (await tester.runAsync(() async {
+        if (cut) {
+          await seed();
+          await files.writeAtomic(
+            confirmedEraseFile,
+            Uint8List.fromList(utf8.encode('{"v":2,"left":"server"}')),
+          );
+        }
+        return start(await installation(), familyOverrides: network);
+      }))!;
+      await tester.pumpWidget(PhoneApp(phone: phone));
+      return phone;
+    }
+
+    Future<void> close(WidgetTester tester, PhoneController phone) async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(phone.dispose);
+      expect(tester.takeException(), isNull);
+    }
+
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 50; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    AppLocalizations strings(WidgetTester tester) =>
+        AppLocalizations.of(tester.element(find.byType(LockGate)));
+
+    testWidgets(
+      'iOS conserva el aviso montado bajo la cubierta hasta cerrarlo',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        addTearDown(
+          () => tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          ),
+        );
+        final first = await launch(tester, cut: true);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await settle(tester);
+        final l10n = strings(tester);
+        final body = l10n.eraseAllWebStillOpenBody;
+        expect(find.text(body, skipOffstage: false), findsOneWidget);
+        expect(find.text(body), findsNothing);
+        expect(files.files, contains(pendingEraseNoticeFile));
+        await close(tester, first);
+
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final second = await launch(tester);
+        await settle(tester);
+        expect(find.text(body), findsOneWidget);
+        expect(files.files, contains(pendingEraseNoticeFile));
+        await tester.tap(find.text(l10n.actionUnderstood));
+        await settle(tester);
+        expect(find.text(body), findsNothing);
+        expect(files.files, isNot(contains(pendingEraseNoticeFile)));
+        await close(tester, second);
+
+        final third = await launch(tester);
+        await settle(tester);
+        expect(find.text(body), findsNothing);
+        await close(tester, third);
+      },
+    );
+
+    testWidgets('reintenta borrar el aviso cerrado sin volver a presentarlo', (
+      tester,
+    ) async {
+      files.failNoticeDelete = true;
+      final phone = await launch(tester, cut: true);
+      await settle(tester);
+      final l10n = strings(tester);
+      final body = find.text(l10n.eraseAllWebStillOpenBody);
+      expect(body, findsOneWidget);
+      await tester.tap(find.text(l10n.actionUnderstood));
+      await settle(tester);
+      expect(files.noticeDeletes, greaterThan(1));
+      expect(files.files, contains(pendingEraseNoticeFile));
+      expect(body, findsNothing);
+
+      files.failNoticeDelete = false;
+      await settle(tester);
+      expect(body, findsNothing);
+      expect(files.files, isNot(contains(pendingEraseNoticeFile)));
+      await close(tester, phone);
+    });
   });
 }

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/root_navigator.dart';
 import '../../../core/widgets/regalos_snack_bar.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/unsaved_forms.dart';
 import '../../lock/application/lock_gate_state.dart';
 import '../../sync/application/recovery_providers.dart';
 import '../../sync/presentation/join_invite_screen.dart';
@@ -236,7 +237,9 @@ class _GroupNoticeListenerState extends ConsumerState<GroupNoticeListener> {
         action: notice is GroupJoinedNotice
             ? SnackBarAction(
                 label: l10n.groupJoinNoticeOpen,
-                onPressed: () => _openJoined(notice.id),
+                onPressed: () async {
+                  if (await _clearOfForms()) _openJoined(notice.id);
+                },
               )
             : null,
         duration: notice is GroupJoinedNotice
@@ -249,6 +252,21 @@ class _GroupNoticeListenerState extends ConsumerState<GroupNoticeListener> {
   void _continue() {
     final now = widget.navigatorKey.currentContext;
     if (now != null) unawaited(openGroupJoin(now));
+  }
+
+  /// Desde un aviso se puede acabar en otro grupo: con algo a medias, antes se
+  /// guarda o se descarta.
+  Future<bool> _clearOfForms() async {
+    final context = widget.navigatorKey.currentContext;
+    if (context == null) return false;
+    final forms = ref.read(unsavedFormsProvider);
+    if (forms.pending == null) return true;
+    return await settleUnsavedForms(
+          context,
+          forms,
+          body: AppLocalizations.of(context).groupUnsavedBody,
+        ) &&
+        mounted;
   }
 
   /// El ámbito de foco del navegador cierra el Tab sobre sí mismo y la franja
@@ -320,7 +338,9 @@ class _GroupNoticeListenerState extends ConsumerState<GroupNoticeListener> {
         : null;
     final l10n = waiting == null ? null : AppLocalizations.of(context);
     _tabThroughStrip(waiting != null);
-    void act(VoidCallback then) {
+    Future<void> act(VoidCallback then) async {
+      // Si se sigue editando, el aviso se queda para volver a él.
+      if (!await _clearOfForms()) return;
       _done();
       then();
     }

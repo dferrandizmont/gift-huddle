@@ -2,6 +2,101 @@
 
 All notable changes to Gift Huddle are listed here. Store versions may skip numbers.
 
+## 1.1.1 · 2026-12-31
+
+- An invitation or a group notice that arrives while you are filling in a form asks first: save, discard or keep editing. Nothing you wrote is lost.
+- An occasion's budget is changed in one place, next to the year it belongs to. The occasion editor no longer has a second budget field, and Budget shows the year of each occasion.
+- On a person's first gift, the next occasion and "Us" are suggested under their fields (nothing is chosen for you), and a price with nobody assigned says it doesn't count towards household spending yet.
+- Creating a group now asks who you are in it before it exists, and can be cancelled: no more being stuck on "Who are you?" in a new, empty group.
+- A budget limit carried over now says that it comes from the previous celebration, after the amount left or over.
+- Ideas no longer count as gifts still to buy: progress figures, the Who gives what grid and the Still to buy filter leave them out and count them separately.
+- You can invite someone again after an earlier attempt to remove the group failed and the last other phone left.
+- Removing a group after an interrupted departure preserves edits made on this phone.
+- Groups migrated from the retired service can be removed or disconnected without contacting it.
+- When you reconnect a group, the old copy keeps sending pending gifts before disconnecting its phone and browser.
+- Correcting the phone's clock no longer extends a pause requested by the service.
+- You can save edits while the app checks whether this phone was removed from a group.
+- Temporary connection and authorization errors retry automatically on shared phones.
+- Shared lists keep receiving changes while the service asks the phone to wait before sending.
+- Shared lists can send changes when the service omits its time, and gift deliveries keep the date they were recorded.
+- A first invitation can be sent after correcting the phone's clock.
+- Removing a group waits for protected gifts kept on this phone when older phones limit what can be shared.
+- An invitation or recovery limit leaves ordinary syncing and group departures available.
+- The app reports an unfinished disconnect from the old copy and lets you retry it.
+- Rejoining a group clears the old disconnection status as soon as the new access is saved.
+- A phone remembers unsent edits after an unexpected close and waits for them before removing a shared group.
+- A phone with its clock set ahead keeps edits on the phone and sends them once its clock is corrected.
+- Shared lists keep checking for updates while the app is open if the live connection cannot start.
+- Saving an edit can finish while the app checks for changes from older phones.
+- Switching groups or reopening the app respects a service limit already reported to the phone.
+- The group's phones screen warns when the previous copy of the group may still have access.
+- If a copy arrives and cannot be received, the app now says so, so you can open it again.
+- Web: if the service is down when you unlock, the screen says so instead of showing nothing.
+- Web: in a group still moving to the newer format, reloading the page no longer sends you back to the PIN after typing it correctly.
+- Before turning off sync, the app says that your recovery code will stop working and linked browsers will be disconnected.
+- Connection help now gives every step for opening an invitation link, with a button to paste it right there.
+- Before giving another phone access, the app says what it will be able to see and change.
+- "Backup" is now "Copy for another phone", the recovery code comes first, and choosing such a copy to recover a list explains why it cannot.
+- Before merging a copy you opened, received or pasted, the app asks you to confirm and says that its deletions apply too.
+- Removing a group no longer counts a browser as another phone, and warns you when yours is the last phone in it.
+- Delete everything no longer promises that linked browsers and recovery codes stop working before the server confirms it.
+- Clearer wording for ideas from previous years, progress with a single gift and the message after deleting a gift.
+- Store descriptions now say that the open group syncs across connected phones and what the recovery code can restore.
+- Deleting everything warns about a connected browser only when it may still have access.
+- The app keeps the warning after deleting everything until you dismiss it, even if you close the app first.
+- Once you dismiss the warning, it stays closed while the app retries clearing it.
+- Updating on iPhone keeps your groups and PIN even if the app cannot read its usual record that it has started before.
+- Reinstalling on iPhone or deleting everything can clear old keys and PINs that a first cleanup missed. The app asks you to retry if any remain.
+- You can finish joining from the same invitation if the connection drops just after an answer goes through.
+- Android keeps track of copies you may need to open again if several arrive at once or the app window is recreated.
+- Changing an occasion's budget preserves earlier celebrations' budgets, even in groups with older phones or celebrations with only reserved wishes.
+- Changing this year's budget keeps any limit set separately for an earlier year on another device.
+- Moving a gift keeps purchases and edits made on other updated devices and leaves one copy when they move it at the same time.
+- Importing a file saved before a gift was moved keeps the gift with its new recipient.
+- Turning gift protection on or off on two phones at once keeps the gifts, including when one phone still uses Gift Huddle 1.1.0.
+- Changing who an unprotected gift is for on a phone still using Gift Huddle 1.1.0 also updates the other devices.
+- Removing a person keeps gifts that another device has already moved to someone else.
+- Changing an occasion's budget on a phone or the web preserves the limits shown for earlier celebrations.
+- A budget changed on an older phone stays with its celebration when it moves into history.
+- When a person is deleted, reservations for that person are cleared even if they arrive later.
+- Confirming deliveries skips gifts changed during review, gifts for archived people or occasions, and wishes with competing reservations.
+- Pending web deliveries skip gifts whose person or occasion was archived, or whose wish was reserved by someone else, before the changes were sent.
+- Pasting a valid recovery code clears it from the clipboard only if it is still there.
+- An older installation with a document from another group opens Repair and keeps the original document.
+- Sync tries again automatically when a temporary block interrupts it.
+- Web: after running out of browser storage, saving a corrected gift or discarding its changes clears the unsaved-changes warning for that form.
+- Web: the list stays responsive while you make many changes offline.
+- Web: a browser disconnects promptly when its access is removed from a phone.
+- Web: if the computer's date is wrong, the app waits between rejected sync requests and sends saved changes once syncing is available again.
+- Web: saving a gift in the editor clears the warning from an earlier failed status change on that gift.
+- The phone can try again when a temporary service error interrupts closing an unused shared list.
+- Removing a group waits for unsent changes and gives you time to undo a gift deletion.
+- Turning off sync keeps the latest changes made in your browser, even when yours is the last phone.
+- Reconnecting a group lets the phones on the previous copy keep working and retries disconnecting your old browser and recovery access when the connection returns.
+- Removing a group keeps protected gift edits that are still saved only on this phone.
+- If 1.1.0 was interrupted while removing a group, later edits stay on the phone even if the service had already confirmed the departure.
+- Leaving an older shared group saves pending browser changes before disconnecting the browser.
+- Reconnecting to the same shared copy disconnects this phone's previous access and the browsers it connected.
+- Removing a group also clears the files from a reconnection that was interrupted.
+- You can disconnect from your current copy even if the service cannot say who removed your old access.
+- Deleting everything also tries to disconnect browsers from previous copies and warns if their access could remain.
+- Reconnecting remembers when the service asked the phone to wait before trying to disconnect an old copy again.
+- If the phone cannot save the decision to remove a group, you can still edit the group.
+- Removing a group waits while changes to the shared list are still saved only on this phone.
+- A closed browser with pending changes for someone already removed from the shared list no longer keeps you in the group.
+- If the older shared list could not be removed, you can retry while syncing stays off.
+- Leaving an older group clears this phone's name from its local copy.
+- The service clears old network addresses from lists and can read their replacements for at most two days.
+- A brief sync outage can be retried without an hour-long wait.
+- When the service is full, the app keeps your pending changes for retry without asking you to shorten the list.
+- A list and its recovery code stay available for the full 400 days after the last use of the list.
+- Retrying a failed first upload during a service outage leaves your daily allowance for creating lists available.
+- If an update needed to switch formats cannot be saved, the family stays on the current format until the update succeeds.
+- You can still read, revoke access to or delete a list when the service cannot check write limits.
+- A server rollback followed by a brief outage no longer counts the same list changes twice against your daily allowance.
+- When the web app cannot check your PIN because the service is temporarily unavailable, it shows when you can try again.
+- Web: a gift that could not be saved stays protected when the window changes width, so another tab cannot take over until you save or discard it.
+
 ## 1.1.0 · 2026-12-29
 
 - **Groups.** One phone can keep up to four separate groups, such as home and cousins, each with its own people, gifts, occasions, budget and phones. Nothing passes from one to another. Add one in Settings, join one by QR code or link, and switch between them from People.

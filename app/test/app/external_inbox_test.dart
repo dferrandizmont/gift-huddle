@@ -1,15 +1,17 @@
 // ADR 0012, phase C: what opens the app from outside waits for the unlock.
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/external_inbox.dart';
+import 'package:regalos/core/platform/document_exchange_native.dart';
 
 import '../helpers/phone_harness.dart' show OutsideExchange;
 import '../platform/link_source_test.dart' show FakeLinks;
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late FakeLinks links;
   late OutsideExchange exchange;
   late ExternalInbox inbox;
@@ -61,6 +63,47 @@ void main() {
     expect(got, hasLength(3));
   });
 
+  test(
+    'native rejections are counted while good copies wait for unlock',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(kIncomingChannel, (call) async {
+        expect(call.method, 'takeInitialFile');
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(kIncomingChannel, null),
+      );
+      inbox.dispose();
+      inbox = ExternalInbox(
+        links: links,
+        exchange: NativeDocumentExchange(
+          () async => throw StateError('no exports'),
+        ),
+      )..start();
+      await family();
+      Future<void> incoming(String method, Object value) =>
+          messenger.handlePlatformMessage(
+            kIncomingChannel.name,
+            kIncomingChannel.codec.encodeMethodCall(MethodCall(method, value)),
+            (_) {},
+          );
+      await incoming('onFile', Uint8List.fromList([1]));
+      await incoming('onFileRejected', 2);
+      await incoming('onFile', Uint8List.fromList([2]));
+      expect(inbox.fileRejections.value, 2);
+      expect(got, isEmpty);
+      inbox.isOpen = true;
+      await settle();
+      expect(got, [
+        [1],
+        [2],
+      ]);
+      expect(inbox.fileRejections.value, 2);
+    },
+  );
+
   test('without a family it waits for the next one, and never goes to the '
       'previous one', () async {
     inbox.start();
@@ -108,11 +151,30 @@ void main() {
     }
   });
 
+  test(
+    'copies evicted while locked are reported and the rest arrive in order',
+    () async {
+      inbox.start();
+      await family();
+      for (var i = 0; i <= kExternalEntries; i++) {
+        await exchange.receive!(Uint8List.fromList([i]));
+      }
+      expect(got, isEmpty);
+      expect(inbox.fileRejections.value, 1);
+      inbox.isOpen = true;
+      await settle();
+      expect(got, [
+        for (var i = 1; i <= kExternalEntries; i++) [i],
+      ]);
+    },
+  );
+
   test('what waits too long or does not fit is dropped', () async {
     var now = DateTime(2026);
     await withClock(Clock(() => now), () async {
       inbox.start();
       links.controller.add('old');
+      await exchange.receive!(Uint8List.fromList([0]));
       await settle();
       now = now.add(kExternalEntryLife * 2);
       await family();
@@ -128,6 +190,11 @@ void main() {
       inbox.isOpen = true;
       await settle();
       expect(got, ['1', '2', '3', '4']);
+      expect(
+        inbox.fileRejections.value,
+        2,
+        reason: 'expired and oversized copies',
+      );
     });
   });
 }

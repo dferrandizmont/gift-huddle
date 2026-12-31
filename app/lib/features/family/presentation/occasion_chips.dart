@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/widgets/filter_pill.dart';
+import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
 
 /// Una opción del selector de ocasión de Reparto.
@@ -24,10 +25,14 @@ class OccasionChips extends StatefulWidget {
     required this.scrollKey,
     this.centered = false,
     this.fill = false,
+    this.icons = const <String, StrokeIconBuilder>{},
   });
 
   /// Las opciones, en orden.
   final List<OccasionChip> chips;
+
+  /// Las opciones que llevan icono en lugar del punto, en su mismo color.
+  final Map<String, StrokeIconBuilder> icons;
 
   /// La opción elegida.
   final String selectedKey;
@@ -130,7 +135,16 @@ class _OccasionChipsState extends State<OccasionChips> {
                       selected: widget.selectedKey == chip.key,
                       solid: true,
                       radius: RegalosShape.repartoChipRadius,
-                      leading: chip.dot == null ? null : _Dot(color: chip.dot!),
+                      leading: switch ((chip.dot, widget.icons[chip.key])) {
+                        (null, _) => null,
+                        (final color?, null) => _Dot(color: color),
+                        (final color?, final icon?) => StrokeIcon(
+                          icon,
+                          size: 16,
+                          color: color,
+                          strokeWidth: 1.7,
+                        ),
+                      },
                       onTap: () => widget.onSelected(chip.key),
                     ),
                   ),

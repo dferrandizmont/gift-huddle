@@ -312,6 +312,9 @@ class _GiverSheetState extends ConsumerState<_GiverSheet> {
     final person = personId == null ? null : full.allRecipientsById[personId];
     final linked = personId != null;
     return SheetFrame(
+      hasChanges: () =>
+          _name.text.trim() != _baseName.trim() ||
+          _pays != (widget.initial?.householdPays ?? widget.householdPays),
       reveal: _errorReveal,
       title: initial == null ? l10n.giverNew : l10n.giverEdit,
       onSave: _save,

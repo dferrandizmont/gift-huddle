@@ -208,11 +208,13 @@ abstract interface class GroupActions {
   Future<FamilyIndexPublication> prepareToAdd();
 
   /// Adds an empty group called [name] and opens it. [currentName] is for the
-  /// one there was, that until now needed none.
+  /// one there was, that until now needed none. With [selfName] the new group
+  /// is born knowing whose this phone is in it.
   Future<GroupResult> create({
     required String name,
     String? currentName,
     required String deviceName,
+    String? selfName,
   });
 
   Future<GroupResult> switchTo(String id);

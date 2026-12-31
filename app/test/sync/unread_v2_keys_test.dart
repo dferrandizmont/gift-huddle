@@ -191,7 +191,8 @@ void main() {
         expect(await sync.stopSyncing(), FamilyRemoteExit.pending);
         expect(
           await sync.stopSyncingForErase(),
-          EraseRemoteDeparture.unconfirmed,
+          EraseRemoteDeparture.webUnconfirmed,
+          reason: 'without the v2 identity, browser access cannot be checked',
         );
         expect(worker.worker.hasList(syncId), isTrue);
       });

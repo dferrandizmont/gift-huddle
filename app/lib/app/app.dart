@@ -52,7 +52,7 @@ class RegalosApp extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final appearance = ref.watch(appearanceProvider);
     final locale = ref.watch(localeProvider);
-    final palette = appearance.accent.palette;
+    final palette = appearance.palette;
     final web = ref.watch(webAppProvider);
     final navigatorKey = ref.watch(rootNavigationProvider).key;
     // `MaterialApp` crea su `MediaQuery` más abajo y el tema animado necesita
@@ -69,8 +69,16 @@ class RegalosApp extends ConsumerWidget {
       ],
       supportedLocales: AppLocalizations.supportedLocales,
       locale: locale,
-      theme: buildTheme(palette, Brightness.light),
-      darkTheme: buildTheme(palette, Brightness.dark),
+      theme: buildTheme(
+        palette,
+        Brightness.light,
+        occasionColors: appearance.occasionThemes,
+      ),
+      darkTheme: buildTheme(
+        palette,
+        Brightness.dark,
+        occasionColors: appearance.occasionThemes,
+      ),
       themeMode: appearance.themeMode,
       // Cambiar de tema o de acento se funde con `soft`; con «Reducir
       // movimiento», 150 ms lineales.

@@ -46,6 +46,7 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/layout/window_class.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../groups/presentation/group_flows.dart';
+import 'budget_parts.dart';
 import '../../deliveries/presentation/content_fade.dart';
 import '../../deliveries/presentation/delivery_review_sheet.dart';
 import '../../deliveries/presentation/delivery_actions.dart';
@@ -756,6 +757,13 @@ class _BodyState extends ConsumerState<_Body>
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: EditionBudgetCard(
+                note: inheritedBudgetText(
+                  l10n,
+                  occasion,
+                  edition.year == currentEditionYear(occasion, clock.now())
+                      ? edition.year
+                      : null,
+                ),
                 totals: ref.watch(editionTotalsProvider(edition)),
                 onEdit: () => _editBudget(
                   occasion,
@@ -1232,7 +1240,9 @@ Widget _entrance(int index, Widget child) =>
 /// Color de cada tramo del reparto: del pastel del acento a su tinta.
 Color _segmentColor(RegalosTokens t, int index, int count) {
   final f = count <= 1 ? 1.0 : index / (count - 1);
-  return Color.lerp(t.fill, t.ink, f * 0.9 + 0.1)!;
+  // En «Víspera» el relleno ya es la tinta: el degradado parte del pastel.
+  final from = t.vispera ? Color.lerp(t.soft, t.ink, 0.2)! : t.fill;
+  return Color.lerp(from, t.ink, f * 0.9 + 0.1)!;
 }
 
 class _Ornament extends StatelessWidget {
@@ -1706,17 +1716,23 @@ class _PersonBlock extends ConsumerWidget {
             ),
             const SizedBox(height: 4),
           ] else if (gifts.isNotEmpty) ...[
-            // Una sola ocasión: cuántos de sus regalos están comprados.
+            // Una sola ocasión: cuántos de sus regalos están comprados. Con
+            // solo ideas no hay nada que comprar: se dice cuántas, sin barra.
             Padding(
               padding: const EdgeInsets.fromLTRB(44, 6, 0, 4),
-              child: BudgetBar(
-                fraction:
-                    gifts.where((g) => !needsBuying(g)).length / gifts.length,
-                semanticLabel: l10n.occasionGiftsBought(
-                  gifts.where((g) => !needsBuying(g)).length,
-                  gifts.length,
+              child: switch (countOf(gifts)) {
+                final count when count.progress != null => BudgetBar(
+                  fraction: count.progress!,
+                  semanticLabel: boughtSummaryText(l10n, count, long: true),
                 ),
-              ),
+                final count => Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    boughtSummaryText(l10n, count),
+                    style: t.styles.meta,
+                  ),
+                ),
+              },
             ),
           ],
         ],
@@ -1973,7 +1989,7 @@ class _GiftFx extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = RegalosTokens.of(context);
-    final palette = personPalette(person?.colorIndex ?? 0);
+    final palette = t.personColors(person?.colorIndex ?? 0);
     final pastel = palette.surfaceOf(t.isDark);
     return HighlightFlash(
       id: gift.id,

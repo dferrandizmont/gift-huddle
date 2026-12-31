@@ -542,7 +542,7 @@ Future<void> chooseSelfInFirstRun(WidgetTester tester, String name) async {
 }
 
 /// Los textos que abren una hoja de la bienvenida: cada opción vive tras
-/// «Unirme a una familia» o «Recuperar una copia».
+/// «Unirme a una familia» o «Recuperar una lista».
 const _joinChoices = ['Escanear el QR', 'Unirme con un enlace'];
 
 /// En la bienvenida, abre la hoja que contiene [choice] y la elige: la opción
@@ -557,7 +557,7 @@ Future<void> tapWelcomeChoice(WidgetTester tester, String choice) async {
 Future<void> openWelcomeSheet(WidgetTester tester, String choice) async {
   final opener = find.widgetWithText(
     OutlinedButton,
-    _joinChoices.contains(choice) ? 'Unirme a un grupo' : 'Recuperar una copia',
+    _joinChoices.contains(choice) ? 'Unirme a un grupo' : 'Recuperar una lista',
   );
   await tester.ensureVisible(opener);
   await tester.pump();
