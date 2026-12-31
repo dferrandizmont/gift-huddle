@@ -1,131 +1,118 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/prefs/shared_preferences_provider.dart';
 import '../../../core/theme/accent_palette.dart';
+import '../../../core/theme/app_color.dart';
+import '../../../core/theme/color_correction.dart';
 import '../../../core/theme/vispera.dart';
 
-/// El interruptor de «Víspera» en las apps nativas de Apple: con `true` se
-/// ofrece también en iPhone y iPad. Mientras sea `false` es un tema escondido
-/// de Android y de la web (Apple no admite funciones ocultas en una app; la web
-/// abierta en Safari es web).
-const bool kVisperaEverywhere = false;
-
-/// Si «Víspera» se puede desbloquear y usar aquí.
-bool visperaOffered({required bool web, required TargetPlatform platform}) =>
-    kVisperaEverywhere || web || platform == TargetPlatform.android;
-
-/// Solo para las pruebas, que no corren en un navegador: hacer como si sí.
-@visibleForTesting
-bool debugVisperaOnWeb = false;
-
-/// Lo mismo para este aparato. Sin providers a propósito: la apariencia vive
-/// en el contenedor de la instalación, que no deja leer nada de una familia.
-bool get _offeredHere => visperaOffered(
-  web: kIsWeb || debugVisperaOnWeb,
-  platform: defaultTargetPlatform,
-);
+/// Lo que las versiones hasta la 1.1.1 guardaban en el color con «Víspera»
+/// puesto, cuando era un color más. Hoy es el diseño Víspera en «Bosque».
+const String _legacyVispera = 'vispera';
 
 /// La apariencia guardada en este móvil o navegador. La lee también la puerta
 /// de la web, que pinta el bloqueo antes de abrir ninguna familia.
+///
+/// Cualquier valor que no se entienda (de otro tipo, o un nombre que no
+/// existe) cae en el de serie.
 AppearanceSettings readAppearance(SharedPreferences prefs) {
-  final accent = prefs.getString(AppearanceNotifier.accentKey);
-  final unlocked =
-      _offeredHere &&
-      (prefs.getBool(AppearanceNotifier.visperaUnlockedKey) ?? false);
+  String? text(String key) {
+    final value = prefs.get(key);
+    return value is String ? value : null;
+  }
+
+  final stored = text(AppearanceNotifier.accentKey);
+  final legacy = stored == _legacyVispera;
+  final custom = parseHexColor(text(AppearanceNotifier.customColorKey) ?? '');
+  var color = legacy ? AppColor.forest : AppColor.fromName(stored);
+  if (color == AppColor.custom && custom == null) color = AppColor.defaultColor;
+  final occasionThemes = prefs.get(AppearanceNotifier.occasionThemesKey);
   return AppearanceSettings(
-    vispera: unlocked && accent == AppearanceNotifier.visperaName,
-    visperaUnlocked: unlocked,
-    accent: AccentId.fromName(accent),
+    design: legacy
+        ? AppDesign.vispera
+        : AppDesign.fromName(text(AppearanceNotifier.designKey)),
+    color: color,
+    customColor: custom,
     themeMode: ThemeMode.values.firstWhere(
-      (m) => m.name == prefs.getString(AppearanceNotifier.themeModeKey),
+      (m) => m.name == text(AppearanceNotifier.themeModeKey),
       orElse: () => ThemeMode.system,
     ),
-    occasionThemes: prefs.getBool(AppearanceNotifier.occasionThemesKey) ?? true,
+    occasionThemes: occasionThemes is bool ? occasionThemes : true,
   );
 }
 
-/// Vuelve a esconder «Víspera» al olvidar un navegador, como «Borrar todo» en
-/// el móvil. El resto de la apariencia se queda como estaba.
-Future<void> hideVispera(SharedPreferences prefs) async {
-  await Future.wait([
-    prefs.remove(AppearanceNotifier.visperaUnlockedKey),
-    if (prefs.getString(AppearanceNotifier.accentKey) ==
-        AppearanceNotifier.visperaName)
-      prefs.remove(AppearanceNotifier.accentKey),
-  ]);
-}
-
-/// Apariencia elegida en Ajustes › Apariencia.
+/// Apariencia elegida en Ajustes › Apariencia. Es de cada móvil o navegador:
+/// no viaja con la familia.
 @immutable
 class AppearanceSettings {
   const AppearanceSettings({
-    this.accent = AccentId.defaultAccent,
+    this.design = AppDesign.classic,
+    this.color = AppColor.defaultColor,
+    this.customColor,
     this.themeMode = ThemeMode.system,
     this.occasionThemes = true,
-    this.vispera = false,
-    this.visperaUnlocked = false,
   });
 
-  final AccentId accent;
+  final AppDesign design;
+  final AppColor color;
+
+  /// El color propio guardado (`0xRRGGBB`), esté elegido o no.
+  final int? customColor;
+
   final ThemeMode themeMode;
 
   /// Si las ocasiones (Navidad, cumpleaños) usan su propio acento.
   final bool occasionThemes;
 
-  /// Si está puesto el tema «Víspera» (en lugar de uno de los seis colores).
-  final bool vispera;
-
-  /// Si «Víspera» ya se desbloqueó en este móvil (o navegador) y sale en
-  /// Apariencia.
-  final bool visperaUnlocked;
+  bool get vispera => design == AppDesign.vispera;
 
   /// La pareja con la que se pinta la app.
-  AccentPalette get palette => vispera ? kVisperaAccent : accent.palette;
+  AccentPalette get palette => appPalette(design, color, customColor);
 
   AppearanceSettings copyWith({
-    AccentId? accent,
+    AppDesign? design,
+    AppColor? color,
+    int? customColor,
     ThemeMode? themeMode,
     bool? occasionThemes,
-    bool? vispera,
-    bool? visperaUnlocked,
   }) => AppearanceSettings(
-    accent: accent ?? this.accent,
+    design: design ?? this.design,
+    color: color ?? this.color,
+    customColor: customColor ?? this.customColor,
     themeMode: themeMode ?? this.themeMode,
     occasionThemes: occasionThemes ?? this.occasionThemes,
-    vispera: vispera ?? this.vispera,
-    visperaUnlocked: visperaUnlocked ?? this.visperaUnlocked,
   );
 
   @override
   bool operator ==(Object other) =>
       other is AppearanceSettings &&
-      other.accent == accent &&
+      other.design == design &&
+      other.color == color &&
+      other.customColor == customColor &&
       other.themeMode == themeMode &&
-      other.occasionThemes == occasionThemes &&
-      other.vispera == vispera &&
-      other.visperaUnlocked == visperaUnlocked;
+      other.occasionThemes == occasionThemes;
 
   @override
   int get hashCode =>
-      Object.hash(accent, themeMode, occasionThemes, vispera, visperaUnlocked);
+      Object.hash(design, color, customColor, themeMode, occasionThemes);
 }
 
 /// Guarda y aplica la apariencia. Lee de `shared_preferences` al crearse (sin
 /// parpadeo al arrancar) y escribe en cada cambio.
 class AppearanceNotifier extends Notifier<AppearanceSettings> {
+  static const designKey = 'appearance.design';
   static const accentKey = 'appearance.accent';
+  static const customColorKey = 'appearance.customColor';
   static const themeModeKey = 'appearance.themeMode';
   static const occasionThemesKey = 'appearance.occasionThemes';
-  static const visperaUnlockedKey = 'appearance.visperaUnlocked';
 
-  /// Lo que se guarda en [accentKey] con «Víspera» puesto. Una versión
-  /// anterior no lo conoce y cae en su color de serie.
-  static const visperaName = 'vispera';
+  /// El fondo oscuro de Víspera con el color puesto. Lo lee
+  /// `web/flutter_bootstrap.js` para pintar la página mientras carga.
+  static const launchDarkKey = 'appearance.launchDark';
 
   late SharedPreferences _prefs;
 
@@ -135,26 +122,40 @@ class AppearanceNotifier extends Notifier<AppearanceSettings> {
     return readAppearance(_prefs);
   }
 
-  void setAccent(AccentId accent) {
-    state = state.copyWith(accent: accent, vispera: false);
-    unawaited(_prefs.setString(accentKey, accent.name));
+  void setDesign(AppDesign design) {
+    state = state.copyWith(design: design);
+    _saveLook();
   }
 
-  /// Pone «Víspera». Sin desbloquear no hace nada.
-  void setVispera() {
-    if (!state.visperaUnlocked) return;
-    state = state.copyWith(vispera: true, accent: AccentId.defaultAccent);
-    unawaited(_prefs.setString(accentKey, visperaName));
+  /// Elige una de las ocho casillas. El color propio sin guardar no se puede
+  /// elegir: se pone con [setCustomColor].
+  void setColor(AppColor color) {
+    if (color == AppColor.custom && state.customColor == null) return;
+    state = state.copyWith(color: color);
+    _saveLook();
   }
 
-  /// Desbloquea «Víspera» y lo pone. Devuelve si ha cambiado algo: donde no se
-  /// ofrece, o ya desbloqueado, no.
-  bool unlockVispera() {
-    if (state.visperaUnlocked || !_offeredHere) return false;
-    state = state.copyWith(visperaUnlocked: true);
-    unawaited(_prefs.setBool(visperaUnlockedKey, true));
-    setVispera();
-    return true;
+  /// Guarda [rgb] como color propio y lo elige.
+  void setCustomColor(int rgb) {
+    state = state.copyWith(customColor: rgb, color: AppColor.custom);
+    unawaited(_prefs.setString(customColorKey, hexOfRgb(rgb)));
+    _saveLook();
+  }
+
+  /// El diseño y el color se escriben siempre juntos: quien venía de Víspera
+  /// como color solo tiene la clave del color, y cambiarlo no le puede quitar
+  /// el diseño.
+  void _saveLook() {
+    unawaited(_prefs.setString(designKey, state.design.name));
+    unawaited(_prefs.setString(accentKey, state.color.name));
+    if (state.palette case final VisperaAccent accent) {
+      unawaited(
+        _prefs.setString(
+          launchDarkKey,
+          hexOfRgb(accent.dark.bg.toARGB32() & 0xFFFFFF),
+        ),
+      );
+    }
   }
 
   void setThemeMode(ThemeMode mode) {

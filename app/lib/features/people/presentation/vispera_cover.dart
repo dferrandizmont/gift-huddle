@@ -285,7 +285,10 @@ TextScaler _figureScaler(BuildContext context) =>
   double min = 18,
 }) {
   TextPainter painter(String text, double size, {int? lines}) => TextPainter(
-    text: TextSpan(text: text, style: style.copyWith(fontSize: size)),
+    text: TextSpan(
+      text: text,
+      style: style.copyWith(fontSize: size),
+    ),
     textDirection: TextDirection.ltr,
     textScaler: scaler,
     maxLines: lines,
@@ -725,7 +728,7 @@ class _Tiles extends StatelessWidget {
         key: const ValueKey<String>('vispera-to-wrap'),
         count: figures.toWrap,
         label: l10n.boardLaneWrap,
-        pair: kVisperaAccent,
+        pair: t.accent as VisperaPair,
         onTap: onTap,
         row: stacked,
         labelStyle: labelStyle,
@@ -813,7 +816,8 @@ class _Tile extends StatelessWidget {
             child: Padding(
               padding: EdgeInsets.symmetric(
                 horizontal: 6,
-                vertical: MediaQuery.sizeOf(context).height <
+                vertical:
+                    MediaQuery.sizeOf(context).height <
                         RegalosBreakpoints.minHeight
                     ? 6
                     : 12,

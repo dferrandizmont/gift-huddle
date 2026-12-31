@@ -477,12 +477,15 @@ class OccasionTheme {
 
   /// La misma ocasión con los colores de «Víspera»: conserva su dibujo y su
   /// icono y toma su tono de [kVisperaTones]. Con [colored] a `false` («Temas
-  /// de ocasión» apagado) va en el verde de base; las que suelen convivir
-  /// siguen teniendo puntos distintos.
-  OccasionTheme inVispera({bool colored = true}) {
+  /// de ocasión» apagado) va en [base], el color de la app; las que suelen
+  /// convivir siguen teniendo puntos distintos.
+  OccasionTheme inVispera({
+    bool colored = true,
+    VisperaAccent base = kVisperaAccent,
+  }) {
     if (palette is VisperaPair) return this;
     final tone = colored ? kVisperaTones[id] : null;
-    final colors = tone ?? kVisperaAccent;
+    final colors = tone ?? base;
     final mark =
         kVisperaMarks[switch (id) {
           'tio' => 0,
@@ -497,8 +500,8 @@ class OccasionTheme {
       cardBorder: colors.swatchBorder,
       ornament: tone?.tinta ?? kVisperaMarks[1].$1,
       ornamentD: tone?.inkDark ?? kVisperaMarks[1].$2,
-      ornamentAlt: kVisperaKey,
-      ornamentAltD: kVisperaKeyDark,
+      ornamentAlt: tone == null ? base.tinta : kVisperaKey,
+      ornamentAltD: tone == null ? base.inkDark : kVisperaKeyDark,
       ornamentLine: tone?.swatchBorder ?? kVisperaLine,
       ornamentLineD: tone?.borderD ?? kVisperaLineDark,
       art: art,

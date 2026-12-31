@@ -226,7 +226,7 @@ abstract class AppLocalizations {
   /// **'Color'**
   String get appearanceColorSection;
 
-  /// Etiqueta accesible del grupo de seis muestras de color.
+  /// Etiqueta accesible del grupo de ocho muestras de color.
   ///
   /// In es, this message translates to:
   /// **'Color de la app'**
@@ -10889,17 +10889,131 @@ abstract class AppLocalizations {
   /// **'Los regalos para ti quedan ocultos en este móvil. Para cambiar quién eres, tendrás que salir del grupo y volver a unirte.'**
   String get groupsSelfNameHint;
 
-  /// Nombre del tema escondido en Apariencia; es un nombre propio.
+  /// Nombre del diseño «Víspera»; es un nombre propio.
   ///
   /// In es, this message translates to:
   /// **'Víspera'**
   String get accentVispera;
 
-  /// Aviso al desbloquear el tema escondido.
+  /// Cabecera de la sección donde se elige el diseño de la app.
   ///
   /// In es, this message translates to:
-  /// **'Tema Víspera activado. Puedes cambiarlo en Apariencia.'**
-  String get visperaUnlocked;
+  /// **'Diseño'**
+  String get appearanceDesignSection;
+
+  /// Etiqueta accesible del grupo de las dos casillas de diseño.
+  ///
+  /// In es, this message translates to:
+  /// **'Diseño de la app'**
+  String get appearanceDesignGroup;
+
+  /// Nombre del diseño de siempre.
+  ///
+  /// In es, this message translates to:
+  /// **'Clásico'**
+  String get designClassic;
+
+  /// Nombre del color verde oscuro.
+  ///
+  /// In es, this message translates to:
+  /// **'Bosque'**
+  String get accentForest;
+
+  /// Nombre de la casilla y título de la hoja del color que elige la persona.
+  ///
+  /// In es, this message translates to:
+  /// **'Color propio'**
+  String get accentCustom;
+
+  /// Nombre corto del color propio, junto a su código.
+  ///
+  /// In es, this message translates to:
+  /// **'Propio'**
+  String get accentCustomShort;
+
+  /// Lo que hace tocar la casilla del color propio (lector de pantalla: «toca dos veces para…»).
+  ///
+  /// In es, this message translates to:
+  /// **'abrir el selector de color'**
+  String get accentCustomOpenHint;
+
+  /// Color propio elegido, con su código.
+  ///
+  /// In es, this message translates to:
+  /// **'Propio · {hex}'**
+  String accentCustomValue(String hex);
+
+  /// Control del área de color (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Saturación'**
+  String get colorEditorSaturation;
+
+  /// Control del área de color (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Brillo'**
+  String get colorEditorBrightness;
+
+  /// Barra de matiz (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Matiz'**
+  String get colorEditorHue;
+
+  /// Campo R (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Rojo'**
+  String get colorEditorRed;
+
+  /// Campo G (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Verde'**
+  String get colorEditorGreen;
+
+  /// Campo B (lector de pantalla).
+  ///
+  /// In es, this message translates to:
+  /// **'Azul'**
+  String get colorEditorBlue;
+
+  /// Lo escrito en Hex no es un color.
+  ///
+  /// In es, this message translates to:
+  /// **'Escribe 3 o 6 cifras hexadecimales, como #0F6E8C.'**
+  String get colorEditorHexError;
+
+  /// Lo escrito en R, G o B no vale.
+  ///
+  /// In es, this message translates to:
+  /// **'R, G y B van de 0 a 255.'**
+  String get colorEditorRgbError;
+
+  /// El color pedido se lee bien. {ratio} es un número con un decimal.
+  ///
+  /// In es, this message translates to:
+  /// **'Se usa tal cual. Contraste {ratio}:1.'**
+  String colorEditorAsIs(String ratio);
+
+  /// La app corrige el color aclarándolo.
+  ///
+  /// In es, this message translates to:
+  /// **'Para que se lea, la app usa {hex}, más claro. Contraste {ratio}:1.'**
+  String colorEditorLighter(String hex, String ratio);
+
+  /// La app corrige el color oscureciéndolo.
+  ///
+  /// In es, this message translates to:
+  /// **'Para que se lea, la app usa {hex}, más oscuro. Contraste {ratio}:1.'**
+  String colorEditorDarker(String hex, String ratio);
+
+  /// Botón que guarda el color propio y lo pone.
+  ///
+  /// In es, this message translates to:
+  /// **'Usar este color'**
+  String get colorEditorUse;
 }
 
 class _AppLocalizationsDelegate

@@ -92,7 +92,7 @@
   },
   "appearanceColorGroup": "Color de la app",
   "@appearanceColorGroup": {
-    "description": "Etiqueta accesible del grupo de seis muestras de color."
+    "description": "Etiqueta accesible del grupo de ocho muestras de color."
   },
   "appearanceThemeSection": "Tema",
   "@appearanceThemeSection": {
@@ -8966,10 +8966,118 @@
   },
   "accentVispera": "Víspera",
   "@accentVispera": {
-    "description": "Nombre del tema escondido en Apariencia; es un nombre propio."
+    "description": "Nombre del diseño «Víspera»; es un nombre propio."
   },
-  "visperaUnlocked": "Tema Víspera activado. Puedes cambiarlo en Apariencia.",
-  "@visperaUnlocked": {
-    "description": "Aviso al desbloquear el tema escondido."
+  "appearanceDesignSection": "Diseño",
+  "@appearanceDesignSection": {
+    "description": "Cabecera de la sección donde se elige el diseño de la app."
+  },
+  "appearanceDesignGroup": "Diseño de la app",
+  "@appearanceDesignGroup": {
+    "description": "Etiqueta accesible del grupo de las dos casillas de diseño."
+  },
+  "designClassic": "Clásico",
+  "@designClassic": {
+    "description": "Nombre del diseño de siempre."
+  },
+  "accentForest": "Bosque",
+  "@accentForest": {
+    "description": "Nombre del color verde oscuro."
+  },
+  "accentCustom": "Color propio",
+  "@accentCustom": {
+    "description": "Nombre de la casilla y título de la hoja del color que elige la persona."
+  },
+  "accentCustomShort": "Propio",
+  "@accentCustomShort": {
+    "description": "Nombre corto del color propio, junto a su código."
+  },
+  "accentCustomOpenHint": "abrir el selector de color",
+  "@accentCustomOpenHint": {
+    "description": "Lo que hace tocar la casilla del color propio (lector de pantalla: «toca dos veces para…»)."
+  },
+  "accentCustomValue": "Propio · {hex}",
+  "@accentCustomValue": {
+    "description": "Color propio elegido, con su código.",
+    "placeholders": {
+      "hex": {
+        "type": "String",
+        "example": "#0F6E8C"
+      }
+    }
+  },
+  "colorEditorSaturation": "Saturación",
+  "@colorEditorSaturation": {
+    "description": "Control del área de color (lector de pantalla)."
+  },
+  "colorEditorBrightness": "Brillo",
+  "@colorEditorBrightness": {
+    "description": "Control del área de color (lector de pantalla)."
+  },
+  "colorEditorHue": "Matiz",
+  "@colorEditorHue": {
+    "description": "Barra de matiz (lector de pantalla)."
+  },
+  "colorEditorRed": "Rojo",
+  "@colorEditorRed": {
+    "description": "Campo R (lector de pantalla)."
+  },
+  "colorEditorGreen": "Verde",
+  "@colorEditorGreen": {
+    "description": "Campo G (lector de pantalla)."
+  },
+  "colorEditorBlue": "Azul",
+  "@colorEditorBlue": {
+    "description": "Campo B (lector de pantalla)."
+  },
+  "colorEditorHexError": "Escribe 3 o 6 cifras hexadecimales, como #0F6E8C.",
+  "@colorEditorHexError": {
+    "description": "Lo escrito en Hex no es un color."
+  },
+  "colorEditorRgbError": "R, G y B van de 0 a 255.",
+  "@colorEditorRgbError": {
+    "description": "Lo escrito en R, G o B no vale."
+  },
+  "colorEditorAsIs": "Se usa tal cual. Contraste {ratio}:1.",
+  "@colorEditorAsIs": {
+    "description": "El color pedido se lee bien. {ratio} es un número con un decimal.",
+    "placeholders": {
+      "ratio": {
+        "type": "String",
+        "example": "4,6"
+      }
+    }
+  },
+  "colorEditorLighter": "Para que se lea, la app usa {hex}, más claro. Contraste {ratio}:1.",
+  "@colorEditorLighter": {
+    "description": "La app corrige el color aclarándolo.",
+    "placeholders": {
+      "hex": {
+        "type": "String",
+        "example": "#79CAEB"
+      },
+      "ratio": {
+        "type": "String",
+        "example": "6,4"
+      }
+    }
+  },
+  "colorEditorDarker": "Para que se lea, la app usa {hex}, más oscuro. Contraste {ratio}:1.",
+  "@colorEditorDarker": {
+    "description": "La app corrige el color oscureciéndolo.",
+    "placeholders": {
+      "hex": {
+        "type": "String",
+        "example": "#0F6E8C"
+      },
+      "ratio": {
+        "type": "String",
+        "example": "4,6"
+      }
+    }
+  },
+  "colorEditorUse": "Usar este color",
+  "@colorEditorUse": {
+    "description": "Botón que guarda el color propio y lo pone."
   }
 }

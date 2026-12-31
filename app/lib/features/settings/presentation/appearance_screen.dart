@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -11,10 +13,14 @@ import '../../../core/motion/stagger.dart';
 import '../../../core/motion/value_switcher.dart';
 import '../../../core/theme/regalos_motion.dart';
 import '../../../core/theme/accent_palette.dart';
+import '../../../core/theme/app_color.dart';
+import '../../../core/theme/color_correction.dart';
+import '../../../core/theme/neutral_palette.dart';
 import '../../../core/theme/gift_status.dart';
 import '../../../core/theme/regalos_shape.dart';
 import '../../../core/theme/regalos_tokens.dart';
 import '../../../core/theme/vispera.dart';
+import '../../../core/layout/window_class.dart';
 import '../../../core/widgets/countdown_card.dart';
 import '../../../core/widgets/gift_row.dart';
 import '../../../core/widgets/regalos_switch.dart';
@@ -23,7 +29,9 @@ import '../../../core/widgets/spring_pulse.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/stroke_icon.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../web_device/application/web_app_provider.dart';
 import '../application/appearance_provider.dart';
+import 'color_editor.dart';
 import 'settings_column.dart';
 
 /// Nombre del color en el idioma de la app.
@@ -38,13 +46,32 @@ extension AccentIdL10n on AccentId {
   };
 }
 
-/// El nombre de lo elegido en «Color»: un color o «Víspera».
-extension AppearanceL10n on AppearanceSettings {
-  String colorName(AppLocalizations l10n) =>
-      vispera ? l10n.accentVispera : accent.label(l10n);
+/// Nombre de una casilla de «Color».
+extension AppColorL10n on AppColor {
+  String label(AppLocalizations l10n) => switch (this) {
+    AppColor.forest => l10n.accentForest,
+    AppColor.custom => l10n.accentCustom,
+    _ => accentId!.label(l10n),
+  };
 }
 
-/// Ajustes › Apariencia: color, tema, temas de ocasión y vista previa.
+extension AppearanceL10n on AppearanceSettings {
+  /// Lo que dice la fila de Apariencia en Ajustes: el diseño si es «Víspera»
+  /// y, si no, el color.
+  String summary(AppLocalizations l10n) => vispera
+      ? l10n.accentVispera
+      : color == AppColor.custom
+      ? l10n.accentCustomShort
+      : color.label(l10n);
+
+  /// Lo elegido en «Color», a la derecha de su cabecera.
+  String colorName(AppLocalizations l10n) => color == AppColor.custom
+      ? l10n.accentCustomValue(hexOfRgb(customColor!))
+      : color.label(l10n);
+}
+
+/// Ajustes › Apariencia: diseño, color, tema, temas de ocasión y vista
+/// previa.
 class AppearanceScreen extends ConsumerWidget {
   const AppearanceScreen({super.key, this.embedded = false});
 
@@ -59,10 +86,48 @@ class AppearanceScreen extends ConsumerWidget {
     final haptics = ref.read(hapticsProvider);
     final hapticsOn = ref.watch(hapticsEnabledProvider);
 
-    // Entran los bloques, no las piezas sueltas (§1.6): el color, el tema,
-    // los dos interruptores y la vista previa.
+    Future<void> pickCustom() async {
+      // En la web ancha, un diálogo como los demás; en el resto, una hoja.
+      final dialog =
+          ref.read(webAppProvider) &&
+          WindowClass.of(context) != WindowClass.compact;
+      final rgb = await showColorEditor(
+        context,
+        design: settings.design,
+        initial: settings.customColor ?? settings.color.seed,
+        dialog: dialog,
+      );
+      if (rgb == null) return;
+      haptics.selection();
+      notifier.setCustomColor(rgb);
+    }
+
+    // Entran los bloques, no las piezas sueltas (§1.6): el diseño, el color,
+    // el tema, los dos interruptores y la vista previa.
     var order = 0;
     final body = <Widget>[
+      StaggerItem(
+        index: order++,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SectionHeader(
+              title: l10n.appearanceDesignSection,
+              bordered: false,
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+            ),
+            _DesignPicker(
+              settings: settings,
+              onSelected: (design) {
+                if (design != settings.design) {
+                  haptics.selection();
+                }
+                notifier.setDesign(design);
+              },
+            ),
+          ],
+        ),
+      ),
       StaggerItem(
         index: order++,
         child: Column(
@@ -72,26 +137,16 @@ class AppearanceScreen extends ConsumerWidget {
               title: l10n.appearanceColorSection,
               name: settings.colorName(l10n),
             ),
-            _AccentGrid(
-              selected: settings.vispera ? null : settings.accent,
-              groupLabel: l10n.appearanceColorGroup,
-              onSelected: (accent) {
-                if (settings.vispera || accent != settings.accent) {
+            _ColorGrid(
+              settings: settings,
+              onSelected: (color) {
+                if (color != settings.color) {
                   haptics.selection();
                 }
-                notifier.setAccent(accent);
+                notifier.setColor(color);
               },
+              onCustom: pickCustom,
             ),
-            if (settings.visperaUnlocked)
-              _VisperaOption(
-                selected: settings.vispera,
-                onTap: () {
-                  if (!settings.vispera) {
-                    haptics.selection();
-                  }
-                  notifier.setVispera();
-                },
-              ),
           ],
         ),
       ),
@@ -297,135 +352,197 @@ class _ColorHeader extends StatelessWidget {
   }
 }
 
-class _AccentGrid extends StatelessWidget {
-  const _AccentGrid({
-    required this.selected,
-    required this.groupLabel,
-    required this.onSelected,
-  });
+/// Las dos casillas de «Diseño»: un dibujo pequeño de cada uno con el color
+/// puesto y su nombre. Si el nombre no cabe al lado del dibujo (letra grande
+/// en un móvil estrecho), las dos pasan a llevarlo debajo.
+class _DesignPicker extends StatelessWidget {
+  const _DesignPicker({required this.settings, required this.onSelected});
 
-  /// El color elegido; `null` con «Víspera» puesto.
-  final AccentId? selected;
-  final String groupLabel;
-  final ValueChanged<AccentId> onSelected;
+  final AppearanceSettings settings;
+  final ValueChanged<AppDesign> onSelected;
 
-  @override
-  Widget build(BuildContext context) {
-    const columns = 3;
-    final rows = <Widget>[];
-    for (var start = 0; start < AccentId.values.length; start += columns) {
-      rows.add(
-        Row(
-          children: [
-            for (final id in AccentId.values.skip(start).take(columns))
-              Expanded(
-                child: _AccentSwatch(
-                  accent: id,
-                  selected: id == selected,
-                  onTap: () => onSelected(id),
-                ),
-              ),
-          ],
-        ),
-      );
-    }
-    return Semantics(
-      container: true,
-      explicitChildNodes: true,
-      label: groupLabel,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Column(children: rows),
-      ),
-    );
-  }
-}
+  static const double _gap = 8;
 
-/// «Víspera» en Apariencia, cuando ya está desbloqueado: su muestra (sus tres
-/// pasteles y el acento) y su nombre, en una fila propia bajo los colores,
-/// porque no es un color más sino un tema entero.
-class _VisperaOption extends StatelessWidget {
-  const _VisperaOption({required this.selected, required this.onTap});
-
-  final bool selected;
-  final VoidCallback onTap;
+  /// Lo que ocupa una casilla además del nombre, puesta en fila: márgenes,
+  /// dibujo, visto y sus huecos.
+  static const double _rowChrome = 10 + 46 + 10 + 4 + 18 + 10;
 
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
     final l10n = AppLocalizations.of(context);
-    final motion = RegalosMotion.of(context);
-    final dark = t.isDark;
+    final labels = {
+      AppDesign.classic: l10n.designClassic,
+      AppDesign.vispera: l10n.accentVispera,
+    };
+    var widest = 0.0;
+    for (final label in labels.values) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: t.styles.rowTitleCompact.copyWith(fontWeight: FontWeight.w600),
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      )..layout();
+      widest = math.max(widest, painter.width);
+      painter.dispose();
+    }
     return Semantics(
       container: true,
-      inMutuallyExclusiveGroup: true,
-      enabled: true,
-      checked: selected,
-      label: l10n.accentVispera,
-      onTap: onTap,
-      excludeSemantics: true,
+      explicitChildNodes: true,
+      label: l10n.appearanceDesignGroup,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: RegalosShape.card,
-          child: AnimatedContainer(
-            key: const ValueKey<String>('vispera-option'),
-            duration: motion.duration(RegalosSprings.softDuration),
-            curve: motion.curve(RegalosCurves.soft),
-            constraints: const BoxConstraints(minHeight: 56),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            decoration: BoxDecoration(
-              color: selected
-                  ? kVisperaAccent.surfaceOf(dark)
-                  : kVisperaAccent.surfaceOf(dark).withValues(alpha: 0),
-              border: Border.all(
-                color: selected ? kVisperaAccent.inkOf(dark) : t.separator,
-              ),
-              borderRadius: RegalosShape.card,
-            ),
-            child: Row(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final stacked =
+                widest + _rowChrome > (constraints.maxWidth - _gap) / 2;
+            return Row(
               children: [
-                const _VisperaSample(),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    l10n.accentVispera,
-                    style: t.styles.rowTitleCompact.copyWith(
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                for (final design in AppDesign.values) ...[
+                  if (design.index > 0) const SizedBox(width: _gap),
+                  Expanded(
+                    child: _DesignTile(
+                      design: design,
+                      label: labels[design]!,
+                      palette: appPalette(
+                        design,
+                        settings.color,
+                        settings.customColor,
+                      ),
+                      selected: design == settings.design,
+                      stacked: stacked,
+                      onTap: () => onSelected(design),
                     ),
                   ),
-                ),
-                Opacity(
-                  opacity: selected ? 1 : 0,
-                  child: StrokeIcon(
-                    AppIcons.check,
-                    color: kVisperaAccent.inkOf(dark),
-                    strokeWidth: 2.4,
-                  ),
-                ),
+                ],
               ],
-            ),
-          ),
+            );
+          },
         ),
       ),
     );
   }
 }
 
-/// La muestra de «Víspera»: el fondo del tema, sus tres pasteles y una raya
-/// del acento.
-class _VisperaSample extends StatelessWidget {
-  const _VisperaSample();
+class _DesignTile extends StatelessWidget {
+  const _DesignTile({
+    required this.design,
+    required this.label,
+    required this.palette,
+    required this.selected,
+    required this.stacked,
+    required this.onTap,
+  });
+
+  final AppDesign design;
+  final String label;
+  final AccentPalette palette;
+  final bool selected;
+  final bool stacked;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = RegalosTokens.of(context);
+    final motion = RegalosMotion.of(context);
+    final sample = _DesignSample(design: design, palette: palette);
+    final name = Text(
+      label,
+      maxLines: 1,
+      style: t.styles.rowTitleCompact.copyWith(
+        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+      ),
+    );
+    final check = AnimatedOpacity(
+      opacity: selected ? 1 : 0,
+      duration: RegalosMotion.fade,
+      child: StrokeIcon(
+        AppIcons.check,
+        size: 18,
+        color: t.ink,
+        strokeWidth: 2.4,
+      ),
+    );
+    return Semantics(
+      container: true,
+      inMutuallyExclusiveGroup: true,
+      enabled: true,
+      checked: selected,
+      label: label,
+      onTap: onTap,
+      excludeSemantics: true,
+      child: InkWell(
+        key: ValueKey<String>('design-${design.name}'),
+        onTap: onTap,
+        borderRadius: RegalosShape.card,
+        child: AnimatedContainer(
+          duration: motion.duration(RegalosSprings.softDuration),
+          curve: motion.curve(RegalosCurves.soft),
+          constraints: const BoxConstraints(minHeight: 64),
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: selected ? t.soft : t.soft.withValues(alpha: 0),
+            borderRadius: RegalosShape.card,
+          ),
+          // El borde va por encima para que elegir no mueva lo de dentro.
+          foregroundDecoration: BoxDecoration(
+            border: Border.all(
+              color: selected ? t.ink : t.controlBorder,
+              width: selected ? 2 : 1,
+            ),
+            borderRadius: RegalosShape.card,
+          ),
+          child: stacked
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(children: [sample, const Spacer(), check]),
+                    const SizedBox(height: 6),
+                    name,
+                  ],
+                )
+              : Row(
+                  children: [
+                    const SizedBox(width: 2),
+                    sample,
+                    const SizedBox(width: 10),
+                    Expanded(child: name),
+                    const SizedBox(width: 4),
+                    check,
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+}
+
+/// El dibujo de un diseño: su fondo, tres cuadrados y una raya del acento. El
+/// clásico lleva el mismo pastel en los tres y la raya clara; Víspera, sus
+/// tres pasteles y la raya llena.
+class _DesignSample extends StatelessWidget {
+  const _DesignSample({required this.design, required this.palette});
+
+  final AppDesign design;
+  final AccentPalette palette;
 
   @override
   Widget build(BuildContext context) {
     final dark = RegalosTokens.of(context).isDark;
-    final neutral = dark ? kVisperaNeutralDark : kVisperaNeutralLight;
+    final accent = palette;
+    final neutral = accent is VisperaAccent
+        ? accent.neutralOf(dark)
+        : (dark ? NeutralPalette.dark : NeutralPalette.light);
+    final squares = accent is VisperaAccent
+        ? [for (final pair in accent.people) pair.surfaceOf(dark)]
+        : List.filled(3, palette.fillOf(dark));
     return Container(
-      width: 64,
-      height: 40,
-      padding: const EdgeInsets.all(5),
+      width: 46,
+      height: 36,
+      padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
         color: neutral.bg,
         border: Border.all(color: neutral.outline),
@@ -437,12 +554,12 @@ class _VisperaSample extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                for (final (i, pair) in kVisperaPeople.indexed) ...[
-                  if (i > 0) const SizedBox(width: 3),
+                for (final (i, color) in squares.indexed) ...[
+                  if (i > 0) const SizedBox(width: 2),
                   Expanded(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                        color: pair.surfaceOf(dark),
+                        color: color,
                         borderRadius: RegalosShape.hairline,
                       ),
                     ),
@@ -452,35 +569,124 @@ class _VisperaSample extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 4),
-          Container(height: 5, color: kVisperaAccent.inkOf(dark)),
+          Container(
+            height: 5,
+            decoration: BoxDecoration(
+              color: accent is VisperaAccent
+                  ? accent.keyOf(dark)
+                  : palette.fillOf(dark),
+              border: accent is VisperaAccent
+                  ? null
+                  : Border.all(color: palette.inkOf(dark)),
+              borderRadius: RegalosShape.hairline,
+            ),
+          ),
         ],
       ),
     );
   }
 }
 
-/// Un color de acento. Al elegirlo, el anillo crece alrededor del círculo con
-/// `snap` (y se encoge igual al soltarlo), el visto aparece con un rebote y,
-/// mientras se pulsa, el círculo se hunde un poco. Con «Reducir movimiento» el
-/// anillo y el visto solo se funden en 150 ms.
-class _AccentSwatch extends StatefulWidget {
-  const _AccentSwatch({
-    required this.accent,
+/// Las ocho casillas de «Color», en dos filas de cuatro. No llevan nombre a la
+/// vista: el del elegido va en la cabecera.
+class _ColorGrid extends StatelessWidget {
+  const _ColorGrid({
+    required this.settings,
+    required this.onSelected,
+    required this.onCustom,
+  });
+
+  final AppearanceSettings settings;
+  final ValueChanged<AppColor> onSelected;
+
+  /// Tocar la casilla propia abre su editor, esté elegida o no.
+  final VoidCallback onCustom;
+
+  static const int _columns = 4;
+  static const double _gap = 8;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    Widget cell(AppColor color) {
+      final custom = color == AppColor.custom;
+      final rgb = settings.customColor;
+      return _ColorCell(
+        color: color,
+        label: color.label(l10n),
+        value: custom && rgb != null ? hexOfRgb(rgb) : null,
+        // Sin color propio todavía, la casilla no enseña ninguno.
+        palette: custom && rgb == null
+            ? null
+            : appPalette(settings.design, color, rgb),
+        selected: color == settings.color,
+        onTap: custom ? onCustom : () => onSelected(color),
+      );
+    }
+
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: l10n.appearanceColorGroup,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+        child: Column(
+          children: [
+            for (
+              var row = 0;
+              row < AppColor.values.length;
+              row += _columns
+            ) ...[
+              if (row > 0) const SizedBox(height: _gap),
+              Row(
+                children: [
+                  for (final (i, color)
+                      in AppColor.values.skip(row).take(_columns).indexed) ...[
+                    if (i > 0) const SizedBox(width: _gap),
+                    Expanded(child: cell(color)),
+                  ],
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Una casilla de color: el pastel, con una franja del color lleno al pie. Al
+/// elegirla, el marco se ajusta alrededor con `snap` (y se abre al soltarla),
+/// el visto entra con un rebote y, mientras se pulsa, la casilla se hunde un
+/// poco. Con «Reducir movimiento» el marco y el visto solo se funden.
+class _ColorCell extends StatefulWidget {
+  const _ColorCell({
+    required this.color,
+    required this.label,
+    required this.value,
+    required this.palette,
     required this.selected,
     required this.onTap,
   });
 
-  final AccentId accent;
+  final AppColor color;
+  final String label;
+
+  /// El código del color propio, para el lector de pantalla.
+  final String? value;
+
+  /// `null` en la casilla propia sin color guardado.
+  final AccentPalette? palette;
   final bool selected;
   final VoidCallback onTap;
 
   @override
-  State<_AccentSwatch> createState() => _AccentSwatchState();
+  State<_ColorCell> createState() => _ColorCellState();
 }
 
-class _AccentSwatchState extends State<_AccentSwatch>
+class _ColorCellState extends State<_ColorCell>
     with SingleTickerProviderStateMixin {
-  /// 0 sin elegir, 1 elegido: manda el anillo y la opacidad del visto.
+  /// 0 sin elegir, 1 elegida: manda el marco y la opacidad del visto.
   late final AnimationController _ring = AnimationController(
     vsync: this,
     value: widget.selected ? 1 : 0,
@@ -490,7 +696,7 @@ class _AccentSwatchState extends State<_AccentSwatch>
   bool _pressed = false;
 
   @override
-  void didUpdateWidget(_AccentSwatch oldWidget) {
+  void didUpdateWidget(_ColorCell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.selected == widget.selected) {
       return;
@@ -502,7 +708,7 @@ class _AccentSwatchState extends State<_AccentSwatch>
         duration: motion.duration(RegalosSprings.snapDuration),
         curve: motion.curve(RegalosCurves.snap),
       );
-      _check.currentState?.play(from: 0.6);
+      _check.currentState?.play(from: 0.4);
     } else {
       _ring.animateTo(
         0,
@@ -521,24 +727,25 @@ class _AccentSwatchState extends State<_AccentSwatch>
   @override
   Widget build(BuildContext context) {
     final t = RegalosTokens.of(context);
+    final l10n = AppLocalizations.of(context);
     final reduce = RegalosMotion.of(context).reduce;
-    final p = widget.accent.palette;
-    final name = widget.accent.label(AppLocalizations.of(context));
-    // La muestra lleva el pastel tal cual en los dos temas (velado no se
-    // distinguiría un color de otro) y su tinta encima.
-    final fill = p.pastel;
-    final ink = t.isDark ? t.text : p.tinta;
-    final onFill = p.tinta;
-
+    final custom = widget.color == AppColor.custom;
+    final p = widget.palette;
+    final dark = t.isDark;
+    final ink = p?.inkOf(dark) ?? t.text;
     return Semantics(
       container: true,
       inMutuallyExclusiveGroup: true,
       enabled: true,
       checked: widget.selected,
-      label: name,
+      button: custom ? true : null,
+      label: widget.label,
+      value: widget.value,
+      onTapHint: custom ? l10n.accentCustomOpenHint : null,
       onTap: widget.onTap,
       excludeSemantics: true,
       child: InkWell(
+        key: ValueKey<String>('color-${widget.color.name}'),
         onTap: widget.onTap,
         onHighlightChanged: (down) {
           if (_pressed != down) {
@@ -548,86 +755,114 @@ class _AccentSwatchState extends State<_AccentSwatch>
         splashFactory: NoSplash.splashFactory,
         highlightColor: Colors.transparent,
         borderRadius: RegalosShape.chip,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Column(
-            children: [
-              // Al pulsar se hunde en 80 ms y vuelve con `soft`.
-              AnimatedScale(
-                scale: _pressed && !reduce ? 0.94 : 1,
-                duration: _pressed
-                    ? const Duration(milliseconds: 80)
-                    : RegalosSprings.softDuration,
-                curve: _pressed ? Curves.linear : RegalosCurves.soft,
-                child: AnimatedBuilder(
-                  animation: _ring,
-                  builder: (context, child) {
-                    final r = _ring.value.clamp(0.0, 1.0);
-                    // Con «Reducir movimiento» el anillo no crece: tiene su
-                    // tamaño entero y solo cambia el alfa.
-                    final grow = reduce ? 1.0 : r;
-                    return DecoratedBox(
-                      key: ValueKey<String>(
-                        'swatch-ring-${widget.accent.name}',
-                      ),
-                      decoration: BoxDecoration(
-                        color: fill,
-                        shape: BoxShape.circle,
-                        border: t.isDark
-                            ? null
-                            : Border.all(color: p.swatchBorder, width: 1.5),
-                        boxShadow: r <= 0
-                            ? null
-                            : [
-                                BoxShadow(
-                                  color: t.bg.withValues(alpha: r),
-                                  spreadRadius: 3 * grow,
-                                ),
-                                BoxShadow(
-                                  color: ink.withValues(alpha: r),
-                                  spreadRadius: 5 * grow,
-                                ),
-                              ],
-                      ),
-                      child: child,
-                    );
-                  },
-                  child: SizedBox.square(
-                    dimension: 48,
-                    child: Center(
-                      // El visto marca el elegido: no depende solo del anillo.
-                      child: AnimatedBuilder(
-                        animation: _ring,
-                        builder: (context, child) => Opacity(
-                          opacity: _ring.value.clamp(0.0, 1.0),
-                          child: child,
-                        ),
-                        child: SpringPulse(
-                          key: _check,
-                          child: StrokeIcon(
-                            AppIcons.check,
-                            color: onFill,
-                            strokeWidth: 2.6,
+        // Al pulsar se hunde en 80 ms y vuelve con `soft`.
+        child: AnimatedScale(
+          scale: _pressed && !reduce ? 0.95 : 1,
+          duration: _pressed
+              ? const Duration(milliseconds: 80)
+              : RegalosSprings.softDuration,
+          curve: _pressed ? Curves.linear : RegalosCurves.soft,
+          child: SizedBox(
+            height: 48,
+            child: Stack(
+              fit: StackFit.expand,
+              clipBehavior: Clip.none,
+              children: [
+                DecoratedBox(
+                  key: ValueKey<String>('swatch-${widget.color.name}'),
+                  position: DecorationPosition.foreground,
+                  decoration: BoxDecoration(
+                    border: Border.all(color: p?.borderOf(dark) ?? t.outline),
+                    borderRadius: RegalosShape.chip,
+                  ),
+                  child: ClipRRect(
+                    borderRadius: RegalosShape.chip,
+                    child: ColoredBox(
+                      color: p?.fillOf(dark) ?? t.surface,
+                      child: Align(
+                        alignment: Alignment.bottomCenter,
+                        child: Container(
+                          height: 9,
+                          decoration: BoxDecoration(
+                            color: p?.inkOf(dark),
+                            gradient: p == null
+                                ? const LinearGradient(colors: kHueColors)
+                                : null,
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                name,
-                textAlign: TextAlign.center,
-                style: t.styles.caption.copyWith(
-                  color: t.text,
-                  height: 16 / 13,
-                  fontWeight: widget.selected
-                      ? FontWeight.w700
-                      : FontWeight.w500,
+                // El visto marca la elegida: no depende solo del marco.
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Center(
+                    child: AnimatedBuilder(
+                      animation: _ring,
+                      builder: (context, child) => Opacity(
+                        opacity: _ring.value.clamp(0.0, 1.0),
+                        child: child,
+                      ),
+                      child: SpringPulse(
+                        key: _check,
+                        child: StrokeIcon(
+                          AppIcons.check,
+                          color: ink,
+                          strokeWidth: 2.6,
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ],
+                if (custom)
+                  // Sin color, el lápiz solo y en el centro; con él, arriba a
+                  // la derecha, para dejar sitio al visto.
+                  Positioned(
+                    top: p == null ? 11 : 5,
+                    right: p == null ? 0 : 5,
+                    left: p == null ? 0 : null,
+                    child: Center(
+                      child: StrokeIcon(AppIcons.edit, size: 16, color: ink),
+                    ),
+                  ),
+                AnimatedBuilder(
+                  animation: _ring,
+                  builder: (context, _) {
+                    final r = _ring.value.clamp(0.0, 1.0);
+                    // Con «Reducir movimiento» el marco no crece: tiene su
+                    // sitio y solo cambia el alfa.
+                    final grow = reduce ? 1.0 : r;
+                    if (r <= 0) return const SizedBox.shrink();
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Positioned(
+                          key: ValueKey<String>(
+                            'swatch-ring-${widget.color.name}',
+                          ),
+                          left: -4 * grow,
+                          top: -4 * grow,
+                          right: -4 * grow,
+                          bottom: -4 * grow,
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                border: Border.all(
+                                  color: t.text.withValues(alpha: r),
+                                  width: 2,
+                                ),
+                                borderRadius: RegalosShape.card,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),

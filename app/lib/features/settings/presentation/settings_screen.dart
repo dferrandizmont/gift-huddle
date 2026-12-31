@@ -252,10 +252,7 @@ class SettingsScreen extends ConsumerWidget {
       'appearance',
       icon: SettingsIcons.palette,
       title: l10n.settingsAppearance,
-      value: l10n.settingsAppearanceValue(
-        appearance.colorName(l10n),
-        themeName,
-      ),
+      value: l10n.settingsAppearanceValue(appearance.summary(l10n), themeName),
     );
 
     // Entran los grupos, no las filas sueltas (§1.6): cada grupo con su

@@ -12,11 +12,20 @@ double _boxX(WidgetTester tester) => tester
     .resolve(TextDirection.ltr)
     .x;
 
-BoxDecoration _ringOf(WidgetTester tester, String accent) =>
-    tester
-            .widget<DecoratedBox>(find.byKey(ValueKey('swatch-ring-$accent')))
-            .decoration
-        as BoxDecoration;
+/// El marco de la casilla [color], o `null` si no tiene.
+Finder _ring(String color) =>
+    find.byKey(ValueKey<String>('swatch-ring-$color'));
+
+/// Lo que el marco sobresale de la casilla (de 0 a 4).
+double _ringGrow(WidgetTester tester, String color) =>
+    -tester.widget<Positioned>(_ring(color)).left!;
+
+double _ringAlpha(WidgetTester tester, String color) {
+  final box = tester.widget<DecoratedBox>(
+    find.descendant(of: _ring(color), matching: find.byType(DecoratedBox)),
+  );
+  return ((box.decoration as BoxDecoration).border! as Border).top.color.a;
+}
 
 void main() {
   group('Apariencia: movimiento', () {
@@ -53,23 +62,23 @@ void main() {
       expect(tester.hasRunningAnimations, isFalse);
     });
 
-    testWidgets('el color elegido hace crecer su anillo y suelta el anterior', (
+    testWidgets('el color elegido ajusta su marco y suelta el anterior', (
       tester,
     ) async {
       await mountAppearance(tester);
-      expect(_ringOf(tester, 'lavender').boxShadow, isNotNull);
-      expect(_ringOf(tester, 'sage').boxShadow, isNull);
+      expect(_ring('lavender'), findsOneWidget);
+      expect(_ring('sage'), findsNothing);
 
       await tester.tap(find.bySemanticsLabel('Sage'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
-      // A mitad de camino el anillo del nuevo ya existe pero no está entero.
-      final growing = _ringOf(tester, 'sage').boxShadow!;
-      expect(growing.last.spreadRadius, inExclusiveRange(0, 5));
+      // A mitad de camino el marco del nuevo ya existe pero no está entero.
+      expect(_ringGrow(tester, 'sage'), inExclusiveRange(0, 4));
 
       await tester.pumpAndSettle();
-      expect(_ringOf(tester, 'sage').boxShadow!.last.spreadRadius, 5);
-      expect(_ringOf(tester, 'lavender').boxShadow, isNull);
+      expect(_ringGrow(tester, 'sage'), 4);
+      expect(_ring('lavender'), findsNothing);
+      expect(tester.hasRunningAnimations, isFalse);
     });
 
     testWidgets('con «Reducir movimiento», saltar de un extremo al otro no '
@@ -97,7 +106,7 @@ void main() {
       expect(fill(0), 0);
     });
 
-    testWidgets('con «Reducir movimiento» el anillo no crece: solo cambia su '
+    testWidgets('con «Reducir movimiento» el marco no crece: solo cambia su '
         'alfa', (tester) async {
       tester.platformDispatcher.accessibilityFeaturesTestValue =
           const FakeAccessibilityFeatures(disableAnimations: true);
@@ -108,13 +117,12 @@ void main() {
       await tester.tap(find.bySemanticsLabel('Sage'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
-      final shadows = _ringOf(tester, 'sage').boxShadow!;
-      // El tamaño del anillo ya es el definitivo...
-      expect(shadows.last.spreadRadius, 5);
+      // El tamaño del marco ya es el definitivo...
+      expect(_ringGrow(tester, 'sage'), 4);
       // ...y solo su color está a medio camino.
-      expect(shadows.last.color.a, inExclusiveRange(0, 1));
+      expect(_ringAlpha(tester, 'sage'), inExclusiveRange(0, 1));
       await tester.pumpAndSettle();
-      expect(_ringOf(tester, 'sage').boxShadow!.last.color.a, 1);
+      expect(_ringAlpha(tester, 'sage'), 1);
     });
 
     testWidgets('con «Reducir movimiento» el recuadro no viaja y no quedan '
@@ -133,7 +141,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.hasRunningAnimations, isFalse);
       // El color elegido sigue marcado.
-      expect(_ringOf(tester, 'lavender').boxShadow, isNotNull);
+      expect(_ring('lavender'), findsOneWidget);
     });
   });
 }

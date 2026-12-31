@@ -37,7 +37,11 @@ void main() {
       manifest,
       contains('<key>NSPrivacyTrackingDomains</key>\n\t<array/>'),
     );
-    for (final category in ['DeviceID', 'ProductInteraction']) {
+    for (final category in [
+      'DeviceID',
+      'ProductInteraction',
+      'OtherDataTypes',
+    ]) {
       final declaration = RegExp(
         '<dict>\\s*<key>NSPrivacyCollectedDataType</key>\\s*'
         '<string>NSPrivacyCollectedDataType$category</string>(.*?)</dict>',

@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 
 import '../core/motion/haptics.dart';
-import '../core/theme/accent_palette.dart';
+import '../core/theme/app_color.dart';
 import '../features/groups/application/group_join.dart';
 import '../features/groups/application/phone_groups.dart';
 import '../features/lock/application/lock_controller.dart';
@@ -123,16 +123,16 @@ class _AppearanceMirror extends AppearanceNotifier {
   }
 
   @override
-  void setAccent(AccentId accent) => _appearance.setAccent(accent);
+  void setDesign(AppDesign design) => _appearance.setDesign(design);
+  @override
+  void setColor(AppColor color) => _appearance.setColor(color);
+  @override
+  void setCustomColor(int rgb) => _appearance.setCustomColor(rgb);
   @override
   void setThemeMode(ThemeMode mode) => _appearance.setThemeMode(mode);
   @override
   void setOccasionThemes({required bool enabled}) =>
       _appearance.setOccasionThemes(enabled: enabled);
-  @override
-  void setVispera() => _appearance.setVispera();
-  @override
-  bool unlockVispera() => _appearance.unlockVispera();
 }
 
 class _GroupsMirror extends PhoneGroupsNotifier {

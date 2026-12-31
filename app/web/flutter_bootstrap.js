@@ -159,19 +159,23 @@ function ghFirstFrame() {
 }
 
 // El fondo mientras carga el motor. index.html pone el de siempre según el
-// sistema; con el tema oculto puesto en este navegador va el suyo (que además
+// sistema; con el diseño Víspera en este navegador va el suyo (que además
 // puede ser claro u oscuro por elección), para que no parpadee al arrancar.
 (function () {
   try {
     const read = function (key) {
       return JSON.parse(localStorage.getItem('flutter.appearance.' + key));
     };
-    if (read('visperaUnlocked') !== true || read('accent') !== 'vispera') return;
+    // «vispera» en el color es lo que guardaban las versiones hasta la 1.1.1.
+    if (read('design') !== 'vispera' && read('accent') !== 'vispera') return;
     const mode = read('themeMode');
     const dark =
       mode === 'dark' ||
       (mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
-    const background = dark ? '#101D19' : '#FFFFFF';
+    // El fondo oscuro va teñido del color elegido; sin él, el de «Bosque».
+    const stored = read('accent') === 'vispera' ? null : read('launchDark');
+    const tinted = /^#[0-9A-F]{6}$/i.test(stored) ? stored : '#101D19';
+    const background = dark ? tinted : '#FFFFFF';
     document.documentElement.style.background = background;
     document.body.style.background = background;
   } catch (_) {}

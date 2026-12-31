@@ -88,6 +88,7 @@ class AccentPalette {
   @override
   bool operator ==(Object other) =>
       other is AccentPalette &&
+      other.runtimeType == runtimeType &&
       other.pastel == pastel &&
       other.tinta == tinta &&
       other.swatchBorder == swatchBorder;

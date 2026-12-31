@@ -13,7 +13,6 @@ import '../core/motion/pop_in.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/accent_palette.dart';
 import '../core/theme/regalos_tokens.dart';
-import '../core/theme/vispera.dart';
 import '../core/sync/envelope.dart';
 import '../features/family/application/family_controller.dart';
 import '../features/family/application/protection_providers.dart'
@@ -184,7 +183,6 @@ class _WebBootstrapState extends State<WebBootstrap> {
               .remove(kWebSecretsSharedNoticeSeenKey)
               .catchError((Object _) => false),
         );
-        unawaited(hideVispera(_preferences).catchError((Object _) {}));
       },
       guard: GuardClient(
         base: Uri.parse(kSyncHost),
@@ -415,13 +413,13 @@ class _WebBootstrapState extends State<WebBootstrap> {
     }
     // Antes de abrir la sesión no se conoce la apariencia elegida en la
     // familia: la puerta va en su color y sigue al sistema, como la app recién
-    // instalada. Solo «Víspera», que es de este navegador, se respeta aquí.
+    // instalada. Solo el diseño «Víspera», con su color, se respeta aquí.
     final stored = switch (_loaded) {
       final prefs? => readAppearance(prefs),
       null => null,
     };
     final vispera = stored?.vispera ?? false;
-    final accent = vispera ? kVisperaAccent : AccentId.rose.palette;
+    final accent = vispera ? stored!.palette : AccentId.rose.palette;
     return MaterialApp(
       // El nombre de la marca no se traduce: así `document.title` lo lleva
       // desde el primer fotograma, antes de que carguen los textos.

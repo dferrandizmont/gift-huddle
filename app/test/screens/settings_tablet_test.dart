@@ -244,7 +244,18 @@ void main() {
               expectInsideColumn(tester, find.byType(RegalosSwitch));
               expectInsideColumn(tester, find.byType(CountdownCard));
               expectInsideColumn(tester, find.text('Lavanda'));
-              expectInsideColumn(tester, find.text('Mantequilla'));
+              for (final name in const ['forest', 'custom']) {
+                expectInsideColumn(
+                  tester,
+                  find.byKey(ValueKey<String>('color-$name')),
+                );
+              }
+              for (final name in const ['classic', 'vispera']) {
+                expectInsideColumn(
+                  tester,
+                  find.byKey(ValueKey<String>('design-$name')),
+                );
+              }
             case 'Móviles del grupo':
               expectFillsColumn(tester, find.byType(SettingsRow));
               expectFillsColumn(tester, find.byType(SectionHeader));

@@ -60,7 +60,8 @@ void main() {
     test('arranca con lavanda, tema del sistema y temas de ocasión', () async {
       final c = await _container();
       final s = c.read(appearanceProvider);
-      expect(s.accent, AccentId.lavender);
+      expect(s.design, AppDesign.classic);
+      expect(s.color, AppColor.lavender);
       expect(s.themeMode, ThemeMode.system);
       expect(s.occasionThemes, isTrue);
     });
@@ -68,7 +69,7 @@ void main() {
     test('guarda cada cambio y se recupera al reabrir', () async {
       final c = await _container();
       final n = c.read(appearanceProvider.notifier)
-        ..setAccent(AccentId.peach)
+        ..setColor(AppColor.peach)
         ..setThemeMode(ThemeMode.dark)
         ..setOccasionThemes(enabled: false);
       expect(n, isNotNull);
@@ -83,7 +84,7 @@ void main() {
       );
       addTearDown(reopened.dispose);
       final s = reopened.read(appearanceProvider);
-      expect(s.accent, AccentId.peach);
+      expect(s.color, AppColor.peach);
       expect(s.themeMode, ThemeMode.dark);
       expect(s.occasionThemes, isFalse);
     });
@@ -94,7 +95,7 @@ void main() {
         'appearance.themeMode': 'sepia',
       });
       final s = c.read(appearanceProvider);
-      expect(s.accent, AccentId.lavender);
+      expect(s.color, AppColor.lavender);
       expect(s.themeMode, ThemeMode.system);
     });
   });
@@ -148,20 +149,45 @@ void main() {
     });
 
     testWidgets(
-      'muestra los seis nombres, la vista previa y marca el elegido',
+      'los dos diseños, los ocho colores, la vista previa y lo elegido',
       (tester) async {
         final handle = tester.ensureSemantics();
         await openAppearance(tester, {'appearance.accent': 'rose'});
-        for (final n in [
+        const names = [
+          'Forest',
           'Lavender',
           'Sage',
           'Peach',
           'Sky',
           'Rose',
           'Butter',
-        ]) {
+          'Custom colour',
+        ];
+        for (final n in names) {
           expect(find.bySemanticsLabel(n), findsOneWidget);
+          final size = tester.getSize(
+            find.descendant(
+              of: find.bySemanticsLabel(n),
+              matching: find.byType(InkWell),
+            ),
+          );
+          expect(size.shortestSide, greaterThanOrEqualTo(44), reason: n);
         }
+        // En el orden de la maqueta, en dos filas de cuatro.
+        final places = [
+          for (final color in AppColor.values)
+            tester.getTopLeft(
+              find.byKey(ValueKey<String>('color-${color.name}')),
+            ),
+        ];
+        expect({for (final p in places.take(4)) p.dy}.length, 1);
+        expect(places[4].dy, greaterThan(places[0].dy));
+        expect(places[4].dx, places[0].dx);
+        // A la vista, solo el nombre del elegido.
+        expect(find.text('Rose'), findsOneWidget);
+        expect(find.text('Sage'), findsNothing);
+        expect(find.bySemanticsLabel('Classic'), findsOneWidget);
+        expect(find.bySemanticsLabel('Víspera'), findsOneWidget);
         expect(
           tester.getSemantics(find.bySemanticsLabel('Rose')),
           matchesSemantics(

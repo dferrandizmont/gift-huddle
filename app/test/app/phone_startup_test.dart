@@ -8,7 +8,7 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/fresh_install.dart';
 import 'package:regalos/app/installation_container.dart';
-import 'package:regalos/core/theme/accent_palette.dart';
+import 'package:regalos/core/theme/app_color.dart';
 import 'package:regalos/features/settings/application/appearance_provider.dart';
 import 'package:regalos/app/phone.dart';
 import 'package:regalos/app/phone_app.dart';
@@ -212,20 +212,25 @@ void main() {
   };
 
   test(
-    'el tema Víspera se pone desde una familia y lo guarda la instalación',
+    'diseño y color se ponen desde una familia y los guarda la instalación',
     () async {
       await seed();
-      final phone = await start(await installation(), familyOverrides: network);
+      final container = await installation();
+      final phone = await start(container, familyOverrides: network);
       addTearDown(phone.dispose);
       final family = phone.families.current!;
       await family.read(familyControllerProvider.future);
-      expect(family.read(appearanceProvider).vispera, isFalse);
-      expect(family.read(appearanceProvider.notifier).unlockVispera(), isTrue);
-      expect(family.read(appearanceProvider).vispera, isTrue);
-      family.read(appearanceProvider.notifier).setAccent(AccentId.sage);
-      expect(family.read(appearanceProvider).vispera, isFalse);
-      family.read(appearanceProvider.notifier).setVispera();
-      expect(family.read(appearanceProvider).vispera, isTrue);
+      final mine = family.read(appearanceProvider.notifier);
+      AppearanceSettings seen() => family.read(appearanceProvider);
+      expect(seen().design, AppDesign.classic);
+
+      mine.setDesign(AppDesign.vispera);
+      expect(seen().vispera, isTrue);
+      mine.setColor(AppColor.sage);
+      expect(seen().color, AppColor.sage);
+      mine.setCustomColor(0x0F6E8C);
+      expect(seen().color, AppColor.custom);
+      expect(container.read(appearanceProvider), seen());
     },
   );
 

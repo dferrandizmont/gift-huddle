@@ -6909,6 +6909,70 @@ class AppLocalizationsEn extends AppLocalizations {
   String get accentVispera => 'Víspera';
 
   @override
-  String get visperaUnlocked =>
-      'Víspera theme on. You can change it in Appearance.';
+  String get appearanceDesignSection => 'Design';
+
+  @override
+  String get appearanceDesignGroup => 'App design';
+
+  @override
+  String get designClassic => 'Classic';
+
+  @override
+  String get accentForest => 'Forest';
+
+  @override
+  String get accentCustom => 'Custom colour';
+
+  @override
+  String get accentCustomShort => 'Custom';
+
+  @override
+  String get accentCustomOpenHint => 'open the colour picker';
+
+  @override
+  String accentCustomValue(String hex) {
+    return 'Custom · $hex';
+  }
+
+  @override
+  String get colorEditorSaturation => 'Saturation';
+
+  @override
+  String get colorEditorBrightness => 'Brightness';
+
+  @override
+  String get colorEditorHue => 'Hue';
+
+  @override
+  String get colorEditorRed => 'Red';
+
+  @override
+  String get colorEditorGreen => 'Green';
+
+  @override
+  String get colorEditorBlue => 'Blue';
+
+  @override
+  String get colorEditorHexError => 'Type 3 or 6 hex digits, like #0F6E8C.';
+
+  @override
+  String get colorEditorRgbError => 'R, G and B go from 0 to 255.';
+
+  @override
+  String colorEditorAsIs(String ratio) {
+    return 'Used as it is. Contrast $ratio:1.';
+  }
+
+  @override
+  String colorEditorLighter(String hex, String ratio) {
+    return 'To keep it readable, the app uses $hex, lighter. Contrast $ratio:1.';
+  }
+
+  @override
+  String colorEditorDarker(String hex, String ratio) {
+    return 'To keep it readable, the app uses $hex, darker. Contrast $ratio:1.';
+  }
+
+  @override
+  String get colorEditorUse => 'Use this colour';
 }

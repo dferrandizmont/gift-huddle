@@ -2,6 +2,12 @@
 
 All notable changes to Gift Huddle are listed here. Store versions may skip numbers.
 
+## 1.2.0 · 2026-12-31
+
+- A second design, Víspera, next to the usual one, now called Classic. In Appearance you pick the design and the color separately, on Android, iOS and the web. Your phone keeps the look it had until you change it.
+- Eight colors for both designs: the six from before, a new green called Forest, and your own color, picked from a color area or typed as Hex or R, G, B. If a color would be hard to read, the app keeps its hue, makes it a bit lighter or darker, and shows you which one it will use.
+- On iPhone and iPad, several copies opened one after another are all received, in order, and the app says so if one cannot be.
+
 ## 1.1.1 · 2026-12-31
 
 - An invitation or a group notice that arrives while you are filling in a form asks first: save, discard or keep editing. Nothing you wrote is lost.

@@ -2,7 +2,6 @@ import 'dart:async';
 
 import '../../web_device/application/web_app_provider.dart';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,7 +9,6 @@ import 'package:go_router/go_router.dart';
 
 import '../../../app/app_info.dart';
 import '../../../core/layout/pane_scope.dart';
-import '../../../core/motion/haptics.dart';
 import '../../../core/motion/stagger.dart';
 import '../../../core/platform/external_link.dart';
 import '../../../core/theme/regalos_tokens.dart';
@@ -22,7 +20,6 @@ import '../../../core/widgets/stroke_icon.dart';
 import '../../../core/widgets/tabler_icons.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../sharing/presentation/connection_help.dart';
-import '../application/appearance_provider.dart';
 import 'settings_column.dart';
 
 /// Ajustes › Acerca de: nombre, versión, lo que la app guarda y el enlace a
@@ -85,9 +82,8 @@ class AboutScreen extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(l10n.appTitle, style: t.styles.screenTitle),
-              // Lleva por abajo el hueco de 16 hasta la frase: es también
-              // sitio donde tocar.
-              _VersionLine(
+              Padding(
+                padding: const EdgeInsets.only(bottom: 16),
                 child: Text(
                   l10n.aboutVersion(kAppVersion),
                   style: t.styles.meta,
@@ -189,72 +185,6 @@ class AboutScreen extends ConsumerWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// La línea de la versión. Siete toques seguidos desbloquean el tema
-/// «Víspera», donde se ofrece. A propósito, no lo anuncia nada: ni pistas, ni
-/// cuenta atrás, ni semántica, ni respuesta al toque.
-class _VersionLine extends ConsumerStatefulWidget {
-  const _VersionLine({required this.child});
-
-  final Widget child;
-
-  @override
-  ConsumerState<_VersionLine> createState() => _VersionLineState();
-}
-
-class _VersionLineState extends ConsumerState<_VersionLine> {
-  static const _taps = 7;
-
-  /// Lo que puede pasar entre un toque y el siguiente.
-  static const _gap = Duration(seconds: 2);
-
-  int _count = 0;
-  Timer? _expiry;
-
-  @override
-  void dispose() {
-    _expiry?.cancel();
-    super.dispose();
-  }
-
-  void _tap() {
-    _expiry?.cancel();
-    _expiry = Timer(_gap, () => _count = 0);
-    if (++_count < _taps) return;
-    _count = 0;
-    _expiry?.cancel();
-    if (!ref.read(appearanceProvider.notifier).unlockVispera()) return;
-    ref.read(hapticsProvider).success();
-    showRegalosSnackBar(
-      context,
-      SnackBar(content: Text(AppLocalizations.of(context).visperaUnlocked)),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final line = SizedBox(
-      width: double.infinity,
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: 16),
-        child: widget.child,
-      ),
-    );
-    // La web de demostración corre sin ser web: se pregunta aparte.
-    final offered = visperaOffered(
-      web: kIsWeb || ref.watch(webAppProvider),
-      platform: defaultTargetPlatform,
-    );
-    if (!offered) return line;
-    return GestureDetector(
-      key: const ValueKey<String>('about-version'),
-      behavior: HitTestBehavior.opaque,
-      excludeFromSemantics: true,
-      onTap: _tap,
-      child: line,
     );
   }
 }

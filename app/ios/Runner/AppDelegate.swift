@@ -21,8 +21,8 @@ import Network
     label: "com.dferrandizmont.regalos.ed25519", qos: .userInitiated)
 
   private var incomingChannel: FlutterMethodChannel?
-  private var pendingFile: Data?
-  private var flutterAskedForInitialFile = false
+  /// Copias que llegan antes de que Flutter escuche, en orden.
+  let incomingFiles = IncomingFiles()
   private var cameraRequests: [(FlutterResult, Bool)] = []
 
   /// Selector de ficheros abierto para el fichero de recuperación (ADR 0008):
@@ -67,13 +67,17 @@ import Network
         }
         UIApplication.shared.open(url, options: [:]) { opened in result(opened) }
       case "takeInitialFile":
-        self.flutterAskedForInitialFile = true
-        if let data = self.pendingFile {
-          self.pendingFile = nil
-          result(FlutterStandardTypedData(bytes: data))
-        } else {
-          result(nil)
-        }
+        // Dart ya escucha. La copia que abrió la app y las siguientes van por
+        // el mismo canal y en orden, como en Android.
+        result(nil)
+        self.incomingFiles.connect(
+          onFile: { [weak self] bytes in
+            self?.incomingChannel?.invokeMethod(
+              "onFile", arguments: FlutterStandardTypedData(bytes: bytes))
+          },
+          onRejected: { [weak self] count in
+            self?.incomingChannel?.invokeMethod("onFileRejected", arguments: count)
+          })
       case "excludeFromBackup":
         // NSURLIsExcludedFromBackupKey: el documento cifrado no va a iCloud ni
         // a las copias del iPhone.
@@ -442,7 +446,8 @@ import Network
   /// original sino una copia dentro de la app (Documents/Inbox), que nadie
   /// mas borra: entraria en las copias de iCloud y sobreviviria a "Borrar
   /// todo". Se borra aqui, nada mas leerla (tambien si no se pudo leer o
-  /// pesa demasiado). Un fichero de fuera del contenedor no se toca.
+  /// pesa demasiado o no cabe en la cola). Un fichero de fuera del contenedor
+  /// no se toca.
   func deliverIncomingFile(_ url: URL) {
     let scoped = url.startAccessingSecurityScopedResource()
     defer {
@@ -452,12 +457,7 @@ import Network
     // antes de borrar la copia de Inbox.
     let data = AppDelegate.readIncoming(url)
     AppDelegate.removeIfInInbox(url)
-    guard let bytes = data else { return }
-    if flutterAskedForInitialFile, let channel = incomingChannel {
-      channel.invokeMethod("onFile", arguments: FlutterStandardTypedData(bytes: bytes))
-    } else {
-      pendingFile = bytes
-    }
+    incomingFiles.offer(data)
   }
 
   /// Mira primero la magia: un fichero de recuperación (GHK) se corta en
@@ -500,7 +500,7 @@ import Network
 
   /// Las carpetas de la app donde iOS deja la copia de un fichero que se
   /// abre con ella: Documents/Inbox y, segun la version, tmp/<bundle>-Inbox.
-  private static func inboxFolders() -> [URL] {
+  static func inboxFolders() -> [URL] {
     let files = FileManager.default
     var folders: [URL] = []
     if let documents = files.urls(for: .documentDirectory, in: .userDomainMask).first {
@@ -543,6 +543,46 @@ import Network
       for entry in entries {
         try? files.removeItem(at: entry)
       }
+    }
+  }
+}
+
+/// Cola de las copias que abren la app, en orden de llegada. Solo se usa en el
+/// hilo principal. Hasta que Flutter escucha guarda como mucho `capacity`; las
+/// que no caben o no se pudieron leer se cuentan, para que la app avise.
+final class IncomingFiles {
+  static let capacity = 4
+
+  private var waiting: [Data] = []
+  private var rejected = 0
+  private var receive: ((Data) -> Void)?
+  private var receiveRejected: ((Int) -> Void)?
+
+  /// `nil` es una copia que no se pudo leer o pesa demasiado.
+  func offer(_ file: Data?) {
+    if let file = file, waiting.count < IncomingFiles.capacity {
+      waiting.append(file)
+    } else {
+      rejected += 1
+    }
+    flush()
+  }
+
+  func connect(onFile: @escaping (Data) -> Void, onRejected: @escaping (Int) -> Void) {
+    receive = onFile
+    receiveRejected = onRejected
+    flush()
+  }
+
+  private func flush() {
+    guard let receive = receive, let receiveRejected = receiveRejected else { return }
+    if rejected > 0 {
+      let count = rejected
+      rejected = 0
+      receiveRejected(count)
+    }
+    while !waiting.isEmpty {
+      receive(waiting.removeFirst())
     }
   }
 }

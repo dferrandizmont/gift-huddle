@@ -43,15 +43,9 @@ List<Override> _web() => [
 ];
 
 const Map<String, Object> _vispera = {
-  'appearance.visperaUnlocked': true,
-  'appearance.accent': 'vispera',
+  'appearance.design': 'vispera',
+  'appearance.accent': 'forest',
 };
-
-/// Como si las pruebas corrieran en un navegador.
-void _onTheWeb() {
-  debugVisperaOnWeb = true;
-  addTearDown(() => debugVisperaOnWeb = false);
-}
 
 Future<void> _mount(
   WidgetTester tester,
@@ -125,25 +119,14 @@ void main() {
 
   for (final platform in [TargetPlatform.macOS, TargetPlatform.iOS]) {
     screenTest(
-      'en la web, siete toques en Acerca de lo activan (${platform.name})',
+      'en la web, Víspera se elige en Apariencia (${platform.name})',
       (tester, phone) async {
-        _onTheWeb();
-        await _mount(tester, phone, path: '/settings/about');
-        final version = find.textContaining('Versión ');
-        for (var i = 0; i < 7; i++) {
-          expect(phone.container.read(appearanceProvider).vispera, isFalse);
-          await tester.tap(version, warnIfMissed: false);
-          await tester.pump(const Duration(milliseconds: 300));
-        }
+        await _mount(tester, phone, path: AppRoutes.appearance);
+        final option = find.byKey(const ValueKey<String>('design-vispera'));
+        await tester.tap(option);
         await settle(tester);
         expect(phone.container.read(appearanceProvider).vispera, isTrue);
-        expect(_tokensOf(tester, version).vispera, isTrue);
-
-        await _go(tester, phone, AppRoutes.appearance);
-        expect(
-          find.byKey(const ValueKey<String>('vispera-option')),
-          findsOneWidget,
-        );
+        expect(_tokensOf(tester, option).vispera, isTrue);
         expect(tester.takeException(), isNull);
       },
       size: const Size(1440, 900),
@@ -152,18 +135,9 @@ void main() {
     );
   }
 
-  test('la web lo ofrece en cualquier sistema y la app de Apple, no', () {
-    for (final platform in TargetPlatform.values) {
-      expect(visperaOffered(web: true, platform: platform), isTrue);
-    }
-    expect(visperaOffered(web: false, platform: TargetPlatform.iOS), isFalse);
-    expect(visperaOffered(web: false, platform: TargetPlatform.macOS), isFalse);
-  });
-
   screenTest(
     '«Hoy»: cada ocasión en su color y la próxima con su dibujo',
     (tester, phone) async {
-      _onTheWeb();
       await _mount(tester, phone, everyKind: true);
       final strip = find.byType(BoardOccasionStrip);
       final t = _tokensOf(tester, strip);
@@ -220,7 +194,6 @@ void main() {
   screenTest(
     'Ocasiones, Reparto y Presupuesto llevan el dibujo de la ocasión',
     (tester, phone) async {
-      _onTheWeb();
       await _mount(tester, phone, path: AppRoutes.occasions);
       expect(find.byType(VisperaArtTile), findsOneWidget);
       await _go(tester, phone, AppRoutes.family);
@@ -243,7 +216,6 @@ void main() {
   screenTest(
     'con otro color el tablero es el de siempre',
     (tester, phone) async {
-      _onTheWeb();
       await _mount(tester, phone);
       final strip = find.byType(BoardOccasionStrip);
       final t = _tokensOf(tester, strip);
@@ -289,7 +261,6 @@ void main() {
         'el tablero cabe sin partir palabras a ${size.width.toInt()} '
         '(${brightness.name})',
         (tester, phone) async {
-          _onTheWeb();
           await _mount(tester, phone, everyKind: true);
           for (final path in [
             AppRoutes.people,

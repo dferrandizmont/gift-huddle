@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:regalos/app/fresh_install.dart';
 import 'package:regalos/core/sync/envelope.dart';
+import 'package:regalos/core/theme/app_color.dart';
 import 'package:regalos/core/sync/model.dart';
 import 'package:regalos/features/family/application/family_controller.dart';
 import 'package:regalos/features/family/application/reparto_view_provider.dart';
@@ -135,7 +136,9 @@ void main() {
     SyncTiming timing = kFastTiming,
   }) async {
     final prefs = await mockPrefs({
+      AppearanceNotifier.designKey: 'vispera',
       AppearanceNotifier.accentKey: 'sage',
+      AppearanceNotifier.customColorKey: '#0F6E8C',
       AppearanceNotifier.themeModeKey: 'dark',
       LocaleNotifier.localeKey: 'ca',
       RepartoViewNotifier.prefsKey: 'occasion',
@@ -222,7 +225,9 @@ void main() {
     // Lo que venía de las preferencias vuelve a su valor de fábrica.
     final appearance = p.container.read(appearanceProvider);
     expect(appearance.themeMode, ThemeMode.system);
-    expect(appearance.accent.name, isNot('sage'));
+    expect(appearance.design, AppDesign.classic);
+    expect(appearance.color, AppColor.lavender);
+    expect(appearance.customColor, isNull);
     expect(p.container.read(localeProvider), isNull);
     expect(p.container.read(repartoViewProvider), RepartoView.grid);
   }

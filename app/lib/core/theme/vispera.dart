@@ -1,6 +1,8 @@
-/// El tema «Víspera»: verde bosque sobre blanco (o casi negro verdoso), con
-/// tres pasteles. Aquí van solo sus colores; `RegalosTokens.resolve` los
-/// reconoce por [kVisperaAccent] y cambia con ellos toda la app.
+/// El diseño «Víspera»: el color elegido sobre blanco (o casi negro), con los
+/// fondos un poco teñidos de él y dos pasteles fijos, el cálido y el frío.
+/// Aquí van sus colores de «Bosque», el verde con el que nació; los de los
+/// demás colores salen de `color_correction.dart`. `RegalosTokens.resolve`
+/// los reconoce por ser un [VisperaAccent] y cambia con ellos toda la app.
 library;
 
 import 'package:flutter/material.dart';
@@ -38,6 +40,53 @@ class VisperaPair extends AccentPalette {
   Color get selection => pastel;
 }
 
+/// El acento de la app con el diseño «Víspera»: la pareja del color elegido y
+/// todo lo que se tiñe con él.
+class VisperaAccent extends VisperaPair {
+  const VisperaAccent({
+    required super.pastel,
+    required super.tinta,
+    required super.swatchBorder,
+    required super.pastelDark,
+    required super.inkDark,
+    required this.light,
+    required this.dark,
+    required this.onKey,
+    required this.onKeyDark,
+  });
+
+  /// Los neutros teñidos.
+  final NeutralPalette light;
+  final NeutralPalette dark;
+
+  /// El texto sobre el botón lleno.
+  final Color onKey;
+  final Color onKeyDark;
+
+  NeutralPalette neutralOf(bool isDark) => isDark ? dark : light;
+
+  /// El relleno del botón principal.
+  Color keyOf(bool isDark) => isDark ? inkDark : tinta;
+  Color onKeyOf(bool isDark) => isDark ? onKeyDark : onKey;
+
+  @override
+  Color get borderD => dark.outline;
+
+  /// Las personas alternan tres pasteles: el del color elegido, el cálido y el
+  /// frío.
+  List<VisperaPair> get people => [
+    VisperaPair(
+      pastel: pastel,
+      tinta: light.text,
+      swatchBorder: swatchBorder,
+      pastelDark: pastelDark,
+      inkDark: dark.text,
+    ),
+    kVisperaWarm,
+    kVisperaCool,
+  ];
+}
+
 const Color kVisperaText = Color(0xFF192D26);
 const Color kVisperaTextDark = Color(0xFFEFF9F4);
 const Color kVisperaKey = Color(0xFF215844);
@@ -51,13 +100,17 @@ const Color kVisperaOnKeyDark = Color(0xFF123326);
 const Color kVisperaLine = Color(0xFFD3DFD8);
 const Color kVisperaLineDark = Color(0xFF41584D);
 
-/// El acento de la app con Víspera puesto.
-const VisperaPair kVisperaAccent = VisperaPair(
+/// Víspera en «Bosque», su verde.
+const VisperaAccent kVisperaAccent = VisperaAccent(
   pastel: Color(0xFFD5EBDF),
   tinta: kVisperaKey,
   swatchBorder: Color(0xFFBCD9C9),
   pastelDark: Color(0xFF213F33),
   inkDark: kVisperaKeyDark,
+  light: kVisperaNeutralLight,
+  dark: kVisperaNeutralDark,
+  onKey: kVisperaOnKey,
+  onKeyDark: kVisperaOnKeyDark,
 );
 
 /// El color de una ocasión en Víspera: su pastel y su tinta, en la misma
@@ -271,19 +324,6 @@ const VisperaPair kVisperaCool = VisperaPair(
   pastelDark: Color(0xFF2A354E),
   inkDark: kVisperaTextDark,
 );
-
-/// Las personas alternan los tres pasteles.
-const List<VisperaPair> kVisperaPeople = [
-  VisperaPair(
-    pastel: Color(0xFFD5EBDF),
-    tinta: kVisperaText,
-    swatchBorder: Color(0xFFBCD9C9),
-    pastelDark: Color(0xFF213F33),
-    inkDark: kVisperaTextDark,
-  ),
-  kVisperaWarm,
-  kVisperaCool,
-];
 
 const NeutralPalette kVisperaNeutralLight = NeutralPalette(
   bg: Color(0xFFFFFFFF),

@@ -5,9 +5,11 @@ The app declares device identifiers used by optional sync/recovery as linked to
 the device and its family, for app functionality. A persistent identifier relates
 the device to its credential, authorizations and service activity even without a
 civil name. Product interaction also covers technical sync/recovery activity
-associated with that device (such as service requests and last activity). Both
-categories are linked, used only for app functionality, and declared without
-tracking. No analytics is added. There is no tracking domain.
+associated with that device (such as service requests and last activity). Other data
+types covers the abuse-limit counter kept per IP address or network prefix, which
+can be related to a list on the UTC day its encrypted reference is created and the
+next one. All three categories are linked, used only for app functionality, and
+declared without tracking. No analytics is added. There is no tracking domain.
 
 Required-reason APIs checked against the locally installed dependencies:
 

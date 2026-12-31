@@ -30,4 +30,63 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(results, [true, false])
   }
 
+  func testCopiesBeforeFlutterListensArriveOnceAndInOrder() {
+    let queue = IncomingFiles()
+    var received: [Data] = []
+    var rejected: [Int] = []
+    queue.offer(Data([1]))
+    queue.offer(Data([2]))
+    queue.connect(onFile: { received.append($0) }, onRejected: { rejected.append($0) })
+    XCTAssertEqual(received, [Data([1]), Data([2])])
+    queue.offer(Data([3]))
+    queue.connect(onFile: { received.append($0) }, onRejected: { rejected.append($0) })
+    XCTAssertEqual(received, [Data([1]), Data([2]), Data([3])])
+    XCTAssertEqual(rejected, [])
+  }
+
+  func testFullQueueKeepsTheFirstCopiesAndCountsTheRest() {
+    let queue = IncomingFiles()
+    var received: [Data] = []
+    var rejected: [Int] = []
+    for value in 1...6 { queue.offer(Data([UInt8(value)])) }
+    queue.offer(nil)
+    queue.connect(onFile: { received.append($0) }, onRejected: { rejected.append($0) })
+    XCTAssertEqual(received, (1...4).map { Data([UInt8($0)]) })
+    XCTAssertEqual(rejected, [3])
+    queue.offer(nil)
+    XCTAssertEqual(rejected, [3, 1])
+    queue.offer(Data([7]))
+    XCTAssertEqual(received.last, Data([7]))
+    XCTAssertEqual(rejected, [3, 1])
+  }
+
+  func testInboxCopiesAreRemovedEvenWhenRejected() throws {
+    let files = FileManager.default
+    let inbox = try XCTUnwrap(AppDelegate.inboxFolders().last)
+    try files.createDirectory(at: inbox, withIntermediateDirectories: true)
+    let app = AppDelegate()
+    var copies: [URL] = []
+    // Cuatro que caben, una de más y una demasiado grande.
+    for index in 0..<6 {
+      let copy = inbox.appendingPathComponent("\(UUID().uuidString).regalos")
+      let size = index == 5 ? 2 * 1024 * 1024 + 1025 : 1
+      try Data(repeating: UInt8(index), count: size).write(to: copy)
+      copies.append(copy)
+    }
+    let outside = files.temporaryDirectory.appendingPathComponent(
+      "\(UUID().uuidString).regalos")
+    try Data([9]).write(to: outside)
+    defer { try? files.removeItem(at: outside) }
+    for url in copies + [outside] { app.deliverIncomingFile(url) }
+    for copy in copies { XCTAssertFalse(files.fileExists(atPath: copy.path)) }
+    XCTAssertTrue(files.fileExists(atPath: outside.path))
+
+    var received: [Data] = []
+    var rejected: [Int] = []
+    app.incomingFiles.connect(
+      onFile: { received.append($0) }, onRejected: { rejected.append($0) })
+    XCTAssertEqual(received, (0..<4).map { Data([UInt8($0)]) })
+    XCTAssertEqual(rejected, [3])
+  }
+
 }

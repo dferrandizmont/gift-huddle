@@ -44,20 +44,16 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
     final dark = brightness == Brightness.dark;
     // Con Víspera la ocasión toma su tono (en la familia del tema) y el botón
     // principal va lleno con el acento.
-    final vispera = accent == kVisperaAccent;
-    final look = vispera
-        ? occasion?.inVispera(colored: occasionColors)
+    final vispera = accent is VisperaAccent ? accent : null;
+    final look = vispera != null
+        ? occasion?.inVispera(colored: occasionColors, base: vispera)
         : occasion;
     final p = look?.palette ?? accent;
-    final n = vispera
-        ? (dark ? kVisperaNeutralDark : kVisperaNeutralLight)
-        : (dark ? NeutralPalette.dark : NeutralPalette.light);
-    final fill = vispera
-        ? (dark ? kVisperaKeyDark : kVisperaKey)
-        : (dark ? p.pastelD : p.pastel);
-    final onFill = vispera
-        ? (dark ? kVisperaOnKeyDark : kVisperaOnKey)
-        : (dark ? p.onFill : p.tinta);
+    final n =
+        vispera?.neutralOf(dark) ??
+        (dark ? NeutralPalette.dark : NeutralPalette.light);
+    final fill = vispera?.keyOf(dark) ?? (dark ? p.pastelD : p.pastel);
+    final onFill = vispera?.onKeyOf(dark) ?? (dark ? p.onFill : p.tinta);
     return RegalosTokens._(
       accent: accent,
       brightness: brightness,
@@ -77,7 +73,8 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
         0.7,
       )!,
       // En Víspera solo lleva borde de color la ocasión con tono propio.
-      cardBorder: look == null || (vispera && look.palette is! VisperaTone)
+      cardBorder:
+          look == null || (vispera != null && look.palette is! VisperaTone)
           ? null
           : (dark ? look.cardBorderD : look.cardBorder),
       givers: [for (final g in giverColors) dark ? g.$2 : g.$1],
@@ -142,18 +139,21 @@ class RegalosTokens extends ThemeExtension<RegalosTokens> {
 
   bool get isDark => brightness == Brightness.dark;
 
-  /// Si está puesto el tema «Víspera».
-  bool get vispera => accent == kVisperaAccent;
+  /// Si está puesto el diseño «Víspera».
+  bool get vispera => accent is VisperaAccent;
 
   /// El color de una persona: una de las seis parejas o, con Víspera, uno de
   /// sus tres pasteles.
-  AccentPalette personColors(int colorIndex) => vispera
-      ? kVisperaPeople[colorIndex.abs() % kVisperaPeople.length]
-      : AccentId.values[colorIndex.abs() % AccentId.values.length].palette;
+  AccentPalette personColors(int colorIndex) => switch (accent) {
+    final VisperaAccent v => v.people[colorIndex.abs() % v.people.length],
+    _ => AccentId.values[colorIndex.abs() % AccentId.values.length].palette,
+  };
 
   /// Cómo se ve una ocasión: sus colores o, con Víspera, los de Víspera.
-  OccasionTheme occasionLook(OccasionTheme theme) =>
-      vispera ? theme.inVispera(colored: occasionColors) : theme;
+  OccasionTheme occasionLook(OccasionTheme theme) => switch (accent) {
+    final VisperaAccent v => theme.inVispera(colored: occasionColors, base: v),
+    _ => theme,
+  };
 
   /// La pareja de los avisos (ni error ni alarma).
   AccentPalette get notice => vispera ? kVisperaWarm : AccentId.butter.palette;
